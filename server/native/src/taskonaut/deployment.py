@@ -1,0 +1,1189 @@
+"""Install, check, and run the versioned Docker package."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import copy
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+import re
+import sys
+from contextlib import nullcontext
+from itertools import pairwise
+from uuid import UUID, uuid4
+
+import asyncpg
+import httpx
+import psycopg
+from sqlalchemy.exc import SQLAlchemyError
+from temporalio.service import RPCError
+
+from . import deployment_bootstrap, deployment_checks
+from .deployment_config import (
+    InstallationError,
+    configuration,
+    new_state,
+    preactivation_provisioning,
+    read_state,
+    standalone_lock,
+    state_path,
+    write_state,
+)
+
+
+async def initialize(environment: dict[str, str]) -> dict:
+    state = read_state(environment)
+    with preactivation_provisioning():
+        values = configuration(environment, state)
+        async with deployment_bootstrap.installation_lock(values):
+            return await initialize_locked(environment, state, values)
+
+
+async def initialize_locked(environment: dict[str, str], state: dict | None, values: dict[str, str]) -> dict:
+    if state is not None:
+        if state["phase"] != "initialized":
+            raise InstallationError("An earlier setup or upgrade is incomplete; inspect its state before recovery.")
+        if state["revision"] != values["TASKONAUT_BUILD_SHA"]:
+            raise InstallationError("The image revision changed; use the maintenance upgrade procedure.")
+        await deployment_checks.check(values)
+        await deployment_bootstrap.verify(values)
+        return {"installation": "verified", "revision": state["revision"], "model_execution": "not_checked"}
+    await asyncio.to_thread(deployment_bootstrap.require_empty, values)
+    if values["TASKONAUT_PRODUCT_MODE"] == "existing":
+        ingress(environment, ready=False)
+    state = new_state(environment, values)
+    values = configuration(environment, state)
+    await deployment_checks.check(values)
+    write_state(environment, state)
+    try:
+        schemas = await deployment_bootstrap.provision(values, fresh=True)
+    except BaseException:
+        state["phase"] = "failed"
+        write_state(environment, state)
+        raise
+    state.update(phase="initialized", schemas=schemas)
+    if values["TASKONAUT_PRODUCT_MODE"] == "standalone":
+        state["activation_pending"] = False
+    write_state(environment, state)
+    return {"installation": "initialized", "revision": state["revision"], "model_execution": "not_checked"}
+
+
+def control_intent(values: dict[str, str], status: dict, request_key: str) -> dict:
+    from .product_drain_cli import DrainCommand, ExpectedWorker
+
+    if len(status["workers"]) != 1:
+        raise InstallationError("Maintenance requires exactly one live, registered worker.")
+    worker = {key: value for key, value in status["workers"][0].items() if key != "maintenance_drain"}
+    return DrainCommand(
+        core="pydantic-v1", native_schema=values["TASKONAUT_NATIVE_SCHEMA"],
+        task_queue=values["TASKONAUT_NATIVE_TASK_QUEUE"], expected_generation=status["generation"],
+        expected_worker=ExpectedWorker.model_validate(worker), request_key=request_key,
+    ).model_dump(exclude_none=True)
+
+
+async def control(
+    values: dict[str, str], command: str, *, request_key: str | None = None, intent: dict | None = None,
+) -> dict:
+    from .product_drain_cli import DrainCommand, execute
+
+    if values["TASKONAUT_PRODUCT_MODE"] != "existing":
+        raise InstallationError("Coordinated maintenance commands require the split deployment.")
+    os.environ.update(values)
+    body = DrainCommand(
+        core="pydantic-v1", native_schema=values["TASKONAUT_NATIVE_SCHEMA"],
+        task_queue=values["TASKONAUT_NATIVE_TASK_QUEUE"],
+    )
+    if intent is not None:
+        recorded = DrainCommand.model_validate(intent)
+        if (recorded.native_schema, recorded.task_queue) != (body.native_schema, body.task_queue):
+            raise InstallationError("The recorded maintenance scope changed.")
+        return await execute(command, recorded)
+    status = await execute("status", body)
+    if command == "status":
+        return status
+    return await execute(command, DrainCommand.model_validate(control_intent(values, status, request_key or uuid4().hex)))
+
+
+def confirms(status: dict, intent: dict, *, paused: bool) -> bool:
+    worker = intent["expected_worker"]
+    return (
+        all(status.get(name) == intent[name] for name in ("protocol", "core", "native_schema", "task_queue", "request_key"))
+        and status.get("generation") == intent["expected_generation"] + 1
+        and status.get("paused") is paused
+        and status.get("requester") == {"pid": worker["pid"], "backend_start": worker["backend_start"]}
+        and status.get("source_policy") == worker["source_policy"]
+    )
+
+
+async def reconcile_control(values: dict[str, str], command: str, intent: dict) -> dict:
+    """Inspect a lost acknowledgement before repeating the original fenced command."""
+    status = await control(values, "status")
+    paused = command == "request"
+    if confirms(status, intent, paused=paused):
+        return status
+    workers = [{key: value for key, value in worker.items() if key != "maintenance_drain"}
+               for worker in status["workers"]]
+    if (
+        status["generation"] != intent["expected_generation"] or status["paused"] is paused
+        or workers != [intent["expected_worker"]]
+        or not paused and status["state"] != "drained"
+    ):
+        raise InstallationError("The maintenance generation or worker changed; inspect the recorded operation.")
+    receipt = await control(values, command, intent=intent)
+    if not confirms(receipt, intent, paused=paused):
+        raise InstallationError("The worker did not confirm the recorded maintenance operation; ingress remains closed.")
+    return receipt
+
+
+async def health(values: dict[str, str]) -> None:
+    identities = {}
+    async with httpx.AsyncClient(timeout=10) as client:
+        for role in ("coordinator", "broker", "worker", "api"):
+            response = await client.get(
+                f"http://{role}:8787/health", headers={"Host": httpx.URL(values["TASKONAUT_PUBLIC_URL"]).netloc.decode()},
+            )
+            response.raise_for_status()
+            if (
+                response.headers.get("X-Taskonaut-Core") != "pydantic-v1"
+                or response.headers.get("X-Taskonaut-Role") != role
+                or response.headers.get("X-Taskonaut-Build") != values["TASKONAUT_BUILD_SHA"]
+                or not response.headers.get("X-Taskonaut-Owner")
+            ):
+                raise InstallationError("A running role has a different release or runtime identity.")
+            identities[role] = response.headers
+        headers = {"Cache-Control": "no-cache"}
+        if values.get("CLOUDFLARE_ACCESS_CLIENT_ID"):
+            headers.update({
+                "CF-Access-Client-Id": values["CLOUDFLARE_ACCESS_CLIENT_ID"],
+                "CF-Access-Client-Secret": values.get("CLOUDFLARE_ACCESS_CLIENT_SECRET", ""),
+            })
+        try:
+            response = await client.get(values["TASKONAUT_PUBLIC_URL"] + "/broker/health", headers=headers)
+            response.raise_for_status()
+        except httpx.HTTPError:
+            raise InstallationError("The public broker route is unavailable; execution was not resumed.") from None
+        if any(response.headers.get(name) != identities["broker"].get(name) for name in (
+            "X-Taskonaut-Core", "X-Taskonaut-Role", "X-Taskonaut-Build", "X-Taskonaut-Owner",
+        )):
+            raise InstallationError("The public broker route does not reach the verified broker owner.")
+
+
+def ingress(environment: dict[str, str], *, ready: bool) -> None:
+    """Publish only a nonsecret marker on the proxy's dedicated volume."""
+    directory = state_path(environment).parent / "ingress"
+    directory.mkdir(exist_ok=True, mode=0o755)
+    os.chmod(directory, 0o755)
+    marker = directory / "ready"
+    if ready:
+        marker.touch(mode=0o644)
+    else:
+        marker.unlink(missing_ok=True)
+
+
+async def install_financial_state_command(args: argparse.Namespace, environment: dict[str, str]) -> dict:
+    """Run a manifest-pinned financial operation without starting a runtime owner."""
+    from .deployment_checks import settings as installation_settings
+    from .financial_carry import (
+        TARGET_DATABASE,
+        TARGET_NATIVE,
+        install_financial_state,
+        load_manifest,
+    )
+    from .inference_budget import InferenceBudget
+    from .postgres import create_engine
+
+    manifest, _digest = load_manifest(args.manifest, args.manifest_sha256)
+    if (manifest.document["source"]["image"] != args.source_image
+            or manifest.document["source"]["revision"] != args.source_revision):
+        raise InstallationError("The financial manifest source image/revision differs from the command pins.")
+    state = read_state(environment)
+    if state is None or (state["product_schema"], state["native_schema"]) != (TARGET_DATABASE, TARGET_NATIVE):
+        raise InstallationError("Financial carry requires the canonical taskonaut/taskonaut_native installation.")
+    # The carry runs from the persisted installation, not a serving environment:
+    # configuration() supplies the recorded keys and refuses a conflicting
+    # schema, scope or budget before any mutation.
+    with preactivation_provisioning():
+        values = configuration(environment, state, role="worker")
+        configured = installation_settings(values)
+    try:
+        raw_budget = json.loads(values.get("TASKONAUT_INFERENCE_BUDGET", "null"))
+        budget = InferenceBudget.model_validate(raw_budget) if raw_budget is not None else None
+    except (ValueError, TypeError):
+        raise InstallationError("The inference budget is invalid.") from None
+    if budget is None or budget != manifest.grant.budget or budget.digest != manifest.grant.budget_digest:
+        raise InstallationError("The recorded inference budget does not equal the protected grant budget.")
+    lock_values = {
+        "TASKONAUT_DATABASE_URL": configured.database_url,
+        "TASKONAUT_NATIVE_DATABASE_SCHEMA": state["native_schema"],
+    }
+    async with deployment_bootstrap.installation_lock(lock_values):
+        engine = create_engine(configured.sqlalchemy_url)
+        try:
+            if args.command == "repair-financial-recovery-metadata":
+                from .financial_carry_repair import repair_financial_recovery_metadata
+
+                return await repair_financial_recovery_metadata(
+                    engine, environment, manifest=manifest,
+                    installation_sha256=args.installation_sha256,
+                    task_queue=values["TASKONAUT_NATIVE_TASK_QUEUE"],
+                    expected_plan_sha256=args.apply_plan_sha256,
+                )
+            return await install_financial_state(
+                engine, environment, manifest=manifest, state_sha256=args.state_sha256,
+            )
+        finally:
+            await engine.dispose()
+
+
+def require_financial_state(state: dict) -> tuple[dict | None, dict | None]:
+    """The protected grant and its carry receipt exist together or not at all."""
+    grant = state.get("operating_inference_grant")
+    carry = state.get("financial_carry_receipt")
+    if (grant is None) != (carry is None):
+        raise InstallationError(
+            "The protected operating grant and its financial carry receipt must exist together.",
+        )
+    return grant, carry
+
+
+async def recover_maintenance_bootstrap(environment: dict[str, str]) -> dict:
+    """Seed the untouched control row on an initialized, still-closed installation."""
+    from .postgres import create_engine
+    from .product_drain import ProductDrainError, require_untouched_bootstrap
+    from .product_schema import PRODUCT_SCHEMA_VERSION, ProductSchemaError, seed_maintenance_bootstrap
+
+    state = read_state(environment)
+    if state is None:
+        raise InstallationError("Run the initialization service first.")
+    with preactivation_provisioning():
+        values = configuration(environment, state, role="worker")
+    if values["TASKONAUT_PRODUCT_MODE"] != "existing":
+        raise InstallationError("Maintenance bootstrap recovery requires the split installation.")
+    if state["phase"] != "initialized" or not state.get("activation_pending"):
+        raise InstallationError(
+            "Maintenance bootstrap recovery requires the initialized, preactivation installation state."
+        )
+    if (state.get("upgrade") or state.get("activation_command") or state.get("activation_intent")
+            or (state_path(environment).parent / "ingress" / "ready").exists()):
+        raise InstallationError(
+            "Activation, an upgrade or open ingress already owns this installation; recover it there."
+        )
+    require_financial_state(state)
+    if installed_schema_receipt(state) != PRODUCT_SCHEMA_VERSION:
+        raise InstallationError("The protected native schema receipt is not the fresh v1 baseline.")
+    recorded = state["revision"]
+    if not isinstance(recorded, str) or not re.fullmatch(r"[0-9a-f]{40}", recorded):
+        raise InstallationError("The protected installation revision is invalid.")
+    async with deployment_bootstrap.installation_lock(values):
+        await deployment_bootstrap.verify(values)
+        engine = create_engine(values["TASKONAUT_DATABASE_URL"])
+        try:
+            async def ready(connection) -> None:
+                await require_untouched_bootstrap(
+                    connection, native_schema=state["native_schema"],
+                    task_queue=values["TASKONAUT_NATIVE_TASK_QUEUE"],
+                )
+
+            try:
+                outcome = await seed_maintenance_bootstrap(engine, schema=state["native_schema"], ready=ready)
+            except (ProductSchemaError, ProductDrainError) as error:
+                raise InstallationError(str(error)) from None
+        finally:
+            await engine.dispose()
+        if read_state(environment) != state:
+            raise InstallationError("The protected installation state changed during the repair.")
+        if recorded != values["TASKONAUT_BUILD_SHA"]:
+            # Nothing served under the recorded revision, so this verifies the
+            # same closed baseline under this image instead of an upgrade edge.
+            write_state(environment, {**state, "revision": values["TASKONAUT_BUILD_SHA"]})
+    return {
+        "maintenance_bootstrap": outcome, "revision": values["TASKONAUT_BUILD_SHA"],
+        "previous_revision": recorded, "model_execution": "not_checked",
+    }
+
+
+async def activate(environment: dict[str, str], state: dict, values: dict[str, str]) -> dict:
+    grant, _carry = require_financial_state(state)
+    if state.get("activation_pending") and grant is not None:
+        # One-time preactivation gate: the imported rows, receipt and standing
+        # projection must match before ingress opens. After activation new
+        # budgeted usage is ordinary product data, so this frozen snapshot is
+        # never compared again by serving, restart or maintenance.
+        from .financial_carry import TARGET_DATABASE, TARGET_NATIVE, verify_activation_carry
+        from .inference_budget import InferenceBudget
+        from .postgres import create_engine
+
+        if (values.get("TASKONAUT_DATABASE_SCHEMA"), values.get("TASKONAUT_NATIVE_DATABASE_SCHEMA")) != (
+            TARGET_DATABASE, TARGET_NATIVE,
+        ):
+            raise InstallationError("The protected financial carry requires the canonical taskonaut/taskonaut_native installation.")
+        try:
+            raw_budget = json.loads(values.get("TASKONAUT_INFERENCE_BUDGET", "null"))
+            budget = InferenceBudget.model_validate(raw_budget) if raw_budget is not None else None
+        except (ValueError, TypeError):
+            budget = None
+        if budget is None:
+            raise InstallationError("Activation requires the protected grant's exact budget.")
+        engine = create_engine(values["TASKONAUT_DATABASE_URL"])
+        try:
+            await verify_activation_carry(engine, state, budget)
+        finally:
+            await engine.dispose()
+    await require_default_graph(values)
+    ingress(environment, ready=False)
+    if state.get("upgrade"):
+        raise InstallationError("Complete the pending maintenance upgrade before opening ingress.")
+    await health(values)
+    status = await control(values, "status")
+    if state.get("activation_pending"):
+        if "activation_command" not in state:
+            if status["generation"] != 0 or status["request_key"] != "bootstrap" or status["state"] != "drained":
+                raise InstallationError("Initial activation requires the untouched, drained bootstrap receipt.")
+            if any(status["counts"].values()):
+                raise InstallationError("Initial activation cannot adopt existing queued or unfinished work.")
+            key = state.get("activation_intent") or uuid4().hex
+            state.update(activation_intent=key, activation_command=control_intent(values, status, key))
+            write_state(environment, state)
+        if not confirms(status, state["activation_command"], paused=False) and any(status["counts"].values()):
+            raise InstallationError("Initial activation cannot adopt existing queued or unfinished work.")
+        status = await reconcile_control(values, "resume", state["activation_command"])
+        state["activation_pending"] = False
+        write_state(environment, state)
+    if status["paused"]:
+        raise InstallationError("The installation is in maintenance; inspect and resume that operation explicitly.")
+    ingress(environment, ready=True)
+    return {"installation": "active", "revision": state["revision"], "model_execution": "not_checked"}
+
+
+async def begin_upgrade(args: argparse.Namespace, environment: dict[str, str], state: dict, values: dict[str, str]) -> dict:
+    if not re.fullmatch(r"[0-9a-f]{40}", args.revision) or args.revision == state["revision"]:
+        raise InstallationError("Select a different release image with its full embedded revision.")
+    upgrade = state.get("upgrade")
+    if state["revision"] != values["TASKONAUT_BUILD_SHA"] or (
+        upgrade is None and state["phase"] != "initialized"
+    ) or (
+        upgrade is not None and (
+            state["phase"] not in {"initialized", "upgrading"} or upgrade["source"] != state["revision"]
+            or upgrade["target"] != args.revision or upgrade["phase"] not in {"requesting_drain", "drained"}
+        )
+    ):
+        raise InstallationError("The source installation is not a settled baseline.")
+    await health(values)
+    status = await control(values, "status")
+    if upgrade is None:
+        if status["paused"]:
+            raise InstallationError("Finish the existing maintenance operation before starting an upgrade.")
+        intent = uuid4().hex
+        upgrade = state["upgrade"] = {
+            "source": state["revision"], "target": args.revision, "intent": intent, "phase": "requesting_drain",
+            "drain_command": control_intent(values, status, intent),
+        }
+        write_state(environment, state)
+    ingress(environment, ready=False)
+    if "drain_command" not in upgrade:
+        raise InstallationError("The earlier upgrade lacks its exact drain command; inspect its native receipt before recovery.")
+    await reconcile_control(values, "request", upgrade["drain_command"])
+    async with asyncio.timeout(args.timeout):
+        while True:
+            status = await control(values, "status")
+            if not confirms(status, upgrade["drain_command"], paused=True):
+                raise InstallationError("The drain generation changed while waiting; inspect the recorded operation.")
+            if status["state"] == "drained":
+                break
+            await asyncio.sleep(2)
+    state["phase"] = "upgrading"
+    upgrade.update(phase="drained", generation=status["generation"])
+    write_state(environment, state)
+    return {"upgrade": "drained", "source": state["revision"], "target": args.revision}
+
+
+def installed_schema_receipt(state: dict) -> str | None:
+    if "schemas" not in state:
+        return None  # Historical installations use the locked native receipt inventory.
+    try:
+        version = state["schemas"]["native"]["app_schema"]
+        if not isinstance(version, str) or not version:
+            raise ValueError
+        return version
+    except (KeyError, TypeError, ValueError):
+        raise InstallationError("The protected native schema receipt is invalid.") from None
+
+
+async def apply_upgrade(environment: dict[str, str], state: dict, values: dict[str, str]) -> dict:
+    from .deployment_guard import recorded_upgrade_pause, split_guard
+    from .product_schema import INFERENCE_BUDGET_SCHEMA_VERSION, PRODUCT_SCHEMA_VERSION
+
+    pin = recorded_upgrade_pause(state, values)
+    upgrade = state["upgrade"]
+    ingress(environment, ready=False)
+    async with deployment_bootstrap.installation_lock(values):
+        installed_version = None
+        async with split_guard(values, pin.generation, pin.fingerprint, inspect_installed=True,
+                                expected_version=installed_schema_receipt(state)) as version:
+            installed_version = version
+            source_current = (version == PRODUCT_SCHEMA_VERSION and
+                              await asyncio.to_thread(deployment_bootstrap.source_upgrade_state, values) == "current")
+            if source_current:
+                schemas = state.get("schemas")
+                if (not isinstance(schemas, dict) or not isinstance(schemas.get("product"), dict)
+                        or schemas["product"].get("status") != "ready"):
+                    raise InstallationError("The protected product schema receipt is missing or invalid.")
+                native = await deployment_bootstrap.verify(values)
+                native["app_schema"] = version
+                schemas = {**schemas, "native": native}
+                state.update(phase="initialized", revision=values["TASKONAUT_BUILD_SHA"], schemas=schemas)
+                upgrade["phase"] = "awaiting_resume"
+                write_state(environment, state)
+                return {"upgrade": "prepared", "revision": state["revision"], "execution": "paused"}
+            upgrade["phase"] = "migrating"
+            write_state(environment, state)
+        # The migrator reacquires the native-owner and writer locks on its own
+        # transaction. Holding the predecessor locks here would deadlock it.
+        schemas = await deployment_bootstrap.provision(
+            values, fresh=False, expected_pause=pin,
+            predecessor=installed_version == INFERENCE_BUDGET_SCHEMA_VERSION,
+        )
+        state.update(phase="initialized", revision=values["TASKONAUT_BUILD_SHA"], schemas=schemas)
+        upgrade["phase"] = "awaiting_resume"
+        write_state(environment, state)
+    return {"upgrade": "prepared", "revision": state["revision"], "execution": "paused"}
+
+
+def finish_upgrade(environment: dict[str, str], state: dict) -> None:
+    state["last_upgrade"] = state.pop("upgrade")
+    state["last_upgrade"]["phase"] = "completed"
+    write_state(environment, state)
+
+
+async def standalone_unsettled(values: dict[str, str]) -> dict[str, int]:
+    from sqlalchemy import func, select
+
+    from .database import Database
+    from .models import Turn
+    from .product_drain import TERMINAL_TURNS, ProductDrainService
+    from .security import Security
+
+    configured = deployment_checks.settings(values)
+    database = Database(configured, Security(configured.master_key))
+    try:
+        async with database.sessions.begin() as session:
+            turns = await session.scalar(select(func.count()).select_from(Turn).where(
+                Turn.status.not_in(TERMINAL_TURNS),
+            ))
+            effects, requests = await ProductDrainService._unsettled(session)
+            return {"turns": turns or 0, "effects": effects, "requests": requests}
+    finally:
+        await database.close()
+
+
+async def standalone_upgrade(
+    args: argparse.Namespace, environment: dict[str, str], state: dict, values: dict[str, str],
+) -> dict:
+    if (
+        values["TASKONAUT_PRODUCT_MODE"] != "standalone" or state["phase"] != "initialized"
+        or state.get("upgrade") or state["revision"] != args.source_revision
+        or state["revision"] == values["TASKONAUT_BUILD_SHA"] or state.get("standalone_lock_protocol") != 1
+    ):
+        raise InstallationError("Standalone upgrades require the original stopped installation and a new image revision.")
+    with standalone_lock(environment):
+        async with deployment_bootstrap.installation_lock(values):
+            counts = await standalone_unsettled(values)
+            if any(counts.values()):
+                raise InstallationError(
+                    "Unfinished standalone work remains. Restart the old image and finish or reconcile it before upgrading."
+                )
+            state.update(phase="upgrading", upgrade={
+                "source": state["revision"], "target": values["TASKONAUT_BUILD_SHA"], "phase": "migrating",
+            })
+            write_state(environment, state)
+            schemas = await deployment_bootstrap.provision(values, fresh=False)
+            state.update(phase="initialized", revision=values["TASKONAUT_BUILD_SHA"], schemas=schemas)
+            state["last_upgrade"] = state.pop("upgrade")
+            state["last_upgrade"]["phase"] = "completed"
+            write_state(environment, state)
+    return {"upgrade": "prepared", "revision": state["revision"]}
+
+
+def validate_configuration(environment: dict[str, str]) -> dict:
+    state = read_state(environment)
+    values = configuration(environment, state)
+    if state is not None:
+        if state["phase"] != "initialized" or state.get("upgrade"):
+            raise InstallationError("An installation or maintenance operation is pending; inspect it before startup.")
+        if state["revision"] != values["TASKONAUT_BUILD_SHA"]:
+            raise InstallationError("The image revision changed; use the maintenance upgrade procedure.")
+    else:
+        values = configuration(environment, new_state(environment, values))
+    deployment_checks.validate(values)
+    return {"configuration": "valid", "service_connections": "not_checked"}
+
+
+async def approve_operating_grant(args: argparse.Namespace, environment: dict[str, str]) -> dict:
+    if not 1 <= args.timeout <= 300:
+        raise InstallationError("Operating grant approval timeout must be between 1 and 300 seconds.")
+    try:
+        async with asyncio.timeout(args.timeout):
+            return await _approve_operating_grant(args, environment)
+    except TimeoutError:
+        raise InstallationError("Operating grant approval timed out; inspect protected state before retrying.") from None
+
+
+async def replace_upgrade_target(args: argparse.Namespace, environment: dict[str, str]) -> dict:
+    """Replace only a stopped, drained upgrade target with an independently accepted image."""
+    from .deployment_guard import recorded_upgrade_pause, split_guard
+    from .runtime_operator import read_runtime_evidence
+
+    if (not 1 <= args.timeout <= 300 or not re.fullmatch(r"[0-9a-f]{40}", args.expected_old_target)
+            or not re.fullmatch(r"[0-9a-f]{40}", args.new_target)
+            or not re.fullmatch(r"[!-~]{1,500}", args.acceptance_reference)):
+        raise InstallationError("The upgrade replacement identity or timeout is invalid.")
+    try:
+        async with asyncio.timeout(args.timeout):
+            state_file = state_path(environment).absolute()
+            source = read_runtime_evidence(state_file, args.state_sha256)
+            state = read_state(environment)
+            if state is None or state != source:
+                raise InstallationError("The protected source state changed.")
+            upgrade = state.get("upgrade")
+            if (state.get("phase") != "upgrading" or not isinstance(upgrade, dict)
+                    or upgrade.get("phase") != "drained" or upgrade.get("target") != args.expected_old_target
+                    or upgrade.get("source") != state.get("revision")
+                    or not isinstance(state.get("revision"), str)
+                    or not re.fullmatch(r"[0-9a-f]{40}", state["revision"])
+                    or len({state["revision"], args.expected_old_target, args.new_target}) != 3):
+                raise InstallationError("Replacement requires the exact stopped and drained source upgrade.")
+            history = upgrade.get("target_replacements", [])
+            if (not isinstance(history, list) or len(history) >= 100 or any(
+                not isinstance(entry, dict)
+                or set(entry) != {"previous_target", "new_target", "predecessor_state_sha256", "acceptance_reference"}
+                or not all(isinstance(entry.get(name), str) and re.fullmatch(pattern, entry[name]) for name, pattern in (
+                    ("previous_target", r"[0-9a-f]{40}"), ("new_target", r"[0-9a-f]{40}"),
+                    ("predecessor_state_sha256", r"[0-9a-f]{64}"), ("acceptance_reference", r"[!-~]{1,500}")))
+                for entry in history
+            ) or any(left["new_target"] != right["previous_target"] for left, right in pairwise(history))
+                    or history and history[-1]["new_target"] != args.expected_old_target):
+                raise InstallationError("The existing target-replacement receipt is invalid.")
+            values = configuration(environment, state, role="worker")
+            if values["TASKONAUT_BUILD_SHA"] != args.new_target:
+                raise InstallationError("The replacement target does not match this image.")
+            pin = recorded_upgrade_pause(state, {**values, "TASKONAUT_BUILD_SHA": args.expected_old_target})
+            candidate = copy.deepcopy(state)
+            candidate["upgrade"]["target"] = args.new_target
+            candidate["upgrade"]["target_replacements"] = [*history, {
+                "previous_target": args.expected_old_target, "new_target": args.new_target,
+                "predecessor_state_sha256": args.state_sha256, "acceptance_reference": args.acceptance_reference,
+            }]
+            async with (deployment_bootstrap.installation_lock(values),
+                        split_guard(values, pin.generation, pin.fingerprint, inspect_installed=True,
+                                     expected_version=installed_schema_receipt(state))):
+                if read_state(environment) != source or read_runtime_evidence(state_file, args.state_sha256) != source:
+                    raise InstallationError("The protected source state changed.")
+                write_state(environment, candidate)
+            return {"upgrade": "target_replaced", "source": state["revision"],
+                    "previous_target": args.expected_old_target, "target": args.new_target,
+                    "execution": "paused"}
+    except TimeoutError:
+        raise InstallationError("Upgrade target replacement timed out; inspect protected state before retrying.") from None
+
+
+async def _approve_operating_grant(args: argparse.Namespace, environment: dict[str, str]) -> dict:
+    """Install one grant only while the recorded upgrade remains stopped and drained."""
+    from .deployment_guard import recorded_upgrade_pause, split_guard
+    from .inference_budget import InferenceBudget, OperatingInferenceGrant
+    from .runtime_operator import read_runtime_evidence
+
+    manifest = read_runtime_evidence(args.manifest, args.manifest_sha256)
+    predecessor = read_runtime_evidence(args.predecessor_configuration, args.predecessor_sha256)
+    state_file = state_path(environment).absolute()
+    state = read_state(environment)
+    if state is None:
+        raise InstallationError("The protected source state changed.")
+    try:
+        grant = OperatingInferenceGrant.model_validate(manifest)
+        source_budget = InferenceBudget.model_validate_json(predecessor["TASKONAUT_INFERENCE_BUDGET"])
+        if source_budget.digest != grant.predecessor_digest:
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise InstallationError("The grant or predecessor policy evidence is invalid.") from None
+    existing = state.get("operating_inference_grant")
+    serialized = grant.model_dump(mode="json")
+    if existing is not None and existing != serialized:
+        raise InstallationError("An operating grant already exists and cannot be replaced.")
+    if (grant.predecessor_configuration_sha256 != args.predecessor_sha256
+            or grant.source_state_sha256 != args.state_sha256):
+        raise InstallationError("The grant does not match the protected predecessor and source pins.")
+    if existing is not None:
+        configuration(environment, state, role="worker")
+        if (read_state(environment) != state
+                or read_runtime_evidence(args.manifest, args.manifest_sha256) != manifest
+                or read_runtime_evidence(args.predecessor_configuration, args.predecessor_sha256) != predecessor):
+            raise InstallationError("The protected approval inputs changed.")
+        return {"operating_grant": "already_approved", "grant_id": grant.grant_id,
+                "budget_digest": grant.budget_digest, "model_execution": "not_requested"}
+    source_state = read_runtime_evidence(state_file, args.state_sha256)
+    if source_state != state:
+        raise InstallationError("The protected source state changed.")
+    upgrade = state.get("upgrade")
+    if (not isinstance(upgrade, dict)
+            or grant.source_revision != state.get("revision")
+            or grant.target_revision != upgrade.get("target")):
+        raise InstallationError("The grant does not match the protected predecessor and upgrade.")
+    candidate = {**state, "operating_inference_grant": serialized}
+    values = configuration(environment, candidate, role="worker")
+    # The source configuration is separately hash-pinned. Its revision is
+    # checked by the recorded upgrade, not against the new image's build file.
+    source_environment = {**predecessor, "TASKONAUT_BUILD_SHA": values["TASKONAUT_BUILD_SHA"]}
+    configuration(source_environment, {key: value for key, value in state.items() if key != "operating_inference_grant"})
+    pin = recorded_upgrade_pause(state, values)
+    from .settings import _operating_candidate
+
+    token = _operating_candidate.set(candidate)
+    try:
+        deployment_checks.validate(values)
+    finally:
+        _operating_candidate.reset(token)
+    async with (
+        deployment_bootstrap.installation_lock(values),
+        split_guard(values, pin.generation, pin.fingerprint, inspect_installed=True,
+                     expected_version=installed_schema_receipt(state)),
+    ):
+        if (read_state(environment) != source_state
+                or read_runtime_evidence(state_file, args.state_sha256) != source_state
+                or read_runtime_evidence(args.manifest, args.manifest_sha256) != manifest
+                or read_runtime_evidence(args.predecessor_configuration, args.predecessor_sha256) != predecessor):
+            raise InstallationError("The protected approval inputs changed.")
+        if existing is None:
+            write_state(environment, candidate)
+    return {"operating_grant": "approved", "grant_id": grant.grant_id,
+            "budget_digest": grant.budget_digest, "model_execution": "not_requested"}
+
+
+async def amend_operating_grant(args: argparse.Namespace, environment: dict[str, str]) -> dict:
+    if not 1 <= args.timeout <= 300:
+        raise InstallationError("Operating grant amendment timeout must be between 1 and 300 seconds.")
+    try:
+        async with asyncio.timeout(args.timeout):
+            return await _amend_operating_grant(args, environment)
+    except TimeoutError:
+        raise InstallationError("Operating grant amendment timed out; inspect protected state before retrying.") from None
+
+
+async def _amend_operating_grant(args: argparse.Namespace, environment: dict[str, str]) -> dict:
+    """Append one tighter, addition-only amendment to the active operating grant."""
+    from .deployment_guard import recorded_upgrade_pause, split_guard
+    from .inference_budget import (
+        InferenceBudget,
+        OperatingInferenceGrant,
+        grant_history_entry,
+        read_grant_history,
+        validate_grant_chain,
+    )
+    from .runtime_operator import read_runtime_evidence
+
+    manifest = read_runtime_evidence(args.manifest, args.manifest_sha256)
+    predecessor = read_runtime_evidence(args.predecessor_configuration, args.predecessor_sha256)
+    state_file = state_path(environment).absolute()
+    state = read_state(environment)
+    if state is None:
+        raise InstallationError("The protected source state changed.")
+    if state.get("operating_inference_grant") is None:
+        raise InstallationError("No operating grant exists to amend; use approve-operating-grant.")
+    try:
+        grant = OperatingInferenceGrant.model_validate(manifest)
+        current = OperatingInferenceGrant.model_validate(state["operating_inference_grant"])
+        history = read_grant_history(state.get("operating_inference_grant_history"))
+        source_budget = InferenceBudget.model_validate_json(predecessor["TASKONAUT_INFERENCE_BUDGET"])
+        validate_grant_chain([*history, current])
+    except (ValueError, KeyError, TypeError):
+        raise InstallationError("The amended grant or predecessor policy evidence is invalid.") from None
+    if source_budget != grant.predecessor_budget or source_budget.digest != grant.predecessor_digest:
+        raise InstallationError("The predecessor configuration does not match the amended grant evidence.")
+    amended = current.model_dump(mode="json") != grant.model_dump(mode="json")
+    if amended:
+        try:
+            validate_grant_chain([*history, current, grant])
+        except ValueError:
+            raise InstallationError("The amended grant or predecessor policy evidence is invalid.") from None
+    if (grant.predecessor_configuration_sha256 != args.predecessor_sha256
+            or grant.source_state_sha256 != args.state_sha256):
+        raise InstallationError("The amendment does not match the protected predecessor and source pins.")
+    upgrade = state.get("upgrade")
+    if (not isinstance(upgrade, dict)
+            or grant.source_revision != state.get("revision")
+            or grant.target_revision != upgrade.get("target")):
+        raise InstallationError("The amendment does not match the protected predecessor and upgrade.")
+    if not amended:
+        configuration(environment, state, role="worker")
+        if (read_state(environment) != state
+                or read_runtime_evidence(args.manifest, args.manifest_sha256) != manifest
+                or read_runtime_evidence(args.predecessor_configuration, args.predecessor_sha256) != predecessor):
+            raise InstallationError("The protected amendment inputs changed.")
+        return {"operating_grant": "already_amended", "grant_id": grant.grant_id,
+                "budget_digest": grant.budget_digest, "model_execution": "not_requested"}
+    source_state = read_runtime_evidence(state_file, args.state_sha256)
+    if source_state != state:
+        raise InstallationError("The protected source state changed.")
+    candidate = {
+        **state,
+        "operating_inference_grant": grant.model_dump(mode="json"),
+        "operating_inference_grant_history": [
+            *[grant_history_entry(entry) for entry in history],
+            grant_history_entry(current),
+        ],
+    }
+    values = configuration(environment, candidate, role="worker")
+    source_environment = {**predecessor, "TASKONAUT_BUILD_SHA": values["TASKONAUT_BUILD_SHA"]}
+    configuration(source_environment, state)
+    pin = recorded_upgrade_pause(state, values)
+    from .settings import _operating_candidate
+
+    token = _operating_candidate.set(candidate)
+    try:
+        deployment_checks.validate(values)
+    finally:
+        _operating_candidate.reset(token)
+    async with (
+        deployment_bootstrap.installation_lock(values),
+        split_guard(values, pin.generation, pin.fingerprint, inspect_installed=True,
+                     expected_version=installed_schema_receipt(state)),
+    ):
+        if (read_state(environment) != state
+                or read_runtime_evidence(state_file, args.state_sha256) != state
+                or read_runtime_evidence(args.manifest, args.manifest_sha256) != manifest
+                or read_runtime_evidence(args.predecessor_configuration, args.predecessor_sha256) != predecessor):
+            raise InstallationError("The protected amendment inputs changed.")
+        write_state(environment, candidate)
+    return {"operating_grant": "amended", "grant_id": grant.grant_id,
+            "budget_digest": grant.budget_digest, "model_execution": "not_requested"}
+
+
+async def ready(environment: dict[str, str], state: dict, values: dict[str, str]) -> dict:
+    if (
+        state["phase"] != "initialized" or state["revision"] != values["TASKONAUT_BUILD_SHA"]
+        or state.get("upgrade") or state.get("activation_pending")
+    ):
+        raise InstallationError("Startup or maintenance is incomplete; inspect setup and activation.")
+    if values["TASKONAUT_PRODUCT_MODE"] == "existing":
+        await health(values)
+        status = await control(values, "status")
+        if status["paused"] or not (state_path(environment).parent / "ingress/ready").is_file():
+            raise InstallationError("The installation has not opened ingress; inspect activation or maintenance.")
+    else:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.get("http://app:8787/health")
+            response.raise_for_status()
+            body = response.json()
+            expected = {"status": "ok", "engine": "pydantic-ai", "durability": "temporal"}
+            if not isinstance(body, dict) or any(body.get(key) != value for key, value in expected.items()):
+                raise InstallationError("The application did not return its expected health response.")
+    return {
+        "installation": "serving", "http": "healthy", "revision": state["revision"],
+        "url": values["TASKONAUT_PUBLIC_URL"], "model_execution": "not_checked",
+    }
+
+
+async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dict:
+    if args.command == "validate":
+        return validate_configuration(environment)
+    if args.command == "approve-operating-grant":
+        return await approve_operating_grant(args, environment)
+    if args.command == "amend-operating-grant":
+        return await amend_operating_grant(args, environment)
+    if args.command == "replace-upgrade-target":
+        return await replace_upgrade_target(args, environment)
+    if args.command == "namespace":
+        if environment.get("TASKONAUT_TEMPORAL_MODE") != "bundled":
+            raise InstallationError("Namespace creation is restricted to the bundled Temporal server.")
+        from google.protobuf.duration_pb2 import Duration
+        from temporalio.api.workflowservice.v1 import DescribeNamespaceRequest, RegisterNamespaceRequest
+        from temporalio.client import Client
+        from temporalio.service import RPCError, RPCStatusCode
+
+        with preactivation_provisioning():
+            # This pre-step reads only Temporal; the persisted scope wins over
+            # the environment and the budget gate stays on the serving path.
+            values = configuration(environment, read_state(environment))
+        async with asyncio.timeout(60):
+            client = await Client.connect(values["TEMPORAL_ADDRESS"], namespace=values["TEMPORAL_NAMESPACE"])
+            request = DescribeNamespaceRequest(namespace=values["TEMPORAL_NAMESPACE"])
+            try:
+                await client.workflow_service.describe_namespace(request)
+            except RPCError as error:
+                if error.status != RPCStatusCode.NOT_FOUND:
+                    raise InstallationError("Cannot verify the bundled Temporal namespace.") from None
+                await client.workflow_service.register_namespace(RegisterNamespaceRequest(
+                    namespace=values["TEMPORAL_NAMESPACE"],
+                    workflow_execution_retention_period=Duration(seconds=7 * 86400),
+                ))
+                await client.workflow_service.describe_namespace(request)
+        return {"temporal_namespace": "ready"}
+    if args.command == "initialize":
+        return await initialize(environment)
+    if args.command in {"install-financial-state", "repair-financial-recovery-metadata"}:
+        return await install_financial_state_command(args, environment)
+    state = read_state(environment)
+    if state is None:
+        raise InstallationError("Run the initialization service first.")
+    if args.command == "recover-setup":
+        with preactivation_provisioning():
+            values = configuration(environment, state, role="worker")
+            if state["phase"] not in {"prepared", "failed"} or state["revision"] != values["TASKONAUT_BUILD_SHA"]:
+                raise InstallationError("Setup recovery requires the original failed installation and image.")
+            async with deployment_bootstrap.installation_lock(values):
+                await deployment_checks.check(values)
+                schemas = await deployment_bootstrap.provision(values, fresh=True, recovery=True)
+            state.update(phase="initialized", schemas=schemas)
+            write_state(environment, state)
+            return {"installation": "initialized", "revision": state["revision"]}
+    if args.command == "recover-maintenance-bootstrap":
+        return await recover_maintenance_bootstrap(environment)
+    values = configuration(environment, state, role="worker")
+    if args.command == "ready":
+        return await ready(environment, state, values)
+    if args.command == "begin-upgrade":
+        return await begin_upgrade(args, environment, state, values)
+    if args.command == "apply-upgrade":
+        return await apply_upgrade(environment, state, values)
+    if args.command == "standalone-upgrade":
+        return await standalone_upgrade(args, environment, state, values)
+    if args.command == "check":
+        checks = await deployment_checks.check(values)
+        schema = await deployment_bootstrap.verify(values)
+        return {"checks": checks, "schemas": schema, "model_execution": "not_checked"}
+    if args.command == "activate":
+        if state["phase"] != "initialized" or state["revision"] != values["TASKONAUT_BUILD_SHA"]:
+            raise InstallationError("Activation requires the initialized image revision.")
+        return await activate(environment, state, values)
+    if args.command == "status":
+        return await control(values, "status")
+    if args.command == "install-first-graph":
+        from fastapi import HTTPException
+
+        from .agent_graph_installation import GraphInstallation, configure_default_graph
+        from .default_workflow import build_default_workflow
+        from .product_auth import enroll_password
+        from .product_config import load_product_config
+        from .product_drain_models import bootstrap_state
+        from .product_schema import PRODUCT_SCHEMA_VERSION
+        from .runtime import Runtime
+
+        if (values["TASKONAUT_PRODUCT_MODE"] != "existing" or state["phase"] != "initialized"
+                or state["revision"] != values["TASKONAUT_BUILD_SHA"] or not state.get("activation_pending")
+                or state.get("upgrade") or state.get("activation_command") or state.get("activation_intent")
+                or installed_schema_receipt(state) != PRODUCT_SCHEMA_VERSION
+                or (state_path(environment).parent / "ingress" / "ready").exists()):
+            raise InstallationError("First graph installation requires the closed, initialized fresh split installation and current revision.")
+        if args.password_stdin:
+            password = sys.stdin.readline(4098)
+            if len(password) > 4096 or not password:
+                raise InstallationError("Administrator password input is empty or too long.")
+            password = password.removesuffix("\n").removesuffix("\r")
+        elif sys.stdin.isatty():
+            password = getpass.getpass("Administrator password: ")
+        else:
+            raise InstallationError("Use --password-stdin for redirected password input.")
+        if not password or len(password) > 4096:
+            raise InstallationError("Administrator password input is empty or too long.")
+        async with deployment_bootstrap.installation_lock(values):
+            if read_state(environment) != state:
+                raise InstallationError("The installation state changed.")
+            await deployment_bootstrap.verify(values)
+            runtime = Runtime(deployment_checks.settings(values), product_config=load_product_config(values))
+            try:
+                # The initial graph is published while all serving roles are still stopped.
+                await runtime.product.start(serving=False)
+                role, _ = await asyncio.to_thread(enroll_password, runtime, password, admin_only=True)
+                del password
+                principal = await runtime.product_identity.current(f"shared:password:{role}")
+                if not principal.enabled or principal.role != "admin":
+                    raise PermissionError("An enabled administrator is required.")
+                async with runtime.database.sessions.begin() as db:
+                    actor = await runtime.product_identity.project_native_user(db, principal)
+                    auth_version = actor.auth_version
+                bootstrap = bootstrap_state()
+                intent = GraphInstallation(
+                    operation_id=uuid4().hex, actor_auth_version=auth_version,
+                    actor_authority_version=principal.authority_version,
+                    generation=bootstrap["generation"], drain_request_key=bootstrap["request_key"],
+                    source_policy=bootstrap["source_policy"],
+                    expected_default=None, expected_version=0, definition=build_default_workflow(args.model),
+                )
+                digest = hashlib.sha256(intent.model_dump_json().encode()).hexdigest()
+                return await configure_default_graph(runtime, intent, digest, principal.id, first_install=True)
+            except (HTTPException, PermissionError, ValueError):
+                raise InstallationError("First graph installation refused; check administrator authentication, bootstrap state and model compatibility.") from None
+            finally:
+                await runtime.close()
+    if args.command == "configure-default-graph":
+        if values["TASKONAUT_PRODUCT_MODE"] != "existing" or state["phase"] != "initialized":
+            raise InstallationError("Graph configuration requires an initialized existing product installation.")
+        await deployment_bootstrap.verify(values)
+        from fastapi import HTTPException
+
+        from .agent_graph_installation import configure_default_graph, read_graph_installation
+        from .product_config import load_product_config
+        from .runtime import Runtime
+        try:
+            intent = read_graph_installation(args.manifest, args.manifest_sha256)
+        except ValueError:
+            raise InstallationError("Graph manifest identity or validation failed; no configuration was written.") from None
+        runtime = Runtime(deployment_checks.settings(values), product_config=load_product_config(values))
+        try:
+            async with asyncio.timeout(args.timeout):
+                return await configure_default_graph(runtime, intent, args.manifest_sha256, args.actor_id)
+        except (HTTPException, PermissionError, ValueError):
+            raise InstallationError("Graph configuration was refused; inspect the current actor, maintenance fence and operation receipt before retrying.") from None
+        finally:
+            await runtime.close()
+    if args.command in {"capture-workspace-runtime-source", "finalize-workspace-runtime-source", "publish-workspace-runtime-repair"}:
+        raise InstallationError("Retained computers are read-only; runtime capture and repair are disabled.")
+    if args.command == "verify-runtime-acceptance":
+        if not 1 <= args.timeout <= 60:
+            raise InstallationError("Runtime acceptance timeout must be between 1 and 60 seconds.")
+        from .product_config import load_product_config
+        from .runtime import Runtime
+
+        try:
+            async with asyncio.timeout(args.timeout), deployment_bootstrap.installation_lock(values):
+                state = read_state(environment)
+                if state is None:
+                    raise InstallationError("Runtime acceptance requires an initialized installation.")
+                values = configuration(environment, state, role="worker")
+                if (values["TASKONAUT_PRODUCT_MODE"] != "existing" or state["phase"] != "initialized"
+                        or state["revision"] != values["TASKONAUT_BUILD_SHA"]
+                        or state.get("activation_pending") or state.get("upgrade")):
+                    raise InstallationError("Runtime acceptance requires the active initialized image without a pending upgrade.")
+                await deployment_bootstrap.verify(values)
+                runtime = Runtime(deployment_checks.settings(values), product_config=load_product_config(values))
+                try:
+                    return await runtime.database.acceptance.verify_runtime_operator(
+                        args.operator_evidence, args.evidence_sha256,
+                    )
+                finally:
+                    await runtime.close()
+        except TimeoutError:
+            raise InstallationError("Runtime acceptance verification timed out.") from None
+        except InstallationError:
+            raise
+        except Exception:  # noqa: BLE001 - operator ingress must not print evidence or database details.
+            raise InstallationError("Runtime acceptance verification failed; inspect the installation and receipt.") from None
+    if args.command == "reconcile-inference-failure":
+        # This command verifies existing schemas, but starts no runtime owner,
+        # model client, Temporal poller, migration, drain or activation.
+        if values["TASKONAUT_PRODUCT_MODE"] != "existing" or state["phase"] != "initialized":
+            raise InstallationError("Inference reconciliation requires the existing product installation.")
+        await deployment_bootstrap.verify(values)
+        from .product_config import load_product_config
+        from .product_inference_recovery import ProductInferenceRecovery, read_failure_evidence
+        from .runtime import Runtime
+        runtime = Runtime(deployment_checks.settings(values), product_config=load_product_config(values))
+        try:
+            if runtime.product_inference is None:
+                raise InstallationError("Inference reconciliation requires the existing product installation.")
+            evidence = read_failure_evidence(args.gateway_evidence, args.evidence_sha256)
+            reconciled = await ProductInferenceRecovery(runtime.product_inference).reconcile_failed_response(
+                args.request_id, evidence, args.evidence_sha256,
+            )
+            return {"request_id": args.request_id, "failure_reconciled": reconciled,
+                    "model_execution": "not_requested", "cost": "unchanged"}
+        finally:
+            await runtime.close()
+    if args.command == "pause":
+        ingress(environment, ready=False)
+        await control(values, "request")
+        async with asyncio.timeout(args.timeout):
+            while True:
+                status = await control(values, "status")
+                if status["state"] == "drained":
+                    return status
+                await asyncio.sleep(2)
+    if args.command in {"resume", "finalize-upgrade-paused"}:
+        if state["phase"] != "initialized" or state["revision"] != values["TASKONAUT_BUILD_SHA"]:
+            raise InstallationError("Resume requires the prepared image revision.")
+        ingress(environment, ready=False)
+        await require_default_graph(values)
+        await health(values)
+        upgrade = state.get("upgrade")
+        if args.command == "finalize-upgrade-paused":
+            from .deployment_guard import pause_pin_from_intent
+            from .product_drain import guard_pause
+            from .product_drain_cli import DrainCommand
+
+            if (not upgrade or upgrade.get("phase") != "awaiting_resume"
+                    or upgrade.get("target") != state["revision"]
+                    or not isinstance(upgrade.get("source"), str)
+                    or not re.fullmatch(r"[0-9a-f]{40}", upgrade["source"])
+                    or upgrade["source"] == upgrade["target"] or "drain_command" not in upgrade):
+                raise InstallationError("The recorded target upgrade is not ready for paused finalization.")
+            intent = DrainCommand.model_validate(upgrade["drain_command"]).model_dump(exclude_none=True)
+            if (intent.get("native_schema") != values["TASKONAUT_NATIVE_SCHEMA"]
+                    or intent.get("task_queue") != values["TASKONAUT_NATIVE_TASK_QUEUE"]
+                    or "expected_worker" not in intent or "expected_generation" not in intent
+                    or "request_key" not in intent):
+                raise InstallationError("The recorded drain command does not match the installation.")
+            status = await control(values, "status")
+            if (status["state"] != "drained" or status["generation"] != upgrade["generation"]
+                    or not confirms(status, intent, paused=True)):
+                raise InstallationError("The recorded maintenance drain changed; ingress remains closed.")
+            await deployment_checks.check(values)
+            await deployment_bootstrap.verify(values)
+            pin = pause_pin_from_intent(intent, upgrade["generation"], values)
+            async with guard_pause(values["TASKONAUT_DATABASE_URL"], pin, allow_workers=True) as status:
+                if not confirms(status, intent, paused=True):
+                    raise InstallationError("The recorded maintenance drain changed; ingress remains closed.")
+                finish_upgrade(environment, state)
+            return {"upgrade": "completed", "execution": "paused", "generation": status["generation"]}
+        if upgrade:
+            if upgrade["phase"] not in {"awaiting_resume", "resuming"}:
+                raise InstallationError("Inspect the pending upgrade and exact maintenance generation before resume.")
+            if upgrade["phase"] == "awaiting_resume":
+                status = await control(values, "status")
+                if status["generation"] != upgrade["generation"] or status["state"] != "drained":
+                    raise InstallationError("Inspect the pending upgrade and exact maintenance generation before resume.")
+                upgrade.update(phase="resuming", resume_command=control_intent(values, status, uuid4().hex))
+                write_state(environment, state)
+            if "resume_command" not in upgrade:
+                raise InstallationError("The earlier upgrade lacks its exact resume command; inspect its native receipt.")
+            status = await reconcile_control(values, "resume", upgrade["resume_command"])
+        else:
+            status = await control(values, "status")
+            if status["paused"]:
+                status = await control(values, "resume")
+        if status["paused"]:
+            raise InstallationError("The worker did not confirm resume; ingress remains closed.")
+        if upgrade:
+            finish_upgrade(environment, state)
+        ingress(environment, ready=True)
+        return status
+    raise InstallationError("Unsupported installation command.")
+
+
+async def require_default_graph(values: dict[str, str]) -> None:
+    from .product_config import load_product_config
+    from .runtime import Runtime
+
+    runtime = Runtime(deployment_checks.settings(values), product_config=load_product_config(values))
+    try:
+        async with runtime.database.sessions() as db:
+            reference = await runtime.database.graphs.selected(db)
+            if reference is None:
+                raise InstallationError("Explicitly configure a published default graph before reopening admission.")
+            publication = await runtime.database.graphs.published(db, reference)
+            from .agent_graph_contracts import AgentGraphDefinition
+            from .models import User
+            author = await db.get(User, publication.author_id)
+            if author is None or not author.enabled or author.role != "admin":
+                raise InstallationError("The default graph requires a current enabled administrator's publication.")
+            runtime.database.graphs.validate(AgentGraphDefinition.model_validate_json(publication.definition), author)
+    finally:
+        await runtime.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in (
+        "initialize", "validate", "ready", "check", "activate", "status", "resume", "namespace", "apply-upgrade",
+        "recover-setup", "recover-maintenance-bootstrap", "finalize-upgrade-paused",
+    ):
+        commands.add_parser(command)
+    upgrade = commands.add_parser("begin-upgrade")
+    upgrade.add_argument("--revision", required=True)
+    upgrade.add_argument("--timeout", type=int, default=900)
+    financial = commands.add_parser("install-financial-state")
+    for option in ("manifest", "manifest-sha256", "state-sha256", "source-image", "source-revision"):
+        financial.add_argument("--" + option, required=True)
+    repair_financial = commands.add_parser("repair-financial-recovery-metadata")
+    for option in ("manifest", "manifest-sha256", "installation-sha256", "source-image", "source-revision"):
+        repair_financial.add_argument("--" + option, required=True)
+    repair_financial.add_argument("--apply-plan-sha256")
+    reconcile = commands.add_parser("reconcile-inference-failure")
+    reconcile.add_argument("--request-id", required=True, type=lambda value: str(UUID(value)))
+    reconcile.add_argument("--gateway-evidence", required=True)
+    reconcile.add_argument("--evidence-sha256", required=True)
+    operator = commands.add_parser("verify-runtime-acceptance")
+    operator.add_argument("--operator-evidence", required=True)
+    operator.add_argument("--evidence-sha256", required=True)
+    operator.add_argument("--timeout", type=int, default=60)
+    grant = commands.add_parser("approve-operating-grant")
+    for option in ("manifest", "manifest-sha256", "predecessor-configuration", "predecessor-sha256", "state-sha256"):
+        grant.add_argument("--" + option, required=True)
+    grant.add_argument("--timeout", type=int, default=60)
+    amendment = commands.add_parser("amend-operating-grant")
+    for option in ("manifest", "manifest-sha256", "predecessor-configuration", "predecessor-sha256", "state-sha256"):
+        amendment.add_argument("--" + option, required=True)
+    amendment.add_argument("--timeout", type=int, default=60)
+    replacement = commands.add_parser("replace-upgrade-target")
+    for option in ("expected-old-target", "new-target", "state-sha256", "acceptance-reference"):
+        replacement.add_argument("--" + option, required=True)
+    replacement.add_argument("--timeout", type=int, default=60)
+    graph = commands.add_parser("configure-default-graph")
+    graph.add_argument("--manifest", required=True)
+    graph.add_argument("--manifest-sha256", required=True)
+    graph.add_argument("--actor-id", required=True)
+    graph.add_argument("--timeout", type=int, default=60)
+    first_graph = commands.add_parser("install-first-graph")
+    first_graph.add_argument("--model", required=True)
+    first_graph.add_argument("--password-stdin", action="store_true")
+    for command in ("capture-workspace-runtime-source", "finalize-workspace-runtime-source", "publish-workspace-runtime-repair"):
+        repair = commands.add_parser(command)
+        repair.add_argument("--manifest", required=True)
+        repair.add_argument("--evidence-sha256", required=True)
+        repair.add_argument("--timeout", type=int, default=900)
+    offline = commands.add_parser("standalone-upgrade")
+    offline.add_argument("--source-revision", required=True)
+    pause = commands.add_parser("pause")
+    pause.add_argument("--timeout", type=int, default=900)
+    serve = commands.add_parser("serve")
+    serve.add_argument("role", choices=["standalone", "api", "coordinator", "broker", "worker"])
+    commands.add_parser("password")
+    args = parser.parse_args()
+    environment = dict(os.environ)
+    try:
+        if args.command in {"serve", "password"}:
+            state = read_state(environment)
+            if state is None or state["phase"] != "initialized":
+                raise InstallationError("Wait for initialization to complete before starting the application.")
+            if args.command == "password":
+                print(state["secrets"]["WORKSPACE_PASSWORD"])
+                return
+            values = configuration(environment, state, role=args.role)
+            if state["revision"] != values["TASKONAUT_BUILD_SHA"]:
+                raise InstallationError("Use the initialized image revision or the maintenance upgrade procedure.")
+            if (args.role == "standalone") != (values["TASKONAUT_PRODUCT_MODE"] == "standalone"):
+                raise InstallationError("The selected role does not match the persisted installation topology.")
+            os.environ.update(values)
+            from .product_start import main as start
+            lock = standalone_lock(environment) if args.role == "standalone" else nullcontext()
+            with lock:
+                start(["serve", "--host", "0.0.0.0", "--port", "8787"])
+            return
+        if args.command in {"validate", "ready", "status"}:
+            # Atomic state-file replacement gives readers a coherent snapshot.
+            # Read-only checks must not wait behind a long-running maintenance command.
+            print(json.dumps(asyncio.run(dispatch(args, environment)), sort_keys=True))
+            return
+        if args.command in {"approve-operating-grant", "amend-operating-grant", "replace-upgrade-target"}:
+            from .deployment_guard import installation_file_lock
+
+            with installation_file_lock(str(state_path(environment).parent.absolute())):
+                print(json.dumps(asyncio.run(dispatch(args, environment)), sort_keys=True))
+            return
+        lock = state_path(environment).parent / ".installation.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with lock.open("a") as handle:
+            os.chmod(lock, 0o600)
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            print(json.dumps(asyncio.run(dispatch(args, environment)), sort_keys=True))
+    except InstallationError as error:
+        parser.exit(1, str(error) + "\n")
+    except (OSError, ValueError, RuntimeError, httpx.HTTPError, psycopg.Error, asyncpg.PostgresError, SQLAlchemyError, RPCError):
+        parser.exit(1, "The installation operation failed. Inspect component health and the persisted state before retrying.\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,23 @@
+.brand-identity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-family: var(--ui-font);
+  font-size: 15px;
+  line-height: 1.25;
+  font-weight: 600;
+}
+.brand-mark { display: block; flex: none; object-fit: contain; }
+.brand-link { display: flex; align-items: center; min-height: 32px; min-width: 0; padding-inline: 6px; border-radius: 8px; }
+.brand-link:hover { background: var(--ui-secondary); }
+.brand-link .brand-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brand-link:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
+.sidebar-brand-row { container: sidebar-brand / inline-size; display: flex; align-items: center; gap: 4px; min-height: 28px; }
+.sidebar-brand-row > .brand-link { flex: 1; }
+.sidebar-toggle { flex: none; width: 28px; height: 28px; min-height: 28px; padding: 0; color: var(--ui-foreground); }
+@media (max-width: 600px) { .sidebar > .sidebar-brand-row > .sidebar-toggle { display: none; } }
+@media (hover: none), (pointer: coarse), (max-width: 600px) {
+  .brand-link { min-height: 44px; }
+  .sidebar-toggle { width: 36px; height: 36px; min-height: 36px; }
+}

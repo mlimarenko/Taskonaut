@@ -1,0 +1,413 @@
+"""Exercise connector metadata and durable dispatch during sandbox activation."""
+
+import os
+import unittest
+import uuid
+from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from temporalio import workflow
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Worker
+
+from taskonaut import workflow as turn_workflow
+
+with workflow.unsafe.imports_passed_through():
+    from pydantic_ai.durable_exec.temporal import PydanticAIWorkflow
+    from pydantic_ai.tools import ToolDefinition
+
+    from taskonaut import runtime
+    from taskonaut.connection_policy import approval_requirement, read_only_tool
+    from taskonaut.contracts import RunScope
+
+
+def _test_server_download_dir() -> str:
+    """Keep the 84 MB test-server binary off the CI test tmpfs.
+
+    The SDK writes the extracted binary into its download directory, which
+    defaults to ``TMPDIR``; the native shards run with ``TMPDIR=/dev/shm``
+    (64 MiB), smaller than the 84,478,216-byte binary.
+    """
+    directory = Path(os.environ.get(
+        "TASKONAUT_TEMPORAL_TEST_SERVER_DIR",
+        Path.home() / ".cache" / "taskonaut" / "temporal-test-server",
+    ))
+    directory.mkdir(parents=True, exist_ok=True)
+    return str(directory)
+
+
+@workflow.defn
+class ConnectorMetadataWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        assert turn_workflow.TurnWorkflow
+        read = ToolDefinition(name="gitlab_file", metadata={
+            "taskonaut_connection": {"operation": "gitlab_repository_file"},
+        })
+        write = ToolDefinition(name="gitlab_write", metadata={
+            "taskonaut_connection": {"operation": "gitlab_create_commit"},
+        })
+        return [str(read_only_tool(read)), approval_requirement(read),
+                str(read_only_tool(write)), approval_requirement(write)]
+
+
+@workflow.defn
+class ConnectorDispatchWorkflow(PydanticAIWorkflow):
+    """Drive the real native agent, with its real NodePolicy, in the sandbox."""
+
+    @workflow.run
+    async def run(self, args: RunScope) -> str:
+        result = await runtime.current().agent.run("Read the Piping catalog.", deps=args)
+        return result.output
+
+
+class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
+    async def test_gitlab_metadata_during_sandbox_activation(self):
+        async with await WorkflowEnvironment.start_time_skipping(
+            download_dest_dir=_test_server_download_dir(),
+        ) as env:
+            queue = f"connector-sandbox-{uuid.uuid4()}"
+            async with Worker(env.client, task_queue=queue, workflows=[ConnectorMetadataWorkflow]):
+                result = await env.client.execute_workflow(
+                    ConnectorMetadataWorkflow.run, id=queue, task_queue=queue,
+                    execution_timeout=timedelta(seconds=15),
+                )
+                self.assertEqual(result, ["True", "never", "False", "connection"])
+
+    async def test_registered_turn_workflow_with_gitlab_metadata(self):
+        import app.capabilities as host_capabilities
+        import app.connectors as host_connectors
+        from pydantic_ai import Conversation
+        from pydantic_ai.messages import ModelMessagesTypeAdapter
+        from temporalio import activity
+        from temporalio.contrib.pydantic import pydantic_data_converter
+
+        from taskonaut import runtime as runtime_module
+        from taskonaut.agent_graph_contracts import GraphBinding, GraphReference, NodeResult
+        from taskonaut.connection_policy import ConnectionPolicy
+        from taskonaut.contracts import CompletedTurn, PreparedTurn, RunScope
+        from taskonaut.default_workflow import build_default_workflow
+        from taskonaut.effects import requires_receipt
+        from taskonaut.history_handoff import HistoryLimits
+        from taskonaut.product_drain import DrainDecision
+
+        turn_workflow.ConversationTypeAdapter.rebuild()
+        ModelMessagesTypeAdapter.rebuild()
+        scope = RunScope(
+            session_id="session", turn_id="turn", actor_id="actor", model="fake",
+            graph=GraphBinding(
+                run_id="turn", graph=GraphReference(id="graph", revision=1),
+                revision_digest="a" * 64, manifest_digest="b" * 64,
+                node_id="answer", visit=1, policy_digest="c" * 64,
+            ),
+        )
+        node = next(n for n in build_default_workflow("fake").nodes if n.id == "answer")
+        prepared = PreparedTurn(scope=scope, prompt="Read the repository.", graph_node=node)
+        observations = []
+
+        class FakeAgent:
+            @asynccontextmanager
+            async def iter(self, *args, **kwargs):
+                read = ToolDefinition(name="gitlab_repository_file", metadata={
+                    "taskonaut_connection": {"operation": "gitlab_repository_file"},
+                })
+                write = ToolDefinition(name="gitlab_create_commit", metadata={
+                    "taskonaut_connection": {"operation": "gitlab_create_commit"},
+                })
+                read_policy = read_only_tool(read)
+                read_receipt = requires_receipt(read)
+                write_policy = read_only_tool(write)
+                write_receipt = requires_receipt(write)
+                write_approval = ConnectionPolicy().needs_approval(approval_requirement(write))
+                import app.capabilities
+                import app.connectors
+
+                observations.append((
+                    app.capabilities is host_capabilities, app.connectors is host_connectors,
+                    read_policy, read_receipt, write_policy, write_receipt, write_approval,
+                ))
+                conversation = Conversation(conversation_id=scope.conversation_id)
+                result = SimpleNamespace(
+                    output=NodeResult(outcome="answered", summary="Fake answer"),
+                    conversation=conversation, usage=conversation.usage,
+                    workspace=SimpleNamespace(ref=None),
+                )
+
+                class Run:
+                    def __init__(self):
+                        self.result = result
+
+                    def __aiter__(self):
+                        return self
+
+                    async def __anext__(self):
+                        raise StopAsyncIteration
+
+                yield Run()
+
+        @activity.defn(name="taskonaut_product_drain_checkpoint_v1")
+        async def drain(turn_id: str, boundary: str) -> DrainDecision:
+            return DrainDecision(generation=0, paused=False)
+
+        @activity.defn(name="taskonaut_prepare_turn_v1")
+        async def prepare(turn_id: str, checkpoint: bool) -> PreparedTurn:
+            return prepared
+
+        @activity.defn(name="taskonaut_begin_graph_visit_v1")
+        async def begin(value: PreparedTurn) -> PreparedTurn:
+            return value
+
+        @activity.defn(name="taskonaut_history_limits_v1")
+        async def limits() -> HistoryLimits:
+            return HistoryLimits(max_bytes=1000000, max_events=10000)
+
+        @activity.defn(name="taskonaut_keep_computer_alive_v1")
+        async def keepalive(value: RunScope):
+            from taskonaut.computer_keepalive import Keepalive
+            return Keepalive(False)
+
+        @activity.defn(name="taskonaut_complete_graph_visit_v1")
+        async def complete(value: RunScope, result: NodeResult, conversation: str) -> bool:
+            return True
+
+        @activity.defn(name="taskonaut_graph_usage_v1")
+        async def usage(value: RunScope, conversation: str) -> dict:
+            return {"requests": 0}
+
+        @activity.defn(name="taskonaut_save_answer_v1")
+        async def save(value: CompletedTurn) -> bool:
+            return value.output == "Fake answer"
+
+        @activity.defn(name="taskonaut_save_computer_v1")
+        async def save_computer(turn_id: str, reference: dict | None) -> None:
+            return None
+
+        @activity.defn(name="taskonaut_preserve_failed_workspace_v1")
+        async def preserve(turn_id: str) -> None:
+            return None
+
+        @activity.defn(name="taskonaut_fail_turn_v1")
+        async def fail(turn_id: str, message: str, diagnostics: dict) -> None:
+            return None
+
+        fake_runtime = SimpleNamespace(
+            agent=FakeAgent(), models={"fake": object()},
+            settings=SimpleNamespace(model_request_limit=10),
+        )
+        activities = [drain, prepare, begin, limits, keepalive, complete, usage, save, save_computer, preserve, fail]
+        with patch.object(runtime_module, "_runtime", fake_runtime):
+            async with await WorkflowEnvironment.start_time_skipping(
+                data_converter=pydantic_data_converter,
+                download_dest_dir=_test_server_download_dir(),
+            ) as env:
+                queue = f"production-connector-{uuid.uuid4()}"
+                async with Worker(env.client, task_queue=queue, workflows=[turn_workflow.TurnWorkflow], activities=activities):
+                    result = await env.client.execute_workflow(
+                        turn_workflow.TurnWorkflow.run, "turn", id=queue, task_queue=queue,
+                        execution_timeout=timedelta(seconds=15),
+                    )
+        self.assertEqual(result, {"turn_id": "turn", "status": "completed"})
+        self.assertEqual(observations, [(True, True, True, False, False, True, True)])
+
+    async def test_admitted_piping_catalog_dispatches_through_real_node_policy(self):
+        """The sandboxed NodePolicy admission must not break the durable connector call.
+
+        ``NodePolicy.before_tool_execute`` runs in workflow code before the SDK's
+        ``__call_tool`` activity. It classifies the connector call through
+        ``connector_goal_effect``; that import must stay dependency-light, or the
+        workflow fails before any catalog request is dispatched. This drives the
+        real agent, the real ``NodePolicy`` and real Temporal durability, and only
+        stubs the remote Piping transport.
+        """
+        from pydantic_ai import Agent
+        from pydantic_ai.capabilities import durable_operation
+        from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin
+        from pydantic_ai.messages import ToolReturnPart
+        from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+
+        from app.piping_mcp import MCP_OPERATION
+        from taskonaut.agent import Authority, make_durability
+        from taskonaut.agent_graph_contracts import (
+            AgentNode,
+            ConnectorToolRef,
+            GraphBinding,
+            GraphReference,
+        )
+        from taskonaut.agent_graph_runtime import NodePolicy
+        from taskonaut.connection_catalog import ConnectionToolSearch, connection_search
+        from taskonaut.connections import connection_tools
+        from taskonaut.contracts import Grant, NativeToolInvocation
+        from taskonaut.model_catalog import ModelSelection
+        from taskonaut.product_connections import ProductConnections
+        from taskonaut.settings import Settings
+        from taskonaut.tools.tool_caller import ToolCaller
+        from taskonaut.worker_capacity import ActivityCapacity
+
+        admitted, unadmitted = "testgrant", "sparegrant"
+        tool_name = f"piping_{admitted[:8]}_mcp"
+        seen: list[object] = []
+        dispatched: list[tuple[str, dict]] = []
+
+        async def dispatch(scope, grant, name, args, *, ctx):
+            dispatched.append((name, dict(args)))
+            if args.get("method") == "tools/list":
+                return {
+                    "tools": [{"name": "read_inventory", "inputSchema": {"type": "object"}}],
+                    "nextCursor": "page-2",
+                }
+            return {"content": [{"type": "text", "text": "ok"}]}
+
+        async def model(messages, info):
+            returns = [
+                part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)
+            ]
+            if not returns:
+                seen.append([tool.name for tool in info.function_tools])
+                yield {0: DeltaToolCall(tool_name, '{"method":"tools/list"}', tool_call_id="list")}
+            elif len(returns) == 1:
+                seen.append(returns[-1].content)
+                yield {0: DeltaToolCall(
+                    tool_name,
+                    '{"method":"tools/call","name":"read_inventory","arguments":{}}',
+                    tool_call_id="call",
+                )}
+            else:
+                yield "done"
+
+        class _Sessions:
+            def __call__(self):
+                return self
+
+            async def __aenter__(self):
+                return None
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        class _Graphs:
+            def __init__(self, node):
+                self.node, self.calls = node, []
+
+            async def authorize(self, _db, _scope):
+                return self.node
+
+            async def authorize_authority(self, _db, _scope, *, operation=None, grant_id=None,
+                                          tool_definition=None):
+                self.calls.append((operation, grant_id))
+                if operation != MCP_OPERATION or grant_id != admitted:
+                    raise PermissionError("The operation is outside the admitted authority.")
+                return None
+
+        class _Database:
+            def __init__(self, node):
+                self.sessions, self.graphs, self.tracer = _Sessions(), _Graphs(node), None
+
+            async def authorize_scope(self, *_args, **_kwargs):
+                return None
+
+        class _Authority(Authority):
+            def get_model_settings(self):
+                return None
+
+            @durable_operation("reserve_native_tool")
+            async def reserve_native_tool(self, scope: RunScope, definition: ToolDefinition, args: dict,
+                                          run_id: str, call_id: str, input_id: str) -> NativeToolInvocation:
+                from app.capabilities import descriptor_for
+
+                descriptor = descriptor_for(MCP_OPERATION)
+                if (definition.name != tool_name or descriptor is None
+                        or definition.parameters_json_schema != descriptor.schema.model_json_schema()):
+                    raise PermissionError("The prepared connector schema changed.")
+                common = dict(operation=MCP_OPERATION, grant_id=admitted,
+                              definition_digest=descriptor.authority_digest(), input_id=input_id)
+                return NativeToolInvocation(
+                    root_id=scope.graph.run_id, authority_id=scope.authority_id,
+                    visit=scope.graph.visit, run_id=run_id, call_id=call_id,
+                    arguments_json=NativeToolInvocation.canonical_arguments(args),
+                    fingerprint=NativeToolInvocation.request_fingerprint(arguments=args, **common),
+                    output_hold=10000, **common,
+                )
+
+            @durable_operation("settle_connector")
+            async def settle_connector(self, scope: RunScope, receipt: NativeToolInvocation,
+                                       size: int, digest: str) -> None:
+                return None
+
+        function_model = FunctionModel(stream_function=model)
+        node = AgentNode(
+            id="answer", label="Answer", outcomes=("answered",),
+            tools=(ConnectorToolRef(operation=MCP_OPERATION, grant_id=admitted),),
+            selection=ModelSelection(model="fake"),
+        )
+        database = _Database(node)
+        authority = _Authority(SimpleNamespace(authorize_scope=database.authorize_scope, tracer=None))
+        authority.tool_caller = ToolCaller()
+        agent = Agent(function_model, name="taskonaut", deps_type=RunScope, capabilities=[
+            connection_tools(SimpleNamespace()),
+            ConnectionToolSearch(strategy=connection_search, max_results=6),
+            authority,
+            NodePolicy(database),
+            make_durability(Settings(), {function_model.model_name: function_model}, computer=False),
+        ])
+        services = SimpleNamespace(execution=SimpleNamespace(tool=dispatch))
+        services.toolset = lambda scope, grant: ProductConnections._canonical_tools(services, scope, grant)
+        ConnectorDispatchWorkflow.__pydantic_ai_agents__ = [agent]
+
+        def grant(identity):
+            return Grant(id=identity, kind="piping", revision=1, credential="test-only", read_only=False,
+                         policy={"product": {"provider": "piping"}})
+
+        scope = RunScope(
+            session_id="session", turn_id="turn", actor_id="actor", model=function_model.model_name,
+            grants=[grant(admitted), grant(unadmitted)],
+            graph=GraphBinding(
+                run_id="turn", graph=GraphReference(id="graph", revision=1),
+                revision_digest="a" * 64, manifest_digest="b" * 64, node_id="answer",
+                visit=1, policy_digest="c" * 64,
+            ),
+            authority_id="d" * 64,
+        )
+        with patch.object(runtime, "_runtime", SimpleNamespace(
+            agent=agent, product_connections=services,
+        )):
+            async with await WorkflowEnvironment.start_time_skipping(
+                download_dest_dir=_test_server_download_dir(), plugins=[PydanticAIPlugin()],
+            ) as env, AsyncExitStack() as stack:
+                queue = f"piping-dispatch-{uuid.uuid4()}"
+                await stack.enter_async_context(Worker(
+                    env.client, task_queue=queue, workflows=[ConnectorDispatchWorkflow],
+                    interceptors=[ActivityCapacity()],
+                ))
+                for pool in ("control", "model", "tools"):
+                    await stack.enter_async_context(Worker(
+                        env.client, task_queue=f"{queue}-{pool}", plugins=[AgentPlugin(agent)],
+                    ))
+                handle = await env.client.start_workflow(
+                    ConnectorDispatchWorkflow.run, scope, id=queue, task_queue=queue,
+                    execution_timeout=timedelta(seconds=60),
+                )
+                result = await handle.result()
+                history = await handle.fetch_history()
+
+        activities = [
+            event.activity_task_scheduled_event_attributes.activity_type.name
+            for event in history.events
+            if event.HasField("activity_task_scheduled_event_attributes")
+        ]
+        self.assertEqual(result, "done")
+        # NodePolicy advertises only the admitted grant's connector.
+        self.assertEqual(seen[0], [tool_name])
+        self.assertIsInstance(seen[1], dict)
+        self.assertEqual(seen[1]["nextCursor"], "page-2")
+        self.assertEqual(seen[1]["tools"][0]["name"], "read_inventory")
+        self.assertEqual(dispatched, [
+            (MCP_OPERATION, {"method": "tools/list"}),
+            (MCP_OPERATION, {"method": "tools/call", "name": "read_inventory", "arguments": {}}),
+        ])
+        calls = [name for name in activities if name.endswith("__call_tool")]
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(any(name.endswith("node_policy__context_effect") for name in activities))
+        self.assertEqual(set(database.graphs.calls), {(MCP_OPERATION, admitted)})

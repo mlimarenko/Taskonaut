@@ -1,0 +1,5 @@
+name = "Moyai"
+source = "https://github.com/BerriAI/moyai"
+revision = "1118ab0c4b87ca6c2ccb02d968df6e24e38c063a"
+license = "MIT"
+license_file = "LICENSE"

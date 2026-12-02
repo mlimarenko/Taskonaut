@@ -1,0 +1,35 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+node_modules/
+dist/
+build/
+.pytest_cache/
+.coverage
+htmlcov/
+reports/
+coverage.xml
+.mypy_cache/
+.ruff_cache/
+.playwright-mcp/
+.ci-dependencies/
+.ci-agentchat/
+.ci/
+.ci-components/
+.ci-tmp-*/
+.cache/
+
+# Local configuration is private; reviewed example files are allowed by their
+# product subtree's ignore rules.
+.env
+.env.*
+
+# Ignore virtual environments whether they are directories or symlinks.
+.venv
+venv
+
+.token-optimizer/
+
+# Local acceptance data and credentials.
+stand/

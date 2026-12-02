@@ -1,0 +1,28 @@
+services:
+  runtime:
+    image: ${TASKONAUT_IMAGE:?Set TASKONAUT_IMAGE to the selected release image digest}
+    init: true
+    env_file:
+      - path: .env
+        format: raw
+    environment:
+      DATA_DIR: /data
+      TASKONAUT_CORE: pydantic
+      PORT: "8787"
+    volumes:
+      - taskonaut-state:/data
+    restart: unless-stopped
+    stop_grace_period: 300s
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "/app/docker_healthcheck.py"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 30s
+  setup:
+    extends:
+      service: runtime
+    command: ["/app/.venv/bin/python", "-m", "taskonaut.deployment", "initialize"]
+    restart: "no"
+    healthcheck:
+      disable: true

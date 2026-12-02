@@ -1,0 +1,1003 @@
+"""Canonical named connection instances in the native product runtime.
+
+A grant identity is the historical hashed authority of one credential, never a
+provider type and never the instance UUID. These cases seed real source rows in
+a temporary Store and prove that two instances of one provider keep distinct
+exact grants, a rename keeps grant identity, a duplicate authority fails closed,
+a missing audit stays ``None`` in the preimage, the Grant shape keeps no
+instance locator, instance lookup is trusted and current, a Slack installation
+is read from one exact instance, and an OAuth state binds the exact instance
+generation.
+"""
+
+import copy
+import hashlib
+import inspect
+import json
+import tempfile
+import time
+import unittest
+from dataclasses import asdict, replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, urlsplit
+from uuid import NAMESPACE_URL, uuid5
+
+import httpx
+from app.connection_authority import AUTHORITY, authority, save_if_unchanged
+from app.connector_errors import ConnectorError
+from app.db import Store, now
+from app.schema_initializers import initialize_authentication_policy
+from app.security import digest as state_digest
+from app.slack_origin import installation_authority
+from cryptography.fernet import Fernet
+from fastapi import FastAPI, HTTPException
+
+from taskonaut.contracts import Grant
+from taskonaut.product_connections import ProductConnections, routes
+from taskonaut.security import Security
+
+GITLAB_BASE = "https://git.example.test/installation"
+SESSION_ID = "session-operator"
+
+GITLAB_FIRST = "1a111111-1111-4111-8111-111111111111"
+GITLAB_SECOND = "2b222222-2222-4222-8222-222222222222"
+GITLAB_SOLO = "3c333333-3333-4333-8333-333333333333"
+GITLAB_SHARED_FIRST = "4d444444-4444-4444-8444-444444444444"
+GITLAB_SHARED_SECOND = "5e555555-5555-4555-8555-555555555555"
+SLACK_ORG = "6f666666-6666-4666-8666-666666666666"
+SLACK_USER_ONLY = "70777777-7777-4777-8777-777777777777"
+PERSONAL_A = "8a888888-8888-4888-8888-888888888888"
+PERSONAL_B = "9b999999-9999-4999-8999-999999999999"
+LINEAR_ROUTE = "acaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+
+class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="connection-instances-")
+        self.addCleanup(directory.cleanup)
+        self.security = Security(Fernet.generate_key())
+        self.store = Store(Path(directory.name))
+
+        def require(_request, *, mutation=False, admin=False):
+            return SESSION_ID
+
+        self.source_security = SimpleNamespace(
+            encrypt=self.security.seal,
+            decrypt=lambda value: self.security.unseal(value).decode(),
+            require=require,
+        )
+        settings_values = {
+            "public_url": "https://taskonaut.example.test",
+            "cloudflare_access_login": False,
+            "organization_identity_allowed": lambda email: bool(email),
+        }
+        for provider in ("linear", "notion", "slack"):
+            for field in ("client_id", "client_secret"):
+                settings_values[f"{provider}_{field}"] = ""
+        settings_values.update(
+            linear_client_id="synthetic-linear-client",
+            linear_client_secret="synthetic-linear-secret",
+        )
+        self.settings = SimpleNamespace(**settings_values)
+        self.identity = SimpleNamespace(
+            schema=None,
+            authenticate=AsyncMock(),
+            require_request_current=AsyncMock(),
+        )
+        self.service = ProductConnections(
+            SimpleNamespace(
+                store_proxy=self.store,
+                security=self.source_security,
+                settings=self.settings,
+                identity=self.identity,
+            ),
+            SimpleNamespace(execution_schema=None),
+        )
+        initialize_authentication_policy(self.store)
+        self.store.execute(
+            "INSERT OR REPLACE INTO authentication_policy(id,login_policy,revision,updated_by,updated_at) "
+            "VALUES(1,'both',1,'test',?)",
+            (now(),),
+        )
+
+    def seed_connection(self, instance_id, provider, name, credentials=None, *, label="", generation=1):
+        encrypted = self.security.seal(json.dumps(credentials)) if credentials is not None else None
+        self.store.execute(
+            "INSERT INTO connections(instance_id,provider,name,encrypted,label,generation,updated_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (instance_id, provider, name, encrypted, label, generation, now()),
+        )
+        return encrypted
+
+    def gitlab_credentials(self, token, marker):
+        return {
+            "base_url": GITLAB_BASE,
+            "token": token,
+            "account_scope": "full",
+            "kind": "personal",
+            AUTHORITY: marker,
+        }
+
+    def seed_gitlab(self, instance_id, name, token, *, marker):
+        credentials = self.gitlab_credentials(token, marker)
+        return credentials, self.seed_connection(instance_id, "gitlab", name, credentials, label=name)
+
+    def seed_user(self, user_id, email):
+        self.store.execute(
+            "INSERT INTO users(id,kind,email,name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            (user_id, "google", email, user_id, now(), now()),
+        )
+
+    def seed_personal(self, instance_id, owner, name, token):
+        credentials = {
+            "access_token": token,
+            "team_id": "T0SYNTHETIC",
+            AUTHORITY: f"synthetic-personal-{instance_id}",
+        }
+        encrypted = self.security.seal(json.dumps(credentials))
+        self.store.execute(
+            "INSERT INTO personal_slack_grants(owner_id,instance_id,name,revision,encrypted,label,health,"
+            "enabled,read_only,excluded_tools,policy_audit,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,'healthy',1,1,'[]',NULL,?,?)",
+            (owner, instance_id, name, f"revision-{instance_id}", encrypted, name, now(), now()),
+        )
+        return credentials, encrypted
+
+    def pairs(self, actor="actor", *, shared_session=True, surface="automation"):
+        return self.service._grant_pairs(
+            actor, shared_session=shared_session, surface=surface,
+        )
+
+    def client(self):
+        app = FastAPI()
+        app.include_router(routes(self.service))
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://taskonaut.example.test",
+        )
+
+    def gitlab_reference(self, credentials, encrypted, *, policy_audit=None):
+        return {
+            "provider": "gitlab",
+            "personal_owner": None,
+            "repository_id": None,
+            "access": "organization",
+            "policy_audit": policy_audit,
+            "epoch": authority(credentials, encrypted),
+            "read_only": False,
+            "excluded_tools": [],
+            "account_scope": "full",
+            "base_url": GITLAB_BASE,
+        }
+
+    @staticmethod
+    def canonical_identity(reference):
+        digest_hex = hashlib.sha256(json.dumps(reference, sort_keys=True).encode()).hexdigest()
+        return str(uuid5(NAMESPACE_URL, "taskonaut/canonical-connection/" + digest_hex)), digest_hex
+
+    async def test_two_same_provider_instances_keep_distinct_exact_grant_ids(self):
+        first, first_encrypted = self.seed_gitlab(
+            GITLAB_FIRST, "GitLab First", "synthetic-gitlab-token-first",
+            marker="synthetic-authority-first",
+        )
+        second, second_encrypted = self.seed_gitlab(
+            GITLAB_SECOND, "GitLab Second", "synthetic-gitlab-token-second",
+            marker="synthetic-authority-second",
+        )
+        by_instance = dict(self.pairs())
+        self.assertEqual(set(by_instance), {GITLAB_FIRST, GITLAB_SECOND})
+        first_grant, second_grant = by_instance[GITLAB_FIRST], by_instance[GITLAB_SECOND]
+        self.assertNotEqual(first_grant.id, second_grant.id)
+        self.assertEqual(first_grant.kind, "gitlab")
+        self.assertEqual(second_grant.kind, "gitlab")
+        for grant, credentials, encrypted in (
+            (first_grant, first, first_encrypted),
+            (second_grant, second, second_encrypted),
+        ):
+            expected_id, digest_hex = self.canonical_identity(
+                self.gitlab_reference(credentials, encrypted),
+            )
+            self.assertEqual(grant.id, expected_id)
+            self.assertEqual(grant.revision, int(digest_hex[:7], 16) + 1)
+            resolved = await self.service.resolve_grants("actor", [grant.id])
+            self.assertEqual(len(resolved), 1)
+            self.assertEqual(resolved[0], grant)
+            self.assertEqual(resolved[0].policy, grant.policy)
+        with self.assertRaises(HTTPException) as rejected:
+            await self.service.resolve_grants("actor", ["gitlab"])
+        self.assertEqual(rejected.exception.status_code, 403)
+
+    async def test_rename_keeps_grant_ids_revisions_and_policies_byte_identical(self):
+        self.seed_gitlab(
+            GITLAB_FIRST, "GitLab First", "synthetic-gitlab-token-first",
+            marker="synthetic-authority-first",
+        )
+        self.seed_gitlab(
+            GITLAB_SECOND, "GitLab Second", "synthetic-gitlab-token-second",
+            marker="synthetic-authority-second",
+        )
+        before = dict(self.pairs())
+        names_before = {
+            row["instance_id"]: row["name"] for row in await self.service.catalog("actor")
+        }
+        self.service.connectors.rename_instance(GITLAB_FIRST, "GitLab Renamed")
+        after = dict(self.pairs())
+        self.assertEqual(set(after), set(before))
+        for instance_id in (GITLAB_FIRST, GITLAB_SECOND):
+            self.assertEqual(asdict(after[instance_id]), asdict(before[instance_id]))
+            self.assertEqual(after[instance_id].id, before[instance_id].id)
+            self.assertEqual(after[instance_id].revision, before[instance_id].revision)
+            self.assertEqual(after[instance_id].policy, before[instance_id].policy)
+        names_after = {
+            row["instance_id"]: row["name"] for row in await self.service.catalog("actor")
+        }
+        self.assertEqual(set(names_after), set(names_before))
+        self.assertEqual(names_after[GITLAB_FIRST], "GitLab Renamed")
+        self.assertEqual(names_after[GITLAB_SECOND], names_before[GITLAB_SECOND])
+
+    async def test_named_picker_disambiguates_shared_repository_and_private_workspace(self):
+        self.seed_user("owner", "owner@example.test")
+        github_ids = []
+        for index, personal_id in enumerate((PERSONAL_A, PERSONAL_B)):
+            self.seed_personal(personal_id, "owner", f"Private {index}", f"synthetic-{index}")
+            instance = self.service.connectors.create_instance("github", f"GitHub {index}")["instance_id"]
+            github_ids.append(instance)
+            credentials = {"kind": "github_app", "installation_id": 7, "account_id": 9, "repository_ids": [12]}
+            row = self.store.rows(
+                "SELECT encrypted,generation FROM connections WHERE instance_id=?", (instance,),
+            )[0]
+            save_if_unchanged(
+                self.store, self.source_security, instance, credentials, "org/repo",
+                row["encrypted"], expected_generation=row["generation"],
+            )
+            self.service.connectors.github.for_instance(instance).remember_repository(
+                {"id": 12, "full_name": "org/repo", "owner": {"id": 9}}, credentials,
+            )
+        self.store.execute("UPDATE personal_slack_grants SET label=? WHERE owner_id=?", ("Same workspace", "owner"))
+        before = {row["instance_id"]: row for row in await self.service.catalog("owner")}
+        self.assertEqual([before[key]["name"] for key in github_ids], ["GitHub 0 · org/repo", "GitHub 1 · org/repo"])
+        self.assertEqual([before[key]["name"] for key in (PERSONAL_A, PERSONAL_B)], ["Private 0", "Private 1"])
+        self.service.connectors.personal_slack.rename("owner", PERSONAL_A, "Renamed personal")
+        self.service.connectors.rename_instance(github_ids[1], "Renamed GitHub")
+        after = {row["instance_id"]: row for row in await self.service.catalog("owner")}
+        self.assertEqual(after[PERSONAL_A]["name"], "Renamed personal")
+        self.assertEqual(after[github_ids[1]]["name"], "Renamed GitHub · org/repo")
+        self.assertEqual({key: row["id"] for key, row in before.items()}, {key: row["id"] for key, row in after.items()})
+        self.assertEqual({row["instance_id"] for row in await self.service.catalog("owner", shared_session=True)},
+                         set(github_ids))
+
+    async def test_duplicate_canonical_authority_fails_closed(self):
+        credentials = self.gitlab_credentials(
+            "synthetic-gitlab-token-shared", "synthetic-authority-shared",
+        )
+        self.seed_connection(GITLAB_SHARED_FIRST, "gitlab", "Shared First", credentials)
+        self.seed_connection(GITLAB_SHARED_SECOND, "gitlab", "Shared Second", credentials)
+        self.assertEqual(len(self.store.rows("SELECT * FROM connections")), 2)
+        with self.assertRaises(PermissionError) as rejected:
+            self.pairs()
+        message = str(rejected.exception)
+        self.assertIn("same canonical authority", message)
+        self.assertIn("duplicate", message.lower())
+
+    async def test_missing_audit_history_keeps_none_in_the_preimage(self):
+        credentials, encrypted = self.seed_gitlab(
+            GITLAB_SOLO, "GitLab Solo", "synthetic-gitlab-token-solo",
+            marker="synthetic-authority-solo",
+        )
+        self.assertEqual(self.store.rows("SELECT * FROM connection_audit"), [])
+        pairs = self.pairs()
+        self.assertEqual(len(pairs), 1)
+        instance_id, grant = pairs[0]
+        self.assertEqual(instance_id, GITLAB_SOLO)
+        reference = {
+            "provider": "gitlab",
+            "personal_owner": None,
+            "repository_id": None,
+            "access": "organization",
+            "policy_audit": None,
+            "epoch": authority(credentials, encrypted),
+            "read_only": False,
+            "excluded_tools": [],
+            "account_scope": "full",
+            "base_url": GITLAB_BASE,
+        }
+        self.assertEqual(reference["epoch"], "synthetic-authority-solo")
+        digest_hex = hashlib.sha256(json.dumps(reference, sort_keys=True).encode()).hexdigest()
+        self.assertEqual(
+            grant.id, str(uuid5(NAMESPACE_URL, "taskonaut/canonical-connection/" + digest_hex)),
+        )
+        self.assertEqual(grant.revision, int(digest_hex[:7], 16) + 1)
+        zeroed = {**reference, "policy_audit": 0}
+        zero_digest = hashlib.sha256(json.dumps(zeroed, sort_keys=True).encode()).hexdigest()
+        self.assertNotEqual(
+            grant.id, str(uuid5(NAMESPACE_URL, "taskonaut/canonical-connection/" + zero_digest)),
+        )
+
+    async def test_grant_payload_keeps_the_historical_key_set_only(self):
+        self.seed_gitlab(
+            GITLAB_SOLO, "GitLab Solo", "synthetic-gitlab-token-solo",
+            marker="synthetic-authority-solo",
+        )
+        instance_id, grant = self.pairs()[0]
+        self.assertEqual(instance_id, GITLAB_SOLO)
+        payload = asdict(grant)
+        self.assertEqual(
+            set(payload), {"id", "kind", "revision", "credential", "read_only", "policy"},
+        )
+        self.assertNotIn("instance_id", payload)
+        self.assertNotIn("instance", payload)
+        self.assertEqual(grant.credential, "")
+        self.assertNotIn(GITLAB_SOLO, json.dumps(payload))
+        self.assertEqual(Grant(**copy.deepcopy(payload)), grant)
+        persisted = json.loads(json.dumps(payload))
+        self.assertEqual(Grant(**persisted), grant)
+        old_format = {
+            "id": payload["id"],
+            "kind": payload["kind"],
+            "revision": payload["revision"],
+            "credential": "",
+            "read_only": grant.read_only,
+            "policy": copy.deepcopy(payload["policy"]),
+        }
+        self.assertEqual(Grant(**old_format), grant)
+
+    async def test_instance_lookup_is_async_current_and_never_borrows_another_slot(self):
+        self.seed_gitlab(
+            GITLAB_FIRST, "GitLab First", "synthetic-gitlab-token-first",
+            marker="synthetic-authority-first",
+        )
+        self.seed_gitlab(
+            GITLAB_SECOND, "GitLab Second", "synthetic-gitlab-token-second",
+            marker="synthetic-authority-second",
+        )
+        self.seed_user("owner-a", "owner-a@example.test")
+        self.seed_user("owner-b", "owner-b@example.test")
+        personal_a, encrypted_a = self.seed_personal(
+            PERSONAL_A, "owner-a", "Personal A", "synthetic-personal-token-a",
+        )
+        self.seed_personal(PERSONAL_B, "owner-b", "Personal B", "synthetic-personal-token-b")
+
+        self.assertTrue(inspect.iscoroutinefunction(ProductConnections.instance_id_for_grant))
+        self.assertEqual(
+            set(inspect.signature(ProductConnections.instance_id_for_grant).parameters),
+            {"self", "grant", "db"},
+        )
+
+        by_instance = dict(self.pairs())
+        self.assertEqual(
+            await self.service.instance_id_for_grant(by_instance[GITLAB_FIRST]), GITLAB_FIRST,
+        )
+        self.assertEqual(
+            await self.service.instance_id_for_grant(by_instance[GITLAB_FIRST].id), GITLAB_FIRST,
+        )
+        self.assertEqual(
+            await self.service.instance_id_for_grant(by_instance[GITLAB_SECOND]), GITLAB_SECOND,
+        )
+        self.assertEqual(
+            await self.service.instance_id_for_grant(by_instance[GITLAB_SECOND].id), GITLAB_SECOND,
+        )
+        tampered = copy.deepcopy(by_instance[GITLAB_FIRST].policy)
+        tampered["require_approval"] = True
+        with self.assertRaises(PermissionError):
+            await self.service.instance_id_for_grant(
+                replace(by_instance[GITLAB_FIRST], policy=tampered),
+            )
+        with self.assertRaises(PermissionError):
+            await self.service.instance_id_for_grant(
+                str(uuid5(NAMESPACE_URL, "taskonaut/absent-grant")),
+            )
+
+        # A private Slack grant is owner-scoped: its id alone carries no web
+        # context, so it never selects the original owner's or a sibling's slot.
+        private_reference = {
+            "provider": "slack",
+            "personal_owner": "owner-a",
+            "repository_id": None,
+            "access": "personal_reads",
+            "policy_audit": None,
+            "epoch": authority(personal_a, encrypted_a),
+            "read_only": True,
+            "excluded_tools": [],
+        }
+        private_id, private_digest = self.canonical_identity(private_reference)
+        with self.assertRaises(PermissionError):
+            await self.service.instance_id_for_grant(private_id)
+        forged = Grant(
+            id=private_id, kind="slack", revision=int(private_digest[:7], 16) + 1,
+            credential="", read_only=True,
+            policy={
+                "require_approval": False, "excluded_tools": [], "product": {
+                    "provider": "slack", "personal_owner": "owner-b",
+                    "access": "personal_reads", "repository_id": None,
+                    "authority": private_digest,
+                },
+            },
+        )
+        with self.assertRaises(PermissionError):
+            await self.service.instance_id_for_grant(forged)
+
+    async def test_slack_installation_returns_one_exact_team_and_authority(self):
+        bot = {
+            "access_token": "synthetic-slack-bot-token",
+            "team": {"id": "T0SYNTHETIC"},
+            "bot_user_id": "U0SYNTHETIC",
+            "bot_id": "B0SYNTHETIC",
+            "app_id": "A0SYNTHETIC",
+            "scope": "chat:write",
+        }
+        credentials = {
+            "access_token": "synthetic-slack-user-token",
+            "team_id": "T0SYNTHETIC",
+            "bot": bot,
+            AUTHORITY: "synthetic-authority-slack",
+        }
+        encrypted = self.seed_connection(
+            SLACK_ORG, "slack", "Slack Organization", credentials, label="Slack Organization",
+        )
+        bot_grants = [
+            (instance_id, grant) for instance_id, grant in self.pairs()
+            if instance_id == SLACK_ORG and grant.policy["product"]["access"] == "bot"
+        ]
+        self.assertEqual(len(bot_grants), 1)
+        grant = bot_grants[0][1]
+        epoch = authority(credentials, encrypted)
+        self.assertEqual(epoch, "synthetic-authority-slack")
+        installed = await self.service.slack_installation_for_grant(grant.id)
+        self.assertEqual(set(installed), {"team_id", "authority"})
+        self.assertEqual(installed["team_id"], "T0SYNTHETIC")
+        self.assertEqual(
+            installed["authority"],
+            installation_authority(epoch, "T0SYNTHETIC", "U0SYNTHETIC"),
+        )
+        self.assertEqual(set(grant.policy), {"require_approval", "excluded_tools", "product"})
+        for key in ("team_id", "instance_id", "name"):
+            self.assertNotIn(key, grant.policy)
+            self.assertNotIn(key, grant.policy["product"])
+
+        user_only = {
+            "access_token": "synthetic-slack-user-token",
+            "team_id": "T0USERONLY",
+            AUTHORITY: "synthetic-authority-slack-user-only",
+        }
+        self.seed_connection(SLACK_USER_ONLY, "slack", "Slack User Only", user_only)
+        user_only_grants = [
+            grant for instance_id, grant in self.pairs() if instance_id == SLACK_USER_ONLY
+        ]
+        self.assertEqual(
+            [grant.policy["product"]["access"] for grant in user_only_grants], ["organization"],
+        )
+        with self.assertRaises(HTTPException) as rejected:
+            await self.service.slack_installation_for_grant(user_only_grants[0])
+        self.assertEqual(rejected.exception.status_code, 503)
+
+        self.store.execute(
+            "UPDATE connections SET encrypted=NULL,generation=generation+1 WHERE instance_id=?",
+            (SLACK_ORG,),
+        )
+        with self.assertRaises(PermissionError):
+            await self.service.slack_installation_for_grant(grant.id)
+        self.store.execute("DELETE FROM connections WHERE instance_id=?", (SLACK_USER_ONLY,))
+        with self.assertRaises(PermissionError):
+            await self.service.slack_installation_for_grant(user_only_grants[0].id)
+
+    async def test_oauth_state_binds_the_instance_generation(self):
+        credentials = {
+            "kind": "oauth",
+            "access_token": "synthetic-linear-token",
+            "workspace": "synthetic-workspace",
+        }
+        encrypted = self.seed_connection(
+            LINEAR_ROUTE, "linear", "Linear Organization", credentials, label="Linear Organization",
+        )
+        app = FastAPI()
+        app.include_router(routes(self.service))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://taskonaut.example.test",
+        ) as client:
+            started = await client.post(f"/api/product/connections/{LINEAR_ROUTE}/oauth")
+            self.assertEqual(started.status_code, 200, started.text)
+            state = parse_qs(urlsplit(started.json()["url"]).query)["state"][0]
+            rows = self.store.rows(
+                "SELECT * FROM oauth_states WHERE state_hash=?", (state_digest(state),),
+            )
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["provider"], "linear")
+            self.assertEqual(rows[0]["instance_id"], LINEAR_ROUTE)
+            self.assertEqual(rows[0]["expected_generation"], 1)
+            self.assertEqual(rows[0]["session_id"], state_digest(SESSION_ID))
+
+            # A callback whose stored generation is older than the connection
+            # is rejected before any credential write.
+            self.store.execute(
+                "UPDATE connections SET generation=2 WHERE instance_id=?", (LINEAR_ROUTE,),
+            )
+            stale_state = "synthetic-stale-oauth-state"
+            self.store.execute(
+                "INSERT INTO oauth_states(state_hash,provider,session_id,expires,instance_id,"
+                "expected_generation) VALUES(?,?,?,?,?,?)",
+                (
+                    state_digest(stale_state), "linear", state_digest(SESSION_ID),
+                    time.time() + 600, LINEAR_ROUTE, 1,
+                ),
+            )
+            callback = await client.get(
+                "/oauth/linear/callback",
+                params={"state": stale_state, "code": "synthetic-code"},
+            )
+            self.assertEqual(callback.status_code, 409, callback.text)
+        self.assertEqual(
+            self.store.rows(
+                "SELECT encrypted FROM connections WHERE instance_id=?", (LINEAR_ROUTE,),
+            )[0]["encrypted"],
+            encrypted,
+        )
+        self.assertEqual(
+            self.store.rows(
+                "SELECT * FROM oauth_states WHERE state_hash=?", (state_digest(stale_state),),
+            ),
+            [],
+        )
+
+        # The provider exchange needs its real network; the same generation
+        # compare-and-set is proven on its owning authority helper.
+        with self.assertRaises(ConnectorError):
+            save_if_unchanged(
+                self.store, self.source_security, LINEAR_ROUTE,
+                {"access_token": "synthetic-replacement-token"}, "Replaced", encrypted,
+                expected_generation=1,
+            )
+        self.assertEqual(
+            self.store.rows(
+                "SELECT encrypted FROM connections WHERE instance_id=?", (LINEAR_ROUTE,),
+            )[0]["encrypted"],
+            encrypted,
+        )
+
+    async def test_noop_policy_patch_keeps_grant_and_appends_no_audit(self):
+        self.seed_gitlab(
+            GITLAB_SOLO, "GitLab Solo", "synthetic-gitlab-noop", marker="synthetic-noop-authority",
+        )
+        self.store.execute(
+            "INSERT INTO connection_policies(instance_id,enabled,read_only,excluded_tools) "
+            "VALUES(?,1,0,'[]')", (GITLAB_SOLO,),
+        )
+        self.store.execute(
+            "INSERT INTO connection_audit(instance_id,action,actor,created_at) VALUES(?,?,?,?)",
+            (GITLAB_SOLO, "Connected for the organization", "Organization admin", now()),
+        )
+        before = self.pairs(shared_session=False, surface="web")[0][1]
+        audits_before = self.store.rows(
+            "SELECT COUNT(*) AS n FROM connection_audit WHERE instance_id=?", (GITLAB_SOLO,),
+        )[0]["n"]
+        generation_before = self.store.rows(
+            "SELECT generation FROM connections WHERE instance_id=?", (GITLAB_SOLO,),
+        )[0]["generation"]
+
+        async with self.client() as client:
+            response = await client.patch(
+                f"/api/product/connections/{GITLAB_SOLO}/policy",
+                json={"enabled": True, "read_only": False, "excluded_tools": []},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        after = self.pairs(shared_session=False, surface="web")[0][1]
+        self.assertEqual(asdict(after), asdict(before))
+        self.assertEqual(
+            self.store.rows(
+                "SELECT COUNT(*) AS n FROM connection_audit WHERE instance_id=?", (GITLAB_SOLO,),
+            )[0]["n"],
+            audits_before,
+        )
+        self.assertEqual(
+            self.store.rows(
+                "SELECT generation FROM connections WHERE instance_id=?", (GITLAB_SOLO,),
+            )[0]["generation"],
+            generation_before,
+        )
+
+    async def test_stale_check_never_marks_a_replacement_instance_healthy(self):
+        self.seed_gitlab(
+            GITLAB_SOLO, "GitLab Solo", "synthetic-gitlab-check", marker="synthetic-check-authority",
+        )
+        self.store.execute(
+            "INSERT INTO connection_policies(instance_id,enabled,read_only,excluded_tools,checked_at,check_status) "
+            "VALUES(?,1,0,'[]',NULL,'needs_attention')", (GITLAB_SOLO,),
+        )
+        captured = self.store.rows(
+            "SELECT generation FROM connections WHERE instance_id=?", (GITLAB_SOLO,),
+        )[0]["generation"]
+
+        async def replace_then_verify(provider, credentials):
+            replacement = self.security.seal(json.dumps(
+                self.gitlab_credentials("synthetic-replacement", "synthetic-replacement-authority"),
+            ))
+            with self.store.connect() as conn:
+                conn.begin_write()
+                conn.execute(
+                    "UPDATE connections SET encrypted=?,generation=generation+1,updated_at=? "
+                    "WHERE instance_id=?", (replacement, now(), GITLAB_SOLO),
+                )
+            return "Synthetic provider"
+
+        with patch.object(self.service.connectors, "verify", new=replace_then_verify):
+            async with self.client() as client:
+                response = await client.post(f"/api/product/connections/{GITLAB_SOLO}/check")
+        self.assertEqual(response.status_code, 409, response.text)
+        policy = self.store.rows(
+            "SELECT checked_at,check_status FROM connection_policies WHERE instance_id=?", (GITLAB_SOLO,),
+        )[0]
+        self.assertIsNone(policy["checked_at"])
+        self.assertEqual(policy["check_status"], "needs_attention")
+        self.assertEqual(
+            self.store.rows(
+                "SELECT generation FROM connections WHERE instance_id=?", (GITLAB_SOLO,),
+            )[0]["generation"],
+            captured + 1,
+        )
+
+    async def test_enrollment_health_and_audit_commit_with_the_credential(self):
+        self.seed_connection(GITLAB_SOLO, "gitlab", "GitLab Solo")
+
+        async def verified(provider, credentials):
+            return "GitLab account"
+
+        with patch.object(self.service.connectors, "verify", new=verified):
+            async with self.client() as client:
+                response = await client.put(
+                    f"/api/product/connections/{GITLAB_SOLO}/credentials",
+                    json={"base_url": GITLAB_BASE, "token": "synthetic-token", "account_scope": "full"},
+                )
+        self.assertEqual(response.status_code, 200, response.text)
+        rows = self.store.rows(
+            "SELECT action FROM connection_audit WHERE instance_id=?", (GITLAB_SOLO,),
+        )
+        self.assertEqual([row["action"] for row in rows], ["Connected for the organization"])
+        policy = self.store.rows(
+            "SELECT checked_at,check_status FROM connection_policies WHERE instance_id=?", (GITLAB_SOLO,),
+        )[0]
+        self.assertEqual(policy["check_status"], "healthy")
+        self.assertIsNotNone(policy["checked_at"])
+        self.assertEqual(
+            self.store.rows(
+                "SELECT generation FROM connections WHERE instance_id=?", (GITLAB_SOLO,),
+            )[0]["generation"],
+            2,
+        )
+
+    async def test_ironrag_settings_edit_keeps_the_saved_key(self):
+        instance_id = "c1cccccc-cccc-4ccc-8ccc-cccccccccccc"
+        other_id = "c2cccccc-cccc-4ccc-8ccc-cccccccccccc"
+        credentials = {
+            "base_url": "https://ironrag.example.test",
+            "library_refs": ["space/one"],
+            "api_key": "synthetic-ironrag-key",
+            "kind": "personal",
+            AUTHORITY: "synthetic-ironrag-authority",
+        }
+        self.seed_connection(instance_id, "ironrag", "IronRAG", credentials, label="IronRAG")
+        other = self.seed_connection(other_id, "ironrag", "Other", credentials, label="Other")
+
+        verified = AsyncMock(return_value="IronRAG libraries: space/two")
+        with patch.object(self.service.connectors, "verify", new=verified):
+            async with self.client() as client:
+                rejected = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"base_url": "https://ironrag-new.example.test", "library_refs": ["space/two"]},
+                )
+                self.assertEqual(rejected.status_code, 422, rejected.text)
+                verified.assert_not_awaited()
+                rejected = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"base_url": "https://ironrag-new.example.test", "token": " synthetic-ironrag-key "},
+                )
+                self.assertEqual(rejected.status_code, 422, rejected.text)
+                verified.assert_not_awaited()
+                rejected = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"base_url": "https://ironrag-new.example.test", "token": "synthetic-ironrag-key"},
+                )
+                self.assertEqual(rejected.status_code, 422, rejected.text)
+                verified.assert_not_awaited()
+                response = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"library_refs": ["space/two"]},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(verified.await_args.args[1]["api_key"], "synthetic-ironrag-key")
+                response = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"base_url": "https://ironrag-new.example.test", "token": "synthetic-new-key"},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                rows = (await client.get("/api/product/connections")).json()
+        row = self.store.rows(
+            "SELECT encrypted,generation FROM connections WHERE instance_id=?", (instance_id,),
+        )[0]
+        saved = json.loads(self.security.unseal(row["encrypted"]))
+        self.assertEqual(saved["api_key"], "synthetic-new-key")
+        self.assertEqual(saved["base_url"], "https://ironrag-new.example.test")
+        self.assertEqual(saved["library_refs"], ["space/two"])
+        self.assertEqual(row["generation"], 3)
+        self.assertEqual(next(row for row in rows if row["id"] == instance_id)["settings"]["library_refs"], ["space/two"])
+        self.assertEqual(self.store.rows("SELECT encrypted FROM connections WHERE instance_id=?", (other_id,))[0]["encrypted"], other)
+        self.assertEqual(
+            [item["action"] for item in self.store.rows(
+                "SELECT action FROM connection_audit WHERE instance_id=?", (instance_id,),
+            )],
+            ["Updated organization connection settings", "Updated organization connection settings"],
+        )
+
+        async with self.client() as client:
+            rejected = await client.put(
+                f"/api/product/connections/{instance_id}/settings",
+                json={"host": "not-an-ironrag-field.example.test"},
+            )
+        self.assertEqual(rejected.status_code, 422, rejected.text)
+
+    async def test_changed_destinations_never_reuse_credentials(self):
+        from app.infrastructure_connections import CONNECTIONS
+        from native.tests.test_scoped_connection_enrollment import api_body, kubernetes_body, ssh_body
+
+        token = "synthetic-token"
+        cases = [
+            ("gitlab", {"base_url": GITLAB_BASE, "token": token, "account_scope": "full"}, {"base_url": "https://git.example.test/other"}),
+            ("sonarqube", {"base_url": GITLAB_BASE, "token": token, "account_scope": "full"}, {"base_url": "https://other.example.test"}),
+            ("youtrack", {"base_url": GITLAB_BASE, "token": token, "account_scope": "full"}, {"base_url": "https://other.example.test"}),
+            ("youtrack", {"base_url": GITLAB_BASE, "token": token, "project_ids": ["0-1"]}, {"base_url": "https://other.example.test"}),
+            ("piping", {"base_url": "https://piping.example.test/api/v1/mcp", "token": token}, {"base_url": "https://other.example.test/api/v1/mcp"}),
+            ("piping", {"base_url": "https://piping.example.test/api/v1/mcp", "token": token, "verification_device_id": "device-a"}, {"verification_device_id": "device-b"}),
+            ("ssh", CONNECTIONS["ssh"](ssh_body()).as_credentials(), {"username": "other"}),
+            ("ssh", CONNECTIONS["ssh"](ssh_body()).as_credentials(), {"known_hosts": ssh_body("other.example")["hosts"][0]["known_hosts"]}),
+            ("kubernetes", CONNECTIONS["kubernetes"](kubernetes_body()).as_credentials(), {"api_server": "https://other.example.test"}),
+            ("kubernetes", CONNECTIONS["kubernetes"](kubernetes_body()).as_credentials(), {"ca_pem": "-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----"}),
+            ("api", CONNECTIONS["api"](api_body()).as_credentials(), {"path_prefix": "/v2/status"}),
+        ]
+        for index, (provider, credentials, change) in enumerate(cases):
+            with self.subTest(provider=provider, change=change):
+                instance_id = str(uuid5(NAMESPACE_URL, f"synthetic-destination-{index}"))
+                self.seed_connection(instance_id, provider, f"{provider}-{index}", credentials, label=provider)
+                verify = AsyncMock(return_value="verified")
+                with patch.object(self.service.connectors, "verify", new=verify):
+                    async with self.client() as client:
+                        response = await client.put(f"/api/product/connections/{instance_id}/settings", json=change)
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertIn("new credential", response.text)
+                verify.assert_not_awaited()
+
+    async def test_scoped_settings_preserve_write_fields_and_reject_multiple_targets(self):
+        from app.infrastructure_connections import CONNECTIONS
+        from native.tests.test_scoped_connection_enrollment import api_body, kubernetes_body, ssh_body
+
+        one = CONNECTIONS["ssh"](ssh_body()).as_credentials()
+        instance_id = str(uuid5(NAMESPACE_URL, "synthetic-ssh-write"))
+        self.seed_connection(instance_id, "ssh", "ssh-write", one, label="SSH")
+        verify = AsyncMock(return_value="verified")
+        with patch.object(self.service.connectors, "verify", new=verify):
+            async with self.client() as client:
+                rejected = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"host": "other.example", "token": one["hosts"][0]["private_key"].strip()},
+                )
+                self.assertEqual(rejected.status_code, 422, rejected.text)
+                self.assertIn("new credential", rejected.text)
+                verify.assert_not_awaited()
+                response = await client.put(f"/api/product/connections/{instance_id}/settings", json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        row = self.store.rows("SELECT encrypted FROM connections WHERE instance_id=?", (instance_id,))[0]
+        saved = json.loads(self.security.unseal(row["encrypted"]))
+        self.assertEqual(saved["hosts"][0]["write_units"], one["hosts"][0]["write_units"])
+        self.assertEqual(saved["hosts"][0]["write_paths"], one["hosts"][0]["write_paths"])
+        self.assertEqual(verify.await_args.args[1]["hosts"][0]["write_paths"], one["hosts"][0]["write_paths"])
+
+        ssh = ssh_body()
+        ssh["hosts"].extend(ssh_body("host-b.example")["hosts"])
+        kubernetes = kubernetes_body()
+        kubernetes["namespaces"].append("team-b")
+        api = api_body()
+        api["paths"].append("/v1/other")
+        for provider, raw in (("ssh", ssh), ("kubernetes", kubernetes), ("api", api)):
+            with self.subTest(provider=provider):
+                instance_id = str(uuid5(NAMESPACE_URL, f"synthetic-multi-{provider}"))
+                original = self.seed_connection(instance_id, provider, f"multi-{provider}", CONNECTIONS[provider](raw).as_credentials())
+                verify = AsyncMock(return_value="verified")
+                with patch.object(self.service.connectors, "verify", new=verify):
+                    async with self.client() as client:
+                        response = await client.put(f"/api/product/connections/{instance_id}/settings", json={})
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertIn("reconnect", response.text)
+                verify.assert_not_awaited()
+                row = self.store.rows("SELECT encrypted,generation FROM connections WHERE instance_id=?", (instance_id,))[0]
+                self.assertEqual(row["encrypted"], original)
+                self.assertEqual(row["generation"], 1)
+
+    async def test_account_settings_bodies_accept_new_credentials(self):
+        for provider in ("gitlab", "sonarqube"):
+            instance_id = str(uuid5(NAMESPACE_URL, f"synthetic-account-{provider}"))
+            self.seed_connection(instance_id, provider, provider, {
+                "base_url": GITLAB_BASE, "token": "synthetic-old", "account_scope": "full",
+            })
+            body = {"base_url": "https://other.example.test", "token": "synthetic-new"}
+            if provider == "sonarqube":
+                body["write"] = False
+            verify = AsyncMock(return_value="verified")
+            with patch.object(self.service.connectors, "verify", new=verify):
+                async with self.client() as client:
+                    response = await client.put(f"/api/product/connections/{instance_id}/settings", json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(verify.await_args.args[1]["token"], "synthetic-new")
+
+    async def test_check_does_not_contact_a_replacement_after_worker_handoff(self):
+        self.seed_gitlab(
+            GITLAB_SOLO, "GitLab Solo", "synthetic-gitlab-handoff", marker="synthetic-handoff-authority",
+        )
+        self.store.execute(
+            "INSERT INTO connection_policies(instance_id,enabled,read_only,excluded_tools,checked_at,check_status) "
+            "VALUES(?,1,0,'[]',NULL,'needs_attention')", (GITLAB_SOLO,),
+        )
+        original_call = self.service.execution.call
+
+        async def handoff(operation, **kwargs):
+            replacement = self.security.seal(json.dumps(
+                self.gitlab_credentials("synthetic-replacement", "synthetic-replacement-authority"),
+            ))
+            with self.store.connect() as conn:
+                conn.begin_write()
+                conn.execute(
+                    "UPDATE connections SET encrypted=?,generation=generation+1,updated_at=? "
+                    "WHERE instance_id=?", (replacement, now(), GITLAB_SOLO),
+                )
+            return await original_call(operation, **kwargs)
+
+        provider_request = AsyncMock()
+        with patch.object(self.service.execution, "call", new=handoff), \
+                patch.object(self.service.connectors.gitlab, "request", new=provider_request):
+            async with self.client() as client:
+                response = await client.post(f"/api/product/connections/{GITLAB_SOLO}/check")
+        self.assertEqual(response.status_code, 409, response.text)
+        provider_request.assert_not_awaited()
+        policy = self.store.rows(
+            "SELECT checked_at,check_status FROM connection_policies WHERE instance_id=?", (GITLAB_SOLO,),
+        )[0]
+        self.assertIsNone(policy["checked_at"])
+        self.assertEqual(policy["check_status"], "needs_attention")
+
+    async def test_check_refreshes_a_rotating_slack_token_under_its_own_fence(self):
+        credentials = {
+            "kind": "oauth", "access_token": "stale-user", "expires_at": 1,
+            "refresh_token": "stale-refresh", "team_id": "T0SYNTHETIC", "id": "U0SYNTHETIC",
+            "bot": {"access_token": "stale-bot", "expires_at": 1, "refresh_token": "bot-refresh",
+                    "app_id": "A0SYNTHETIC", "bot_user_id": "U0SYNTHETIC",
+                    "team": {"id": "T0SYNTHETIC"}, "scope": "chat:write"},
+            AUTHORITY: "synthetic-slack-authority",
+        }
+        self.seed_connection(
+            SLACK_ORG, "slack", "Slack Organization", credentials, label="Slack Organization",
+        )
+        self.store.execute(
+            "INSERT INTO connection_policies(instance_id,enabled,read_only,excluded_tools,checked_at,check_status) "
+            "VALUES(?,1,0,'[]',NULL,'needs_attention')", (SLACK_ORG,),
+        )
+        seen = []
+
+        async def request(method, url, **kwargs):
+            seen.append(url)
+            if url.endswith("/oauth.v2.access"):
+                self.assertEqual(kwargs["data"]["refresh_token"], "stale-refresh")
+                return {"ok": True, "access_token": "fresh-user", "refresh_token": "fresh-refresh",
+                        "expires_in": 3600, "token_type": "user"}
+            return {"ok": True, "team_id": "T0SYNTHETIC", "user_id": "U0SYNTHETIC",
+                    "bot_id": "B0SYNTHETIC", "team": "Synthetic Team"}
+
+        with patch.object(self.service.connectors, "request", new=request):
+            async with self.client() as client:
+                response = await client.post(f"/api/product/connections/{SLACK_ORG}/check")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(seen[0], "https://slack.com/api/oauth.v2.access")
+        stored = json.loads(self.security.unseal(self.store.rows(
+            "SELECT encrypted FROM connections WHERE instance_id=?", (SLACK_ORG,),
+        )[0]["encrypted"]))
+        self.assertEqual(stored["access_token"], "fresh-user")
+        self.assertEqual(stored["bot"]["access_token"], "stale-bot")
+        self.assertEqual(
+            self.store.rows(
+                "SELECT check_status FROM connection_policies WHERE instance_id=?", (SLACK_ORG,),
+            )[0]["check_status"],
+            "healthy",
+        )
+
+    async def test_fenced_slack_refresh_keeps_the_generation_and_epoch_checks(self):
+        from app.slack_token_refresh import refresh_slack_token
+
+        credentials = {
+            "kind": "oauth", "access_token": "stale-user", "expires_at": 1,
+            "refresh_token": "stale-refresh", "team_id": "T0SYNTHETIC",
+            "bot": {"access_token": "stale-bot", "expires_at": 1, "refresh_token": "bot-refresh",
+                    "app_id": "A0SYNTHETIC", "bot_user_id": "U0SYNTHETIC", "team": {"id": "T0SYNTHETIC"}},
+            AUTHORITY: "synthetic-slack-authority",
+        }
+        self.seed_connection(SLACK_ORG, "slack", "Slack Organization", credentials)
+        captured = self.store.rows("SELECT * FROM connections WHERE instance_id=?", (SLACK_ORG,))[0]
+        request = AsyncMock()
+        with patch.object(self.service.connectors, "request", new=request):
+            replacement = self.security.seal(json.dumps({**credentials, AUTHORITY: "synthetic-replacement"}))
+            self.store.execute(
+                "UPDATE connections SET encrypted=? WHERE instance_id=?", (replacement, SLACK_ORG),
+            )
+            with self.assertRaises(ConnectorError) as error:
+                refresh_slack_token(self.service.connectors, SLACK_ORG, captured, bot=True)
+            self.assertEqual(error.exception.code, "access_changed")
+            self.store.execute(
+                "UPDATE connections SET encrypted=?,generation=generation+1 WHERE instance_id=?",
+                (captured["encrypted"], SLACK_ORG),
+            )
+            with self.assertRaises(ConnectorError):
+                refresh_slack_token(self.service.connectors, SLACK_ORG, captured, bot=True)
+        request.assert_not_awaited()
+
+    async def test_oauth_success_after_revocation_sends_no_verify_request(self):
+        self.seed_connection(LINEAR_ROUTE, "linear", "Linear", {"api_key": "synthetic-linear-key"})
+
+        async def revoke_during_exchange(provider, *, code=None, refresh_token=None):
+            with self.store.connect() as conn:
+                conn.begin_write()
+                conn.execute(
+                    "UPDATE connections SET encrypted=NULL,generation=generation+1,updated_at=? "
+                    "WHERE instance_id=?", (now(), LINEAR_ROUTE),
+                )
+            return {"access_token": "synthetic-token", "kind": "oauth"}
+
+        verify = AsyncMock(return_value="Linear")
+        with patch.object(self.service.connectors, "exchange", new=revoke_during_exchange), \
+                patch.object(self.service.connectors, "verify", new=verify):
+            async with self.client() as client:
+                started = await client.post(f"/api/product/connections/{LINEAR_ROUTE}/oauth")
+                self.assertEqual(started.status_code, 200, started.text)
+                state = parse_qs(urlsplit(started.json()["url"]).query)["state"][0]
+                response = await client.get(
+                    "/oauth/linear/callback", params={"state": state, "code": "synthetic-code"},
+                )
+        self.assertEqual(response.status_code, 409, response.text)
+        verify.assert_not_awaited()
+        self.assertIsNone(self.store.rows(
+            "SELECT encrypted FROM connections WHERE instance_id=?", (LINEAR_ROUTE,),
+        )[0]["encrypted"])
+        self.assertEqual(self.store.rows(
+            "SELECT * FROM connection_policies WHERE instance_id=? AND check_status='healthy'", (LINEAR_ROUTE,),
+        ), [])
+
+    async def test_github_check_never_uses_a_replacement_or_records_its_health(self):
+        self.seed_connection(
+            "bdbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "github", "GitHub",
+            {"kind": "github_app", "installation_id": 7, "repository_ids": [12]},
+        )
+        instance_id = "bdbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        self.store.execute(
+            "INSERT INTO connection_policies(instance_id,enabled,read_only,excluded_tools,checked_at,check_status) "
+            "VALUES(?,1,0,'[]',NULL,'needs_attention')", (instance_id,),
+        )
+        original_call = self.service.execution.call
+
+        async def handoff(operation, **kwargs):
+            replacement = self.security.seal(json.dumps(
+                {"kind": "github_app", "installation_id": 8, "repository_ids": [12]},
+            ))
+            with self.store.connect() as conn:
+                conn.begin_write()
+                conn.execute(
+                    "UPDATE connections SET encrypted=?,generation=generation+1,updated_at=? "
+                    "WHERE instance_id=?", (replacement, now(), instance_id),
+                )
+            return await original_call(operation, **kwargs)
+
+        provider_request = AsyncMock()
+        with patch.object(self.service.execution, "call", new=handoff), \
+                patch.object(self.service.connectors.github, "request", new=provider_request):
+            async with self.client() as client:
+                response = await client.post(f"/api/product/connections/{instance_id}/check")
+        self.assertEqual(response.status_code, 409, response.text)
+        provider_request.assert_not_awaited()
+        policy = self.store.rows(
+            "SELECT checked_at,check_status FROM connection_policies WHERE instance_id=?", (instance_id,),
+        )[0]
+        self.assertIsNone(policy["checked_at"])
+        self.assertEqual(policy["check_status"], "needs_attention")

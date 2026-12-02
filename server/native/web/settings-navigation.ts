@@ -1,0 +1,141 @@
+import type { catalogs } from "./i18n"
+
+/**
+ * Settings sections: one owner of route ids, label keys, group order and entry
+ * visibility. The workspace rail, the command palette, the overview and the
+ * Settings navigation read this catalog instead of restating it. Icons and
+ * markup stay with the surfaces that render them.
+ *
+ * Visibility is not authorization: a hidden entry only keeps a link out of the
+ * navigation. The page itself still decides what a viewer may read or change.
+ */
+
+/** Route segment of a section: `#settings/<id>`. */
+export type SettingsPageId =
+  | "general"
+  | "authentication"
+  | "agent-graphs"
+  | "skills"
+  | "automations"
+  | "connections"
+  | "secrets"
+  | "users"
+  | "performance"
+  | "usage"
+
+/** Heading a section is listed under. */
+export type SettingsGroupId = "Workflows" | "Integrations" | "Preferences" | "Administration"
+
+/** Catalog key of a label or description, resolved while rendering. */
+type TranslationKey = keyof typeof catalogs.en
+
+export interface SettingsSection {
+  id: SettingsPageId
+  /** Entry label in every navigation surface. */
+  labelKey: TranslationKey
+  /** Sentence shown on the overview entry and the page heading. */
+  descriptionKey: TranslationKey
+  group: SettingsGroupId
+  layout: "form" | "list"
+  /** Listed for administrators only; the page keeps its own access check. */
+  adminOnly?: boolean
+  /** Leads the overview landing screen. */
+  primary?: boolean
+}
+
+/**
+ * Sections in stored order. Entry points list them in this order and group
+ * them with {@link SETTINGS_GROUPS}; `#settings/<id>` addresses one directly.
+ */
+export const SETTINGS_SECTIONS = [
+  { id: "general", labelKey: "settings.navGeneral", descriptionKey: "settings.navGeneralDescription", group: "Preferences", layout: "form" },
+  { id: "authentication", labelKey: "settings.navAuthentication", descriptionKey: "settings.navAuthenticationDescription", group: "Administration", layout: "form", adminOnly: true },
+  { id: "agent-graphs", labelKey: "settings.navGraphs", descriptionKey: "settings.navGraphsDescription", group: "Workflows", layout: "list", adminOnly: true, primary: true },
+  { id: "skills", labelKey: "settings.navSkills", descriptionKey: "settings.navSkillsDescription", group: "Workflows", layout: "list" },
+  { id: "automations", labelKey: "settings.navAutomations", descriptionKey: "settings.navAutomationsDescription", group: "Workflows", layout: "list" },
+  { id: "connections", labelKey: "settings.connections", descriptionKey: "settings.navConnectionsDescription", group: "Integrations", layout: "list", primary: true },
+  { id: "secrets", labelKey: "settings.navSecrets", descriptionKey: "settings.navSecretsDescription", group: "Integrations", layout: "list" },
+  { id: "users", labelKey: "settings.navUsers", descriptionKey: "settings.navUsersDescription", group: "Administration", layout: "list", adminOnly: true },
+  { id: "performance", labelKey: "settings.navPerformance", descriptionKey: "settings.navPerformanceDescription", group: "Administration", layout: "list", adminOnly: true },
+  { id: "usage", labelKey: "settings.navUsage", descriptionKey: "settings.navUsageDescription", group: "Administration", layout: "list", adminOnly: true },
+] as const satisfies readonly SettingsSection[]
+
+export interface SettingsGroup {
+  id: SettingsGroupId
+  labelKey: TranslationKey
+}
+
+/** Groups in render order; a section is listed under the group it names. */
+export const SETTINGS_GROUPS = [
+  { id: "Workflows", labelKey: "settings.groupWorkflows" },
+  { id: "Integrations", labelKey: "settings.groupIntegrations" },
+  { id: "Preferences", labelKey: "settings.groupPreferences" },
+  { id: "Administration", labelKey: "settings.groupAdministration" },
+] as const satisfies readonly SettingsGroup[]
+
+/** Stored section names that resolve to another id, so existing bookmarks open their section. */
+const SECTION_ALIASES = new Map<string, SettingsPageId>([["spend", "usage"]])
+
+/** Section named by a route segment or stored alias; an unknown name stays unresolved. */
+export function settingsSection(id: SettingsPageId): SettingsSection
+export function settingsSection(name: string | undefined): SettingsSection | undefined
+export function settingsSection(name: string | undefined): SettingsSection | undefined {
+  if (!name) return undefined
+  const id = SECTION_ALIASES.get(name) ?? name
+  return SETTINGS_SECTIONS.find(section => section.id === id)
+}
+
+/** Canonical id behind a route segment or alias (`spend` → `usage`). */
+export function settingsPageId(name: string | undefined): SettingsPageId | undefined {
+  return settingsSection(name)?.id
+}
+
+/** Route for a stored hash, `#spend` and bare section ids included; anything else stays unresolved. */
+export function settingsSectionRoute(hash: string): string | undefined {
+  const id = settingsPageId(hash)
+  return id ? `settings/${id}` : undefined
+}
+
+export interface SettingsPageTarget {
+  /** Canonical section id; an unknown name stays as written so the page can report it. */
+  id: string
+  /** Catalog entry, absent for the overview landing page and unknown names. */
+  section?: SettingsSection
+  /** Segments after the section, such as a graph id. */
+  path: string[]
+}
+
+/** Section and trailing path of a page value, `spend` and other stored aliases included. */
+export function settingsPageTarget(page: string | undefined): SettingsPageTarget {
+  const [name, ...path] = (page || "overview").split("/")
+  const section = settingsSection(name)
+  return { id: section?.id ?? name, section, path }
+}
+
+export function connectionViews(mode: "standalone" | "existing", individual: boolean) {
+  const views: { path: string; labelKey: TranslationKey }[] = [
+    { path: "", labelKey: mode === "existing" ? "connections.workspaceAccounts" : "connections.accounts" },
+  ]
+  if (mode === "existing" && individual) views.push({ path: "personal", labelKey: "connections.myAccounts" })
+  views.push({ path: "channels", labelKey: "connections.inputChannels" })
+  return views
+}
+
+/** Navigation visibility of one entry for one viewer; it neither grants nor withholds the page. */
+export function settingsSectionVisible(section: SettingsSection, role: string): boolean {
+  return !section.adminOnly || role === "admin"
+}
+
+/** Sections the viewer can see, in stored order. */
+export function visibleSettingsSections(role: string): SettingsSection[] {
+  return SETTINGS_SECTIONS.filter(section => settingsSectionVisible(section, role))
+}
+
+/** Visible sections in render order by group; a group without entries is omitted. */
+export function settingsNavigation(role: string): { group: SettingsGroup; sections: SettingsSection[] }[] {
+  const visible = visibleSettingsSections(role)
+  return SETTINGS_GROUPS.flatMap(group => {
+    const sections = visible.filter(section => section.group === group.id)
+    return sections.length ? [{ group, sections }] : []
+  })
+}

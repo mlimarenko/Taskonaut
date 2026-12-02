@@ -1,0 +1,401 @@
+"""Connector provenance in the existing Effect row; one permanent dispatch claim."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+from collections.abc import Awaitable, Callable, Coroutine
+from typing import Any, Literal
+
+from app.connector_errors import ConnectorError
+from app.connector_outcomes import Basis, ConnectorObservation, Outcome
+from app.piping_mcp import MCP_OPERATION
+from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict
+from pydantic_ai.exceptions import ToolFailed
+from sqlalchemy import or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .contracts import RunScope
+from .database import Database
+from .models import Effect, Turn, User, now
+
+OPERATIONS = frozenset({"gitlab_create_commit", "gitlab_create_merge_request", "gitlab_update_merge_request",
+                        "gitlab_comment_merge_request", "gitlab_merge_merge_request",
+                        "gitlab_create_release", "gitlab_api_write", "youtrack_article_create",
+                        "youtrack_article_update",
+                        "youtrack_issue_create", "youtrack_issue_update", "youtrack_issue_comment",
+                        "sonarqube_quality_gate_select", "sonarqube_project_exclusions_set",
+                         "ssh_file_write", "ssh_service_restart", "kubernetes_patch", "api_write",
+                          MCP_OPERATION})
+# Reconcile reauthorizes a read of the same admitted grant, never the original write.
+RECONCILIATION_READS: dict[str, str] = {
+    "gitlab_create_commit": "gitlab_repository_branch",
+    "gitlab_create_merge_request": "gitlab_merge_request",
+    "gitlab_update_merge_request": "gitlab_merge_request",
+    "gitlab_comment_merge_request": "gitlab_merge_request",
+    "gitlab_merge_merge_request": "gitlab_merge_request",
+    "gitlab_create_release": "gitlab_release",
+    "gitlab_api_write": "gitlab_api_read",
+    "youtrack_article_create": "youtrack_article_read",
+    "youtrack_article_update": "youtrack_article_read",
+    "youtrack_issue_create": "youtrack_issue_read",
+    "youtrack_issue_update": "youtrack_issue_read",
+    "youtrack_issue_comment": "youtrack_issue_read",
+    "sonarqube_quality_gate_select": "sonarqube_project_status",
+    "sonarqube_project_exclusions_set": "sonarqube_project_status",
+    "ssh_file_write": "ssh_identity",
+    "ssh_service_restart": "ssh_service_status",
+    "kubernetes_patch": "kubernetes_get",
+    "api_write": "api_read",
+}
+MANUAL_RECONCILIATION_OPERATIONS = frozenset({MCP_OPERATION})
+"""Operations without a provider read-back; the requester inspects Piping before retrying."""
+
+RETIRED_PIPING_LAUNCH = "piping_playbook_launch"
+"""The historical Piping playbook launch operation: retained receipts only, never dispatched."""
+RETIRED_PIPING_LAUNCH_STATUSES = frozenset({
+    "queued", "leased", "dispatching", "running", "succeeded", "failed",
+    "canceled", "timed_out", "unreported",
+})
+_RETIRED_PIPING_LAUNCH_WIRE = "piping\\_playbook\\_%\\_launch"
+_RETIRED_PIPING_GROUP = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+class ConnectorBinding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope: RunScope
+    operation: str
+    grant_id: str
+    run_id: str
+    call_id: str
+    input_id: str | None
+
+    def effect_id(self) -> str:
+        return hashlib.sha256(f"{self.scope.turn_id}:{self.run_id}:{self.call_id}".encode()).hexdigest()
+
+
+class ConnectorDispatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    method: Literal["POST", "PUT", "PATCH", "DELETE"]
+    path: str
+    payload: dict[str, Any]
+    params: dict[str, Any] | None = None
+    before: dict[str, Any] | None
+    desired: dict[str, Any]
+    claimed_at: str
+
+
+class ConnectorEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    connector_version: Literal[1] = 1
+    binding: ConnectorBinding
+    requester_auth_version: int
+    requester_role: str
+    phase: Literal["reserved", "dispatch_claimed"] = "reserved"
+    dispatch: ConnectorDispatch | None = None
+    acknowledgement: dict[str, Any] | None = None
+    observations: list[ConnectorObservation] = []
+    readbacks: list[dict[str, Any] | None] = []
+    manual: list[dict[str, str]] = []
+    host_result: dict[str, Any] | None = None
+
+
+def load_evidence(database: Database, row: Effect) -> ConnectorEvidence:
+    if not row.resolution:
+        raise ToolFailed("This action has no host-bound connector provenance. It cannot be dispatched or reconciled.")
+    try:
+        return ConnectorEvidence.model_validate_json(database.security.unseal(row.resolution))
+    except ValueError as error:
+        raise ToolFailed("This action has no valid host-bound connector provenance.") from error
+
+
+def retired_piping_launch_acknowledgement(value: Any) -> dict[str, str] | None:
+    """The bounded provider receipt of one retired playbook launch, or nothing if unknown."""
+    if not isinstance(value, dict) or set(value) != {"group_id", "status"}:
+        return None
+    group, status = value["group_id"], value["status"]
+    if (not isinstance(group, str) or _RETIRED_PIPING_GROUP.fullmatch(group) is None
+            or not isinstance(status, str) or status not in RETIRED_PIPING_LAUNCH_STATUSES):
+        return None
+    return {"group_id": group.lower(), "status": status}
+
+
+def retired_piping_launch_unknown(value: Any) -> bool:
+    """Whether a retained launch receipt is a claimed dispatch with no provider evidence."""
+    if not isinstance(value, dict):
+        return False
+    binding = value.get("binding")
+    if not isinstance(binding, dict) or binding.get("operation") != RETIRED_PIPING_LAUNCH:
+        return False
+    return value.get("phase") != "reserved" and retired_piping_launch_acknowledgement(
+        value.get("acknowledgement")) is None
+
+
+async def _require_retired_launches_clear(database: Database, db: AsyncSession) -> None:
+    """Fail closed while one retained playbook launch lacks a provider acknowledgement."""
+    rows = (await db.scalars(select(Effect).where(or_(
+        Effect.tool_name == RETIRED_PIPING_LAUNCH,
+        Effect.tool_name.like(_RETIRED_PIPING_LAUNCH_WIRE, escape="\\"),
+    )))).all()
+    for row in rows:
+        try:
+            evidence = load_evidence(database, row)
+            scope = evidence.binding.scope
+            if (evidence.binding.operation != RETIRED_PIPING_LAUNCH
+                    or (scope.session_id, scope.turn_id, scope.actor_id)
+                    != (row.session_id, row.turn_id, row.actor_id)):
+                raise ValueError("Unexpected retired launch binding.")
+        except Exception:
+            raise ConnectorError(
+                "A retired Piping launch has unreadable retained authority.",
+                code="retired_launch_hold", dispatched=False,
+            ) from None
+        if evidence.phase == "reserved":
+            continue
+        if retired_piping_launch_acknowledgement(evidence.acknowledgement) is None:
+            raise ConnectorError(
+                "An earlier Piping launch has an unknown outcome.",
+                code="retired_launch_hold", dispatched=False,
+            )
+
+
+class ConnectorEffect:
+    def __init__(self, database: Database, identity: str, binding: ConnectorBinding,
+                 name: str, arguments: dict[str, Any], authorize: Callable[[], Awaitable[None]], *,
+                 retained_fingerprint: str | None = None):
+        self.database, self.identity, self.binding = database, identity, binding
+        self.name, self.arguments, self.authorize = name, arguments, authorize
+        # Only the authenticated reconciler supplies the original row's hash:
+        # general API argument evidence deliberately omits secret field values.
+        self.retained_fingerprint = retained_fingerprint
+        # The pre-dispatch authorization records the exact canonical target,
+        # effect and inputs digest of this dispatch for an in-transaction recheck.
+        self.claim_fence: tuple[str, str, str] | None = None
+        self.loop = asyncio.get_running_loop()
+        self.before: dict[str, Any] | None = None
+        self.desired: dict[str, Any] | None = None
+
+    async def native[T](self, operation: Coroutine[Any, Any, T]) -> T:
+        if asyncio.get_running_loop() is self.loop:
+            return await operation
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(operation, self.loop))
+
+    def validate(self, row: Effect) -> ConnectorEvidence:
+        fingerprint = self.retained_fingerprint or hashlib.sha256(
+            f"{self.name}:{json.dumps(self.arguments, sort_keys=True, default=str)}".encode()
+        ).hexdigest()
+        value = load_evidence(self.database, row)
+        if (row.session_id, row.turn_id, row.actor_id, row.tool_name, row.fingerprint) != (
+            self.binding.scope.session_id, self.binding.scope.turn_id, self.binding.scope.actor_id,
+            self.name, fingerprint,
+        ) or value.binding != self.binding:
+            raise ToolFailed("The connector call does not own its admitted effect identity.")
+        return value
+
+    async def retained(self) -> ConnectorEvidence:
+        _, evidence = await self.retained_state()
+        return evidence
+
+    async def retained_state(self) -> tuple[str, ConnectorEvidence]:
+        async with self.database.sessions() as db:
+            row = await db.get(Effect, self.identity)
+            if row is None:
+                raise ToolFailed("This connector write has no durable reservation.")
+            return row.state, self.validate(row)
+
+    async def check_requester(self) -> None:
+        value = await self.retained()
+        actor = await self.database.user(self.binding.scope.actor_id)
+        if actor.auth_version != value.requester_auth_version or actor.role != value.requester_role:
+            raise PermissionError("The connector requester's original role authority changed.")
+        async with self.database.sessions() as db:
+            current_input = await self.database.goals.acceptance_input_frontier(db, self.binding.scope.turn_id)
+        if current_input != (self.binding.input_id or self.binding.scope.turn_id):
+            raise PermissionError("New guidance superseded this connector operation's input.")
+
+    async def prepare(self, before: dict[str, Any] | None, desired: dict[str, Any]) -> None:
+        self.before, self.desired = before, desired
+
+    async def claim(self, method: str, path: str, payload: dict[str, Any], *, params: dict[str, Any] | None = None) -> None:
+        await self.native(self._claim(method, path, payload, params=params))
+
+    async def _claim(self, method: str, path: str, payload: dict[str, Any], *, params: dict[str, Any] | None = None) -> None:
+        if method not in {"POST", "PUT", "PATCH", "DELETE"}:
+            raise ToolFailed("Invalid connector dispatch method.")
+        await self.authorize()
+        if self.claim_fence is not None:
+            target, effect, digest = self.claim_fence
+            await self.database.target_claims.verify_holder(
+                self.binding.scope, target=target, digest=digest, effect=effect,
+            )
+        async with self.database.sessions.begin() as db:
+            # One barrier before any new Piping dispatch: a retained launch
+            # without provider evidence fences every tools/call, independent of
+            # the selected grant. tools/list is a catalog read and stays possible.
+            if self.binding.operation == MCP_OPERATION and not (
+                    isinstance(payload, dict) and payload.get("method") == "tools/list"):
+                await _require_retired_launches_clear(self.database, db)
+            row = await db.get(Effect, self.identity)
+            if row is None:
+                raise ToolFailed("This connector write has no durable reservation.")
+            value = self.validate(row)
+            if row.state != "pending" or value.phase != "reserved" or self.desired is None:
+                raise ToolFailed("This connector call was already claimed or settled. It will never be resent.")
+            value.phase = "dispatch_claimed"
+            value.dispatch = ConnectorDispatch.model_validate({
+                "method": method, "path": path, "payload": payload, "params": params,
+                "before": self.before, "desired": self.desired, "claimed_at": now(),
+            })
+            won = await db.scalar(update(Effect).where(
+                Effect.id == row.id, Effect.state == "pending", Effect.resolution == row.resolution,
+            ).values(resolution=self.database.security.seal(value.model_dump_json())).returning(Effect.id))
+            if won is None:
+                raise ToolFailed("Another worker claimed this connector call. It will never be resent.")
+
+    async def acknowledge(self, value: dict[str, Any]) -> None:
+        await self.native(self._record(ack=value))
+
+    async def observe(self, outcome: Outcome, basis: Basis, value: dict[str, Any] | None) -> None:
+        await self.native(self._record(observation=ConnectorObservation(
+            outcome=outcome, basis=basis, observed_at=now(),
+        ), readback=value))
+
+    async def retain_host_result(self, result: Any) -> None:
+        await self._record(host_result={"value": result})
+
+    async def _record(self, *, ack: dict[str, Any] | None = None,
+                      observation: ConnectorObservation | None = None,
+                      readback: dict[str, Any] | None = None,
+                      host_result: dict[str, Any] | None = None) -> None:
+        # CAS merges manual/parallel observations without erasing immutable dispatch.
+        # Contention is bounded and fails closed, never retrying provider I/O.
+        for _ in range(8):
+            async with self.database.sessions.begin() as db:
+                row = await db.get(Effect, self.identity)
+                if row is None:
+                    raise ToolFailed("The connector reservation is unavailable.")
+                value = self.validate(row)
+                if ack is not None:
+                    if value.phase != "dispatch_claimed" or value.acknowledgement not in (None, ack):
+                        raise ToolFailed("Connector acknowledgement does not match the retained attempt.")
+                    value.acknowledgement = ack
+                if observation is not None:
+                    if observation.outcome == "not_dispatched" and value.phase != "reserved":
+                        return  # A refusal cannot settle a previously claimed unknown operation.
+                    value.observations.append(observation)
+                    value.readbacks.append(readback)
+                if host_result is not None:
+                    if (row.state != "confirmed" or not value.observations
+                            or value.observations[-1].outcome != "confirmed"
+                            or value.host_result not in (None, host_result)):
+                        raise ToolFailed("The confirmed connector result cannot be retained safely.")
+                    value.host_result = host_result
+                changes: dict[str, Any] = {"resolution": self.database.security.seal(value.model_dump_json())}
+                if (observation is not None and row.state in {"pending", "failed"}
+                        and observation.outcome in {"confirmed", "not_dispatched"}):
+                    changes.update(state=observation.outcome, settled_at=now())
+                won = await db.scalar(update(Effect).where(
+                    Effect.id == row.id, Effect.state == row.state, Effect.resolution == row.resolution,
+                ).values(**changes).returning(Effect.id))
+                if won is not None:
+                    return
+        raise ToolFailed("Connector evidence changed concurrently. Retained dispatch will not be repeated.")
+
+
+class EffectReconcileResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", json_schema_serialization_defaults_required=True)
+    effect_id: str
+    observation: ConnectorObservation
+
+
+async def reconcile_effect(database: Database, service: Any, user: User, identity: str) -> EffectReconcileResult:
+    """Authenticated settled-origin observation; no synthetic running scope or write."""
+    async with database.sessions() as db:
+        row = await db.get(Effect, identity)
+        if row is None or not await database.same_person(db, user, row.actor_id):
+            raise HTTPException(404, "Action not found.")
+        session_id = row.session_id
+        value = load_evidence(database, row)
+        arguments = json.loads(database.security.unseal(row.arguments))
+        fingerprint = row.fingerprint
+        name = row.tool_name
+    await database.prefetch_session_audiences(user, [session_id])
+    binding, scope = value.binding, value.binding.scope
+    if binding.operation not in OPERATIONS:
+        raise HTTPException(409, "This connector operation cannot be reconciled.")
+    grant = next((g for g in scope.grants if g.id == binding.grant_id), None)
+    if grant is None:
+        raise HTTPException(403, "The original selected grant is unavailable.")
+
+    async def authorize() -> None:
+        async with database.sessions() as db:
+            current_user = await db.get(User, user.id)
+            actor = await db.get(User, scope.actor_id)
+            row = await db.get(Effect, identity)
+            turn = await db.get(Turn, scope.turn_id)
+            if (current_user is None or not current_user.enabled or current_user.auth_version != user.auth_version
+                    or actor is None or not actor.enabled or actor.auth_version != value.requester_auth_version
+                    or actor.role != value.requester_role or row is None
+                    or not await database.same_person(db, current_user, actor.id)):
+                raise HTTPException(403, "The original requester authority changed.")
+            session = await database.allowed_session(db, scope.session_id, current_user)
+            if session.active_turn:
+                raise HTTPException(409, "Stop or finish the active task before reconciling its actions.")
+            if (turn is None or turn.session_id != scope.session_id or turn.actor_id != scope.actor_id
+                    or turn.status not in {"completed", "failed", "stopped"} or session.archived
+                    or row.state not in {"pending", "failed", "confirmed"}):
+                raise HTTPException(409, "The original action is not available for observation.")
+            await database._check_product_turn(db, turn, scope.product_grant)
+            await database.swarms.authorize(db, turn, scope=scope)
+            review = await database.acceptance.authorize_reviewer(db, scope)
+            if scope.acceptance_review_id != (review.submission_id if review else None) or review is not None:
+                raise HTTPException(403, "This execution role cannot reconcile connector effects.")
+            goal = await database.goals.authorize(db, turn, observe_ended_turn=True)
+            if scope.goal_generation != (goal.generation if goal else None) or scope.goal_contract != (
+                database.goals.contract(goal) if goal else None
+            ):
+                raise HTTPException(403, "The original goal authority changed.")
+            if await database.scope_grants(db, scope, session) != scope.grants:
+                raise HTTPException(403, "The original account grants changed.")
+            if await db.scalar(select(Turn.id).where(
+                Turn.session_id == session.id, Turn.created_at > turn.created_at,
+                Turn.id != (binding.input_id or turn.id),
+                or_(Turn.status != "included", Turn.parent_turn.is_distinct_from(turn.id)),
+            ).limit(1)) or await database.goals.acceptance_input_frontier(db, turn.id) != (binding.input_id or turn.id):
+                raise HTTPException(409, "New input superseded this action's observation authority.")
+            # Reauthorize a read, not the original write. The immutable saved
+            # grant remains selected; current credentials must match it exactly.
+            read_name = RECONCILIATION_READS.get(binding.operation)
+            if read_name is None:
+                raise HTTPException(409, "This operation has no reconciliation read.")
+            database.goals.authorize_tool(scope, read_name, arguments, scope.grants, grant_id=grant.id)
+
+    await authorize()
+    effect = ConnectorEffect(database, identity, binding, name, arguments, authorize,
+                             retained_fingerprint=fingerprint)
+    value = await effect.retained()
+    if value.phase != "dispatch_claimed" or value.dispatch is None:
+        await effect.observe("not_dispatched", "refused", None)
+    else:
+        from .product_connector_execution import _Invocation
+        instance_id = await service.instance_id_for_grant(grant)
+        async with service.connectors.locks[instance_id]:
+            credentials = await service.credentials_for_grant(grant, authorize=authorize)
+            invocation = _Invocation(service.connectors, authorize, recheck=True)
+            dispatch = value.dispatch.model_dump()
+
+            async def observe(bound: Any) -> Any:
+                adapter = getattr(bound, grant.kind)
+                if grant.kind == "gitlab":
+                    return await adapter.reconcile(binding.operation, dispatch, value.acknowledgement, credentials=credentials)
+                return await adapter.reconcile(dispatch, value.acknowledgement, credentials=credentials)
+
+            from app.db import database as source_database
+            outcome, basis, readback = await source_database(invocation.run, observe)
+            await authorize()
+            await effect.observe(outcome, basis, readback)
+    retained = await effect.retained()
+    return EffectReconcileResult(effect_id=identity, observation=retained.observations[-1])

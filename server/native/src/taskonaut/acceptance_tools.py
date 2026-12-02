@@ -1,0 +1,114 @@
+"""Finite acceptance tools; no caller-supplied authority or receipt contents."""
+
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import ToolFailed
+from pydantic_ai.toolsets import FunctionToolset
+
+from .acceptance_contracts import ResearchReport
+from .acceptance_service import AcceptanceService, ReviewOpinion
+from .contracts import RunScope
+from .input_identity import input_identity
+
+
+class AcceptanceCapability(AbstractCapability[RunScope]):
+    id = "taskonaut_acceptance"
+
+    def __init__(self, service: AcceptanceService):
+        tools: FunctionToolset[RunScope] = FunctionToolset(id=self.id)
+
+        def root(ctx: RunContext[RunScope]) -> None:
+            if ctx.run_id != ctx.deps.root_run_id or not ctx.tool_call_id:
+                raise ToolFailed("Acceptance intent must come from this turn's authenticated root run.")
+
+        def accepted_input(ctx: RunContext[RunScope]) -> str:
+            return (ctx.metadata or {}).get("taskonaut_input_id") or input_identity(ctx)
+
+        async def submit_acceptance_candidate(
+            ctx: RunContext[RunScope],
+            report: Annotated[str, Field(min_length=1, max_length=200000)] | ResearchReport,
+            evidence: Annotated[list[str], Field(max_length=100)],
+            sha: str | None = None,
+        ) -> dict[str, str]:
+            """Retain a candidate and request host acceptance after your final answer settles.
+
+            For source/runtime, supply the exact commit SHA. Research has no SHA:
+            supply a structured ResearchReport and retained source bytes in evidence;
+            source evidence_index resolves to that list. Locators/provenance are
+            claims, not authenticated remote fetches. Owner policy selects
+            provider/ref/check requirements. This does not establish acceptance.
+            """
+            root(ctx)
+            try:
+                submission_id = await service.submit(
+                    ctx.deps, run_id=ctx.run_id or "", call_id=ctx.tool_call_id or "", input_id=accepted_input(ctx),
+                    sha=sha, report=report, evidence=tuple(evidence),
+                )
+                return {"submission_id": submission_id, "status": "pending_saved_answer"}
+            except (PermissionError, ValueError) as error:
+                raise ToolFailed(str(error)) from error
+
+        async def read_acceptance_material(ctx: RunContext[RunScope], reference: str) -> str:
+            """Read one immutable material pinned to your assigned candidate."""
+            root(ctx)
+            return await service.material(ctx.deps, reference)
+
+        async def read_acceptance_git_file(ctx: RunContext[RunScope], path: str) -> Any:
+            """Read a file in the host-pinned GitLab project at the exact candidate SHA."""
+            root(ctx)
+            return await service.git_read(ctx.deps, path, tree=False, ctx=ctx)
+
+        async def read_acceptance_git_tree(ctx: RunContext[RunScope], path: str = "", page: int = 1) -> Any:
+            """Read the pinned Git tree. Follow provider pagination; do not assume complete coverage."""
+            root(ctx)
+            return await service.git_read(ctx.deps, path, tree=True, page=page, ctx=ctx)
+
+        async def read_acceptance_runtime_verification(ctx: RunContext[RunScope]) -> str:
+            """Read your candidate's operator-verified image and host artifact observations.
+
+            This observes only the configured self-installation artifact scenario,
+            not autonomous remote verification, HTTP behavior or data recovery.
+            The host records your read; arguments cannot upload or replace proof.
+            """
+            root(ctx)
+            return await service.runtime_material(ctx.deps)
+
+        async def submit_acceptance_opinion(
+            ctx: RunContext[RunScope], outcome: Literal["accepted", "changes_requested"],
+            reason: Annotated[str, Field(min_length=1, max_length=20000)], covered_items: list[str],
+        ) -> dict[str, str]:
+            """Record your own structured opinion; only your settled accepted answer can mint a receipt.
+
+            Research coverage must use the owner's exact coverage item identities.
+            Missing/unproven evidence requires changes_requested, not an invented receipt.
+            """
+            root(ctx)
+            reference = await service.opinion(ctx.deps, ReviewOpinion(
+                outcome=outcome, reason=reason, covered_items=tuple(covered_items),
+            ), input_id=accepted_input(ctx))
+            return {"opinion_reference": reference, "status": "pending_saved_answer"}
+
+        tools.add_function(submit_acceptance_candidate)
+        tools.add_function(read_acceptance_material)
+        tools.add_function(read_acceptance_git_file)
+        tools.add_function(read_acceptance_git_tree)
+        tools.add_function(read_acceptance_runtime_verification)
+        tools.add_function(submit_acceptance_opinion)
+        self.tools = tools
+
+    def get_toolset(self):
+        return self.tools
+
+    async def prepare_tools(self, ctx: RunContext[RunScope], tool_defs):
+        if ctx.deps.acceptance_review_id:
+            allowed = {"read_acceptance_material", "read_acceptance_git_file", "read_acceptance_git_tree",
+                       "read_acceptance_runtime_verification",
+                       "submit_acceptance_opinion"}
+            return [tool for tool in tool_defs if tool.name in allowed]
+        return [tool for tool in tool_defs if tool.name not in {
+            "read_acceptance_material", "read_acceptance_git_file", "read_acceptance_git_tree",
+            "read_acceptance_runtime_verification", "submit_acceptance_opinion",
+        } and (tool.name != "submit_acceptance_candidate" or ctx.deps.goal_contract is not None)]

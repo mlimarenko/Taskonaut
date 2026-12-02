@@ -1,0 +1,805 @@
+"""Retained graph authority narrows one existing graph accounting root."""
+
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from cryptography.fernet import Fernet
+from fastapi import HTTPException
+from pydantic import ValidationError
+from pydantic_ai import Conversation, ConversationTypeAdapter
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
+from sqlalchemy import select
+
+from taskonaut.agent import builtin_definition_digest, builtin_definition_snapshot
+from taskonaut.agent_graph_contracts import (
+    AgentEdge,
+    AgentGraphDefinition,
+    AgentNode,
+    ConnectorToolRef,
+    DeterministicNode,
+    GraphAuthorityPolicy,
+    ModelSelection,
+    NodeResult,
+    WorkspaceCommandSpec,
+    WorkspaceNode,
+)
+from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphReservation, AgentGraphRevision
+from taskonaut.agent_graph_runtime import permits, permits_wire_tool
+from taskonaut.agent_graph_service import GraphBudgetExceeded
+from taskonaut.contracts import Grant, NativeToolInvocation, RunScope
+from taskonaut.database import Database
+from taskonaut.models import Connection, Session, Turn, User
+from taskonaut.product_inference import ProductInferenceRequest
+from taskonaut.runner_contracts import RunnerIdentity, RunnerScope
+from taskonaut.security import Security
+from taskonaut.settings import Settings
+from taskonaut.workspace_operations import WorkspaceOperations
+
+
+def _gitlab_product_policy(project_id: str = "1", excluded: tuple[str, ...] = ()) -> str:
+    """A GitLab product-grant policy in the shape deployment stores it."""
+    return json.dumps({
+        "require_approval": False,
+        "excluded_tools": list(excluded),
+        "product": {
+            "provider": "gitlab", "personal_owner": False, "access": "project",
+            "project_id": project_id,
+        },
+    })
+
+
+class NativeToolContractTests(unittest.TestCase):
+    def test_static_definition_snapshot_does_not_enter_toolset(self):
+        def read_text(path: str) -> str:
+            return path
+
+        toolset = FunctionToolset(tools=[read_text], id="file-test")
+        with patch.object(toolset, "get_tools", side_effect=AssertionError("must not prepare")):
+            definition, digest = builtin_definition_snapshot("read_text", [toolset], {"temporal": False})
+        self.assertEqual(definition.name, "read_text")
+        self.assertEqual(len(digest), 64)
+        with self.assertRaises(PermissionError):
+            builtin_definition_snapshot("absent", [toolset], {})
+        with self.assertRaises(PermissionError):
+            builtin_definition_snapshot("read_text", [toolset, toolset], {})
+
+    def test_filesystem_snapshot_binds_static_restrictions_without_a_workspace(self):
+        from pydantic_ai_harness.filesystem._toolset import FileSystemToolset
+
+        toolset = FileSystemToolset(id="filesystem-test", allowed_patterns=[], denied_patterns=[],
+            max_read_lines=200, max_read_chars=10000, max_list_results=100,
+            max_search_results=100, max_find_results=100, tools=("read_file",))
+        _, digest = builtin_definition_snapshot("read_file", [toolset], {})
+        toolset._denied_patterns.append("secret/**")
+        _, changed = builtin_definition_snapshot("read_file", [toolset], {})
+        self.assertNotEqual(digest, changed)
+
+    def test_definition_identity_binds_schema_owner_and_policy(self):
+        definition = ToolDefinition(name="read_file", parameters_json_schema={"type": "object", "properties": {}})
+        digest = builtin_definition_digest("filesystem", definition, {"temporal": False})
+        self.assertEqual(digest, builtin_definition_digest("filesystem", definition, {"temporal": False}))
+        self.assertNotEqual(digest, builtin_definition_digest("other", definition, {"temporal": False}))
+        self.assertNotEqual(digest, builtin_definition_digest("filesystem", replace(definition, strict=True),
+                                                               {"temporal": False}))
+        self.assertNotEqual(digest, builtin_definition_digest("filesystem", definition, {"temporal": True}))
+        with self.assertRaises(ValueError):
+            builtin_definition_digest("filesystem", definition, {"opaque": object()})
+
+    def test_invocation_rejects_unbounded_or_unknown_receipts(self):
+        original = NativeToolInvocation.request_fingerprint(operation="read_file", grant_id=None,
+            definition_digest="b" * 64, arguments={"path": "a"}, input_id="input")
+        value = {"root_id": "root", "authority_id": "a" * 64, "visit": 1, "run_id": "run",
+                 "call_id": "call", "operation": "read_file", "input_id": "input",
+                 "definition_digest": "b" * 64, "arguments_json": '{"path":"a"}',
+                 "fingerprint": original, "output_hold": 100}
+        receipt = NativeToolInvocation.model_validate(value)
+        self.assertEqual(NativeToolInvocation.model_validate_json(receipt.model_dump_json()), receipt)
+        self.assertEqual(receipt.reservation_identity,
+                         receipt.model_copy(update={"authority_id": "d" * 64}).reservation_identity)
+        altered = NativeToolInvocation.request_fingerprint(operation="read_file", grant_id=None,
+            definition_digest="b" * 64, arguments={"path": "b"}, input_id="input")
+        self.assertNotEqual(original, altered)
+        with self.assertRaises(ValidationError):
+            NativeToolInvocation.model_validate({**value, "output_hold": 262145})
+        with self.assertRaises(ValidationError):
+            NativeToolInvocation.model_validate({**value, "untrusted": True})
+        with self.assertRaises(ValidationError):
+            NativeToolInvocation.model_validate({**value, "arguments_json": '{"path":"b"}'})
+        with self.assertRaises(ValidationError):
+            NativeToolInvocation.model_validate({**value, "arguments_json": '{ "path": "a" }'})
+        with self.assertRaises(ValueError):
+            NativeToolInvocation.canonical_arguments({"path": "é" * 524288})
+
+
+class GraphAuthorityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="graph-authority-")
+        self.addCleanup(directory.cleanup)
+        self.security = Security(Fernet.generate_key())
+        settings = Settings(_env_file=None, data_dir=Path(directory.name), database_url="sqlite+aiosqlite:///:memory:",
+                            product_mode="standalone", database_schema="")
+        self.database = Database(settings, self.security)
+        async with self.database.engine.begin() as connection:
+            await connection.run_sync(ProductInferenceRequest.metadata.create_all)
+        node = DeterministicNode(id="fetch", label="Fetch", operation="gitlab_projects", grant_id="grant",
+                                 outcomes=("success",))
+        definition = AgentGraphDefinition(id="graph", name="Graph", entry_node_id=node.id, nodes=(node,),
+                                          edges=(AgentEdge(id="end", source_node_id=node.id,
+                                                           on_outcome="success", target_node_id=None),))
+        async with self.database.sessions.begin() as db:
+            db.add(User(id="actor", username="actor", display_name="Actor", password="unused", role="admin"))
+            await db.flush()
+            db.add(Connection(id="grant", owner_id="actor", kind="gitlab", name="GitLab", credential="sealed"))
+            db.add(Session(id="session", owner_id="actor", model=settings.default_model, visibility="private",
+                           surface="web", status="running"))
+            await db.flush()
+            turn = Turn(id="turn", session_id="session", actor_id="actor", model=settings.default_model, status="queued",
+                        request_key="request", request_fingerprint="request", prompt=self.security.seal(""),
+                        workflow_id="turn", connections='["grant"]')
+            db.add(turn)
+            await db.flush()
+            session = await db.get(Session, "session")
+            session.active_turn = "turn"
+            revision = AgentGraphRevision(graph_id="graph", revision=1, definition="{}", digest="a" * 64,
+                                          author_id="actor")
+            await self.database.graphs.admit(db, turn, revision, definition)
+            binding, _ = await self.database.graphs.binding(db, "turn")
+            self.scope = RunScope("session", "turn", "actor", settings.default_model, visibility="private", graph=binding,
+                                  grants=[Grant(id="grant", kind="gitlab", revision=1, credential="sealed")])
+            admission = await db.get(AgentGraphAdmission, "turn")
+            self.policy = GraphAuthorityPolicy(models=(), tools=("gitlab_projects",), grants=("grant",),
+                capability_pins=self.database.graphs.capability_pins(("gitlab_projects",)),
+                deadline=datetime.now(UTC) + timedelta(minutes=5), visits=32, transitions=32,
+                model_steps=3, inference_requests=3,
+                tool_calls=2, output_bytes=10)
+            root = await self.database.graphs.admit_root_authority(db, admission, self.scope, self.policy)
+            self.root = replace(self.scope, authority_id=root.id)
+            turn.status = "running"
+
+    async def asyncTearDown(self):
+        await self.database.engine.dispose()
+
+    async def test_narrow_reserve_and_settle_share_root(self):
+        graphs = self.database.graphs
+        async with self.database.sessions.begin() as db:
+            child = await graphs.narrow_authority(db, self.root, "child", self.policy)
+            child_scope = replace(self.scope, authority_id=child.id)
+            self.assertEqual(await graphs.authorize_authority(db, child_scope, operation="gitlab_projects",
+                                                               grant_id="grant"), self.policy)
+            await graphs.reserve(db, child_scope, "tool", "call", fingerprint="arguments-a")
+        async with self.database.sessions.begin() as db:
+            await graphs.reserve(db, child_scope, "tool", "call", fingerprint="arguments-a")
+            with self.assertRaises(PermissionError):
+                await graphs.reserve(db, child_scope, "tool", "call", fingerprint="arguments-b")
+            with self.assertRaises(PermissionError):
+                await graphs.reserve(db, self.root, "tool", "call", fingerprint="arguments-a")
+            await graphs.reserve(db, self.root, "tool", "root-call", fingerprint="arguments-c")
+        async with self.database.sessions.begin() as db:
+            with self.assertRaises(GraphBudgetExceeded):
+                await graphs.reserve(db, child_scope, "tool", "extra", fingerprint="arguments-d")
+            await graphs.reserve(db, child_scope, "output", "out", fingerprint="output", units=10)
+            await db.flush()
+            await graphs.settle_output(db, child_scope, "out", fingerprint="output", actual_bytes=4, result_digest="a" * 64)
+        async with self.database.sessions.begin() as db:
+            await graphs.settle_output(db, child_scope, "out", fingerprint="output", actual_bytes=4, result_digest="a" * 64)
+            with self.assertRaises(PermissionError):
+                await graphs.settle_output(db, child_scope, "out", fingerprint="output", actual_bytes=5, result_digest="a" * 64)
+            await graphs.reserve(db, self.root, "output", "out2", fingerprint="output2", units=6)
+        async with self.database.sessions() as db:
+            rows = (await db.scalars(select(AgentGraphReservation))).all()
+            self.assertEqual(len(rows), 4)
+
+    async def test_each_model_attempt_holds_its_own_output(self):
+        graphs = self.database.graphs
+        identity = "inference:logical-operation"
+        async with self.database.sessions.begin() as db:
+            await graphs.reserve(db, self.root, "model", identity, fingerprint="request")
+            await graphs.reserve(db, self.root, "output", identity + ":output:attempt-1",
+                                 fingerprint="request", units=10)
+            await db.flush()
+            await graphs.settle_output(db, self.root, identity + ":output:attempt-1",
+                                       fingerprint="request", actual_bytes=0, result_digest="e" * 64)
+        async with self.database.sessions.begin() as db:
+            await graphs.reserve(db, self.root, "output", identity + ":output:attempt-2",
+                                 fingerprint="request", units=10)
+            await db.flush()
+            await graphs.settle_output(db, self.root, identity + ":output:attempt-2",
+                                       fingerprint="request", actual_bytes=4, result_digest="f" * 64)
+        async with self.database.sessions() as db:
+            rows = (await db.scalars(select(AgentGraphReservation).where(
+                AgentGraphReservation.kind == "output"))).all()
+            settled = {row.identity: row.settled_units for row in rows}
+            self.assertIn(0, settled.values())
+            self.assertIn(4, settled.values())
+
+    async def test_widen_conflict_and_legacy_adoption_refused(self):
+        graphs = self.database.graphs
+        async with self.database.sessions.begin() as db:
+            with self.assertRaises(PermissionError):
+                await graphs.narrow_authority(db, self.scope, "child", self.policy)
+            with self.assertRaises(PermissionError):
+                await graphs.narrow_authority(db, self.root, "child", self.policy.model_copy(update={"tool_calls": 3}))
+            await graphs.narrow_authority(db, self.root, "child", self.policy)
+            with self.assertRaises(PermissionError):
+                await graphs.narrow_authority(db, self.root, "child", self.policy.model_copy(update={"tool_calls": 1}))
+            admission = await db.get(AgentGraphAdmission, "turn")
+            with self.assertRaises(PermissionError):
+                await graphs.admit_root_authority(db, admission, self.scope, self.policy)
+
+    async def test_authority_transition_limit_allows_its_allowance(self):
+        graphs = self.database.graphs
+        first = DeterministicNode(id="first", label="First", operation="gitlab_projects",
+                                  grant_id="grant", outcomes=("success",))
+        second = DeterministicNode(id="second", label="Second", operation="gitlab_projects",
+                                   grant_id="grant", outcomes=("success",))
+        definition = AgentGraphDefinition(
+            id="two-step", name="Two step", entry_node_id="first", nodes=(first, second),
+            edges=(
+                AgentEdge(id="to-second", source_node_id="first", on_outcome="success",
+                          target_node_id="second"),
+                AgentEdge(id="end", source_node_id="second", on_outcome="success", target_node_id=None),
+            ),
+        )
+        async with self.database.sessions.begin() as db:
+            turn = Turn(id="turn-two", session_id="session", actor_id="actor",
+                        model=self.database.settings.default_model, status="queued",
+                        request_key="request-two", request_fingerprint="request-two",
+                        prompt=self.security.seal(""), workflow_id="turn-two",
+                        connections='["grant"]')
+            db.add(turn)
+            await db.flush()
+            (await db.get(Session, "session")).active_turn = "turn-two"
+            revision = AgentGraphRevision(graph_id="two-step", revision=1, definition="{}",
+                                          digest="b" * 64, author_id="actor")
+            await graphs.admit(db, turn, revision, definition)
+            binding, _ = await graphs.binding(db, "turn-two")
+            scope = RunScope("session", "turn-two", "actor", self.database.settings.default_model,
+                             visibility="private", graph=binding,
+                             grants=[Grant(id="grant", kind="gitlab", revision=1, credential="sealed")])
+            admission = await db.get(AgentGraphAdmission, "turn-two")
+            root = await graphs.admit_root_authority(
+                db, admission, scope, self.policy.model_copy(update={"transitions": 1}),
+            )
+            turn.status = "running"
+        scope = replace(scope, authority_id=root.id)
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id="turn-two")).decode()
+        objects = SimpleNamespace(put=AsyncMock(return_value="object"))
+        # One narrowed transition is the whole allowance, so the first step must run.
+        self.assertFalse(await graphs.complete(
+            scope, NodeResult(outcome="success", summary="First done."), conversation, objects,
+        ))
+        async with self.database.sessions.begin() as db:
+            later_binding, _ = await graphs.binding(db, "turn-two")
+        async with self.database.sessions.begin() as db:
+            with self.assertRaises(GraphBudgetExceeded):
+                await graphs.authorize_authority(db, replace(scope, graph=later_binding))
+
+    async def test_active_deterministic_root_passes_live_authorization(self):
+        self.assertEqual(len(await self.database.authorize_scope(self.root)), 1)
+
+    async def test_search_pin_uses_configured_sdk_definition(self):
+        from taskonaut.connection_catalog import ConnectionToolSearch, connection_search
+
+        self.database.graphs.native_capabilities = (
+            ConnectionToolSearch(strategy=connection_search, max_results=6, tool_description="Search tools"),
+        )
+        definition, _, digest = self.database.graphs.builtin_snapshot("search_tools")
+        self.assertEqual(definition.name, "search_tools")
+        self.assertEqual(self.database.graphs.capability_pins(("search_tools",))[0].digest, digest)
+
+    async def test_live_grant_revocation_blocks_authority(self):
+        async with self.database.sessions.begin() as db:
+            child = await self.database.graphs.narrow_authority(db, self.root, "child", self.policy)
+            scope = replace(self.scope, authority_id=child.id)
+        async with self.database.sessions.begin() as db:
+            connection = await db.get(Connection, "grant")
+            connection.enabled = False
+        async with self.database.sessions.begin() as db:
+            with self.assertRaises((PermissionError, HTTPException)):
+                await self.database.authorize_scope(scope, db=db)
+
+    async def test_reserved_output_settles_after_revocation_without_authorizing_dispatch(self):
+        graphs = self.database.graphs
+        async with self.database.sessions.begin() as db:
+            child = await graphs.narrow_authority(db, self.root, "child", self.policy)
+            scope = replace(self.scope, authority_id=child.id)
+            await graphs.reserve(db, scope, "output", "result", fingerprint="bound-payload", units=10)
+        async with self.database.sessions.begin() as db:
+            connection = await db.get(Connection, "grant")
+            connection.enabled = False
+        async with self.database.sessions.begin() as db:
+            with self.assertRaises(PermissionError):
+                await graphs.settle_output(db, scope, "result", fingerprint="different-payload",
+                                           actual_bytes=4, result_digest="a" * 64)
+            await graphs.settle_output(db, scope, "result", fingerprint="bound-payload",
+                                       actual_bytes=4, result_digest="a" * 64)
+            with self.assertRaises((PermissionError, HTTPException)):
+                await self.database.authorize_scope(scope, db=db)
+
+    async def test_oversized_output_keeps_full_reservation(self):
+        graphs = self.database.graphs
+        async with self.database.sessions.begin() as db:
+            await graphs.reserve(db, self.root, "output", "result", fingerprint="payload", units=10)
+        async with self.database.sessions.begin() as db:
+            with self.assertRaises(GraphBudgetExceeded):
+                await graphs.settle_output(db, self.root, "result", fingerprint="payload",
+                                           actual_bytes=11, result_digest="a" * 64)
+            with self.assertRaises(GraphBudgetExceeded):
+                await graphs.reserve(db, self.root, "output", "next", fingerprint="payload-2", units=1)
+
+    async def test_unverifiable_actor_revision_keeps_full_reservation(self):
+        graphs = self.database.graphs
+        async with self.database.sessions.begin() as db:
+            await graphs.reserve(db, self.root, "output", "result", fingerprint="payload", units=10)
+        async with self.database.sessions.begin() as db:
+            actor = await db.get(User, "actor")
+            actor.auth_version += 1
+        async with self.database.sessions.begin() as db:
+            with self.assertRaises(PermissionError):
+                await graphs.settle_output(db, self.root, "result", fingerprint="payload",
+                                           actual_bytes=4, result_digest="a" * 64)
+            row = await db.scalar(select(AgentGraphReservation))
+            self.assertIsNone(row.settled_units)
+            self.assertEqual(row.reserved_units, 10)
+
+    async def test_browser_only_workspace_refused_before_runner_resolution(self):
+        grant = replace(self.scope.grants[0], policy={"browser_only": True})
+        scope = replace(self.root, grants=[grant])
+        workspace = RunnerIdentity(runner_id="test", scope=RunnerScope(actor_id="actor", workspace_key=scope.workspace_key),
+            image="test@sha256:" + "b" * 64, source_sha="c" * 40, storage_id="store", helpers_sha256="d" * 64)
+        node = WorkspaceNode(id="run", label="Run", workspace=workspace, remote_inference=False,
+            command=WorkspaceCommandSpec(argv=("/bin/true",), timeout_seconds=1, max_output_bytes=1024),
+            outcomes=("success", "failure", "timeout", "output_limit"))
+        with patch("taskonaut.workspace_operations.RunnerCapacity.resolve", new=AsyncMock()) as resolve, \
+                self.assertRaisesRegex(PermissionError, "Browser-only"):
+            await WorkspaceOperations(self.database).execute(scope, node, {}, "turn")
+        resolve.assert_not_awaited()
+
+
+class _ReadOnlyCatalogAuthority(unittest.IsolatedAsyncioTestCase):
+    """One writable grant and one read-only default-all node, admitted for real."""
+
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="read-only-catalog-")
+        self.addCleanup(directory.cleanup)
+        self.security = Security(Fernet.generate_key())
+        settings = Settings(_env_file=None, data_dir=Path(directory.name), database_url="sqlite+aiosqlite:///:memory:",
+                            product_mode="standalone", database_schema="")
+        self.database = Database(settings, self.security)
+        async with self.database.engine.begin() as connection:
+            await connection.run_sync(ProductInferenceRequest.metadata.create_all)
+        node = AgentNode(id="branch", label="Branch", outcomes=("done",), tools=(),
+                         connector_tools_default=True, connector_reads_only=True,
+                         selection=ModelSelection(model=settings.default_model))
+        definition = AgentGraphDefinition(id="graph", name="Graph", entry_node_id="branch",
+                                          nodes=(node,),
+                                          edges=(AgentEdge(id="end", source_node_id="branch",
+                                                           on_outcome="done", target_node_id=None),))
+        async with self.database.sessions.begin() as db:
+            db.add(User(id="actor", username="actor", display_name="Actor", password="unused", role="admin"))
+            await db.flush()
+            db.add(Connection(id="grant", owner_id="actor", kind="gitlab", name="GitLab", credential="sealed",
+                              read_only=False, policy=_gitlab_product_policy()))
+            await db.flush()
+            db.add(Session(id="session", owner_id="actor", model=settings.default_model, visibility="private",
+                           surface="web", status="running"))
+            await db.flush()
+            turn = Turn(id="turn", session_id="session", actor_id="actor", model=settings.default_model, status="queued",
+                        request_key="request", request_fingerprint="request", prompt=self.security.seal(""),
+                        workflow_id="turn", connections='["grant"]')
+            db.add(turn)
+            await db.flush()
+            session = await db.get(Session, "session")
+            session.active_turn = "turn"
+            revision = AgentGraphRevision(graph_id="graph", revision=1, definition="{}", digest="a" * 64,
+                                          author_id="actor")
+            await self.database.graphs.admit(db, turn, revision, definition)
+            binding, _ = await self.database.graphs.binding(db, "turn")
+            self.scope = RunScope("session", "turn", "actor", settings.default_model, visibility="private",
+                                  graph=binding,
+                                  grants=await self.database.resolve_grants(
+                                      db, "actor", ["grant"], shared_session=False, surface="web",
+                                  ))
+            admission = await db.get(AgentGraphAdmission, "turn")
+            report = await self.database.graphs.capability_report(db, "turn")
+            self.connector_operations = tuple(sorted(
+                state.operation for state in report.capabilities
+                if state.kind == "connector" and state.admissible
+            ))
+            self.policy = GraphAuthorityPolicy(
+                models=(settings.default_model,), tools=self.connector_operations,
+                capability_pins=self.database.graphs.capability_pins(self.connector_operations),
+                grants=("grant",), deadline=datetime.now(UTC) + timedelta(minutes=5),
+                visits=32, transitions=32, model_steps=3, inference_requests=3,
+                tool_calls=2, output_bytes=10,
+            )
+            root = await self.database.graphs.admit_root_authority(db, admission, self.scope, self.policy)
+            self.root = replace(self.scope, authority_id=root.id)
+            turn.status = "running"
+
+    async def asyncTearDown(self):
+        await self.database.engine.dispose()
+
+
+class ReadOnlyCatalogAuthorityTests(_ReadOnlyCatalogAuthority):
+    async def test_disclosed_read_only_catalog_operation_reaches_dispatch(self):
+        self.assertIn("gitlab_projects", self.connector_operations)
+        self.assertIn("gitlab_trivy_intake", self.connector_operations)
+        body = {
+            "model": self.database.settings.route_for(self.root.model).model,
+            "tools": [
+                *(
+                    {"type": "function", "function": {
+                        "name": f"gitlab_grant_{operation.removeprefix('gitlab_')}",
+                    }}
+                    for operation in self.connector_operations
+                ),
+                {"type": "function", "name": "final_result"},
+            ],
+        }
+        values = {"request_key": "attempt-1"}
+        async with self.database.sessions.begin() as db:
+            result = await self.database.graphs.admit_inference(
+                db, self.root, body, values, logical_identity="logical", fingerprint="request",
+            )
+        self.assertIsNotNone(result)
+        self.assertEqual(values["graph_node_id"], "branch")
+
+    async def test_catalog_authority_excludes_the_mutation(self):
+        async with self.database.sessions.begin() as db:
+            admission = await db.get(AgentGraphAdmission, "turn")
+            _models, tools = await self.database.graphs.authority_footprint(db, admission)
+            self.assertIn("gitlab_projects", tools)
+            self.assertNotIn("gitlab_create_commit", tools)
+
+    async def test_mutation_policy_cannot_be_admitted_over_a_read_only_catalog(self):
+        async with self.database.sessions.begin() as db:
+            admission = await db.get(AgentGraphAdmission, "turn")
+            widened = self.policy.model_copy(update={
+                "tools": ("gitlab_projects", "gitlab_create_commit"),
+                "capability_pins": self.database.graphs.capability_pins(
+                    ("gitlab_projects", "gitlab_create_commit"),
+                ),
+            })
+            with self.assertRaises(PermissionError):
+                await self.database.graphs.admit_root_authority(db, admission, self.scope, widened)
+
+    async def test_bypassed_mutation_is_refused_by_the_retained_authority(self):
+        async with self.database.sessions.begin() as db:
+            with self.assertRaises(PermissionError):
+                await self.database.graphs.authorize_authority(
+                    db, self.root, operation="gitlab_create_commit", grant_id="grant",
+                )
+
+
+class _DefaultAllWireAuthority(unittest.IsolatedAsyncioTestCase):
+    """One default-all node over a writable, a read-only and an unretained grant."""
+
+    WRITABLE = "a1b2c3d4"
+    READ_ONLY = "e5f6a7b8"
+    FOREIGN = "c9d0e1f2"
+
+    def graph_node(self, settings):
+        return AgentNode(id="research", label="Research", outcomes=("reported",),
+                         connector_tools_default=True,
+                         selection=ModelSelection(model=settings.default_model))
+
+    def retained_grants(self):
+        return (self.WRITABLE, self.READ_ONLY)
+
+    def retained_tools(self):
+        return ("gitlab_projects", "gitlab_create_commit")
+
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="wire-admission-")
+        self.addCleanup(directory.cleanup)
+        self.security = Security(Fernet.generate_key())
+        settings = Settings(_env_file=None, data_dir=Path(directory.name), database_url="sqlite+aiosqlite:///:memory:",
+                            product_mode="standalone", database_schema="")
+        self.database = Database(settings, self.security)
+        async with self.database.engine.begin() as connection:
+            await connection.run_sync(ProductInferenceRequest.metadata.create_all)
+        node = self.graph_node(settings)
+        definition = AgentGraphDefinition(id="graph", name="Graph", entry_node_id="research",
+                                          nodes=(node,),
+                                          edges=(AgentEdge(id="end", source_node_id="research",
+                                                           on_outcome="reported", target_node_id=None),))
+        selected = [self.WRITABLE, self.READ_ONLY, self.FOREIGN]
+        async with self.database.sessions.begin() as db:
+            db.add(User(id="actor", username="actor", display_name="Actor", password="unused", role="admin"))
+            await db.flush()
+            for grant_id, read_only in ((self.WRITABLE, False), (self.READ_ONLY, True), (self.FOREIGN, False)):
+                db.add(Connection(id=grant_id, owner_id="actor", kind="gitlab", name="GitLab",
+                                  credential="sealed", read_only=read_only,
+                                  policy=_gitlab_product_policy(
+                                      grant_id, ("gitlab_projects",) if read_only else (),
+                                  )))
+            await db.flush()
+            db.add(Session(id="session", owner_id="actor", model=settings.default_model, visibility="private",
+                           surface="web", status="running"))
+            await db.flush()
+            turn = Turn(id="turn", session_id="session", actor_id="actor", model=settings.default_model,
+                        status="queued", request_key="request", request_fingerprint="request",
+                        prompt=self.security.seal(""), workflow_id="turn",
+                        connections=json.dumps(selected))
+            db.add(turn)
+            await db.flush()
+            (await db.get(Session, "session")).active_turn = "turn"
+            revision = AgentGraphRevision(graph_id="graph", revision=1, definition="{}", digest="a" * 64,
+                                          author_id="actor")
+            await self.database.graphs.admit(db, turn, revision, definition)
+            binding, _ = await self.database.graphs.binding(db, "turn")
+            grants = await self.database.resolve_grants(db, "actor", selected, shared_session=False, surface="web")
+            self.scope = RunScope("session", "turn", "actor", settings.default_model, visibility="private",
+                                  graph=binding, grants=grants)
+            admission = await db.get(AgentGraphAdmission, "turn")
+            self.policy = GraphAuthorityPolicy(
+                models=(settings.default_model,),
+                tools=self.retained_tools(),
+                capability_pins=self.database.graphs.capability_pins(self.retained_tools()),
+                grants=self.retained_grants(),
+                deadline=datetime.now(UTC) + timedelta(minutes=5),
+                visits=32, transitions=32, model_steps=3, inference_requests=3,
+                tool_calls=2, output_bytes=10,
+            )
+            root = await self.database.graphs.admit_root_authority(db, admission, self.scope, self.policy)
+            self.root = replace(self.scope, authority_id=root.id)
+            turn.status = "running"
+
+    async def asyncTearDown(self):
+        await self.database.engine.dispose()
+
+    def wire(self, grant_id: str, operation: str) -> dict:
+        return {"type": "function", "function": {"name": f"gitlab_{grant_id}_{operation}"}}
+
+    async def admit(self, tools: list[dict], *, scope: RunScope | None = None) -> tuple | None:
+        body = {"model": self.database.settings.route_for(self.root.model).model, "tools": tools}
+        self.values = {"request_key": "attempt-1"}
+        async with self.database.sessions.begin() as db:
+            return await self.database.graphs.admit_inference(
+                db, scope or self.root, body, self.values,
+                logical_identity="logical", fingerprint="request",
+            )
+
+    async def assert_no_dispatch(self) -> None:
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.scalars(select(AgentGraphReservation))).all(), [])
+
+
+class DefaultAllWireAuthorityTests(_DefaultAllWireAuthority):
+    async def test_disclosed_default_all_read_reaches_dispatch(self):
+        result = await self.admit([self.wire(self.WRITABLE, "projects"), {"type": "function", "name": "final_result"}])
+        self.assertIsNotNone(result)
+        self.assertEqual(self.values["graph_node_id"], "research")
+        async with self.database.sessions() as db:
+            kinds = sorted(row.kind for row in (await db.scalars(select(AgentGraphReservation))).all())
+        self.assertEqual(kinds, ["model", "output"])
+
+    async def test_retained_write_reaches_dispatch_on_its_writable_grant(self):
+        self.assertIsNotNone(await self.admit([self.wire(self.WRITABLE, "create_commit")]))
+
+    async def test_write_scoped_to_the_read_only_grant_is_refused_before_dispatch(self):
+        with self.assertRaisesRegex(PermissionError, "wire"):
+            await self.admit([self.wire(self.READ_ONLY, "create_commit")])
+        await self.assert_no_dispatch()
+
+    async def test_one_grants_exclusion_survives_another_grants_authority(self):
+        with self.assertRaisesRegex(PermissionError, "wire"):
+            await self.admit([self.wire(self.READ_ONLY, "projects")])
+        await self.assert_no_dispatch()
+        from app.capabilities import descriptor_for
+
+        descriptor = descriptor_for("gitlab_projects")
+        definition = ToolDefinition(
+            name=f"gitlab_{self.READ_ONLY}_projects",
+            parameters_json_schema=descriptor.schema.model_json_schema(),
+            metadata={"taskonaut_connection": {
+                "operation": "gitlab_projects", "grant_id": self.READ_ONLY,
+                "schema_name": descriptor.schema.__name__,
+            }},
+        )
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(self.root, db=db)
+            with self.assertRaises(PermissionError):
+                await self.database.graphs.authorize_authority(
+                    db, self.root, operation="gitlab_projects", grant_id=self.READ_ONLY,
+                    tool_definition=definition,
+                )
+
+    async def test_explicit_subset_accepts_only_the_declared_operation_on_its_grant(self):
+        node = AgentNode(id="restricted", label="Restricted", outcomes=("done",),
+                         selection=ModelSelection(model=self.root.model),
+                         tools=(ConnectorToolRef(operation="gitlab_projects", grant_id=self.WRITABLE),))
+        self.assertTrue(permits_wire_tool(node, self.root, self.policy, f"gitlab_{self.WRITABLE}_projects"))
+        self.assertFalse(permits_wire_tool(node, self.root, self.policy, f"gitlab_{self.READ_ONLY}_projects"))
+        self.assertFalse(permits_wire_tool(node, self.root, self.policy, f"gitlab_{self.WRITABLE}_create_commit"))
+
+    async def test_pinned_node_denies_eligible_sibling_at_offer_and_dispatch(self):
+        node = AgentNode(id="restricted", label="Restricted", outcomes=("done",),
+                         selection=ModelSelection(model=self.root.model),
+                         tools=(ConnectorToolRef(operation="gitlab_projects", grant_id=self.WRITABLE),))
+        policy = self.policy.model_copy(update={"grants": (self.WRITABLE, self.FOREIGN)})
+        for grant, expected in ((self.WRITABLE, True), (self.FOREIGN, False)):
+            name = f"gitlab_{grant}_projects"
+            tool = ToolDefinition(name=name, parameters_json_schema={"type": "object", "properties": {}},
+                                  metadata={"taskonaut_connection": {
+                                      "operation": "gitlab_projects", "grant_id": grant,
+                                  }})
+            self.assertEqual(permits_wire_tool(node, self.root, policy, name), expected)
+            self.assertEqual(permits(node, self.root, tool), expected)
+        unpinned = node.model_copy(update={"tools": (ConnectorToolRef(operation="gitlab_projects"),)})
+        self.assertFalse(permits_wire_tool(unpinned, self.root, policy, f"gitlab_{self.WRITABLE}_projects"))
+
+    async def test_unretained_grant_is_refused_before_dispatch(self):
+        with self.assertRaisesRegex(PermissionError, "wire"):
+            await self.admit([self.wire(self.FOREIGN, "projects")])
+        await self.assert_no_dispatch()
+
+    async def test_unretained_operation_is_refused_before_dispatch(self):
+        with self.assertRaisesRegex(PermissionError, "wire"):
+            await self.admit([self.wire(self.WRITABLE, "merge_requests")])
+        await self.assert_no_dispatch()
+
+    async def test_runaway_prefix_is_not_a_connector_name(self):
+        with self.assertRaisesRegex(PermissionError, "wire"):
+            await self.admit([{"type": "function", "name": "gitlab_a1b2c3d4"}])
+        await self.assert_no_dispatch()
+
+    async def test_catalog_drift_after_admission_is_refused_before_dispatch(self):
+        from app import connectors
+        from app.capabilities import CapabilityDescriptor, descriptor_for
+
+        current = descriptor_for("gitlab_projects")
+        altered = CapabilityDescriptor(
+            current.provider, current.write, current.schema, current.description,
+            operation=current.operation, max_bytes=current.max_bytes + 1, remote_inference=False,
+        )
+        self.assertNotEqual(altered.authority_digest(), current.authority_digest())
+        with patch.dict(connectors.TOOLS, {"gitlab_projects": altered}), self.assertRaisesRegex(PermissionError, "wire"):
+            await self.admit([self.wire(self.WRITABLE, "projects")])
+        await self.assert_no_dispatch()
+
+    async def test_default_all_without_retained_authority_is_refused(self):
+        with self.assertRaisesRegex(PermissionError, "wire"):
+            await self.admit([self.wire(self.WRITABLE, "projects")],
+                             scope=replace(self.scope, authority_id=None))
+        await self.assert_no_dispatch()
+
+
+class PinnedAgentAuthorityTests(_DefaultAllWireAuthority):
+    def graph_node(self, settings):
+        return AgentNode(
+            id="research", label="Research", outcomes=("reported",),
+            selection=ModelSelection(model=settings.default_model),
+            tools=(ConnectorToolRef(operation="gitlab_projects", grant_id=self.WRITABLE, required=True),),
+        )
+
+    def retained_grants(self):
+        return (self.WRITABLE, self.FOREIGN)
+
+    def retained_tools(self):
+        return ("gitlab_projects",)
+
+    def definition(self, grant):
+        from app.capabilities import descriptor_for
+
+        descriptor = descriptor_for("gitlab_projects")
+        return ToolDefinition(
+            name=f"gitlab_{grant}_projects", parameters_json_schema=descriptor.schema.model_json_schema(),
+            metadata={"taskonaut_connection": {
+                "operation": "gitlab_projects", "grant_id": grant, "schema_name": descriptor.schema.__name__,
+            }},
+        )
+
+    async def authorize_dispatch(self, grant):
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(self.root, db=db)
+            return await self.database.graphs.authorize_authority(
+                db, self.root, operation="gitlab_projects", grant_id=grant,
+                tool_definition=self.definition(grant),
+            )
+
+    async def test_retained_pinned_binding_survives_reload_and_rejects_sibling(self):
+        self.assertIsNotNone(await self.admit([self.wire(self.WRITABLE, "projects")]))
+        with self.assertRaisesRegex(PermissionError, "wire"):
+            await self.admit([self.wire(self.FOREIGN, "projects")])
+        self.assertEqual(await self.authorize_dispatch(self.WRITABLE), self.policy)
+        with self.assertRaises(PermissionError):
+            await self.authorize_dispatch(self.FOREIGN)
+        # A fresh session reloads the persisted manifest and authority, not the authored node object.
+        self.assertEqual(await self.authorize_dispatch(self.WRITABLE), self.policy)
+
+    async def test_revoked_or_replaced_grant_cannot_dispatch(self):
+        self.assertEqual(await self.authorize_dispatch(self.WRITABLE), self.policy)
+        async with self.database.sessions.begin() as db:
+            connection = await db.get(Connection, self.WRITABLE)
+            connection.revision += 1
+        with self.assertRaises((PermissionError, HTTPException)):
+            await self.authorize_dispatch(self.WRITABLE)
+        async with self.database.sessions.begin() as db:
+            connection = await db.get(Connection, self.WRITABLE)
+            connection.revision -= 1
+            connection.enabled = False
+        with self.assertRaises((PermissionError, HTTPException)):
+            await self.authorize_dispatch(self.WRITABLE)
+
+    async def test_pair_bindings_are_explicit_and_unpinned_mixing_is_rejected(self):
+        node = self.graph_node(self.database.settings)
+        a = ConnectorToolRef(operation="gitlab_projects", grant_id=self.WRITABLE)
+        b = ConnectorToolRef(operation="gitlab_projects", grant_id=self.FOREIGN)
+        both = AgentNode.model_validate({**node.model_dump(), "tools": [a.model_dump(), b.model_dump()]})
+        for grant in (self.WRITABLE, self.FOREIGN):
+            self.assertTrue(permits_wire_tool(both, self.root, self.policy, f"gitlab_{grant}_projects"))
+            self.assertTrue(permits(both, self.root, self.definition(grant)))
+        with self.assertRaises(ValidationError):
+            AgentNode.model_validate({**node.model_dump(), "tools": [
+                a.model_dump(), ConnectorToolRef(operation="gitlab_projects").model_dump(),
+            ]})
+
+
+class PairedAgentAuthorityTests(_DefaultAllWireAuthority):
+    retained_grants = PinnedAgentAuthorityTests.retained_grants
+    retained_tools = PinnedAgentAuthorityTests.retained_tools
+    definition = PinnedAgentAuthorityTests.definition
+    authorize_dispatch = PinnedAgentAuthorityTests.authorize_dispatch
+
+    def graph_node(self, settings):
+        return AgentNode(
+            id="research", label="Research", outcomes=("reported",),
+            selection=ModelSelection(model=settings.default_model),
+            tools=(
+                ConnectorToolRef(operation="gitlab_projects", grant_id=self.WRITABLE, required=True),
+                ConnectorToolRef(operation="gitlab_projects", grant_id=self.FOREIGN, required=True),
+            ),
+        )
+
+    async def test_both_authored_pairs_survive_retained_dispatch(self):
+        self.assertIsNotNone(await self.admit([
+            self.wire(self.WRITABLE, "projects"), self.wire(self.FOREIGN, "projects"),
+        ]))
+        for grant in (self.WRITABLE, self.FOREIGN):
+            self.assertEqual(await self.authorize_dispatch(grant), self.policy)
+
+
+class DynamicAndUnpinnedAuthorityTests(_DefaultAllWireAuthority):
+    retained_grants = PinnedAgentAuthorityTests.retained_grants
+    definition = PinnedAgentAuthorityTests.definition
+    authorize_dispatch = PinnedAgentAuthorityTests.authorize_dispatch
+
+    async def test_dynamic_catalog_admits_each_selected_permitted_grant(self):
+        self.assertIsNotNone(await self.admit([
+            self.wire(self.WRITABLE, "projects"), self.wire(self.FOREIGN, "projects"),
+        ]))
+        for grant in (self.WRITABLE, self.FOREIGN):
+            self.assertEqual(await self.authorize_dispatch(grant), self.policy)
+        with self.assertRaises(PermissionError):
+            await self.authorize_dispatch(self.READ_ONLY)
+
+
+class UnpinnedAgentAuthorityTests(_DefaultAllWireAuthority):
+    retained_grants = PinnedAgentAuthorityTests.retained_grants
+    retained_tools = PinnedAgentAuthorityTests.retained_tools
+    definition = PinnedAgentAuthorityTests.definition
+    authorize_dispatch = PinnedAgentAuthorityTests.authorize_dispatch
+
+    def graph_node(self, settings):
+        return AgentNode(
+            id="research", label="Research", outcomes=("reported",),
+            selection=ModelSelection(model=settings.default_model),
+            tools=(ConnectorToolRef(operation="gitlab_projects"),),
+        )
+
+    async def test_ambiguous_unpinned_policy_never_broadens(self):
+        # A historical unpinned policy has no per-grant consent when ambiguous.
+        for grant in (self.WRITABLE, self.FOREIGN):
+            with self.assertRaisesRegex(PermissionError, "wire"):
+                await self.admit([self.wire(grant, "projects")])
+            with self.assertRaises(PermissionError):
+                await self.authorize_dispatch(grant)

@@ -1,0 +1,26 @@
+[
+  {
+    "name": "react-remove-scroll-bar",
+    "version": "2.3.8",
+    "integrity": "sha512-9r+yi9+mgU33AKcj6IbT9oRCO78WriSj6t/cF8DWBZJ9aOGPOTEDvdUDz1FwKim7QXWwmHqtdHnRJfhAxEG46Q==",
+    "file": "react-remove-scroll-bar-2.3.8.LICENSE",
+    "upstream": {
+      "ref": "8ca9ba5ea52de03308fe8ced94f7b159a44d28ff",
+      "url": "https://raw.githubusercontent.com/theKashey/react-remove-scroll-bar/8ca9ba5ea52de03308fe8ced94f7b159a44d28ff/LICENSE",
+      "sha256": "a79aae0c0f21990d9d963bb3c5a79cdcea9a46f8523ba55c58d7fe776b6ebc84"
+    },
+    "provenance": "The 2.3.8 npm release omits LICENSE. Its files other than package.json are byte-identical to npm 2.3.7 (gitHead 29e9fcd1eecf7d3b77a767941c4a57fe461fc1e4). Source blobs are unchanged through the pinned upstream ref, which adds LICENSE. This is source-backed legal material, not a reproducible binary compilation claim."
+  },
+  {
+    "name": "react-property",
+    "version": "2.0.2",
+    "integrity": "sha512-+PbtI3VuDV0l6CleQMsx2gtK0JZbZKbpdu5ynr+lbsuvtmgbNcS3VM0tuY2QjFNOcWxvXeHjDpy42RO+4U2rug==",
+    "file": "react-property-2.0.2.LICENSE",
+    "upstream": {
+      "ref": "1314299c7f70914d61d8e1cef56767f112110674",
+      "url": "https://raw.githubusercontent.com/facebook/react/1314299c7f70914d61d8e1cef56767f112110674/LICENSE",
+      "sha256": "52412d7bc7ce4157ea628bbaacb8829e0a9cb3c58f57f99176126bc8cf2bfc85"
+    },
+    "provenance": "react-property 2.0.2 omits LICENSE. Its npm package.json records remarkablemark/react-dom-core gitHead c4199877ca3b349fef669a7315ca4efcdab45a76, and its README explicitly points to React's original license. That release commit pins the react submodule to 1314299c7f70914d61d8e1cef56767f112110674; packages/react-property/rollup.config.mjs resolves react-dom and shared source imports from that submodule. This is the original React LICENSE at that exact source commit, not generic SPDX material or a binary reproducibility claim."
+  }
+]

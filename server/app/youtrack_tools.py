@@ -1,0 +1,1083 @@
+"""Scoped YouTrack REST operations; guarded updates are not atomic CAS.
+
+Protocol: JetBrains Developer Portal operations-api-articles.html,
+resource-api-admin-projects-projectID-{articles,issues}.html and
+api-concept-pagination.html. Search scans project pages with a literal filter;
+those project collection endpoints do not document a query parameter. An
+account-wide read enrollment resolves each scanned project from one bounded
+page of the provider-authorized `/api/admin/projects` collection at the
+explicit current index; it never lists or widens projects locally.
+"""
+
+import asyncio
+import hashlib
+import json
+import re
+from contextvars import ContextVar
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Annotated
+
+import httpx
+from pydantic import Field, field_validator, model_validator
+
+from .capabilities import CapabilityDescriptor
+from .connector_errors import ConnectorError
+from .connector_outcomes import ConnectorLifecycle
+from .connector_schemas import Args, PatchArgs
+from .context_budget import (
+    SourceContextBudget,
+    SourceContextBudgetExceeded,
+    admit_source_chunk,
+    admit_source_items,
+    admit_source_page,
+    admit_source_request,
+)
+from .project_connections import project_connection
+
+if TYPE_CHECKING:
+    from .context_contracts import ContextRequirements
+
+_CONTEXT_BUDGETS: ContextVar[tuple[SourceContextBudget, ...]] = ContextVar('youtrack_context_budgets', default=())
+_CONTEXT_AUTH: ContextVar[object | None] = ContextVar('youtrack_context_auth', default=None)
+
+ResourceID = Annotated[str, Field(pattern=r"^(?:\d+-\d+|[A-Za-z][A-Za-z0-9_]*-(?:A-)?\d+)$")]
+
+
+class Page(Args):
+    skip: int = Field(default=0, ge=0, strict=True)
+    page_size: int = Field(default=50, ge=1, le=100, strict=True)
+
+
+class Search(Page):
+    query: str = Field(min_length=1, max_length=2000)
+    project_index: int = Field(default=0, ge=0, strict=True)
+
+
+class IssueRead(Page):
+    issue_id: ResourceID
+    custom_fields: tuple[Annotated[str, Field(min_length=1, max_length=256)], ...] = Field(default=(), max_length=50)
+    link_depth: int = Field(default=0, ge=0, le=3, strict=True)
+    link_items: int = Field(default=100, ge=1, le=1000, strict=True)
+    link_pages: int = Field(default=20, ge=1, le=100, strict=True)
+
+    @field_validator("custom_fields")
+    @classmethod
+    def unique_custom_fields(cls, value):
+        if len(set(value)) != len(value):
+            raise ValueError("Select each custom field at most once.")
+        return value
+
+
+class ArticleRead(Args):
+    article_id: ResourceID
+
+
+class ArticleUpdate(ArticleRead):
+    before_image: str = Field(pattern=r"^[a-f0-9]{64}$")
+    summary: str = Field(min_length=1, max_length=10000)
+    content: str
+
+
+class ArticleCreate(Args):
+    """A new article in one exact project; no attachments, comments or custom fields."""
+
+    project: Annotated[str, Field(pattern=r"^[0-9]+-[0-9]+$")]
+    summary: str = Field(min_length=1, max_length=10000)
+    content: str
+
+
+class IssueCreate(Args):
+    """A new issue in one exact project; no state, assignee or custom fields."""
+
+    project: Annotated[str, Field(pattern=r"^[0-9]+-[0-9]+$")]
+    summary: str = Field(min_length=1, max_length=1024)
+    description: str | None = Field(default=None, max_length=65536)
+
+
+class IssueUpdate(PatchArgs):
+    """Replace supplied summary and/or description; omitted fields stay unchanged."""
+
+    issue_id: ResourceID
+    summary: str | None = Field(default=None, min_length=1, max_length=1024)
+    description: str | None = Field(default=None, max_length=65536)
+
+    @model_validator(mode="after")
+    def requires_a_change(self):
+        if not self.model_fields_set - {"issue_id"}:
+            raise ValueError("Supply a summary, a description or both.")
+        return self
+
+
+class IssueComment(Args):
+    issue_id: ResourceID
+    text: str = Field(min_length=1, max_length=65536)
+
+
+TOOLS = {
+    "youtrack_issue_search": CapabilityDescriptor(
+        "youtrack", False, Search,
+        ("Search issue titles and full descriptions by case-insensitive literal text in the projects this connection authorizes. "
+        "Follow next_arguments even for empty matches; pages scan source records, not result counts. "
+        "Offset pagination is not a stable snapshot."), operation="youtrack_issue_search", remote_inference=False,
+    ),
+    "youtrack_issue_read": CapabilityDescriptor(
+        "youtrack", False, IssueRead,
+        ("Read an issue's full description and a page of accessible comments. Follow next_arguments "
+        "until null for all comments. Does not read attachments or activity history."), operation="youtrack_issue_read", remote_inference=False,
+    ),
+    "youtrack_article_search": CapabilityDescriptor(
+        "youtrack", False, Search,
+        ("Search article titles and full Markdown by case-insensitive literal text in the projects this connection authorizes. "
+        "Follow next_arguments even for empty matches. Offset pagination is not a stable snapshot."), operation="youtrack_article_search", remote_inference=False,
+    ),
+    "youtrack_article_read": CapabilityDescriptor(
+        "youtrack", False, ArticleRead,
+        ("Read full article title and Markdown plus before_image for a guarded update. "
+        "Does not read attachments or article comments."), operation="youtrack_article_read", remote_inference=False,
+    ),
+    "youtrack_article_update": CapabilityDescriptor(
+        "youtrack", True, ArticleUpdate,
+        ("Replace title and Markdown after checking the exact before_image from article_read. "
+        "This read/check/write is NOT atomic CAS; another writer can race it. Success requires exact "
+        "readback. Never repeat an uncertain POST; inspect article_read and reconcile its effect."), operation="youtrack_article_update", remote_inference=False,
+    ),
+    "youtrack_article_create": CapabilityDescriptor(
+        "youtrack", True, ArticleCreate,
+        ("Create one knowledge-base article with a title and Markdown body in the exact canonical "
+        "project ID (for example 0-1), never a project name or key. No parent article, attachments, "
+        "comments or custom fields. Success requires exact readback of the created article and its "
+        "before_image for a later guarded update. Never repeat an uncertain POST."),
+        operation="youtrack_article_create", remote_inference=False,
+    ),
+    "youtrack_issue_create": CapabilityDescriptor(
+        "youtrack", True, IssueCreate,
+        ("Create one issue with a summary and optional Markdown description in the exact canonical "
+        "project ID (for example 0-1), never a project name or key. No state, assignee or custom "
+        "fields. Success requires exact readback of the created issue. Never repeat an uncertain POST."),
+        operation="youtrack_issue_create", remote_inference=False,
+    ),
+    "youtrack_issue_update": CapabilityDescriptor(
+        "youtrack", True, IssueUpdate,
+        ("Replace only the supplied summary and/or description of an existing issue. Omitted fields "
+        "stay unchanged; there is no state, assignee or custom-field edit. The issue is read and its "
+        "project checked before the single update; success requires exact readback. Never repeat an "
+        "uncertain POST."), operation="youtrack_issue_update", remote_inference=False,
+    ),
+    "youtrack_issue_comment": CapabilityDescriptor(
+        "youtrack", True, IssueComment,
+        ("Add one Markdown comment to an existing issue. The issue is read and its project checked "
+        "before the single comment; success requires reading back that exact comment. There is no "
+        "comment edit, delete or attachment. Never repeat an uncertain POST."),
+        operation="youtrack_issue_comment", remote_inference=False,
+    ),
+}
+ACCOUNT_WRITE_OPERATIONS = frozenset({
+    "youtrack_issue_create", "youtrack_issue_update", "youtrack_issue_comment",
+})
+READS = frozenset(name for name, spec in TOOLS.items() if not spec[1])
+SOURCE_KINDS = {
+    "youtrack_issue_search": "search", "youtrack_article_search": "search",
+    "youtrack_issue_read": "read", "youtrack_article_read": "read",
+    "youtrack_context_read": "read",
+}
+
+
+def source_capture(name, value):
+    """Describe only the selected returned issue/article, not a search hit as a read."""
+    if name == "youtrack_context_read":
+        from .context_contracts import collection_capture
+
+        return collection_capture(value)
+    resource = value.get("article", value.get("issue", {})) if isinstance(value, dict) else {}
+    body = resource.get("content", resource.get("description"))
+    return value, {
+        "observed_scope": {key: resource[key] for key in ("id", "idReadable", "project") if key in resource},
+        "source_revision": str(resource["updated"]) if resource.get("updated") is not None else None,
+        # Provider credential projection precedes this hook; original lengths are
+        # unknown, not the potentially shorter redacted body length.
+        "source_coordinates": {},
+        "readability": "readable" if isinstance(body, str) else "unknown",
+        # Full body is not the issue's attachments, history or all comment pages.
+        "source_completeness": "unknown",
+    }
+RETRY_SAFE_READS = READS
+ARTICLE_FIELDS = "id,idReadable,project(id),summary,content,updated"
+ISSUE_FIELDS = "id,idReadable,project(id),summary,description,updated,commentsCount"
+COMMENT_FIELDS = "id,text,created,updated,deleted,author(id,name)"
+CUSTOM_ISSUE_FIELDS = ISSUE_FIELDS + ",customFields(id,name,value(id,name,text,login))"
+LINK_FIELDS = "id,direction,linkType(id,name)"
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+REDACTED = "[REDACTED]"
+
+
+class ProjectedObject(dict):
+    """JSON-compatible safe output with non-serialized edit-safety provenance."""
+
+    redacted = False
+
+
+def safe_projection(body, token):
+    """Redact known credentials in values and keys, including nested comments."""
+    changed = False
+
+    def project(value):
+        nonlocal changed
+        if isinstance(value, str):
+            if token in value:
+                changed = True
+                # The configured token need not look like a normal API key.
+                marker = "" if token in REDACTED else REDACTED
+                return value.replace(token, marker)
+        elif isinstance(value, list):
+            return [project(item) for item in value]
+        elif isinstance(value, dict):
+            result = ProjectedObject({project(key): project(item) for key, item in value.items()})
+            # Conservative: any credential in an article response prevents editing,
+            # even if it appeared outside the selected editable fields.
+            result.redacted = changed
+            return result
+        return value
+
+    return project(json.loads(body))
+
+
+def failure(message, *, code="invalid_response", dispatched=True):
+    return ConnectorError(message, code=code, dispatched=dispatched)
+
+
+def scoped_resource(value, config, *, article):
+    body = "content" if article else "description"
+    if (
+        not isinstance(value, dict)
+        or not isinstance(value.get("id"), str)
+        or not re.fullmatch(r"\d+-\d+", value["id"])
+        or not isinstance(value.get("project"), dict)
+        or not isinstance(value.get("updated"), int) or isinstance(value["updated"], bool)
+        or "summary" not in value or (value["summary"] is not None and not isinstance(value["summary"], str))
+        or body not in value or (value[body] is not None and not isinstance(value[body], str))
+    ):
+        raise failure("YouTrack returned an incomplete resource; no complete read is available.")
+    project_id = value["project"].get("id")
+    if config.all_projects:
+        # Account-wide enrollment still requires a canonical provider project ID.
+        if not isinstance(project_id, str) or re.fullmatch(r"[0-9]+-[0-9]+", project_id) is None:
+            raise failure("YouTrack returned an invalid project identity.")
+    elif project_id not in config.project_ids:
+        raise failure("The resolved YouTrack resource belongs to a project outside this connection.",
+                      code="project_out_of_scope")
+    # Return only selected fields, never unexpected response data.
+    return {"id": value["id"], "idReadable": value.get("idReadable"),
+            "project": {"id": value["project"]["id"]}, "summary": value["summary"],
+            body: value[body], "updated": value["updated"]}
+
+
+def fingerprint(article):
+    image = {key: article[key] for key in ("id", "project", "summary", "content", "updated")}
+    return hashlib.sha256(json.dumps(image, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def collection(value):
+    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+        raise failure("YouTrack returned an invalid collection.")
+    return value
+
+
+def scoped_comment(value):
+    """Return only the selected comment fields, never unexpected response data."""
+    if (not isinstance(value, dict) or not isinstance(value.get("id"), str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value["id"])
+            or not isinstance(value.get("text"), str)):
+        raise failure("YouTrack returned an incomplete comment; no complete read is available.")
+    return {key: value.get(key) for key in ("id", "text", "created", "updated", "deleted", "author")}
+
+
+class YouTrack:
+    lifecycle: ConnectorLifecycle | None = None
+
+    def __init__(self, connectors):
+        self.connectors = connectors
+
+    @staticmethod
+    def context_operations(requirements: 'ContextRequirements') -> tuple[tuple[str, dict], ...]:
+        """Declare finite facet reads before any provider I/O."""
+        operations = []
+        for facet in requirements.facets:
+            if facet.operation not in READS:
+                raise ValueError("The context facet is not a finite YouTrack read.")
+            operations.append((facet.operation, facet.arguments.model_dump(mode="json")))
+        return tuple(operations)
+
+    async def collect_context(self, requirements: 'ContextRequirements', *, instance_id: str,
+                              authorize_read):
+        """Collect scoped YouTrack facets through existing guarded request owners."""
+        from .context_contracts import (
+            ContextCollection,
+            ContextCoverage,
+            ContextGap,
+            ContextRequirements,
+            ContextUsage,
+            FacetObservation,
+            OffsetContinuation,
+            SourceIdentity,
+            SourceRevision,
+        )
+
+        requirements = ContextRequirements.model_validate(
+            requirements.model_dump(mode='json') if isinstance(requirements, ContextRequirements) else requirements
+        )
+        self.context_operations(requirements)
+        if _CONTEXT_BUDGETS.get():
+            raise ValueError('Nested YouTrack context collection is not supported.')
+        total = SourceContextBudget(requirements.limits)
+        observations = []
+        for facet in requirements.facets:
+            local = SourceContextBudget(facet.limits)
+            budgets_token = _CONTEXT_BUDGETS.set((total, local))
+            auth_token = _CONTEXT_AUTH.set(authorize_read)
+            start = datetime.now(UTC)
+            args = facet.arguments.model_dump(mode='json')
+            selected = SourceIdentity(provider='youtrack', resource_type=facet.operation,
+                                      name=args.get('issue_id') or args.get('article_id') or args.get('query'))
+            observed = []
+            revisions = []
+            body = None
+            gap = None
+            continuation = None
+            state = 'unavailable'
+
+            async def invoke(operation, arguments):
+                checked = TOOLS[operation][2].model_validate(arguments).model_dump(mode='json')
+                if await authorize_read(operation, dict(checked)) is False:
+                    raise PermissionError('The YouTrack context read was not authorized.')
+                return await self.call(operation, checked, instance_id=instance_id)
+
+            try:
+                name = facet.operation
+                if name.endswith('_search'):
+                    # A terminal offset scan does not establish a stable snapshot.
+                    body = await invoke(name, args)
+                    next_args = body.get('next_arguments')
+                    if next_args is not None:
+                        continuation = OffsetContinuation(kind='offset', value=next_args['skip'])
+                    gap = ContextGap(reason='unknown_coverage')
+                    state = 'unknown'
+                elif name == 'youtrack_article_read':
+                    body = await invoke(name, args)
+                    article = body['article']
+                    observed.append(SourceIdentity(provider='youtrack', resource_type='article', id=article['id'],
+                                                   name=article['idReadable'], parent_id=article['project']['id']))
+                    revisions.append(SourceRevision(kind='updated', value=str(article['updated'])))
+                    if isinstance(article['content'], str) and isinstance(article['summary'], str):
+                        state = 'complete'
+                    else:
+                        gap, state = ContextGap(reason='unknown_coverage'), 'unknown'
+                else:
+                    first = None
+                    comments = []
+                    current = args
+                    while True:
+                        result = await invoke(name, current)
+                        issue = result['issue']
+                        if first is None:
+                            first = result
+                            observed.append(SourceIdentity(provider='youtrack', resource_type='issue', id=issue['id'],
+                                                           name=issue['idReadable'], parent_id=issue['project']['id']))
+                            revisions.append(SourceRevision(kind='updated', value=str(issue['updated'])))
+                        elif (issue['id'], issue['project'], issue['updated']) != (
+                            first['issue']['id'], first['issue']['project'], first['issue']['updated']
+                        ):
+                            gap, state = ContextGap(reason='source_changed'), 'partial'
+                            break
+                        comments.extend(result['comments'])
+                        if result['source_changed'] or result['link_gap'] == 'source_changed':
+                            gap, state = ContextGap(reason='source_changed'), 'partial'
+                            break
+                        if result['link_gap']:
+                            gap, state = ContextGap(reason=result['link_gap']), 'partial'
+                            break
+                        if result['missing_custom_fields'] or not isinstance(issue['description'], str):
+                            gap, state = ContextGap(reason='unknown_coverage'), 'unknown'
+                            break
+                        current = result['next_arguments']
+                        if current is None:
+                            state = 'complete'
+                            break
+                        continuation = OffsetContinuation(kind='offset', value=current['skip'])
+                        # Links and selected custom fields were acquired on the first page.
+                        current = {**current, 'link_depth': 0, 'custom_fields': []}
+                    if first is not None:
+                        body = {**first, 'comments': comments, 'next_arguments': current if continuation else None,
+                                'complete': state == 'complete',
+                                'source_changed': bool(first['source_changed'] or
+                                                       (gap and gap.reason == 'source_changed'))}
+                    if state == 'complete':
+                        continuation = None
+                for budget in (total, local):
+                    budget.remaining_timeout()
+            except SourceContextBudgetExceeded as error:
+                gap, state, body = ContextGap(reason=error.reason), 'partial', None
+            except PermissionError:
+                gap, state, body = ContextGap(reason='not_authorized'), 'unavailable', None
+            except ConnectorError as error:
+                reason = 'not_authorized' if error.code in {'access_denied', 'project_out_of_scope'} else 'unavailable'
+                gap, state, body = ContextGap(reason=reason), 'unavailable', None
+            finally:
+                _CONTEXT_BUDGETS.reset(budgets_token)
+                _CONTEXT_AUTH.reset(auth_token)
+            observations.append(FacetObservation(
+                facet=facet.name, operation=facet.operation, selected=selected, observed=tuple(observed),
+                revisions=tuple(revisions), started_at=start, finished_at=datetime.now(UTC),
+                coverage=ContextCoverage(state=state, scope=(facet.operation,), continuation=continuation),
+                gaps=(gap,) if gap else (), usage=ContextUsage.model_validate(local.usage()),
+                body=body,
+            ))
+        return ContextCollection(observations=tuple(observations), usage=ContextUsage.model_validate(total.usage()))
+
+    async def request(self, method, path, *, credentials, params=None, json=None):
+        """One fixed-installation request, guardable by CanonicalConnectorExecution.
+
+        No internal retries or redirects. Integration must wrap this owner, not
+        only Connectors.request, because YouTrack collections are JSON arrays.
+        """
+        config = project_connection("youtrack", credentials)
+        if method not in {"GET", "POST"} or not re.fullmatch(r"[A-Za-z0-9_/-]+", path) or (
+            path.startswith("/") or any(part in {".", "..", ""} for part in path.split("/"))
+        ):
+            raise failure("Invalid internal YouTrack request.", dispatched=False)
+        budgets = _CONTEXT_BUDGETS.get()
+        timeout = 30.0
+        if budgets:
+            for budget in budgets:
+                if budget.usage()['pages'] >= budget.limits.pages:
+                    raise SourceContextBudgetExceeded('limit_pages')
+            timeout = min(timeout, admit_source_request(budgets))
+        try:
+            async with (
+                asyncio.timeout(timeout if budgets else None),
+                httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client,
+                client.stream(
+                    method, f"{config.base_url}/api/{path}", params=params, json=json,
+                    headers={"Authorization": f"Bearer {config.token}",
+                             "Accept": "application/json", "Accept-Encoding": "identity"},
+                ) as response,
+            ):
+                if not 200 <= response.status_code < 300:
+                    raise ConnectorError(
+                        f"YouTrack request failed ({response.status_code}); no redirect was followed.",
+                        code="provider_http_error", dispatched=True,
+                        rejected=300 <= response.status_code < 500, status_code=response.status_code,
+                        retryable=response.status_code == 429 or response.status_code >= 500,
+                    )
+                # Refuse compression instead of letting a decompression bomb
+                # allocate before HTTPX yields a decoded chunk. Identity bytes
+                # are decoded-body bytes, so this ceiling precedes buffering.
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise failure("YouTrack returned unsupported response encoding.", code="invalid_response")
+                if budgets:
+                    admit_source_page(budgets)
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if budgets:
+                        admit_source_chunk(budgets, chunk)
+                    if len(chunk) > MAX_RESPONSE_BYTES - len(body):
+                        raise failure("YouTrack response exceeds the decoded-body limit.",
+                                      code="response_too_large")
+                    body.extend(chunk)
+                result = safe_projection(body, config.token)
+                if budgets:
+                    admit_source_items(budgets, len(result) if isinstance(result, list) else 1)
+                return result
+        except SourceContextBudgetExceeded:
+            raise
+        except TimeoutError:
+            if budgets:
+                raise SourceContextBudgetExceeded('limit_time') from None
+            raise failure("YouTrack request timed out.", code="response_unavailable") from None
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise failure("Could not connect to YouTrack; no request was sent.",
+                          code="connection_unavailable", dispatched=False) from None
+        except (httpx.HTTPError, ValueError, RecursionError):
+            raise failure("YouTrack response was not received or could not be decoded.",
+                          code="response_unavailable") from None
+
+    async def verify(self, credentials):
+        config = project_connection("youtrack", credentials)
+        if config.all_projects:
+            rows = collection(await self.request(
+                "GET", "admin/projects", credentials=credentials, params={"fields": "id", "$skip": 0, "$top": 1},
+            ))
+            project_id = rows[0].get("id") if len(rows) == 1 else None
+            if not isinstance(project_id, str) or re.fullmatch(r"[0-9]+-[0-9]+", project_id) is None:
+                raise failure("YouTrack did not confirm a readable project for this token.")
+            return "YouTrack: all projects readable by this account"
+        for project_id in config.project_ids:
+            project = await self.request("GET", f"admin/projects/{project_id}", credentials=credentials,
+                                         params={"fields": "id,name"})
+            if not isinstance(project, dict) or project.get("id") != project_id:
+                raise failure("YouTrack did not resolve the configured project ID.")
+        return "YouTrack: " + ", ".join(config.project_ids)
+
+    async def call(self, name, arguments, *, instance_id: str, run=None):
+        if name not in TOOLS:
+            raise failure("Unknown YouTrack operation.", dispatched=False)
+        args = TOOLS[name][2].model_validate(arguments).model_dump()
+        # Capture the generation before the credential await so a concurrent
+        # reconnect or policy change invalidates this dispatch.
+        generation = self.connectors.instance(instance_id)["generation"]
+        if not self.connectors.allowed(name, run=run, instance_id=instance_id):
+            raise failure("YouTrack operation is disabled.", code="access_denied", dispatched=False)
+        credentials = await self.connectors.credentials(instance_id)
+        config = project_connection("youtrack", credentials)
+        if not config.write and (
+            name in ACCOUNT_WRITE_OPERATIONS or (config.all_projects and TOOLS[name][1])
+        ):
+            raise failure("YouTrack writes require an account-wide enrollment with explicit write consent.",
+                          code="access_denied", dispatched=False)
+
+        async def send(method, path, **kwargs):
+            authorize = _CONTEXT_AUTH.get()
+            checked_args = dict(args)
+            if name == 'youtrack_issue_read':
+                match = re.match(r'^issues/([A-Za-z0-9_-]+)(?:/|$)', path)
+                if match:
+                    checked_args['issue_id'] = match.group(1)
+            checked_args = TOOLS[name][2].model_validate(checked_args).model_dump(mode='json')
+            if authorize is not None and await authorize(name, dict(checked_args)) is False:
+                raise PermissionError('The YouTrack context read was not authorized.')
+            self.connectors.guard(name, run, generation, instance_id=instance_id)
+            value = await self.request(method, path, credentials=credentials, **kwargs)
+            if not TOOLS[name][1]:
+                self.connectors.guard(name, run, generation, instance_id=instance_id)
+            if authorize is not None and await authorize(name, dict(checked_args)) is False:
+                raise PermissionError('The YouTrack context read was not authorized.')
+            return value
+
+        async def read_article(identity):
+            value = await send("GET", f"articles/{identity}", params={"fields": ARTICLE_FIELDS})
+            result = scoped_resource(value, config, article=True)
+            if identity not in {result["id"], result["idReadable"]}:
+                raise failure("YouTrack returned a different article.")
+            if getattr(value, "redacted", False):
+                # Never issue a usable before-image for a lossy edit projection.
+                # An update cannot compare placeholders with raw server content.
+                if name in {"youtrack_article_update", "youtrack_article_create"}:
+                    raise failure("Article contains protected credential material; editing its projection is unsafe.",
+                                  code="unsafe_edit_projection", dispatched=False)
+                return {**result, "editable": False}
+            return result
+
+        if name.endswith("_search"):
+            return await self._search(name, args, config, send)
+        if name == "youtrack_issue_read":
+            return await self._issue(args, config, send)
+        if name == "youtrack_issue_create":
+            return await self._create_issue(name, args, config, send)
+        if name == "youtrack_issue_update":
+            return await self._update_issue(name, args, config, send)
+        if name == "youtrack_issue_comment":
+            return await self._comment_issue(name, args, config, send)
+        if name == "youtrack_article_create":
+            return await self._create_article(name, args, config, send, read_article)
+        article = await read_article(args["article_id"])
+        if name == "youtrack_article_read":
+            editable = article.pop("editable", True)
+            return {"article": article, "before_image": fingerprint(article) if editable else None,
+                    "editable": editable, "complete": True}
+        if fingerprint(article) != args["before_image"]:
+            raise failure("The article before-image is stale; no update was sent.",
+                          code="stale_before_image", dispatched=False)
+        desired = {"summary": args["summary"], "content": args["content"]}
+        if any(config.token in value for value in desired.values()):
+            raise failure("Do not write connection credential material into an article.",
+                          code="unsafe_edit_projection", dispatched=False)
+        lost_response = False
+        if self.lifecycle is not None:
+            await self.lifecycle.prepare(article, desired)
+        try:
+            ack = await send("POST", f"articles/{article['id']}", json=desired, params={"fields": ARTICLE_FIELDS})
+            acknowledged = scoped_resource(ack, config, article=True)
+            if acknowledged["id"] != article["id"] or acknowledged["project"] != article["project"]:
+                raise failure("YouTrack acknowledged another article.")
+            if self.lifecycle is not None:
+                await self.lifecycle.acknowledge(acknowledged)
+        except ConnectorError as error:
+            if error.dispatched is False or error.rejected:
+                raise
+            # The POST may have applied. Read only; never retry the mutation.
+            lost_response = True
+        try:
+            after = await read_article(article["id"])
+        except ConnectorError:
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Article update outcome is unknown; read the article before reconciling. "
+                          "Do not repeat the POST.", code="outcome_unknown") from None
+        if after["project"] != article["project"] or after["id"] != article["id"]:
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Article readback identity is unavailable; outcome is unknown.", code="outcome_unknown")
+        if any(after[key] != value for key, value in desired.items()):
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("conflict", "current_state", after)
+            raise failure("Article readback conflicts with the requested update. Do not repeat the POST.",
+                          code="outcome_conflict")
+        if self.lifecycle is not None:
+            await self.lifecycle.observe("confirmed", "current_state", after)
+        return {"article": after, "before_image": fingerprint(after), "complete": True,
+                "reconciled_after_response_loss": lost_response,
+                "evidence": "Desired title and content observed on readback; attribution is not proven.",
+                 "atomic": False}
+
+    async def reconcile(self, dispatch, acknowledgement, *, credentials):
+        """Observe the saved permanent resource only; never replay its POST."""
+        config = project_connection("youtrack", credentials)
+        before, desired = dispatch["before"], dispatch["desired"]
+        path = dispatch.get("path") if isinstance(dispatch, dict) else None
+        try:
+            if path == "issues" or (isinstance(path, str) and path.startswith("issues/")):
+                return await self._reconcile_issue(path, before, desired, acknowledgement, config, credentials)
+            if path == "articles":
+                # A created article is identifiable only by its acknowledgement.
+                identity = acknowledgement.get("id") if isinstance(acknowledgement, dict) else None
+                if not isinstance(identity, str) or re.fullmatch(r"\d+-\d+", identity) is None:
+                    return "unknown", "insufficient_evidence", None
+                value = await self.request("GET", f"articles/{identity}", credentials=credentials,
+                                           params={"fields": ARTICLE_FIELDS})
+                after = scoped_resource(value, config, article=True)
+                if getattr(value, "redacted", False) or after["id"] != identity:
+                    return "unknown", "insufficient_evidence", None
+                return ("confirmed" if all(after[k] == v for k, v in desired.items())
+                        else "conflict"), "current_state", after
+            if not isinstance(before, dict):
+                return "unknown", "insufficient_evidence", None
+            value = await self.request("GET", f"articles/{before['id']}", credentials=credentials,
+                                       params={"fields": ARTICLE_FIELDS})
+            after = scoped_resource(value, config, article=True)
+            if getattr(value, "redacted", False) or after["id"] != before["id"] or after["project"] != before["project"]:
+                return "unknown", "insufficient_evidence", None
+        except ConnectorError:
+            return "unknown", "insufficient_evidence", None
+        return ("confirmed" if all(after[k] == v for k, v in desired.items()) else "conflict"), "current_state", after
+
+    async def _reconcile_issue(self, path, before, desired, acknowledgement, config, credentials):
+        """Read exactly the issue, or the acknowledged comment, that was written."""
+        try:
+            if path == "issues":
+                # A created issue is identifiable only by its acknowledgement.
+                identity = acknowledgement.get("id") if isinstance(acknowledgement, dict) else None
+                if not isinstance(identity, str) or re.fullmatch(r"[0-9]+-[0-9]+", identity) is None:
+                    return "unknown", "insufficient_evidence", None
+                value = await self.request("GET", f"issues/{identity}", credentials=credentials,
+                                           params={"fields": ISSUE_FIELDS})
+                after = scoped_resource(value, config, article=False)
+                if getattr(value, "redacted", False) or after["id"] != identity:
+                    return "unknown", "insufficient_evidence", None
+                return ("confirmed" if all(after[k] == v for k, v in desired.items())
+                        else "conflict"), "current_state", after
+            if not isinstance(before, dict):
+                return "unknown", "insufficient_evidence", None
+            if path == f"issues/{before['id']}":
+                value = await self.request("GET", f"issues/{before['id']}", credentials=credentials,
+                                           params={"fields": ISSUE_FIELDS})
+                after = scoped_resource(value, config, article=False)
+                if (getattr(value, "redacted", False) or after["id"] != before["id"]
+                        or after["project"] != before["project"]):
+                    return "unknown", "insufficient_evidence", None
+                return ("confirmed" if all(after[k] == v for k, v in desired.items())
+                        else "conflict"), "current_state", after
+            if path == f"issues/{before['id']}/comments":
+                identity = acknowledgement.get("id") if isinstance(acknowledgement, dict) else None
+                if not isinstance(identity, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identity) is None:
+                    return "unknown", "insufficient_evidence", None
+                value = await self.request(
+                    "GET", f"issues/{before['id']}/comments/{identity}", credentials=credentials,
+                    params={"fields": COMMENT_FIELDS},
+                )
+                comment = scoped_comment(value)
+                if getattr(value, "redacted", False) or comment["id"] != identity:
+                    return "unknown", "insufficient_evidence", None
+                return ("confirmed" if comment["text"] == desired["text"]
+                        else "conflict"), "current_state", comment
+        except ConnectorError:
+            return "unknown", "insufficient_evidence", None
+        return "unknown", "insufficient_evidence", None
+
+    async def _issue_resource(self, identity, config, send, *, fields=ISSUE_FIELDS):
+        """Read one issue and require its canonical identity inside this scope."""
+        value = await send("GET", f"issues/{identity}", params={"fields": fields})
+        issue = scoped_resource(value, config, article=False)
+        if identity not in {issue["id"], issue["idReadable"]}:
+            raise failure("YouTrack returned a different issue.")
+        return issue, value
+
+    async def _project_in_scope(self, project_id, config, send):
+        """Refuse a create outside the admitted project scope before any mutation."""
+        if not config.all_projects:
+            if project_id not in config.project_ids:
+                raise failure("The YouTrack project is outside this connection.",
+                              code="project_out_of_scope", dispatched=False)
+            return
+        # Account-wide enrollment still proves the exact canonical project is
+        # visible to this credential; one bounded read precedes the mutation.
+        project = await send("GET", f"admin/projects/{project_id}", params={"fields": "id,name"})
+        if not isinstance(project, dict) or project.get("id") != project_id:
+            raise failure("YouTrack did not resolve the selected project.", code="project_out_of_scope",
+                          dispatched=False)
+
+    async def _create_issue(self, name, args, config, send):
+        await self._project_in_scope(args["project"], config, send)
+        desired = {"project": {"id": args["project"]}, "summary": args["summary"]}
+        if args["description"] is not None:
+            desired["description"] = args["description"]
+        if any(config.token in value for value in (desired["summary"], desired.get("description") or "")):
+            raise failure("Do not write connection credential material into an issue.",
+                          code="unsafe_edit_projection", dispatched=False)
+        payload = {"project": {"id": args["project"]}, "summary": args["summary"]}
+        if "description" in desired:
+            payload["description"] = desired["description"]
+        if self.lifecycle is not None:
+            await self.lifecycle.prepare(None, desired)
+        try:
+            ack = await send("POST", "issues", json=payload, params={"fields": ISSUE_FIELDS})
+            created = scoped_resource(ack, config, article=False)
+            if created["project"] != {"id": args["project"]}:
+                raise failure("YouTrack acknowledged an issue in another project.")
+            if self.lifecycle is not None:
+                await self.lifecycle.acknowledge(created)
+        except ConnectorError as error:
+            if error.dispatched is False or error.rejected:
+                raise
+            # The issue may exist, but nothing identifies it: never retry.
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Issue creation outcome is unknown; search the project before reconciling. "
+                          "Do not repeat the POST.", code="outcome_unknown") from None
+        try:
+            after, _ = await self._issue_resource(created["id"], config, send)
+        except ConnectorError:
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Created issue readback is unavailable; outcome is unknown.",
+                          code="outcome_unknown") from None
+        if after["id"] != created["id"] or after["project"] != created["project"]:
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Created issue readback identity is unavailable; outcome is unknown.",
+                          code="outcome_unknown")
+        if any(after[key] != value for key, value in desired.items()):
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("conflict", "current_state", after)
+            raise failure("Created issue readback conflicts with the request. Do not repeat the POST.",
+                          code="outcome_conflict")
+        if self.lifecycle is not None:
+            await self.lifecycle.observe("confirmed", "current_state", after)
+        return {"issue": after, "created": True, "reconciled_after_response_loss": False,
+                "evidence": "Summary and description observed on readback; attribution is not proven.",
+                "atomic": False}
+
+    async def _update_issue(self, name, args, config, send):
+        desired = {key: args[key] for key in ("summary", "description")
+                   if key in args and args[key] is not None}
+        if not desired:
+            raise failure("Supply a summary, a description or both.", dispatched=False)
+        if any(config.token in value for value in desired.values()):
+            raise failure("Do not write connection credential material into an issue.",
+                          code="unsafe_edit_projection", dispatched=False)
+        before, _ = await self._issue_resource(args["issue_id"], config, send)
+        if all(before[key] == value for key, value in desired.items()):
+            raise failure("The requested issue fields already match the current issue; no update was sent.",
+                          code="no_change", dispatched=False)
+        lost_response = False
+        if self.lifecycle is not None:
+            await self.lifecycle.prepare(before, desired)
+        try:
+            ack = await send("POST", f"issues/{before['id']}", json=desired, params={"fields": ISSUE_FIELDS})
+            acknowledged = scoped_resource(ack, config, article=False)
+            if acknowledged["id"] != before["id"] or acknowledged["project"] != before["project"]:
+                raise failure("YouTrack acknowledged a different issue.")
+            if self.lifecycle is not None:
+                await self.lifecycle.acknowledge(acknowledged)
+        except ConnectorError as error:
+            if error.dispatched is False or error.rejected:
+                raise
+            # The POST may have applied. Read only; never retry the mutation.
+            lost_response = True
+        try:
+            after, _ = await self._issue_resource(before["id"], config, send)
+        except ConnectorError:
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Issue update outcome is unknown; read the issue before reconciling. "
+                          "Do not repeat the POST.", code="outcome_unknown") from None
+        if after["id"] != before["id"] or after["project"] != before["project"]:
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Issue readback identity is unavailable; outcome is unknown.",
+                          code="outcome_unknown")
+        if any(after[key] != value for key, value in desired.items()):
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("conflict", "current_state", after)
+            raise failure("Issue readback conflicts with the requested update. Do not repeat the POST.",
+                          code="outcome_conflict")
+        if self.lifecycle is not None:
+            await self.lifecycle.observe("confirmed", "current_state", after)
+        return {"issue": after, "reconciled_after_response_loss": lost_response,
+                "evidence": "Supplied fields observed on readback; attribution is not proven.",
+                "atomic": False}
+
+    async def _comment_issue(self, name, args, config, send):
+        text = args["text"]
+        if config.token in text:
+            raise failure("Do not write connection credential material into a comment.",
+                          code="unsafe_edit_projection", dispatched=False)
+        before, _ = await self._issue_resource(args["issue_id"], config, send)
+        desired = {"text": text}
+        if self.lifecycle is not None:
+            await self.lifecycle.prepare(before, desired)
+        try:
+            ack = await send("POST", f"issues/{before['id']}/comments", json=desired,
+                             params={"fields": COMMENT_FIELDS})
+            comment = scoped_comment(ack)
+        except ConnectorError as error:
+            if error.dispatched is False or error.rejected:
+                raise
+            # Nothing identifies a comment whose response was lost: never retry.
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Issue comment outcome is unknown; read the issue before reconciling. "
+                          "Do not repeat the POST.", code="outcome_unknown") from None
+        if self.lifecycle is not None:
+            await self.lifecycle.acknowledge(comment)
+        try:
+            after = await send("GET", f"issues/{before['id']}/comments/{comment['id']}",
+                               params={"fields": COMMENT_FIELDS})
+        except ConnectorError:
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Comment readback is unavailable; outcome is unknown.",
+                          code="outcome_unknown") from None
+        readback = scoped_comment(after)
+        if readback["id"] != comment["id"]:
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Comment readback identity is unavailable; outcome is unknown.",
+                          code="outcome_unknown")
+        if readback["text"] != desired["text"]:
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("conflict", "current_state", readback)
+            raise failure("Comment readback conflicts with the requested text. Do not repeat the POST.",
+                          code="outcome_conflict")
+        if self.lifecycle is not None:
+            await self.lifecycle.observe("confirmed", "current_state", readback)
+        return {"issue": {"id": before["id"], "idReadable": before["idReadable"],
+                          "project": before["project"]},
+                "comment": readback,
+                "evidence": "Exact comment text observed on readback; attribution is not proven.",
+                "atomic": False}
+
+    async def _create_article(self, name, args, config, send, read_article):
+        await self._project_in_scope(args["project"], config, send)
+        desired = {"project": {"id": args["project"]}, "summary": args["summary"], "content": args["content"]}
+        if any(config.token in value for value in (desired["summary"], desired["content"])):
+            raise failure("Do not write connection credential material into an article.",
+                          code="unsafe_edit_projection", dispatched=False)
+        if self.lifecycle is not None:
+            await self.lifecycle.prepare(None, desired)
+        try:
+            ack = await send("POST", "articles", json=desired, params={"fields": ARTICLE_FIELDS})
+            created = scoped_resource(ack, config, article=True)
+            if created["project"] != {"id": args["project"]}:
+                raise failure("YouTrack acknowledged an article in another project.")
+            if self.lifecycle is not None:
+                await self.lifecycle.acknowledge(created)
+        except ConnectorError as error:
+            if error.dispatched is False or error.rejected:
+                raise
+            # The article may exist, but nothing identifies it: never retry.
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Article creation outcome is unknown; search the project before reconciling. "
+                          "Do not repeat the POST.", code="outcome_unknown") from None
+        try:
+            after = await read_article(created["id"])
+        except ConnectorError:
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Created article readback is unavailable; outcome is unknown.",
+                          code="outcome_unknown") from None
+        if after["id"] != created["id"] or after["project"] != created["project"]:
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Created article readback identity is unavailable; outcome is unknown.",
+                          code="outcome_unknown")
+        if any(after[key] != value for key, value in desired.items()):
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("conflict", "current_state", after)
+            raise failure("Created article readback conflicts with the request. Do not repeat the POST.",
+                          code="outcome_conflict")
+        if self.lifecycle is not None:
+            await self.lifecycle.observe("confirmed", "current_state", after)
+        return {"article": after, "before_image": fingerprint(after), "created": True,
+                "reconciled_after_response_loss": False,
+                "evidence": "Summary and content observed on readback; attribution is not proven.",
+                "atomic": False}
+
+    async def _search(self, name, args, config, send):
+        index = args["project_index"]
+        if config.all_projects:
+            # Resolve the current scope from one bounded page of the projects the
+            # provider authorizes for this token; an empty page ends the scan.
+            page = collection(await send(
+                "GET", "admin/projects", params={"fields": "id", "$skip": index, "$top": 1},
+            ))
+            if not page:
+                return {"items": [], "scanned": 0, "next_arguments": None, "complete": True,
+                        "coverage": "literal search; offset pages are not a snapshot"}
+            project = page[0].get("id") if len(page) == 1 and isinstance(page[0], dict) else None
+            if not isinstance(project, str) or re.fullmatch(r"[0-9]+-[0-9]+", project) is None:
+                raise failure("YouTrack returned an invalid project page for this account.")
+        elif index >= len(config.project_ids):
+            raise failure("Invalid configured project index.", dispatched=False)
+        else:
+            project = config.project_ids[index]
+        article = name == "youtrack_article_search"
+        kind = "articles" if article else "issues"
+        rows = collection(await send(
+            "GET", f"admin/projects/{project}/{kind}",
+            params={"fields": ARTICLE_FIELDS if article else ISSUE_FIELDS,
+                    "$skip": args["skip"], "$top": args["page_size"]},
+        ))
+        normalized = [scoped_resource(row, config, article=article) for row in rows]
+        if any(row["project"]["id"] != project for row in normalized):
+            raise failure("YouTrack returned a resource from a different project collection.",
+                          code="project_out_of_scope")
+        body = "content" if article else "description"
+        matches = [row for row in normalized if args["query"].casefold() in (
+            (row["summary"] or "") + "\n" + (row[body] or "")
+        ).casefold()]
+        # A server cap can return fewer rows than $top; only an empty page is terminal.
+        if rows:
+            continuation = {**args, "skip": args["skip"] + len(rows)}
+        elif config.all_projects or index + 1 < len(config.project_ids):
+            # Account-wide scope advances to the next provider-authorized index.
+            continuation = {**args, "skip": 0, "project_index": index + 1}
+        else:
+            continuation = None
+        return {"items": matches, "scanned": len(rows), "next_arguments": continuation,
+                "complete": continuation is None, "coverage": "literal search; offset pages are not a snapshot"}
+
+    async def _issue(self, args, config, send):
+        fields = CUSTOM_ISSUE_FIELDS if args["custom_fields"] else ISSUE_FIELDS
+        issue, value = await self._issue_resource(args["issue_id"], config, send, fields=fields)
+        missing_fields = []
+        if args["custom_fields"]:
+            custom = collection(value.get("customFields"))
+            if any(not isinstance(item.get("id"), str) or not isinstance(item.get("name"), str)
+                   or "value" not in item for item in custom):
+                raise failure("YouTrack returned invalid custom fields.")
+            requested = set(args["custom_fields"])
+            issue["customFields"] = [{key: item[key] for key in ("id", "name", "value")}
+                                     for item in custom if item["name"] in requested]
+            if len({item["name"] for item in issue["customFields"]}) != len(issue["customFields"]):
+                raise failure("YouTrack returned ambiguous custom field names.")
+            missing_fields = sorted(requested - {item["name"] for item in custom})
+        comments = collection(await send(
+            "GET", f"issues/{issue['id']}/comments",
+            params={"fields": COMMENT_FIELDS, "$skip": args["skip"], "$top": args["page_size"]},
+        ))
+        if len(comments) > args["page_size"] or any("id" not in row or "text" not in row or (
+            row["text"] is not None and not isinstance(row["text"], str)
+        ) for row in comments):
+            raise failure("YouTrack returned incomplete issue comments.")
+        links = []
+        link_gap = None
+        if args["link_depth"]:
+            links, link_gap = await self._issue_links(issue, args, config, send)
+        # Re-resolve actual project after the nested reads, before releasing contents.
+        current = scoped_resource(await send(
+            "GET", f"issues/{issue['id']}", params={"fields": ISSUE_FIELDS},
+        ), config, article=False)
+        if current["id"] != issue["id"] or current["project"] != issue["project"]:
+            raise failure("Issue project changed while reading comments.", code="project_out_of_scope")
+        continuation = {**args, "skip": args["skip"] + len(comments)} if comments else None
+        changed = current["updated"] != issue["updated"]
+        return {"issue": issue, "comments": [
+            {key: row.get(key) for key in ("id", "text", "created", "updated", "deleted", "author")}
+            for row in comments
+        ], "links": links, "link_gap": link_gap, "missing_custom_fields": missing_fields,
+            "next_arguments": continuation,
+            "complete": continuation is None and not changed and link_gap is None and not missing_fields,
+            "source_changed": changed,
+            "coverage": "full description; accessible comments page; no attachments or activity history"}
+
+    async def _issue_links(self, root, args, config, send):
+        """Traverse bounded, scoped issue links; only an empty page proves termination."""
+        visited = {root["id"]}
+        pending = [(root, 0)]
+        edges = []
+        pages = 0
+
+        async def page(path, *, fields, skip):
+            nonlocal pages
+            if pages >= args["link_pages"]:
+                return None
+            rows = collection(await send("GET", path, params={"fields": fields,
+                                                                "$skip": skip, "$top": args["page_size"]}))
+            if len(rows) > args["page_size"]:
+                raise failure("YouTrack returned more link items than the requested page.")
+            pages += 1
+            return rows
+
+        while pending:
+            source, depth = pending.pop(0)
+            if depth >= args["link_depth"]:
+                current = scoped_resource(await send("GET", f"issues/{source['id']}",
+                                                     params={"fields": ISSUE_FIELDS}), config, article=False)
+                if current["id"] != source["id"] or current["project"] != source["project"]:
+                    raise failure("Linked issue project changed during traversal.", code="project_out_of_scope")
+                if current["updated"] != source["updated"]:
+                    return edges, "source_changed"
+                continue
+            link_skip = 0
+            while True:
+                kinds = await page(f"issues/{source['id']}/links", fields=LINK_FIELDS, skip=link_skip)
+                if kinds is None:
+                    return edges, "limit_pages"
+                if not kinds:
+                    break
+                for kind in kinds:
+                    link_id = kind.get("id")
+                    link_type = kind.get("linkType")
+                    if (not isinstance(link_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", link_id)
+                            or kind.get("direction") not in {"INWARD", "OUTWARD", "BOTH"}
+                            or not isinstance(link_type, dict) or not isinstance(link_type.get("id"), str)
+                            or not isinstance(link_type.get("name"), str)):
+                        raise failure("YouTrack returned an invalid issue link identity.")
+                    skip = 0
+                    while True:
+                        rows = await page(f"issues/{source['id']}/links/{link_id}/issues", fields=ISSUE_FIELDS, skip=skip)
+                        if rows is None:
+                            return edges, "limit_pages"
+                        if not rows:
+                            break
+                        for row in rows:
+                            target = scoped_resource(row, config, article=False)
+                            if len(edges) >= args["link_items"]:
+                                return edges, "limit_items"
+                            edges.append({"source": source["id"], "link_id": link_id,
+                                          "direction": kind["direction"],
+                                          "link_type": {"id": link_type["id"], "name": link_type["name"]},
+                                          "issue": target})
+                            if target["id"] not in visited:
+                                visited.add(target["id"])
+                                pending.append((target, depth + 1))
+                        skip += len(rows)
+                link_skip += len(kinds)
+            current = scoped_resource(await send("GET", f"issues/{source['id']}",
+                                                 params={"fields": ISSUE_FIELDS}), config, article=False)
+            if current["id"] != source["id"] or current["project"] != source["project"]:
+                raise failure("Issue project changed during link traversal.", code="project_out_of_scope")
+            if current["updated"] != source["updated"]:
+                return edges, "source_changed"
+        return edges, None

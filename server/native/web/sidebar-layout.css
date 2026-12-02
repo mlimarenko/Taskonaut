@@ -1,0 +1,407 @@
+/* Keep a readable two-line rail while giving the session list more room. */
+.app > .sidebar {
+  gap: 2px;
+  padding: 8px 10px 8px;
+}
+
+/* The rail's one primary action: a filled row whose weight and accent plus
+   separate it from the plain destinations below it. Font size, weight and the
+   14px control text come from the shared Button owner. */
+.sidebar > .new-chat {
+  border: 0;
+  border-radius: 8px;
+  background: var(--ui-secondary);
+  color: var(--ui-foreground);
+}
+.sidebar > .new-chat:hover { background: var(--ui-selection); }
+.sidebar > .new-chat svg { color: var(--ui-primary); }
+.sidebar .rail-palette-trigger { justify-content: center; flex: none; border: 0; border-radius: 6px; width: 28px; height: 28px; min-height: 28px; padding: 0; color: var(--ui-foreground); }
+/* Only the local weight and tighter rail radius differ from the shared Button. */
+.sidebar .rail-button { font-weight: 400; border-radius: 6px; }
+.sidebar .session-title { font-size: 14px; }
+
+.sidebar > .new-chat,
+.sidebar > .rail-button {
+  gap: 9px;
+  padding: 0 10px;
+}
+.sidebar > .new-chat { height: 34px; min-height: 34px; }
+.sidebar > .rail-button { height: 32px; min-height: 32px; }
+
+/* Session list header: the divisions inside the rail, not another toolbar.
+   The top rule separates the workspace tools from the conversation list. */
+.sidebar > .rail-caption {
+  flex: none;
+  min-height: 34px;
+  gap: 4px;
+  margin-top: 8px;
+  margin-bottom: 0;
+  padding: 10px 2px 2px 6px;
+  font-weight: 500;
+}
+.sidebar > .rail-caption > span { gap: 8px; }
+.sidebar > .rail-caption > span small { font-variant-numeric: tabular-nums; }
+/* List actions keep their place but lose the foreground weight, so the caption
+   label and the session titles below it stay the read. */
+.sidebar > .rail-caption > div { gap: 2px; }
+.sidebar > .rail-caption > div button { width: 30px; height: 30px; min-height: 30px; padding: 0; color: var(--ui-muted); }
+.sidebar > .rail-caption > div button:is(:hover, :focus-visible) { color: var(--ui-foreground); }
+.sidebar > .rail-caption > div button[aria-pressed="true"] { color: var(--ui-primary); }
+.sidebar .session-group { margin-bottom: 8px; }
+/* Group headings are structure, not content: muted 12px labels above the
+   session titles, which stay the first read. */
+.sidebar .session-group-toggle {
+  height: 28px;
+  min-height: 28px;
+  min-block-size: 28px;
+  gap: 6px;
+  padding: 2px 6px;
+  padding-inline-start: 10px;
+  color: var(--ui-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.sidebar .session-group-toggle small { font-variant-numeric: tabular-nums; }
+.sidebar .session-group-toggle:is(:hover, :focus-visible) { color: var(--ui-foreground); }
+.sidebar .session-group-toggle svg { opacity: .75; }
+.sidebar .session-group-heading > button:not(.session-group-toggle) {
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+}
+.sidebar .folder-empty { padding: 2px 10px 6px 10px; font-size: 12px; line-height: 18px; }
+
+/* Identity first, then its four controls distributed evenly across the rail:
+   one row cannot hold the user name and the account controls in 224px without
+   truncating the name to noise. */
+.sidebar > .account {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: center;
+  justify-items: center;
+  gap: 2px;
+  padding: 8px 2px 0;
+  font-size: 14px;
+}
+.sidebar > .account > .account-name {
+  grid-column: 1 / -1;
+  justify-self: stretch;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-inline: 6px;
+  font-weight: 500;
+  color: var(--ui-foreground);
+}
+.sidebar > .account > :is(button, .language-selector) { width: 32px; height: 32px; min-height: 32px; }
+.sidebar > .account > button { padding: 0; color: var(--ui-muted); }
+.sidebar > .account .language-trigger { color: var(--ui-muted); }
+.sidebar > .account > button:is(:hover, :focus-visible) { color: var(--ui-foreground); }
+.sidebar > .account .language-selector:is(:hover, :focus-within) .language-trigger { color: var(--ui-foreground); }
+.sidebar :is(a, button, input):focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
+
+/* Extend only the scrolling list through the sidebar's 12px inline padding.
+   Classic gutters stay outside the rows; the row padding also clears overlay thumbs. */
+.sidebar .session-list {
+  margin-inline: -10px;
+  padding: 0 6px 8px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-gutter: stable both-edges;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ui-control-border) transparent;
+}
+
+.sidebar .session-list::-webkit-scrollbar { width: 8px; }
+.sidebar .session-list::-webkit-scrollbar-thumb {
+  background: var(--ui-control-border);
+  background-clip: padding-box;
+  border: 2px solid transparent;
+  border-radius: 8px;
+}
+
+.sidebar .session-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 0 4px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 2px 4px;
+  margin-block: 2px;
+  border-radius: 6px;
+}
+
+/* Titles start at the row edge. The rail has no leading icon slot, so a long
+   session name keeps the width that a dot and its gap used to take. */
+.sidebar .session-row > a {
+  grid-column: 1;
+  grid-row: 1;
+  align-items: center;
+  padding: 0 6px;
+  min-height: 26px;
+  line-height: 20px;
+}
+
+.sidebar .session-branch { min-width: 0; }
+.sidebar .session-children {
+  margin-inline-start: 8px;
+  padding-inline-start: 24px;
+  border-inline-start: 1px solid var(--ui-border);
+}
+.sidebar .session-child { min-height: 44px; }
+/* Only an expandable session reserves the start of its row, for the chevron. */
+.sidebar .session-row.session-parent > a { padding-inline-start: 30px; }
+.sidebar .session-children-toggle {
+  position: absolute;
+  z-index: 1;
+  inset-inline-start: 8px;
+  top: 4px;
+  width: 20px;
+  height: 22px;
+  min-height: 22px;
+  min-inline-size: 20px;
+  min-block-size: 22px;
+  padding: 0;
+}
+.sidebar .session-children-toggle .closed { transform: rotate(-90deg); }
+
+/* Stretch the native link over the timestamp and row padding, retaining
+   keyboard navigation, modifier clicks and the non-link deleted state. */
+.sidebar .session-row > a[href]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 8px;
+}
+
+.sidebar .session-row > a[href]:focus-visible {
+  outline: none; /* The stretched link below draws the full-row focus ring. */
+}
+
+.sidebar .session-row > a[href]:focus-visible::after {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: -2px;
+}
+
+/* Independent controls stay above the link without nesting them inside it. */
+.sidebar .session-row-actions,
+.sidebar button.session-pr-indicator {
+  position: relative;
+  z-index: 1;
+}
+
+.sidebar .session-row .session-indicator {
+  grid-column: 3;
+  grid-row: 1;
+  margin: 0 4px;
+  width: 7px;
+  height: 7px;
+}
+
+.sidebar .session-row .session-title { min-width: 0; }
+.sidebar .session-row[draggable="true"] > a { cursor: grab; }
+.sidebar .session-row.session-dragging { opacity: .55; }
+.sidebar .session-group.session-drop-target,
+.sidebar .session-list.session-drop-target {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: -2px;
+  border-radius: 8px;
+  background: var(--ui-secondary);
+}
+.sidebar .sidebar-drop-notice {
+  margin: 0;
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ui-muted);
+}
+
+.sidebar .session-row-actions {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  width: 0;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Keep the controls in the tab order; focusing one reveals its whole group. */
+.sidebar .session-row:is(:hover, :has(:focus-visible), :has([data-state="open"])) .session-row-actions {
+  width: auto;
+  overflow: visible;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* On precise pointers the revealed controls overlay the row end instead of
+   taking grid width from the title, so hovering a row never reflows the list.
+   Touch layouts keep the controls in their own row and always visible. */
+@media (hover: hover) and (pointer: fine) and (min-width: 601px) {
+  .sidebar .session-row-actions {
+    position: absolute;
+    z-index: 2;
+    grid-column: auto;
+    grid-row: auto;
+    inset-inline-end: 20px;
+    top: 2px;
+    width: auto;
+    overflow: visible;
+    padding-inline: 4px;
+    border-radius: 6px;
+    background: var(--ui-secondary);
+  }
+  .sidebar .session-row.selected .session-row-actions { background: var(--ui-selection); }
+}
+
+.sidebar .session-row-actions > button {
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+  min-inline-size: 26px;
+  min-block-size: 26px;
+  padding: 0;
+  flex: none;
+}
+
+.sidebar .session-row .session-row-actions .session-menu-trigger { opacity: 1; }
+.sidebar .session-row-actions > button[aria-pressed="true"] { color: var(--ui-primary); }
+/* The current conversation keeps one unmistakable cue: style.css owns the
+   selection fill, so this accent and weight carry it without colour alone and
+   survive focus, which otherwise repaints the row as a hovered one. */
+.sidebar .session-row.selected > a[href]::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--ui-primary);
+}
+.sidebar .session-row.selected .session-title { font-weight: 550; }
+.sidebar .session-row:focus-within:not(.selected) { background: var(--ui-secondary); color: var(--ui-foreground); }
+.sidebar .session-row button:focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: -2px;
+}
+
+.sidebar .session-row-meta {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 0;
+  min-width: 0;
+  padding: 0 6px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ui-muted);
+}
+
+.sidebar .session-meta-item { display: inline-flex; align-items: center; min-width: 0; gap: 8px; }
+.sidebar .session-meta-separator { color: var(--ui-muted); }
+.sidebar .session-meta-item + .session-meta-item .session-meta-separator { margin-inline-start: 8px; }
+/* Status text stays secondary; the row dot and the selected row's accent carry
+   state, while warnings and failures keep their own colour. */
+.sidebar .session-meta-status { color: var(--ui-muted); }
+.sidebar .session-meta-status.needs-input { color: var(--ui-warning); }
+.sidebar .session-meta-status.failed, .sidebar .session-indicator.failed { color: var(--ui-danger); }
+.sidebar .session-indicator.failed { background: var(--ui-danger); }
+.sidebar .session-indicator.quiet { visibility: hidden; }
+.sidebar .session-slack-logo { display: block; flex: none; width: 14px; height: 14px; }
+.sidebar .session-pr-indicator,
+.sidebar .session-pr-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sidebar .session-pr-indicator {
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 20px;
+  min-block-size: 20px;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 400;
+  white-space: normal;
+  text-align: start;
+  border-radius: 6px;
+}
+
+.sidebar .session-pr-indicator svg { width: 13px; height: 13px; }
+.sidebar .session-pr-count { font-variant-numeric: tabular-nums; }
+.sidebar .session-pr-ready { color: var(--ui-success); --session-pr-fill: var(--ui-success-bg); }
+.sidebar .session-pr-merged { color: var(--ui-merged); --session-pr-fill: var(--ui-merged-bg); }
+.sidebar .session-pr-closed { color: var(--ui-danger); --session-pr-fill: var(--ui-danger-bg); }
+.sidebar .session-pr-draft { color: var(--ui-foreground); --session-pr-fill: var(--ui-secondary); }
+.sidebar .session-pr-content { background: transparent; }
+
+/* Popovers are portaled outside the sidebar, so use a dedicated class. */
+.native-session-menu.sidebar-pr-menu > p { padding: 6px 8px; color: var(--ui-muted); font-size: 12px; }
+.native-session-menu.sidebar-pr-menu > button {
+  width: 100%;
+  height: auto;
+  min-height: 40px;
+  justify-content: flex-start;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px;
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.native-session-menu.sidebar-pr-menu > button > svg { margin-top: 3px; }
+.native-session-menu.sidebar-pr-menu > button > span { min-width: 0; }
+.native-session-menu.sidebar-pr-menu button:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
+
+@media (hover: none), (pointer: coarse), (max-width: 600px) {
+  .sidebar .session-children-toggle { width: 44px; height: 44px; min-height: 44px; top: 2px; inset-inline-start: 10px; }
+  .sidebar .session-children { padding-inline-start: 52px; }
+  .sidebar .session-row.session-parent > a { padding-inline-start: 56px; }
+  .sidebar > .new-chat,
+  .sidebar > .rail-button { height: 44px; min-height: 44px; }
+  .sidebar > .account > :is(button, .language-selector),
+  .sidebar .rail-caption button,
+  .sidebar > .rail-caption > div button,
+  .sidebar .session-group-heading > button:not(.session-group-toggle) { width: 44px; height: 44px; min-height: 44px; }
+  .sidebar .session-row > a { grid-column: 1 / 3; min-height: 44px; align-items: center; }
+  .sidebar .session-row .session-indicator { margin-top: 0; }
+  .sidebar .session-row-actions {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    justify-self: end;
+  }
+  .sidebar .session-row-actions > button { width: 44px; height: 44px; min-height: 44px; }
+  .sidebar button.session-pr-indicator { min-height: 44px; }
+  .sidebar .session-group-toggle,
+  .sidebar .session-group-heading > button,
+  .sidebar .rail-caption button { min-height: 44px; height: 44px; }
+  .native-session-menu.sidebar-pr-menu > button { min-height: 44px; }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .sidebar .session-row-actions { width: auto; overflow: visible; opacity: 1; pointer-events: auto; }
+}
+
+.sidebar .rail-destinations { gap: 2px; margin-bottom: 6px; }
+.sidebar .rail-destinations .rail-button { min-height: 32px; height: 32px; padding-inline: 10px; gap: 9px; color: var(--ui-foreground); }
+.sidebar .rail-destinations .rail-button svg, .sidebar > .new-chat svg { width: 15px; height: 15px; }
+/* Destination icons are navigation cues, not decoration: muted until the row
+   is used, so the labels and the primary new-session row read first. */
+.sidebar .rail-destinations .rail-button svg { color: var(--ui-muted); }
+.sidebar .rail-destinations .rail-button:is(:hover, :focus-visible) svg { color: var(--ui-foreground); }
+.sidebar .rail-destinations .rail-button:hover { color: var(--ui-foreground); }
+@media (max-width: 600px), (pointer: coarse) {
+  .sidebar .rail-destinations .rail-button { min-height: 44px; height: 44px; }
+  .sidebar .rail-palette-trigger { min-width: 44px; min-height: 44px; }
+}

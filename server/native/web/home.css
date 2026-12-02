@@ -1,0 +1,37 @@
+.home { height: 100%; overflow: auto; position: relative; isolation: isolate; display: flex; align-items: flex-start; padding: clamp(40px, 13dvh, 132px) var(--ui-chat-gutter) 40px; }
+.home-content { position: relative; width: 100%; max-width: var(--ui-chat-width); margin: 0 auto; text-align: left; }
+.home-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; margin-bottom: 20px; }
+.home-title { display: flex; align-items: center; gap: 13px; min-width: 0; }
+.home-header h1 { margin: 0; font: 650 clamp(26px, 3.3vw, 40px)/1.13 var(--ui-font); letter-spacing: -.035em; }
+.home-form { text-align: left; }
+.home-connection-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 12px; }
+.home-privacy-toggle { color: var(--ui-muted); font-size: 12px; height: 36px; padding-inline: 8px; }
+.home-privacy-toggle:hover { color: var(--ui-foreground); }
+.home-privacy-toggle[aria-pressed="true"] { color: var(--ui-primary); background: var(--ui-secondary); }
+.home-starters { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 14px; }
+.home-starters[aria-hidden="true"] { display: none; }
+.home-starters > button { display: inline-flex; justify-content: flex-start; height: 34px; min-height: 34px; padding-inline: 10px; gap: 7px; border-radius: 8px; color: var(--ui-foreground); font-size: 13px; font-weight: 500; }
+.home-starters > button:hover { background: var(--ui-secondary); }
+.home-starters > button:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 1px; }
+.home-starters > button > svg { width: 14px; height: 14px; color: var(--ui-muted); }
+.home-recent { margin-top: clamp(22px, 4vw, 40px); padding-top: 14px; border-top: 1px solid var(--ui-border); }
+.home-recent-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; }
+.home-recent h2 { margin: 0; font-size: 16px; font-weight: 650; }
+.home-recent-header button, .home-recent > p { font-size: 12px; }
+.home-recent ul { list-style: none; padding: 0; margin: 4px 0 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.home-recent li { min-width: 0; }
+.home-recent .home-recent-link { display: flex; justify-content: flex-start; width: 100%; min-width: 0; height: 42px; gap: 10px; padding: 6px 8px; font-size: 14px; font-weight: 500; }
+.home-recent-link > span:not(.home-recent-age) { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-recent-link .home-recent-age { flex: none; margin-left: auto; color: var(--ui-muted); font-size: 12px; white-space: nowrap; }
+@media (max-width: 600px) {
+  /* Clear the fixed mobile navigation trigger above the heading. */
+  .home { padding: 64px 16px 32px; }
+  .home-header { margin-bottom: 12px; }
+  .home-title { gap: 9px; }
+  .home-mark { width: 32px; height: 32px; }
+  .home-input-hint { display: none; }
+  .home-privacy-toggle { padding-inline: 5px; min-height: 44px; gap: 4px; }
+  .home-recent .home-recent-link { min-height: 44px; height: auto; padding-block: 8px; }
+  .home-starters { margin-top: 12px; }
+  .home-starters > button { min-height: 44px; height: auto; }
+}

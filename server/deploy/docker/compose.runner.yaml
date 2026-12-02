@@ -1,0 +1,115 @@
+services:
+  runner-prepare:
+    profiles: [runner-preparation]
+    image: ${TASKONAUT_IMAGE:?Select the server image}
+    entrypoint: ["/app/.venv/bin/python", "-I", "-c", "from taskonaut.install_config import prepare_shell_storage; prepare_shell_storage()"]
+    environment:
+      TASKONAUT_RUNNER_CAPACITY: ${TASKONAUT_RUNNER_CAPACITY:?Configure the shell slot first}
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      disable: true
+    volumes:
+      - &projects {type: volume, source: runner-projects, target: /workspace, volume: {nocopy: true}}
+      - &downloads {type: volume, source: runner-downloads, target: /downloads, volume: {nocopy: true}}
+      - &home {type: volume, source: runner-home, target: /home/taskonaut, volume: {nocopy: true}}
+      - &journal {type: volume, source: runner-journal, target: /var/lib/taskonaut-runtime, volume: {nocopy: true}}
+      - runner-public:/etc/taskonaut
+  runner-signer:
+    image: ${TASKONAUT_IMAGE:?Select the server image}
+    entrypoint: ["/app/.venv/bin/python", "-I", "-m", "taskonaut.compose_runner_authority"]
+    command:
+      - --directory
+      - /signer/private
+      - renew
+      - --installation
+      - ${TASKONAUT_INSTALLATION_ID:?Select the installation ID}
+      - --destination
+      - /projection/token
+      - --public-directory
+      - /public
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - runner-signer:/signer
+      - runner-public:/public
+      - runner-assertion:/projection
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-I", "-c", "import sys; from taskonaut.compose_runner_authority import read_installation_readiness; read_installation_readiness('/public/runner-readiness.json', sys.argv[1])", "${TASKONAUT_INSTALLATION_ID:?Select the installation ID}"]
+      interval: 15s
+      timeout: 5s
+      start_period: 5s
+    restart: unless-stopped
+  runner:
+    image: ${TASKONAUT_RUNNER_IMAGE:?Select the verified runner image digest}
+    command: ["--mode", "shell"]
+    depends_on:
+      runner-signer:
+        condition: service_healthy
+    networks: [runner-control]
+    read_only: true
+    ipc: none
+    init: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL, DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 1
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=67108864,nr_inodes=8192,mode=1777
+      - /dev/shm:rw,nosuid,nodev,noexec,size=16777216,nr_inodes=2048,mode=1777
+    volumes:
+      - *projects
+      - *downloads
+      - *home
+      - *journal
+      - runner-public:/etc/taskonaut:ro
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+  worker:
+    networks: [default, runner-control]
+    environment:
+      TASKONAUT_RUNNER_IDENTITY_TOKEN_FILE: /run/taskonaut-worker/token
+      TASKONAUT_RUNNER_PUBLIC_READINESS_FILE: /run/taskonaut-runner/runner-readiness.json
+    volumes:
+      - runner-assertion:/run/taskonaut-worker:ro
+      - runner-public:/run/taskonaut-runner:ro
+    depends_on:
+      runner:
+        condition: service_healthy
+  api:
+    environment:
+      TASKONAUT_RUNNER_PUBLIC_READINESS_FILE: /run/taskonaut-runner/runner-readiness.json
+    volumes:
+      - runner-public:/run/taskonaut-runner:ro
+networks:
+  runner-control:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+volumes:
+  runner-signer:
+  runner-public:
+  runner-assertion:
+  runner-projects:
+    name: ${COMPOSE_PROJECT_NAME}-runner-projects
+    external: true
+  runner-downloads:
+    name: ${COMPOSE_PROJECT_NAME}-runner-downloads
+    external: true
+  runner-home:
+    name: ${COMPOSE_PROJECT_NAME}-runner-home
+    external: true
+  runner-journal:
+    name: ${COMPOSE_PROJECT_NAME}-runner-journal
+    external: true

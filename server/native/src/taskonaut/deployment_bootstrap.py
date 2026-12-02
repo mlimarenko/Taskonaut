@@ -1,0 +1,132 @@
+"""Explicit fresh-install schema preparation; no application or worker startup."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .product_drain import PausePin
+
+import psycopg
+from psycopg import sql
+
+from .deployment_checks import settings
+from .deployment_config import InstallationError
+from .postgres import create_engine
+
+
+@asynccontextmanager
+async def installation_lock(values: Mapping[str, str]):
+    async with await psycopg.AsyncConnection.connect(
+        values["TASKONAUT_DATABASE_URL"], connect_timeout=5, autocommit=True,
+    ) as connection:
+        cursor = await connection.execute(
+            "SELECT pg_try_advisory_lock(hashtextextended(%s,0))",
+            ("taskonaut-install:" + values["TASKONAUT_NATIVE_DATABASE_SCHEMA"],),
+        )
+        row = await cursor.fetchone()
+        if not row or not row[0]:
+            raise InstallationError("Another installer owns this database namespace; wait for it to finish.")
+        yield
+
+
+def require_empty(values: Mapping[str, str]) -> None:
+    schemas = [values["TASKONAUT_NATIVE_DATABASE_SCHEMA"]]
+    if values["TASKONAUT_PRODUCT_MODE"] == "existing":
+        schemas.append(values["TASKONAUT_DATABASE_SCHEMA"])
+    with psycopg.connect(values["TASKONAUT_DATABASE_URL"], connect_timeout=5) as connection:
+        for schema in schemas:
+            populated = connection.execute(
+                "SELECT 1 FROM pg_class WHERE relnamespace=to_regnamespace(%s) LIMIT 1", (schema,),
+            ).fetchone()
+            if populated:
+                raise InstallationError(
+                    "The target schema already contains data. Restore installation.json or use the reviewed migration procedure."
+                )
+
+
+def source_upgrade_state(values: Mapping[str, str]) -> str:
+    """Admit only the exact source baseline receipt."""
+    from app.schema_migrations import SCHEMA_REVISION
+
+    from .product_config import load_product_config
+    from .product_deployment import verify_product_schema
+
+    config = load_product_config(values)
+    with psycopg.connect(values["TASKONAUT_DATABASE_URL"], connect_timeout=5) as connection:
+        row = connection.execute(sql.SQL("SELECT revision,dirty FROM {}.schema_state WHERE id=1").format(
+            sql.Identifier(values["TASKONAUT_DATABASE_SCHEMA"]))).fetchone()
+    if row != (SCHEMA_REVISION, 0):
+        raise InstallationError("Source schema state is not the current baseline; fresh provisioning is required.")
+    verify_product_schema(config)
+    return "current"
+
+
+async def provision(
+    values: Mapping[str, str], *, fresh: bool, expected_pause: PausePin | None = None,
+    predecessor: bool = True, recovery: bool = False,
+) -> dict:
+    from .product_config import load_product_config
+    from .product_start import provision_product_schemas
+
+    if values["TASKONAUT_PRODUCT_MODE"] == "existing":
+        schema = values["TASKONAUT_DATABASE_SCHEMA"]
+        if fresh:
+            def create_schema() -> None:
+                with psycopg.connect(values["TASKONAUT_DATABASE_URL"], connect_timeout=5) as connection:
+                    connection.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
+            await asyncio.to_thread(create_schema)
+        config = load_product_config(values)
+        assert config is not None
+        return await provision_product_schemas(config, fresh=fresh, recovery=recovery,
+                                               expected_pause=expected_pause, predecessor=predecessor)
+
+    from .database import Database
+    from .product_schema import provision_product_schema, verify_product_schema
+    from .security import Security
+    from .stores import NativeStores
+
+    configured = settings(values)
+    engine = create_engine(configured.sqlalchemy_url)
+    stores = NativeStores(configured)
+    try:
+        revision = await provision_product_schema(engine, schema=configured.database_schema)
+        await stores.start(provision=True)
+        if fresh:
+            bootstrap = configured.model_copy(update={"native_schema_mode": "bootstrap"})
+            database = Database(bootstrap, Security(bootstrap.master_key))
+            try:
+                await database.start()
+            finally:
+                await database.close()
+        await verify_product_schema(engine, schema=configured.database_schema)
+        return {"native": {"app_schema": revision, "harness_schema": "provisioned"}}
+    finally:
+        await stores.close()
+        await engine.dispose()
+
+
+async def verify(values: Mapping[str, str]) -> dict:
+    from .product_config import load_product_config
+    from .product_start import prepare_native_schema
+
+    if values["TASKONAUT_PRODUCT_MODE"] == "existing":
+        config = load_product_config(values)
+        assert config is not None
+        return await prepare_native_schema(config, apply=False)
+    from .product_schema import verify_product_schema
+    from .stores import NativeStores
+
+    configured = settings(values)
+    engine = create_engine(configured.sqlalchemy_url)
+    stores = NativeStores(configured)
+    try:
+        await verify_product_schema(engine, schema=configured.database_schema)
+        await stores.start()
+        return {"app_schema": "verified", "harness_schema": "verified"}
+    finally:
+        await stores.close()
+        await engine.dispose()

@@ -1,0 +1,20 @@
+.ns-badge.ns-status { gap: 6px; white-space: normal; }
+.ns-empty { display: flex; align-items: flex-start; flex-direction: column; gap: 12px; padding: 28px 24px; border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-subtle); }
+.ns-empty p { color: var(--ui-muted); max-width: 65ch; overflow-wrap: anywhere; }
+.ns-empty[data-empty="unavailable"] { border-color: var(--ui-danger-border); }
+.ns-empty[data-empty="unavailable"] > :is(h2, h3) { color: var(--ui-danger); }
+.ns-result-count { margin: 0; color: var(--ui-muted); font-size: var(--ui-text-control); font-variant-numeric: tabular-nums; }
+@media (max-width: 600px) {
+  .ns-empty { padding: 24px 16px; }
+}
+.ns-badge.ns-status .ns-status-icon { flex: none; width: 12px; height: 12px; }
+.ns-badge.ns-status[data-tone="success"] { background: var(--ui-success-bg); color: var(--ui-success); }
+.ns-badge.ns-status[data-tone="warning"] { background: var(--ui-warning-bg); color: var(--ui-warning); }
+.ns-badge.ns-status[data-tone="danger"] { background: var(--ui-danger-bg); color: var(--ui-danger); }
+.ns-badge.ns-status[data-tone="disabled"] { background: var(--ui-secondary); color: var(--ui-muted); }
+.ns-badge.ns-status[data-tone="progress"] { background: var(--ui-secondary); color: var(--ui-primary); }
+.ns-badge.ns-status[data-tone="neutral"] { background: var(--ui-secondary); color: var(--ui-foreground); }
+.ns-record-meta { margin: 4px 0 0; color: var(--ui-muted); font-size: var(--ui-text-meta); overflow-wrap: anywhere; }
+.ns-record-link { color: inherit; text-decoration: none; }
+.ns-record-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.ns-record-link:focus-visible { outline: 2px solid var(--ui-focus-border); outline-offset: 2px; border-radius: 2px; }

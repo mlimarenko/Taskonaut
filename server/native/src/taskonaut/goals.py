@@ -1,0 +1,941 @@
+"""Goal controls and idempotent continuation through ordinary native turns.
+
+Every writer fences the requester, then the session. The dispatcher reads only
+settled native results and admits the next turn in that same transaction.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING, Any, cast
+
+from app.piping_mcp import MCP_OPERATION
+from fastapi import HTTPException
+from pydantic import TypeAdapter
+from sqlalchemy import exists, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .agent_graph_contracts import GraphReference
+from .contracts import Grant, NewMessage, PreparedTurn, RunScope
+from .delegation_models import DelegatedSession
+from .goal_contracts import (
+    GOAL_CONTROL_TOOLS,
+    INFRASTRUCTURE_WRITE_ALLOWANCES,
+    WORKSPACE_TOOL_EFFECTS,
+    EngineeringGoalTerms,
+    GoalContractSnapshot,
+    GoalEffect,
+    connector_goal_effect,
+)
+from .goal_models import Goal, GoalReceipt, GoalTurn
+from .model_catalog import ModelSelection
+from .models import Effect, Message, MessageSource, Session, Turn, TurnImage, User, now
+from .swarm_models import SwarmMember
+
+if TYPE_CHECKING:
+    from .database import Database
+
+BUSY = ("queued", "starting", "running", "saving", "waiting", "steering", "signal_sent", "accepted")
+HELP = "Use /goal <objective>, /goal edit <objective>, /goal pause, /goal resume, or /goal clear."
+COMMAND = re.compile(r"^/goal(?:\s|$)")
+
+
+@dataclass(frozen=True)
+class GoalToolAdmission:
+    """The canonical target and effect one admitted tool call would touch."""
+
+    target: str
+    effect: GoalEffect
+
+
+def is_goal_command(prompt: str) -> bool:
+    return not prompt.startswith(("    ", "\t")) and bool(COMMAND.match(prompt.lstrip()))
+
+
+def parse_command(prompt: str) -> tuple[str, str, int | None]:
+    value = prompt.strip()[5:].strip()
+    if not value:
+        return "view", "", None
+    if value in {"pause", "resume", "clear"}:
+        return value, "", None
+    action = "edit" if re.match(r"edit(?:\s|$)", value) else "set"
+    if action == "edit":
+        value = value[4:].strip()
+    budget = None
+    if value.startswith("--budget"):
+        match = re.match(r"--budget\s+([1-9]\d{0,8}|none)\s+(.+)", value, re.DOTALL)
+        if not match:
+            raise HTTPException(422, "Use /goal --budget <positive token count> <objective>.")
+        budget, value = int(match[1]) if match[1] != "none" else None, match[2].strip()
+    if not value or len(value) > 4000:
+        raise HTTPException(422, "A goal objective must contain 1–4,000 characters. " + HELP)
+    return action, value, budget
+
+
+class Goals:
+    def __init__(self, database: Database):
+        self.database = database
+
+    @staticmethod
+    def turn_tokens(turn: Turn) -> int:
+        usage = json.loads(turn.usage)
+        return max(0, int(usage.get("input_tokens", 0))) + max(0, int(usage.get("output_tokens", 0)))
+
+    def contract(self, goal: Goal) -> GoalContractSnapshot | None:
+        if goal.contract_terms is None:
+            return None
+        return GoalContractSnapshot(
+            generation=goal.generation, session_id=goal.session_id,
+            objective=self.database.security.unseal(goal.objective).decode(),
+            terms=EngineeringGoalTerms.model_validate_json(self.database.security.unseal(goal.contract_terms)),
+        )
+
+    def check_deadline(self, goal: Goal) -> None:
+        contract = self.contract(goal)
+        if contract is not None and contract.terms.expired(datetime.now(UTC)):
+            raise PermissionError("The engineering goal deadline expired. The owner must reauthorize its terms.")
+
+    @staticmethod
+    def bind_targets(terms: EngineeringGoalTerms, session_id: str, grants: list[Grant]) -> None:
+        known = {f"workspace:{session_id}", *(f"grant:{grant.id}" for grant in grants)}
+        if not set(terms.allowed_targets) <= known:
+            raise HTTPException(422, "Engineering targets must reference selected grant IDs or this session workspace.")
+        from .acceptance_contracts import (
+            BrowserAcceptancePolicy,
+            GitAcceptancePolicy,
+            ResearchAcceptancePolicy,
+        )
+
+        policy = terms.acceptance_policy
+        if terms.acceptance_phase == "operation":
+            if policy is not None or terms.runtime_requirement is not None or terms.deployment is not None:
+                raise HTTPException(422, "Operation acceptance has no Git policy; it requires authenticated resource terms.")
+            return
+        if policy is None:
+            return  # Historical/absent policy remains blocked, never inferred.
+        if isinstance(policy, BrowserAcceptancePolicy):
+            if terms.acceptance_phase != "research":
+                raise HTTPException(422, "Browser acceptance is a research-phase verification.")
+            required = {"read", "write"} if policy.allow_mutations else {"read"}
+            if (f"workspace:{session_id}" not in terms.allowed_targets
+                    or not required <= set(terms.allowed_effects)):
+                raise HTTPException(
+                    422, "Browser acceptance requires the session workspace target and its read/write allowance.",
+                )
+            return
+        if terms.acceptance_phase == "research":
+            if not isinstance(policy, ResearchAcceptancePolicy) or terms.runtime_requirement is not None:
+                raise HTTPException(422, "Research requires owner-authored coverage and no runtime/Git identity.")
+        else:
+            if not isinstance(policy, GitAcceptancePolicy):
+                raise HTTPException(422, "Source/runtime acceptance requires an explicit GitLab policy.")
+            selected = [grant for grant in grants if grant.id == policy.grant_id and grant.kind == "gitlab"]
+            if (len(selected) != 1 or selected[0].policy.get("product", {}).get("account_scope") != "full"
+                    or not re.fullmatch(r"[1-9][0-9]*", policy.project_id)):
+                raise HTTPException(422, "Select an admitted GitLab account and an explicit numeric acceptance project ID.")
+            if f"grant:{policy.grant_id}" not in terms.allowed_targets or "read" not in terms.allowed_effects:
+                raise HTTPException(422, "Acceptance requires read authority over the selected GitLab grant.")
+            if terms.acceptance_phase in {"runtime", "runnable"} and (
+                terms.runtime_requirement is None and terms.deployment is None
+            ):
+                raise HTTPException(422, "A target phase requires an explicit runtime or deployment requirement.")
+
+    @staticmethod
+    def authorize_tool(
+        scope: RunScope, name: str, args: dict[str, Any], grants: list[Grant], *, grant_id: str | None = None,
+    ) -> GoalToolAdmission | None:
+        contract = scope.goal_contract
+        if contract is None:
+            return None
+        terms = contract.terms
+        if name in GOAL_CONTROL_TOOLS and grant_id is None:
+            return
+        effect: GoalEffect | None
+        if name in WORKSPACE_TOOL_EFFECTS and grant_id is None:
+            target = f"workspace:{scope.session_id}"
+            effect = WORKSPACE_TOOL_EFFECTS[name]
+            if name == "browser_action":
+                from .browser_policy import PERMITTED_ACTIONS, STATEFUL_ACTIONS
+
+                command = args.get("command")
+                action = command.get("action") if isinstance(command, dict) else getattr(command, "action", None)
+                effect = "write" if action in STATEFUL_ACTIONS or action not in PERMITTED_ACTIONS else "read"
+            Goals.workspace_path(args)
+            if name == "workspace_command" and not {
+                "read", "write", "publish", "deploy", "delete",
+            } <= set(terms.allowed_effects):
+                # Pinned argv is reproducible, not proof of a read-only or
+                # narrower business effect. Keep opaque commands conservative.
+                raise PermissionError("Workspace commands require all engineering effect allowances.")
+        else:
+            # The canonical capability catalog supplies the host-authored descriptors;
+            # no name/prefix heuristic or provider readOnlyHint grants authority.
+            from app.capabilities import descriptor_for
+
+            desc = descriptor_for(name)
+            if desc is None:
+                raise PermissionError("This opaque or unsupported operation has no engineering authorization.")
+            candidates = [grant for grant in grants if grant.kind == desc.provider and (grant_id is None or grant.id == grant_id)]
+            if len(candidates) != 1:
+                raise PermissionError("Resolve exactly one admitted grant before engineering connector dispatch.")
+            grant = candidates[0]
+            effect = connector_goal_effect(name, args, desc.effect)
+            if effect != "read" and grant.read_only:
+                raise PermissionError("The admitted grant is read-only.")
+            if (name == "gitlab_create_commit" and "delete" not in terms.allowed_effects
+                    and any(action.get("action") == "delete" for action in args.get("actions", []))):
+                raise PermissionError("Deleting repository files also requires the engineering delete allowance.")
+            if name == "gitlab_api_write" and not {"write", "publish", "deploy", "delete"} <= set(terms.allowed_effects):
+                raise PermissionError("General GitLab API mutations require all engineering mutation allowances.")
+            if name == MCP_OPERATION and effect != "read" and not {
+                "read", "write", "publish", "deploy", "delete",
+            } <= set(terms.allowed_effects):
+                raise PermissionError("An opaque Piping call requires all engineering effect allowances.")
+            required = INFRASTRUCTURE_WRITE_ALLOWANCES.get(name)
+            if required is not None and not required <= set(terms.allowed_effects):
+                raise PermissionError("Infrastructure mutations require the engineering allowances they can produce.")
+            target = f"grant:{grant.id}"
+        if target not in terms.allowed_targets or effect not in terms.allowed_effects:
+            raise PermissionError("The admitted engineering contract does not allow this target/effect.")
+        return GoalToolAdmission(target=target, effect=effect)
+
+    @staticmethod
+    def uncontracted_admission(
+        scope: RunScope, name: str, args: dict[str, Any], *, grant_id: str | None = None,
+    ) -> GoalToolAdmission | None:
+        """Resolve the canonical target/effect when no engineering contract exists.
+
+        A durable target claim still fences routine reversible writes. An
+        engineering contract, when present, remains the additional admission for
+        high-risk effects and prohibited operations. Opaque or unknown builtin
+        operations keep their pre-existing path and take no claim.
+        """
+        if name in GOAL_CONTROL_TOOLS and grant_id is None:
+            return None
+        if name in WORKSPACE_TOOL_EFFECTS and grant_id is None:
+            Goals.workspace_path(args)
+            return GoalToolAdmission(f"workspace:{scope.session_id}", WORKSPACE_TOOL_EFFECTS[name])
+        if grant_id is None:
+            return None
+        from app.capabilities import descriptor_for
+
+        desc = descriptor_for(name)
+        if desc is None:
+            return None
+        return GoalToolAdmission(f"grant:{grant_id}", connector_goal_effect(name, args, desc.effect))
+
+    @staticmethod
+    def workspace_path(args: dict[str, Any]) -> None:
+        path = args.get("path", ".")
+        if not isinstance(path, str) or "\x00" in path or "\\" in path:
+            raise PermissionError("Engineering file operations require a workspace path.")
+        parsed = PurePosixPath(path)
+        if ".." in parsed.parts or (parsed.is_absolute() and not parsed.is_relative_to("/workspace")):
+            raise PermissionError("Engineering file operations cannot escape the session workspace.")
+
+    def view(self, goal: Goal | None) -> dict[str, Any] | None:
+        if goal is None or goal.status == "cleared":
+            return None
+        result = {
+            "objective": self.database.security.unseal(goal.objective).decode(), "elapsed_seconds": 0,
+            "status": goal.status, "generation": goal.generation, "owner_id": goal.owner_id,
+            "token_budget": goal.token_budget, "tokens_used": goal.tokens_used,
+            "turns": goal.turns, "blocked_count": goal.blocked_count, "created_at": goal.created_at,
+            "reason": self.database.security.unseal(goal.reason).decode() if goal.reason else "",
+        }
+        contract = self.contract(goal)
+        if contract is not None:
+            result["contract"] = contract.model_dump(mode="json")
+        if goal.acceptance_summary:
+            summary = json.loads(self.database.security.unseal(goal.acceptance_summary))
+            if summary["candidate"]["generation"] == goal.generation:
+                result["acceptance"] = summary
+        return result
+
+    async def block_acceptance(self, submission_id: str, reason: str) -> None:
+        from .acceptance import Candidate
+        from .acceptance_models import AcceptanceDispatch, AcceptanceRecord, AcceptanceSubmission
+        from .acceptance_service import pending_decision, retained_report, settlement_summary
+
+        async with self.database.sessions.begin() as db:
+            row = await db.get(AcceptanceSubmission, submission_id)
+            if row is None:
+                return
+            if await db.get(AcceptanceRecord, self.database.acceptance.decision_id(submission_id)) is not None:
+                return  # One immutable settlement per submission; never replace it.
+            goal = await self.database.acceptance._goal(db, row.session_id)
+            await db.execute(update(Session).where(Session.id == row.session_id).values(revision=Session.revision + 1))
+            await db.refresh(goal)
+            dispatch = await db.get(AcceptanceDispatch, submission_id, populate_existing=True)
+            if dispatch is None or dispatch.state in {"accepted", "blocked", "obsolete"}:
+                return
+            origin = await db.get(Turn, row.turn_id)
+            newer = await db.scalar(select(Turn.id).where(
+                Turn.session_id == row.session_id, Turn.created_at > origin.created_at,
+                Turn.status != "stopped",
+                or_(Turn.status != "included", Turn.parent_turn.is_distinct_from(origin.id)),
+            ).limit(1)) if origin is not None else None
+            retained = json.loads(self.database.security.unseal(goal.acceptance_summary)) if goal.acceptance_summary else {}
+            superseded = newer is not None or retained.get("submission_id") != row.id or (
+                row.input_id != await self.acceptance_input_frontier(db, row.turn_id)
+            )
+            dispatch.state = "blocked" if (
+                goal.generation == row.generation and goal.status == "active" and not superseded
+            ) else "obsolete"
+            reviewer = await db.get(Turn, dispatch.reviewer_turn_id) if dispatch.reviewer_turn_id else None
+            if goal.generation == row.generation and reviewer is not None and reviewer.status in {"completed", "failed", "stopped"}:
+                goal.tokens_used += self.turn_tokens(reviewer)
+            if retained.get("submission_id") != row.id or goal.generation != row.generation:
+                return
+            summary = settlement_summary(
+                submission_id=row.id, candidate=Candidate.model_validate(retained["candidate"]),
+                decision=pending_decision("acceptance_infrastructure_failed"), pending=False, recorded=True,
+                research_report=retained_report(retained), report_artifact_id=retained.get("report_artifact_id"),
+                report_download_url=retained.get("report_download_url"),
+            )
+            dispatch.summary = summary.model_dump_json()
+            goal.acceptance_summary = self.database.security.seal(summary.model_dump_json())
+            await self.database.acceptance.record(db, row.id, "decision", "final", summary.model_dump(mode="json"))
+            if dispatch.state == "blocked":
+                self.change(goal, "blocked", f"{summary.gaps[0].code}: {reason}")
+                goal.blocked_count += 1
+
+    async def settle_acceptance(self, submission_id, review, review_fingerprint, opinion, observation) -> bool:
+        from .acceptance_models import AcceptanceDispatch
+        from .acceptance_service import retained_report, settlement_summary
+
+        if await self.database.acceptance.replay(submission_id):
+            return True  # The recorded settlement is authoritative; never re-decide it.
+        async with self.database.sessions.begin() as db:
+            row, value = await self.database.acceptance.load(db, submission_id)
+            goal = await self.database.acceptance._goal(db, row.session_id)
+            dispatch = await db.get(AcceptanceDispatch, submission_id, populate_existing=True)
+            if dispatch is None or dispatch.state in {"accepted", "blocked", "obsolete"}:
+                return True
+            await self.database.acceptance.check(db, row, value)
+            reviewer = await db.get(Turn, dispatch.reviewer_turn_id, populate_existing=True)
+            if (reviewer is None or reviewer.status != "completed" or not reviewer.result_accepted
+                or reviewer.result_fingerprint != review_fingerprint or reviewer.session_id != review.reviewer.session_id):
+                raise PermissionError("The assigned review answer changed before final settlement.")
+            decision, pending = await self.database.acceptance.decision(db, row, value, review, review_fingerprint, opinion, observation)
+            review_tokens = self.turn_tokens(reviewer)
+            previous_tokens = goal.tokens_used
+            if goal.token_budget is not None and goal.tokens_used + review_tokens >= goal.token_budget:
+                decision = decision.with_gap("goal_budget")
+                pending = False
+            retained = json.loads(self.database.security.unseal(goal.acceptance_summary)) if goal.acceptance_summary else {}
+            summary = settlement_summary(
+                submission_id=row.id, candidate=value.candidate, decision=decision, pending=pending,
+                recorded=not pending,
+                research_report=retained_report(retained),
+                report_artifact_id=retained.get("report_artifact_id"),
+                report_download_url=retained.get("report_download_url"),
+            )
+            if not pending:
+                await self.database.acceptance.record(db, row.id, "decision", "final", summary.model_dump(mode="json"))
+            # All remote object reads/writes and provider/model work finished
+            # before the authority fences. Only SQL/local integrity checks remain.
+            actor = await self.saved_actor(db, goal)
+            await self.lock(db, actor, row.session_id)
+            await db.refresh(goal)
+            await db.refresh(dispatch)
+            if dispatch.state in {"accepted", "blocked", "obsolete"}:
+                return True
+            await self.database.acceptance.check(db, row, value)
+            await db.execute(update(Session).where(Session.id == reviewer.session_id).values(revision=Session.revision + 1))
+            await db.refresh(reviewer)
+            await self.database.acceptance.check_review_consistency(db, row.id, reviewer.id)
+            if (reviewer.status != "completed" or not reviewer.result_accepted
+                or reviewer.result_fingerprint != review_fingerprint or goal.tokens_used != previous_tokens):
+                raise PermissionError("Acceptance answer or accounting changed before final settlement.")
+            await self.database.acceptance.runtime_fence(db, row, value)
+            dispatch.summary = summary.model_dump_json()
+            goal.acceptance_summary = self.database.security.seal(summary.model_dump_json())
+            if pending:
+                dispatch.state = "waiting_ci"
+                return False
+            goal.tokens_used += review_tokens
+            dispatch.state = "accepted" if decision.accepted else "blocked"
+            if decision.accepted:
+                self.change(goal, "complete", "Authenticated acceptance completed.")
+            else:
+                self.change(goal, "blocked", summary.gaps[0].code if summary.gaps else "acceptance_not_settled")
+                goal.blocked_count += 1
+            return True
+
+    async def mark_source(self, db: AsyncSession, turn_id: str) -> None:
+        source = await db.get(MessageSource, f"user:{turn_id}")
+        if source is not None:
+            provenance = json.loads(self.database.security.unseal(source.data))
+            source.data = self.database.security.seal({**provenance, "sent_as_goal": True})
+
+    async def elapsed_seconds(self, db: AsyncSession, goal: Goal) -> float:
+        rows = (await db.execute(select(Turn.accepted_at, Turn.finished_at).join(
+            GoalTurn, GoalTurn.turn_id == Turn.id,
+        ).where(
+            GoalTurn.session_id == goal.session_id, Turn.created_at >= goal.created_at,
+            Turn.accepted_at.is_not(None), Turn.preparation.is_not(None), Turn.status != "included",
+        ))).all()
+        end = datetime.now(UTC) if goal.status == "active" else datetime.fromisoformat(goal.checked_at)
+        return sum(max(0.0, ((datetime.fromisoformat(finished) if finished else end)
+                            - datetime.fromisoformat(started)).total_seconds())
+                   for started, finished in rows if started is not None)
+
+    async def lock(self, db: AsyncSession, actor: User, session_id: str) -> Session:
+        await self.database._actor_product_grant(db, actor)
+        authorized = await db.scalar(update(User).where(
+            User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
+        ).values(auth_version=User.auth_version).returning(User.id))
+        if authorized is None:
+            raise HTTPException(401, "Your access changed. Sign in again.")
+        await self.database.allowed_session(db, session_id, actor)
+        await db.execute(update(Session).where(
+            Session.id == session_id,
+        ).values(revision=Session.revision + 1))
+        session = await db.get(Session, session_id, populate_existing=True)
+        assert session is not None
+        return session
+
+    def change(self, goal: Goal, status: str, reason: str = "") -> None:
+        goal.status = status
+        goal.reason = self.database.security.seal(reason) if reason else ""
+        goal.checked_at = now()
+
+    async def halt(self, db: AsyncSession, session: Session, goal: Goal, *, keep_queued: bool = False) -> None:
+        # Reuse native Stop's authority fence and cancellation reconciliation.
+        # A saving answer keeps its settlement; it cannot schedule more work.
+        bound = select(GoalTurn.turn_id).where(
+            GoalTurn.session_id == session.id, GoalTurn.generation == goal.generation,
+        )
+        active_binding = await db.get(GoalTurn, session.active_turn) if session.active_turn else None
+        if (
+            active_binding is not None and active_binding.generation == goal.generation
+            and session.status != "saving" and (not keep_queued or session.status != "waiting")
+        ):
+            session.status = "stopped"
+        stopped = list(await db.scalars(update(Turn).where(
+            Turn.id.in_(bound), Turn.status.in_(tuple(
+                s for s in BUSY if s != "saving" and (not keep_queued or s not in {"queued", "waiting"})
+            )),
+        ).values(status="stopped", finished_at=now()).returning(Turn.id)))
+        if keep_queued and stopped:
+            # An intentional pause is not an execution failure on Resume when
+            # retained user input requires keeping the current generation.
+            await db.execute(update(GoalTurn).where(
+                GoalTurn.turn_id.in_(stopped),
+            ).values(decision="paused"))
+
+    async def pause_continuation(self, db: AsyncSession, goal: Goal, reason: str) -> None:
+        """Hold future automatic work without revoking an already admitted turn."""
+        self.change(goal, "paused", reason)
+        cancelled = list(await db.scalars(update(Turn).where(
+            Turn.id.in_(select(GoalTurn.turn_id).where(
+                GoalTurn.session_id == goal.session_id, GoalTurn.generation == goal.generation,
+                GoalTurn.generated.is_(True),
+            )),
+            Turn.status == "queued",
+        ).values(status="stopped", finished_at=now()).returning(Turn.id)))
+        if cancelled:
+            await db.execute(update(GoalTurn).where(
+                GoalTurn.turn_id.in_(cancelled),
+            ).values(settled=True))
+
+    async def command(self, actor: User, session_id: str, body: NewMessage) -> dict[str, Any]:
+        principal = getattr(actor, "product_principal", None)
+        if principal is not None and getattr(principal, "machine", False):
+            # A goal is a durable continuation outside the typed execution
+            # delegation; machine principals must not create one.
+            raise HTTPException(403, "Machine principals use execution delegations, not session goals.")
+        action, objective, budget = parse_command(body.prompt)
+        if body.model is not None:
+            raise HTTPException(422, "Use selection (model and optional effort), not a model-only goal command.")
+        if action != "set" and (body.graph is not None or body.selection is not None):
+            raise HTTPException(422, "A goal's graph and model selection are pinned by its initial root; start a new goal to replace them.")
+        if body.engineering_contract is not None:
+            if action not in {"set", "edit"}:
+                raise HTTPException(422, "Contract terms belong only to goal set/edit commands.")
+            if body.engineering_contract.expired(datetime.now(UTC)):
+                raise HTTPException(422, "The engineering goal deadline must be in the future.")
+        if body.reply_to or (body.attachments and action != "set"):
+            raise HTTPException(422, "Attach files when starting a goal; send goal controls separately from files and question answers.")
+        identity = hashlib.sha256(f"goal:{session_id}:{actor.id}:{body.request_key}".encode()).hexdigest()
+        fingerprint = body.request_fingerprint(goal=True)
+        async with self.database._admission_session(None) as db:
+            session = await self.lock(db, actor, session_id)
+            if session.owner_id != actor.id:
+                raise HTTPException(403, "Only the conversation owner can control its goal.")
+            if session.surface != "web" or await db.get(SwarmMember, session_id) or await db.get(DelegatedSession, session_id):
+                raise HTTPException(409, "Use /goal in an ordinary web conversation.")
+            previous = await db.get(GoalReceipt, identity)
+            if previous is not None:
+                if previous.fingerprint != fingerprint:
+                    raise HTTPException(409, "This request identity already belongs to another goal command.")
+                return json.loads(self.database.security.unseal(previous.result))
+            goal = await db.get(Goal, session_id, populate_existing=True)
+            turn: Turn | None = None
+            if action == "view":
+                return {"goal": self.view(goal), "help": HELP}
+            if action in {"edit", "pause", "resume", "clear"}:
+                if body.goal_generation is None or body.goal_status is None:
+                    raise HTTPException(422, "Refresh the goal and supply its generation and status before controlling it.")
+                if goal is None or goal.generation != body.goal_generation or goal.status != body.goal_status:
+                    raise HTTPException(409, "The goal changed. Refresh it, review your draft and explicitly retry.")
+            if session.archived and action in {"set", "resume"}:
+                raise HTTPException(409, "Unarchive the conversation before starting or resuming a goal.")
+            if action == "set":
+                if goal is not None:
+                    if goal.status not in {"complete", "cleared"}:
+                        await self.halt(db, session, goal)
+                    # Preserve the label on goals created before provenance was recorded.
+                    if goal.source_turn_id:
+                        await self.mark_source(db, goal.source_turn_id)
+                grants = await self.database.resolve_grants(
+                    db, actor.id, body.connections, shared_session=session.visibility == "shared",
+                    surface=session.surface,
+                )
+                revision, manifest = await self.database.graphs.resolve(db, actor, session_id, body.graph, body.selection)
+                model = manifest.record_model(self.database.settings.default_model)
+                if body.engineering_contract is not None:
+                    self.bind_targets(body.engineering_contract, session.id, grants)
+                if goal is None:
+                    goal = Goal(session_id=session_id, generation=1)
+                    db.add(goal)
+                else:
+                    goal.generation += 1
+                goal.owner_id, goal.auth_version = actor.id, actor.auth_version
+                goal.objective, goal.model = self.database.security.seal(objective), model
+                goal.contract_terms = self.database.security.seal(body.engineering_contract.model_dump_json()) if body.engineering_contract else None
+                goal.connections = json.dumps([grant.id for grant in grants])
+                goal.grants_key = RunScope(session_id, "", actor.id, model, grants).grants_key
+                goal.token_budget, goal.tokens_used, goal.turns = budget, 0, 0
+                goal.blocked_count, goal.blocker, goal.source_turn_id = 0, "", None
+                goal.created_at = now()
+                self.change(goal, "active")
+                await db.flush()
+                turn = await self.enqueue(
+                    db, actor, goal, body.request_key, objective, generated=False, attachments=body.attachments,
+                    graph=GraphReference(id=revision.graph_id, revision=revision.revision), selection=body.selection,
+                )
+                goal.source_turn_id = turn.id
+                # Keep the original goal message identifiable after replacement/clear.
+                await self.mark_source(db, turn.id)
+            else:
+                if goal is None or goal.status == "cleared":
+                    raise HTTPException(409, "There is no goal in this conversation. " + HELP)
+                if action == "pause":
+                    await self.pause_continuation(db, goal, "Paused by you.")
+                    await self.halt(db, session, goal, keep_queued=True)
+                elif action == "clear":
+                    self.change(goal, "cleared")
+                    await self.halt(db, session, goal)
+                elif action == "edit":
+                    if goal.contract_terms is not None and body.engineering_contract is None:
+                        raise HTTPException(422, "Editing an engineering goal requires explicit contract terms.")
+                    if body.engineering_contract is not None:
+                        grants = await self.database.resolve_grants(
+                            db, actor.id, json.loads(goal.connections),
+                            shared_session=session.visibility == "shared", surface=session.surface,
+                        )
+                        self.bind_targets(body.engineering_contract, session.id, grants)
+                    # Fence stale tool results before replacing the objective.
+                    active = goal.status == "active"
+                    await self.halt(db, session, goal)
+                    goal.generation += 1
+                    goal.objective = self.database.security.seal(objective)
+                    goal.contract_terms = self.database.security.seal(body.engineering_contract.model_dump_json()) if body.engineering_contract else None
+                    if re.match(r"^/goal\s+edit\s+--budget\s", body.prompt.strip()):
+                        goal.token_budget = budget
+                    goal.blocked_count, goal.blocker = 0, ""
+                    self.change(goal, "active" if active else "paused",
+                                "Goal updated." if active else "Goal updated. Resume when ready.")
+                elif action == "resume":
+                    contract = self.contract(goal)
+                    if contract is not None and contract.terms.expired(datetime.now(UTC)):
+                        raise HTTPException(409, "The engineering goal deadline expired. Edit its terms before resuming.")
+                    if goal.status == "complete":
+                        raise HTTPException(409, "This goal is complete. Set a new objective with /goal.")
+                    await self.saved_actor(db, goal)
+                    if goal.token_budget is not None and goal.tokens_used >= goal.token_budget:
+                        raise HTTPException(409, "The token budget is exhausted. Edit the goal with a larger --budget.")
+                    if goal.status != "active":
+                        # Admission can precede active_turn ownership. Preserve
+                        # every pending goal input, including queued objectives,
+                        # deferred replies and steering, until it has settled.
+                        pending = await db.scalar(select(GoalTurn.turn_id).join(
+                            Turn, Turn.id == GoalTurn.turn_id,
+                        ).where(
+                            GoalTurn.session_id == session_id, GoalTurn.generation == goal.generation,
+                            Turn.status.in_(BUSY),
+                        ).limit(1))
+                        if pending is None:
+                            goal.generation += 1
+                        goal.blocked_count, goal.blocker = 0, ""
+                        self.change(goal, "active")
+            await db.flush()
+            result: dict[str, Any] = {"goal": self.view(goal)}
+            if result["goal"] is not None:
+                result["goal"]["elapsed_seconds"] = await self.elapsed_seconds(db, goal)
+            if turn is not None:
+                from .api import turn_view
+                result.update(turn_view(turn))
+            db.add(GoalReceipt(
+                id=identity, session_id=session_id, fingerprint=fingerprint,
+                result=self.database.security.seal(json.dumps(result)),
+            ))
+            return result
+
+    async def saved_actor(self, db: AsyncSession, goal: Goal) -> User:
+        actor = await db.get(User, goal.owner_id, populate_existing=True)
+        source = await db.get(Turn, goal.source_turn_id) if goal.source_turn_id else None
+        if actor is None or not actor.enabled or actor.auth_version != goal.auth_version or source is None:
+            raise HTTPException(403, "The goal's original requester access changed. Clear it and set a new goal.")
+        try:
+            self.database.settings.authorize_model(goal.model, actor.role)
+        except (ValueError, PermissionError) as error:
+            raise HTTPException(403, "The goal's original model/account is no longer authorized.") from error
+        grant = await self.database._saved_product_grant(db, source)
+        if grant is not None:
+            cast(Any, actor).product_grant = grant
+        await self.database._check_product_turn(db, source, grant)
+        session = await self.database.allowed_session(db, goal.session_id, actor)
+        grants = await self.database.resolve_grants(
+            db, actor.id, json.loads(goal.connections),
+            shared_session=session.visibility == "shared", surface=session.surface,
+        )
+        scope = RunScope(session.id, source.id, actor.id, goal.model, grants, session.visibility, session.surface)
+        if scope.grants_key != goal.grants_key:
+            raise HTTPException(403, "The goal's original account permissions changed. Clear it and set a new goal.")
+        if session.workspace and session.workspace_scope != scope.workspace_key:
+            raise HTTPException(403, "The goal's original computer account context changed. Clear it and set a new goal.")
+        return actor
+
+    async def bind(self, db: AsyncSession, turn: Turn, *, resumed_from: str | None = None) -> None:
+        goal = await db.get(Goal, turn.session_id, populate_existing=True)
+        if resumed_from is not None:
+            previous = await db.get(GoalTurn, resumed_from)
+            if previous is None:
+                # An answer cannot acquire a goal that was added after the request.
+                return
+            if goal is None or goal.generation != previous.generation or goal.status not in {"active", "paused"}:
+                raise HTTPException(409, "The pending request's goal was superseded.")
+            admitted = GoalContractSnapshot.model_validate_json(
+                self.database.security.unseal(previous.contract_snapshot)
+            ) if previous.contract_snapshot else None
+            if admitted != self.contract(goal):
+                raise HTTPException(409, "The pending request's goal contract changed.")
+        if goal is None:
+            return
+        if goal.status != "active":
+            previous = await db.get(GoalTurn, resumed_from) if resumed_from and goal.status == "paused" else None
+            if previous is None or previous.generation != goal.generation:
+                return
+            # Accepting an answer preserves the paused goal's input; it does
+            # not authorize dispatch until the owner resumes the goal.
+        if (
+            turn.actor_id != goal.owner_id or turn.model != goal.model
+            or set(json.loads(turn.connections)) != set(json.loads(goal.connections))
+        ):
+            await self.pause_continuation(
+                db, goal, "The requester, model, or selected accounts changed. "
+                "The current turn can finish; automatic continuation is paused. Resume with the original context.",
+            )
+            return
+        contract = self.contract(goal)
+        if contract is not None and contract.terms.expired(datetime.now(UTC)):
+            raise HTTPException(409, "The engineering goal deadline expired. Edit its terms before admitting more work.")
+        if contract is not None:
+            await self.database.acceptance.supersede_input(db, goal, turn.id)
+        db.add(GoalTurn(
+            turn_id=turn.id, session_id=goal.session_id, generation=goal.generation,
+            contract_snapshot=self.database.security.seal(contract.model_dump_json()) if contract else None,
+        ))
+
+    async def authorize(
+        self, db: AsyncSession, turn: Turn, *, depth: int = 0, observe_ended_turn: bool = False,
+    ) -> Goal | None:
+        binding = await db.get(GoalTurn, turn.id)
+        if binding is None:
+            link = await db.get(DelegatedSession, turn.session_id)
+            if link is not None:
+                if depth >= 2:
+                    raise PermissionError("The delegated goal ancestry exceeds its admission limit.")
+                parent = await db.get(Turn, link.parent_turn_id)
+                if parent is None or parent.preparation is None:
+                    raise PermissionError("The delegated task has no admitted parent preparation.")
+                original = TypeAdapter(PreparedTurn).validate_json(self.database.security.unseal(parent.preparation))
+                if original.scope.goal_contract is not None:
+                    if (parent.status == "stopped" and not observe_ended_turn) or turn.actor_id != original.scope.actor_id:
+                        raise PermissionError("The delegated engineering requester or parent authority changed.")
+                    goal = await self.authorize(db, parent, depth=depth + 1, observe_ended_turn=observe_ended_turn)
+                    if goal is None or self.contract(goal) != original.scope.goal_contract:
+                        raise PermissionError("The delegated engineering contract was superseded.")
+                    parent_session = await db.get(Session, parent.session_id)
+                    if parent_session is None or parent_session.deleted:
+                        raise PermissionError("The engineering parent session is unavailable.")
+                    current = await self.database.scope_grants(db, original.scope, parent_session)
+                    if current != original.scope.grants:
+                        raise PermissionError("The engineering parent's original grants changed.")
+                    return goal
+            return None
+        goal = await db.get(Goal, binding.session_id, populate_existing=True)
+        actor = await db.get(User, turn.actor_id, populate_existing=True)
+        if (
+            goal is None or actor is None or not actor.enabled
+            or (not observe_ended_turn and goal.status not in {"active", "paused"})
+            or goal.generation != binding.generation
+            or goal.owner_id != actor.id or goal.auth_version != actor.auth_version
+        ):
+            raise PermissionError("This goal execution was superseded or lost its requester authority.")
+        # Native turn/session status enforces explicit Pause and Stop. A paused
+        # continuation alone does not revoke a turn already admitted to run.
+        # An explicit requester observation cannot resume execution or mutate the
+        # provider. Pause, failure and execution deadlines must not prevent it
+        # from discovering the result of an already claimed operation.
+        if not observe_ended_turn:
+            self.check_deadline(goal)
+        contract = self.contract(goal)
+        admitted = GoalContractSnapshot.model_validate_json(self.database.security.unseal(binding.contract_snapshot)) if binding.contract_snapshot else None
+        if admitted != contract:
+            raise PermissionError("The admitted engineering goal contract changed. Reauthorization is required.")
+        return goal
+
+    async def invalidate_for_guidance(self, db: AsyncSession, turn: Turn) -> None:
+        """New steering supersedes an earlier report under the admission session fence."""
+        if turn.parent_turn is not None:
+            goal = await db.get(Goal, turn.session_id)
+            if goal is not None:
+                await self.database.acceptance.supersede_input(db, goal, turn.id)
+            await db.execute(update(GoalTurn).where(
+                GoalTurn.turn_id == turn.parent_turn,
+            ).values(decision=None, evidence=""))
+
+    async def acceptance_input_frontier(self, db: AsyncSession, turn_id: str) -> str:
+        """Retain admitted guidance order after accepted answers consume its status.
+
+        The database's steering-admission event order is authoritative, including
+        promotion of an older queued message. Consuming guidance cannot restore
+        a prior input's acceptance authority.
+        """
+        order = self.database.guidance_order()
+        return await db.scalar(select(Turn.id).where(
+            Turn.parent_turn == turn_id, order.is_not(None),
+        ).order_by(order.desc()).limit(1)) or turn_id
+
+    async def acceptance_owner_direction(self, db: AsyncSession, scope: RunScope, input_id: str) -> dict[str, Any]:
+        """Retain owner inputs only, not model reports or the parent conversation."""
+        if scope.goal_contract is None or input_id != await self.acceptance_input_frontier(db, scope.turn_id):
+            raise PermissionError("Owner direction must bind the current authenticated input frontier.")
+        order = self.database.guidance_order()
+        admitted = (await db.execute(select(Turn, Message).join(
+            GoalTurn, GoalTurn.turn_id == Turn.id,
+        ).join(Message, Message.turn_id == Turn.id).where(
+            GoalTurn.session_id == scope.session_id, GoalTurn.generation == scope.goal_contract.generation,
+            Turn.session_id == scope.session_id, Message.session_id == scope.session_id,
+            Turn.actor_id == scope.actor_id, Message.author_id == scope.actor_id, Message.role == "user",
+            Message.identity == "user:" + Turn.id,
+            or_(Turn.id == scope.turn_id, order.is_not(None)),
+        ).order_by(order.asc().nulls_first()))).all()
+        if input_id != scope.turn_id and not any(turn.id == input_id for turn, _ in admitted):
+            raise PermissionError("The submitted frontier has no admitted owner-authored direction.")
+        # Preserve canonical guidance order within prior/current turns, while
+        # placing the current owner root input after earlier turns' directions.
+        admitted = sorted(admitted, key=lambda pair: (
+            1 if pair[0].id == scope.turn_id else 2 if pair[0].parent_turn == scope.turn_id else 0
+        ))
+        return {
+            "session_id": scope.session_id, "generation": scope.goal_contract.generation,
+            "frontier_input_id": input_id, "origin_turn_id": scope.turn_id,
+            "objective": scope.goal_contract.objective,
+            "owner_inputs": [{"input_id": turn.id, "parent_turn_id": turn.parent_turn,
+                              "text": self.database.security.unseal(message.content).decode()}
+                             for turn, message in admitted],
+        }
+
+    async def enqueue(
+        self, db: AsyncSession, actor: User, goal: Goal, key: str, prompt: str, *, generated: bool,
+        attachments: list[str] | None = None,
+        graph: GraphReference | None = None, selection: ModelSelection | None = None,
+    ) -> Turn:
+        if generated and attachments is None:
+            attachments = await self.initial_attachments(db, goal)
+        if goal.source_turn_id:
+            graph, selection = await self.database.graphs.inherited(db, goal.source_turn_id)
+        turn = await self.database.submit(actor, goal.session_id, NewMessage(
+            prompt=prompt, request_key=key, graph=graph, selection=selection, connections=json.loads(goal.connections),
+            attachments=attachments or [],
+        ), db=db)
+        await db.flush()
+        binding = await db.get(GoalTurn, turn.id)
+        assert binding is not None
+        binding.generated = generated
+        if generated:
+            await db.execute(update(Message).where(
+                Message.turn_id == turn.id, Message.role == "user",
+            ).values(role="system", author_id=None, identity=f"goal:{turn.id}"))
+        return turn
+
+    async def initial_attachments(self, db: AsyncSession, goal: Goal) -> list[str]:
+        """Retain original inputs across edits and context resets without repeating them every turn."""
+        session = await db.get(Session, goal.session_id)
+        source = select(TurnImage.upload_id).where(
+            TurnImage.turn_id == goal.source_turn_id,
+        ).order_by(TurnImage.position)
+        if session and (
+            session.conversation and session.last_actor_id == goal.owner_id
+            and session.last_model == goal.model and session.last_grants == goal.grants_key
+        ):
+            delivered = select(TurnImage.upload_id).join(Turn, Turn.id == TurnImage.turn_id).join(
+                GoalTurn, GoalTurn.turn_id == Turn.id,
+            ).where(
+                GoalTurn.session_id == goal.session_id, Turn.created_at >= goal.created_at,
+                Turn.result_accepted.is_(True),
+            )
+            source = source.where(TurnImage.upload_id.not_in(delivered))
+        return list(await db.scalars(source))
+
+    async def tick(self, session_id: str) -> None:
+        # Merely inspecting an active goal must not wake this dispatcher again.
+        # enqueue/submit emits a wake-up only when a new turn is admitted.
+        async with self.database.sessions.begin() as db:
+            goal = await db.get(Goal, session_id)
+            if goal is None or goal.status != "active":
+                return
+            try:
+                actor = await self.saved_actor(db, goal)
+                session = await self.lock(db, actor, session_id)
+                await db.refresh(goal)
+                if goal.status != "active":
+                    return
+                await self.saved_actor(db, goal)
+            except (HTTPException, PermissionError):
+                # Use the same session fence even when the saved actor was revoked.
+                await db.execute(update(Session).where(
+                    Session.id == session_id,
+                ).values(revision=Session.revision + 1))
+                await db.refresh(goal)
+                if goal.status == "active":
+                    self.change(goal, "blocked", "Requester or account access changed. Clear the goal and start again.")
+                return
+            goal.checked_at = now()
+            contract = self.contract(goal)
+            if contract is not None and contract.terms.expired(datetime.now(UTC)):
+                self.change(goal, "blocked", "The engineering goal deadline expired. Owner reauthorization is required.")
+                await self.halt(db, session, goal)
+                return
+            if session.deleted or session.archived:
+                await self.pause_continuation(db, goal, "The conversation was archived or deleted.")
+                return
+            if not session.active_turn and await db.scalar(select(Effect.id).where(
+                Effect.session_id == session_id, Effect.state == "pending",
+            ).limit(1)):
+                self.change(goal, "blocked", "An external action has an unconfirmed outcome. Resolve it before resuming.")
+                return
+            settled = (await db.execute(select(GoalTurn, Turn).join(
+                Turn, Turn.id == GoalTurn.turn_id,
+            ).where(
+                GoalTurn.session_id == session_id, GoalTurn.settled.is_(False),
+                Turn.status.not_in(BUSY),
+            ).order_by(Turn.created_at, Turn.id))).all()
+            for binding, turn in settled:
+                binding.settled = True
+                if turn.created_at >= goal.created_at:
+                    goal.tokens_used += self.turn_tokens(turn)
+                # Edits/resume cannot give old decisions authority over the new objective.
+                if binding.generation != goal.generation:
+                    continue
+                if turn.status in {"included", "resumed"}:
+                    continue
+                if turn.status == "stopped" and binding.decision == "paused":
+                    continue
+                goal.turns += 1
+                if turn.status != "completed" or not turn.result_accepted:
+                    self.change(goal, "blocked", "The last execution stopped or failed. Inspect it before resuming.")
+                    return
+                if goal.token_budget is not None and goal.tokens_used >= goal.token_budget:
+                    self.change(goal, "budget_limited", "The goal's token budget was reached.")
+                    return
+                if binding.decision == "complete":
+                    newer = await db.scalar(select(Turn.id).join(
+                        GoalTurn, GoalTurn.turn_id == Turn.id,
+                    ).where(
+                        GoalTurn.session_id == session_id, GoalTurn.generation == goal.generation,
+                        GoalTurn.generated.is_(False), Turn.created_at > turn.created_at,
+                        Turn.status != "stopped",
+                        # Included steering was handled by this accepted result.
+                        # Admission already invalidated any report made before
+                        # that guidance, including an older queued "Send now".
+                        or_(Turn.status != "included", Turn.parent_turn.is_distinct_from(turn.id)),
+                    ).limit(1))
+                    if newer is None:
+                        if contract is not None:
+                            if await self.database.acceptance.pending_for_turn(db, turn.id) is not None:
+                                return
+                            # Model-authored phase/evidence cannot bypass candidate
+                            # admission or mint provider/reviewer receipts.
+                            self.change(
+                                goal, "blocked",
+                                f"Trusted {contract.terms.acceptance_phase} acceptance candidate submission and receipts are missing. "
+                                "The root run must retain a candidate under owner-authored acceptance policy. "
+                                "Resuming or supplying model-authored verification text cannot satisfy this gate.",
+                            )
+                            return
+                        self.change(goal, "complete", self.database.security.unseal(binding.evidence).decode())
+                        return
+                if binding.decision == "blocked":
+                    evidence = self.database.security.unseal(binding.evidence).decode()
+                    key = hashlib.sha256(" ".join(evidence.lower().split()).encode()).hexdigest()
+                    goal.blocked_count = goal.blocked_count + 1 if goal.blocker == key else 1
+                    goal.blocker = key
+                    if goal.blocked_count >= 3:
+                        self.change(goal, "blocked", evidence)
+                        return
+                else:
+                    goal.blocked_count, goal.blocker = 0, ""
+            if session.active_turn or await db.scalar(select(Turn.id).where(
+                Turn.session_id == session_id, Turn.status.in_(BUSY),
+            ).limit(1)):
+                return
+            if await self.database.acceptance.pending_for_goal(db, goal) is not None:
+                return
+            if goal.token_budget is not None and goal.tokens_used >= goal.token_budget:
+                self.change(goal, "budget_limited", "The goal's token budget was reached.")
+                return
+            if self.database.product_drain is not None and not await self.database.product_drain.admit(db):
+                return
+            objective = self.database.security.unseal(goal.objective).decode()
+            await self.enqueue(
+                db, actor, goal, f"goal:{goal.generation}:{goal.turns}",
+                "[Host-generated goal continuation; not a new human request.]\n"
+                f"Continue pursuing the existing goal:\n{objective}\n\n"
+                "Read get_goal and the latest human guidance. Continue useful unfinished work. "
+                "When verified complete, call update_goal(status='complete', evidence=...) and report the result. "
+                "Do not invent new work, repeat uncertain external actions, or stop merely because a turn ended.",
+                generated=True,
+            )
+
+    async def reconcile(self, limit: int = 20) -> None:
+        async with self.database.sessions() as db:
+            pending = list(await db.scalars(select(Goal.session_id).join(
+                Session, Session.id == Goal.session_id,
+            ).where(
+                Goal.status == "active", Session.active_turn.is_(None),
+            ).order_by(Goal.checked_at, Goal.session_id).limit(limit)))
+        for session_id in pending:
+            await self.tick(session_id)
+
+
+def dispatchable():
+    """Keep paused user inputs queued; already admitted turns use native authority."""
+    return ~exists(select(GoalTurn.turn_id).where(GoalTurn.turn_id == Turn.id)) | exists(
+        select(GoalTurn.turn_id).join(Goal, Goal.session_id == GoalTurn.session_id).join(
+            Session, Session.id == Goal.session_id,
+        ).where(
+            GoalTurn.turn_id == Turn.id, GoalTurn.generation == Goal.generation, Goal.status == "active",
+            Session.archived.is_(False), Session.deleted.is_(False),
+        )
+    )

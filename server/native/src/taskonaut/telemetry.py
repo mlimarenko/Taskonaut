@@ -1,0 +1,358 @@
+"""Content-free host correlation using a Runtime-owned or installation tracer.
+
+No provider, exporter, endpoint or application accounting is configured here.
+Telemetry failures are deliberately isolated from execution and its retry policy.
+Log fields and the HTTP server span reuse the same tracer, so a request, its
+Temporal workflow, activities and tool/inference attempts share one trace.
+Structured events are written through :mod:`taskonaut.structured_logging`, which
+owns the process log handlers and the JSON envelope.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from typing import Any
+
+from opentelemetry import context, trace
+from opentelemetry.context import Context
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from temporalio import workflow
+from temporalio.contrib.opentelemetry import TracingInterceptor, TracingWorkflowInboundInterceptor
+from temporalio.contrib.opentelemetry.workflow import completed_span
+from temporalio.converter import DefaultPayloadConverter
+
+from .structured_logging import exception_fields, log_event
+
+NAMES = frozenset({
+    "taskonaut.http.request", "taskonaut.model.attempt", "taskonaut.tool.call", "taskonaut.tool.attempt",
+    "taskonaut.inference.attempt", "taskonaut.artifact.committed", "taskonaut.browser.command",
+    "taskonaut.graph.visit",
+})
+TEMPORAL_NAMES = frozenset({
+    "StartWorkflow", "SignalWithStartWorkflow", "QueryWorkflow", "SignalWorkflow", "UpdateWorkflow",
+    "RunWorkflow", "CompleteWorkflow", "RunActivity", "StartActivity", "StartChildWorkflow",
+    "SignalChildWorkflow", "SignalExternalWorkflow", "ContinueAsNew", "HandleSignal", "HandleUpdate",
+    "ValidateUpdate",
+})
+ATTRIBUTES = frozenset({
+    "taskonaut.session.id", "taskonaut.turn.id", "taskonaut.root_run.id", "taskonaut.call.id",
+    "taskonaut.activity.identity", "taskonaut.activity.logical_identity", "taskonaut.usage.request_key",
+    "taskonaut.model.alias", "taskonaut.model.name", "taskonaut.transport", "taskonaut.billing.basis",
+    "taskonaut.artifact.id", "taskonaut.artifact.digest", "taskonaut.artifact.size",
+    "taskonaut.browser.action", "taskonaut.browser.surface", "taskonaut.graph.node", "taskonaut.graph.visit",
+    "taskonaut.error.type", "http.request.method", "http.route", "http.response.status_code",
+    "temporalWorkflowID", "temporalRunID", "temporalActivityID", "temporalActivityAttempt",
+    "taskonaut.temporal.namespace",
+})
+
+
+def _attributes(values: Mapping[str, Any] | None) -> dict[str, str | int | bool]:
+    return {key: value for key, value in (values or {}).items() if key in ATTRIBUTES and (
+        type(value) in (int, bool) or isinstance(value, str) and 0 < len(value) <= 2000
+        and value.isascii() and value.isprintable()
+    )}
+
+
+def _safe_call(handler, *args, **kwargs):
+    try:
+        return handler(*args, **kwargs)
+    except Exception:  # noqa: BLE001 - instrumentation must never retry or mask business execution
+        return None
+
+
+class SafeSpan(trace.Span):
+    def __init__(self, span: trace.Span):
+        self.span = span
+        self.ended = False
+
+    def get_span_context(self):
+        return _safe_call(self.span.get_span_context) or trace.INVALID_SPAN_CONTEXT
+
+    def is_recording(self):
+        return bool(_safe_call(self.span.is_recording))
+
+    def set_attribute(self, key, value):
+        self.set_attributes({key: value})
+
+    def set_attributes(self, attributes):
+        _safe_call(self.span.set_attributes, _attributes(attributes))
+
+    def add_event(self, name, attributes=None, timestamp=None):
+        # Neither exception events nor SDK events are a content-free contract.
+        return None
+
+    def record_exception(self, exception, attributes=None, timestamp=None, escaped=False):
+        # Exception types, messages and stacks may contain prompts or credentials.
+        return None
+
+    def set_status(self, status, description=None):
+        code = status.status_code if isinstance(status, trace.Status) else status
+        _safe_call(self.span.set_status, trace.Status(code))
+
+    def update_name(self, name):
+        # Names are fixed when the span is created; dynamic SDK names are dropped.
+        return None
+
+    def end(self, end_time=None):
+        if not self.ended:
+            self.ended = True
+            _safe_call(self.span.end, end_time=end_time)
+
+    def add_link(self, context, attributes=None):
+        _safe_call(self.span.add_link, _span_context(context))
+
+
+class SafeTracer(trace.Tracer):
+    def __init__(self, tracer: trace.Tracer):
+        self.tracer = tracer
+
+    def start_span(self, name, context=None, kind=trace.SpanKind.INTERNAL, attributes=None,
+                   links=None, start_time=None, record_exception=False, set_status_on_exception=False):
+        prefix = name.partition(":")[0]
+        safe_name = name if name in NAMES else "temporal." + (prefix if prefix in TEMPORAL_NAMES else "operation")
+        parent = trace.get_current_span(context).get_span_context()
+        # Local callers may also carry vendor state. Keep existing IDs/flags,
+        # but neither baggage nor arbitrary link/parent tracestate reaches us.
+        parent_context = trace.set_span_in_context(trace.NonRecordingSpan(_span_context(parent)), Context())
+        span = _safe_call(
+            self.tracer.start_span, safe_name, context=parent_context, kind=kind,
+            attributes=_attributes(attributes),
+            links=[trace.Link(_span_context(link.context)) for link in links or ()], start_time=start_time,
+            record_exception=False, set_status_on_exception=False,
+        )
+        return SafeSpan(span or trace.NonRecordingSpan(trace.INVALID_SPAN_CONTEXT))
+
+    @contextmanager
+    # A standard context manager suffices for our scoped consumers; no SDK
+    # private decorator is needed to also support decorating async functions.
+    def start_as_current_span(self, name, context=None, kind=trace.SpanKind.INTERNAL, attributes=None,  # pyright: ignore[reportIncompatibleMethodOverride]
+                              links=None, start_time=None, record_exception=False,
+                              set_status_on_exception=False, end_on_exit=True):
+        span = self.start_span(name, context, kind, attributes, links, start_time)
+        with trace.use_span(span, end_on_exit=end_on_exit, record_exception=False, set_status_on_exception=False):
+            try:
+                yield span
+            except BaseException:
+                span.set_status(trace.StatusCode.ERROR)
+                raise
+
+
+def tracer() -> SafeTracer:
+    return SafeTracer(_safe_call(trace.get_tracer, "taskonaut.correlation") or trace.NoOpTracer())
+
+
+def _span_context(value: trace.SpanContext) -> trace.SpanContext:
+    return trace.SpanContext(value.trace_id, value.span_id, value.is_remote, value.trace_flags)
+
+
+class TraceContext(TraceContextTextMapPropagator):
+    """Validated traceparent only: no baggage or arbitrary vendor tracestate."""
+
+    def extract(self, carrier, context=None, getter=None):
+        from opentelemetry.propagators.textmap import default_getter
+        if not isinstance(carrier, Mapping):
+            return context if context is not None else Context()
+        values = (getter or default_getter).get(carrier, "traceparent")
+        value = values[0] if values and len(values) == 1 else ""
+        # The W3C parser validates version, hex IDs, zero IDs and flags.
+        if not isinstance(value, str) or len(value) != 55:
+            value = ""
+        return super().extract({"traceparent": value}, context=context if context is not None else Context())
+
+    def inject(self, carrier, context=None, setter=None):
+        from opentelemetry.propagators.textmap import default_setter
+        values: dict[str, str] = {}
+        super().inject(values, context=context)
+        if "traceparent" in values:
+            (setter or default_setter).set(carrier, "traceparent", values["traceparent"])
+
+
+PROPAGATOR = TraceContext()
+
+
+class CorrelationPayloadConverter(DefaultPayloadConverter):
+    def from_payloads(self, payloads, type_hints=None):
+        # This converter is scoped to optional tracing headers, never business
+        # arguments. Corrupt correlation must not prevent authorized execution.
+        return _safe_call(super().from_payloads, payloads, type_hints) or [{}]
+
+
+class SafeWorkflowTracing(TracingWorkflowInboundInterceptor):
+    def __init__(self, next):
+        super().__init__(next)
+        self.text_map_propagator = PROPAGATOR
+        self.payload_converter = CorrelationPayloadConverter()
+
+
+class CorrelationTracing(TracingInterceptor):
+    def __init__(self, owned_tracer: SafeTracer | None = None):
+        super().__init__(tracer=owned_tracer if owned_tracer is not None else tracer())
+        self.text_map_propagator = PROPAGATOR
+        self.payload_converter = CorrelationPayloadConverter()
+
+    def workflow_interceptor_class(self, input):
+        super().workflow_interceptor_class(input)
+        return SafeWorkflowTracing
+
+
+def scope_attributes(scope, *, call_id=None) -> dict[str, Any]:
+    return _attributes({
+        "taskonaut.session.id": scope.session_id, "taskonaut.turn.id": scope.turn_id,
+        "taskonaut.root_run.id": scope.root_run_id, "taskonaut.call.id": call_id,
+    })
+
+
+def artifact_committed(scope, artifact, *, call_id=None, owned_tracer: SafeTracer | None = None) -> None:
+    attributes = scope_attributes(scope, call_id=call_id)
+    attributes.update({"taskonaut.artifact.id": artifact.id, "taskonaut.artifact.digest": artifact.digest,
+                       "taskonaut.artifact.size": artifact.size})
+    with (owned_tracer if owned_tracer is not None else tracer()).start_as_current_span("taskonaut.artifact.committed", attributes=attributes):
+        pass
+
+
+def activity_attributes(scope, info, *, call_id=None) -> dict[str, Any]:
+    attributes = scope_attributes(scope, call_id=call_id)
+    attributes.update({
+        "taskonaut.activity.identity": f"{info.workflow_namespace}/{info.workflow_id}/{info.workflow_run_id}/{info.activity_id}/{info.attempt}",
+        "taskonaut.activity.logical_identity": f"{info.workflow_namespace}/{info.workflow_id}/{scope.root_run_id}/{info.activity_id}",
+        "taskonaut.temporal.namespace": info.workflow_namespace,
+        "temporalWorkflowID": info.workflow_id, "temporalRunID": info.workflow_run_id,
+        "temporalActivityID": info.activity_id, "temporalActivityAttempt": info.attempt,
+    })
+    return attributes
+
+
+@contextmanager
+def attached(value: context.Context) -> Iterator[None]:
+    token = context.attach(value)
+    try:
+        yield
+    finally:
+        context.detach(token)
+
+
+@contextmanager
+def tool_attempt(scope, call_id, *, tool=None, owned_tracer: SafeTracer | None = None) -> Iterator[None]:
+    started = time.monotonic()
+    status = "ok"
+    attributes = scope_attributes(scope, call_id=call_id)
+    try:
+        if workflow.in_workflow():
+            # Temporal owns replay suppression and context propagation. Never keep
+            # ordinary OTel spans alive across workflow yields.
+            _safe_call(completed_span, "taskonaut.tool.call", attributes=attributes)
+            yield
+        else:
+            with (owned_tracer if owned_tracer is not None else tracer()).start_as_current_span("taskonaut.tool.attempt", attributes=attributes):
+                yield
+    except BaseException:
+        status = "error"
+        raise
+    finally:
+        if not workflow.in_workflow():
+            # Replay of workflow code would duplicate the event; the deployed
+            # tool calls run in activities, where this branch is taken.
+            log_event(
+                "tool.call", f"tool {tool or 'unknown'}", tool=tool or "unknown", status=status,
+                duration_ms=round((time.monotonic() - started) * 1000, 2), call_id=call_id,
+            )
+
+
+def runtime_role(runtime: Any) -> str:
+    """The configured product role, or ``standalone`` for an unconfigured runtime."""
+    role = getattr(getattr(runtime, "product_config", None), "role", None)
+    return role if isinstance(role, str) and role else "standalone"
+
+
+def traceparent(*, span: trace.Span | None = None) -> str:
+    """Return the W3C header for the span, or an empty string when it is invalid."""
+    value = _safe_call((span or trace.get_current_span()).get_span_context)
+    if value is None or not value.is_valid:
+        return ""
+    flags = "01" if value.trace_flags.sampled else "00"
+    return f"00-{value.trace_id:032x}-{value.span_id:016x}-{flags}"
+
+
+class RequestTracing:
+    """One content-free HTTP server span and one structured access event.
+
+    Only a single validated inbound `traceparent` is accepted. Paths, queries,
+    headers, bodies and client addresses are never recorded. This middleware is
+    the only writer of the `http.request` event, so a request yields exactly one
+    access record; a failed request adds one `exception` record next to it.
+    """
+
+    def __init__(self, app, owned_tracer: SafeTracer, *, role: str = ""):
+        self.app = app
+        self.tracer = owned_tracer
+        self.role = role
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        carrier: dict[str, list[str]] = {}
+        for name, value in scope.get("headers") or ():
+            if name == b"traceparent":
+                carrier["traceparent"] = [value.decode("latin-1")]
+                break
+        parent = _safe_call(PROPAGATOR.extract, carrier) or Context()
+        method = scope.get("method", "")
+        started = time.monotonic()
+        status = 500
+        with self.tracer.start_as_current_span(
+            "taskonaut.http.request", context=parent, kind=trace.SpanKind.SERVER,
+            attributes={"http.request.method": method},
+        ) as span:
+            async def traced_send(message):
+                nonlocal status
+                if message["type"] == "http.response.start":
+                    status = int(message["status"])
+                    span.set_attributes({
+                        "http.route": _route(scope), "http.response.status_code": status,
+                    })
+                    header = traceparent(span=span)
+                    if header:
+                        # The client reports this identifier with a failed action.
+                        message["headers"] = [
+                            *(message.get("headers") or ()), (b"traceparent", header.encode("ascii")),
+                        ]
+                await send(message)
+
+            try:
+                await self.app(scope, receive, traced_send)
+            except BaseException as error:
+                # The message may carry prompts or credentials; the type is not.
+                span.set_attribute("taskonaut.error.type", type(error).__name__)
+                route = _route(scope)
+                log_event(
+                    "exception", f"{method} {route} failed", level="error", handled=False,
+                    deduplicate=True, route=route, method=method, **exception_fields(error),
+                )
+                self._access(method, route, 500, started, level="error")
+                raise
+            if status >= 500:
+                span.set_status(trace.StatusCode.ERROR)
+                message = f"HTTP {status}"
+                log_event(
+                    "exception", message, level="error", handled=True, deduplicate=True,
+                    route=_route(scope), method=method, status=status,
+                    exception_type="HTTPException", exception_message=message, stack=[],
+                    fingerprint=hashlib.sha256(f"HTTPException\n{_route(scope)}\n{status}".encode()).hexdigest()[:16],
+                )
+            self._access(method, _route(scope), status, started, level="warn" if status >= 500 else "info")
+
+    def _access(self, method: str, route: str, status: int, started: float, *, level: str) -> None:
+        log_event(
+            "http.request", f"{method} {route} {status}", level=level, deduplicate=False,
+            method=method, route=route, status=status,
+            duration_ms=round((time.monotonic() - started) * 1000, 2), role=self.role,
+        )
+
+
+def _route(scope) -> str:
+    """The matched route template only; the request path and query stay out."""
+    return getattr(scope.get("route"), "path", "") or ""

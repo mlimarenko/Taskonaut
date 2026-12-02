@@ -1,0 +1,160 @@
+"""Structured logging, redaction, fingerprint and event emission behavior."""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import os
+import unittest
+from unittest.mock import patch
+
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, use_span
+
+from taskonaut import structured_logging
+from taskonaut.structured_logging import (
+    JsonFormatter,
+    configure_logging,
+    fingerprint,
+    log_event,
+    redact_text,
+)
+
+TRACE_ID = 0x0123456789ABCDEF0123456789ABCDEF
+SPAN_ID = 0x0123456789ABCDEF
+
+
+def _record(level: int, message: str, *, event: str | None = None, fields: dict | None = None) -> logging.LogRecord:
+    record = logging.LogRecord("taskonaut", level, __file__, 1, message, (), None)
+    if event is not None:
+        record.taskonaut_event = event
+    if fields is not None:
+        record.taskonaut_fields = fields
+    return record
+
+
+def _raise_value_error(message: str = "boom") -> None:
+    raise ValueError(message)
+
+
+def _raise_runtime_error() -> None:
+    raise RuntimeError("boom")
+
+
+def _capture(function) -> BaseException:
+    try:
+        function()
+    except BaseException as error:  # noqa: BLE001 - test helper
+        return error
+    raise AssertionError("function did not raise")
+
+
+class FormatterTest(unittest.TestCase):
+    def format(self, record: logging.LogRecord) -> dict:
+        return json.loads(JsonFormatter().format(record))
+
+    def test_envelope_and_severity_mapping(self):
+        with patch.dict(os.environ, {"TASKONAUT_BUILD_SHA": "a" * 40}, clear=False):
+            cases = [
+                (logging.DEBUG, "debug"), (logging.INFO, "info"), (logging.WARNING, "warn"),
+                (logging.ERROR, "error"), (logging.CRITICAL, "fatal"),
+            ]
+            for level, expected in cases:
+                payload = self.format(_record(level, "message", event="http.request", fields={"status": 200}))
+                self.assertEqual(payload["level"], expected)
+                self.assertEqual(payload["release"], "a" * 40)
+                self.assertEqual(payload["event"], "http.request")
+                self.assertEqual(payload["message"], "message")
+                self.assertEqual(payload["status"], 200)
+                self.assertEqual(payload["trace_id"], "")
+                self.assertEqual(payload["span_id"], "")
+                self.assertRegex(payload["timestamp"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+                self.assertEqual(payload["service.name"], payload["service.name"])
+
+    def test_release_falls_back_to_dev(self):
+        with patch.dict(os.environ, {}, clear=True):
+            payload = self.format(_record(logging.INFO, "message"))
+        self.assertEqual(payload["release"], "dev")
+
+    def test_trace_and_span_ids_inside_span(self):
+        context = SpanContext(
+            trace_id=TRACE_ID, span_id=SPAN_ID, is_remote=False, trace_flags=TraceFlags.SAMPLED,
+        )
+        with use_span(NonRecordingSpan(context)):
+            payload = self.format(_record(logging.INFO, "message"))
+        self.assertEqual(payload["trace_id"], "0123456789abcdef0123456789abcdef")
+        self.assertEqual(payload["span_id"], "0123456789abcdef")
+
+    def test_redacts_bearer_token_and_email(self):
+        text = "Authorization: Bearer abc.def.ghi user@example.com"
+        redacted = redact_text(text)
+        self.assertNotIn("abc.def.ghi", redacted)
+        self.assertNotIn("user@example.com", redacted)
+        payload = self.format(_record(logging.INFO, text, fields={"note": text}))
+        self.assertNotIn("abc.def.ghi", json.dumps(payload))
+        self.assertNotIn("user@example.com", json.dumps(payload))
+
+    def test_redacts_secret_pairs_and_url_queries(self):
+        payload = self.format(_record(
+            logging.INFO,
+            "password=hunter2 token: abc123 https://api.example.test/callback?access_token=unsafe",
+            fields={"cookie": "session=secret"},
+        ))
+        rendered = json.dumps(payload)
+        self.assertNotIn("hunter2", rendered)
+        self.assertNotIn("abc123", rendered)
+        self.assertNotIn("unsafe", rendered)
+        self.assertIn("?[redacted]", rendered)
+
+    def test_fingerprint_is_stable_per_stack_and_ignores_message(self):
+        first = fingerprint(_capture(lambda: _raise_value_error()))
+        second = fingerprint(_capture(lambda: _raise_value_error("different message")))
+        other = fingerprint(_capture(_raise_runtime_error))
+        self.assertEqual(first, second)
+        self.assertNotEqual(first, other)
+        self.assertEqual(len(first), 16)
+
+    def test_log_event_is_one_json_line_with_redaction(self):
+        stream = io.StringIO()
+        try:
+            configure_logging(stream=stream, force=True)
+            log_event("test.event", "contact user@example.com", level="warning", note="Bearer secret-token")
+        finally:
+            configure_logging(stream=io.StringIO(), force=True)
+            configuration = logging.getLogger()
+            configuration.handlers.clear()
+            structured_logging._CONFIGURED = False
+        lines = [line for line in stream.getvalue().splitlines() if line]
+        self.assertEqual(len(lines), 1)
+        payload = json.loads(lines[0])
+        self.assertEqual(payload["event"], "test.event")
+        self.assertEqual(payload["level"], "warn")
+        self.assertNotIn("user@example.com", lines[0])
+        self.assertNotIn("secret-token", lines[0])
+
+    def test_legacy_uvicorn_descendant_logger_yields_one_json_line(self):
+        stream = io.StringIO()
+        original = {
+            name: (logging.getLogger(name).handlers[:], logging.getLogger(name).level, logging.getLogger(name).propagate)
+            for name in ("", "uvicorn", "uvicorn.error", "uvicorn.access")
+        }
+        try:
+            configure_logging(stream=stream, force=True)
+            logging.getLogger("uvicorn.error.taskonaut.scheduling").warning("scheduler says hello")
+        finally:
+            for name, (handlers, level, propagate) in original.items():
+                logger = logging.getLogger(name)
+                logger.handlers[:] = handlers
+                logger.setLevel(level)
+                logger.propagate = propagate
+            structured_logging._CONFIGURED = False
+        lines = [line for line in stream.getvalue().splitlines() if line]
+        self.assertEqual(len(lines), 1, lines)
+        payload = json.loads(lines[0])
+        self.assertEqual(payload["level"], "warn")
+        self.assertEqual(payload["message"], "scheduler says hello")
+        self.assertEqual(payload["event"], "log")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,902 @@
+# Install Taskonaut with Docker
+
+A Taskonaut v1 installation starts from empty, dedicated database schemas and a
+private bucket. There is no data or configuration migration step: the installer
+provisions both schemas at baseline v1, and serving roles only verify them.
+Bring a PostgreSQL database, private S3-compatible storage, configured inference
+routes and a supported compute provider. Choose an external Temporal service or
+the included persistent Temporal server.
+
+Use Docker Compose 2.30 or newer for raw env-file support. The helper uses the
+image's Python runtime; you do not need Python or Node installed on the host.
+Run it on the machine hosting Docker.
+
+The observed source proposal is empty working data. Financial commitments are
+not invented by the installer; if the owner carries existing commitments, that
+is a separate protected `install-financial-state` operation with its own export
+manifest, provenance hashes and independent acceptance. A fresh startup with a
+budget period but no matching protected grant fails closed.
+
+## First installation
+
+Build and start directly from a checkout using the instructions below, or obtain
+and verify a Taskonaut release bundle if one is available. A release bundle's
+`.env.example` names the release image by immutable digest. For a bundle, export
+the settings below and run this command from the extracted `taskonaut-docker`
+directory:
+
+```sh
+sh taskonaut.sh up
+```
+
+On first startup, `up` reads the exported environment, validates it, chooses the
+Compose files, and starts setup and the application. No wizard or separate
+configuration command is required. PostgreSQL, storage, model and provider
+credentials stay in the invoking environment. Generated non-provider
+configuration is saved in a private `.env`; when bundling Temporal, its generated
+database password is also saved there. Keep provider credentials exported for
+future starts and upgrades.
+
+For Temporal Cloud or your own server, supply `TEMPORAL_ADDRESS`,
+`TEMPORAL_NAMESPACE`, `TEMPORAL_TLS` and any required `TEMPORAL_API_KEY`.
+External Temporal is the unattended default. To run the included Temporal
+server instead, set `TASKONAUT_TEMPORAL_MODE=bundled`; setup prepares its persistent
+database and namespace. No separately configured Temporal service or database
+password is required.
+
+Set `TASKONAUT_INSTALL_TOPOLOGY=split` for all four application roles, or leave it
+unset for standalone. A fresh split installation needs an administrator to
+publish its first default graph before activation. The [shell slot procedure](#one-shell-slot-on-compose)
+includes that step.
+
+The application generates and retains its own missing signing/encryption keys
+during setup. Subsequent starts retain the saved configuration and data
+destinations. To change them, edit the configuration deliberately and follow
+the migration/upgrade instructions below.
+
+If you prefer prompts, run `sh taskonaut.sh configure` first. The optional wizard
+writes endpoints and supplied credentials to `.env` with mode 0600 and refuses
+to overwrite existing configuration.
+
+For manual configuration, copy `.env.example` to `.env`, protect it with
+`chmod 600 .env`, and fill in the settings below. Use the helper to start either
+generated or manually prepared configuration.
+
+Container-to-service addresses
+must be reachable from Docker; `localhost` inside a container names that
+container. The installation ID is 1–9 lowercase letters/digits and starts with a
+letter. It determines separate application schemas, object prefixes, and queues.
+Each installation needs its own ID and Compose project.
+
+| Setting | Value |
+| --- | --- |
+| `TASKONAUT_DATABASE_URL` | PostgreSQL URL. The database role must own the installation schemas and have permission to prepare their tables/functions. |
+| `OBJECT_STORAGE_BUCKET` | Existing private bucket; allow read and write for the configured prefixes. |
+| `OBJECT_STORAGE_REGION` | Bucket region. |
+| `OBJECT_STORAGE_ENDPOINT` | Empty for AWS S3; set for another compatible service. |
+| `OBJECT_STORAGE_ACCESS_KEY_ID`, `OBJECT_STORAGE_SECRET_ACCESS_KEY` | Credentials, or leave empty to use the AWS workload credential chain. |
+| `TASKONAUT_PUBLIC_URL` | The HTTPS origin your browser and workers can reach. |
+| `TASKONAUT_MODEL` / `AGENT_MODEL`, `TASKONAUT_MODEL_ROUTES` | Default model alias using the runtime's canonical aliases, and optional explicit route table using its `InferenceRoute` schema. |
+| `LITELLM_API_BASE`, `LITELLM_API_KEY` | Required when any enabled route selects LiteLLM; not required for subscription-only routes. |
+| `TASKONAUT_RUNNER_BINDINGS` | Explicit configured runner bindings, or empty to leave computers unassigned. |
+| `TASKONAUT_RUNNER_CAPACITY` | Bounded, explicitly prepared shell slots for new sessions; empty means no fresh capacity. |
+| `TASKONAUT_RUNNER_IDENTITY_TOKEN_FILE` | Worker-only renewable assertion file. The Compose shell installer sets this for the worker. |
+| `WORKSPACE_PASSWORD` | An initial administrator password of at least 16 characters, or leave empty to generate one. |
+
+The LiteLLM URL must include a hostname and use HTTPS, except for explicit
+loopback HTTP test endpoints. Credentials belong in `LITELLM_API_KEY`, not the
+URL. Invalid ports, whitespace, query parameters and fragments are rejected
+before worker execution.
+
+The app's `.env` uses Compose's raw env-file format. Enter values without adding
+shell quotes. The helper reads only the image/project/port settings needed for
+Compose interpolation; credentials remain literal raw values, including dollars
+and quotes. Do not source `.env` as a shell script, commit it, or include it in
+support logs. Use letters, digits, underscores or hyphens for
+`TASKONAUT_TEMPORAL_DATABASE_PASSWORD`.
+
+### Finite inference qualification
+
+`TASKONAUT_INFERENCE_ACCEPTANCE` is an optional JSON `InferenceAcceptance` policy
+for a drained installation's bounded live qualification. Leave it unset during
+ordinary operation. It requires existing-product mode with PostgreSQL admission;
+standalone and non-PostgreSQL configurations are rejected. All roles must receive
+the same policy. Its required `selection` uses the same `ModelSelection` contract
+as graph nodes. Author both members explicitly, for example
+`"selection": {"model": "YOUR_GATEWAY_ALIAS", "effort": null}`.
+Here `null` selects provider default, which may reason; it is not `"none"`.
+The current gateway catalog permits no explicit efforts. Missing effort,
+unsupported selections and the former `model_alias` policy format are rejected,
+not converted. Subscription qualification is rejected because the pinned Codex
+profile drops the required output ceiling; ordinary subscription use is unchanged.
+
+The policy also fixes an aware UTC admission interval, request count, output-token
+and serialized-request bounds. `output_limit` is between 1 and 1024 tokens; choose the smallest
+ceiling that can contain the intended answer or structured function arguments.
+This does not change an existing policy or the ordinary unset-policy behavior.
+The full output allowance remains part of the verified tariff reservation below.
+The SDK preserves the admitted graph selection
+and sends the output cap, `num_retries: 0` and `disable_fallbacks: true`.
+The broker rejects requests without those controls, with a conflicting effort,
+or with a different policy identity. Images, files, audio and managed provider
+tools are excluded from this text-token qualification.
+
+The authenticated worker-to-broker envelope binds a digest of the complete frozen
+policy, including its selection and quote. Disabled qualification is signed as an
+explicit null digest. The broker compares this identity with its own configuration
+before admission and again before dispatch; enabling, disabling or changing the
+policy on only one role cannot bypass its ceiling. This digest stays in trusted
+request/ledger plumbing, not in a new provider-body field.
+
+Before activation, independently verify that the gateway key's alias maps to
+the declared `deployment_id`, that its context limit does not exceed
+`max_input_tokens`, and that the configured input/output USD-per-million
+ceilings cover all applicable token tariffs. This external tariff/route
+qualification is required; the policy does not discover a changed gateway
+deployment or vendor price. Verify that this gateway enforces the Responses
+`max_output_tokens` ceiling across visible output **and reasoning tokens**.
+The standard Responses schema defines that cumulative ceiling; it does not prove
+an arbitrary gateway translation honors it. Reasoning can consume the allowance
+and leave an incomplete answer. Do not increase the cap or retry automatically.
+The full allowance reserves
+`request_limit × (max_input_tokens × input_usd_per_million + output_limit × output_usd_per_million) / 1000000`.
+Configuration is rejected if that bound exceeds `max_cost_usd`.
+
+Independently qualify the pinned gateway's complete provider transport before
+using this policy. Router flags alone do not prove a physical-attempt bound:
+a lower HTTP handler may repost after connection or protocol errors. If any
+layer can repeat a provider request despite these controls, live qualification
+must remain blocked until that behavior is corrected and verified.
+
+The broker serializes reservations in PostgreSQL and counts every admitted
+request since `started_at` for the gateway/key scope. Failed and unknown attempts
+keep their reservation; only proven unsent attempts release it. This cap is
+global across sessions, child agents, activities and SDK continuations, not an
+SDK retry counter. Existing older attempts and their missing costs stay recorded
+separately. The SDK also stops at the explicit request limit rather than
+removing it. Remove the policy only after the qualification has finished and the
+installation has drained; removing it restores ordinary request-limit behavior.
+
+### Standing inference budget
+
+Ordinary existing-product operation requires at least one finite policy on every
+role. `TASKONAUT_INFERENCE_BUDGET` is the standing JSON `InferenceBudget`. When it and
+`TASKONAUT_INFERENCE_ACCEPTANCE` are both unset, the broker refuses model dispatch
+instead of running unbounded. All roles must receive the same JSON.
+
+```json
+{"output_limit": 1024, "max_input_tokens": 2097152, "request_bytes": 524288,
+ "max_cost_usd": "YOUR_TOTAL_USD_CEILING", "since": null,
+ "tariffs": [{"alias": "YOUR_GATEWAY_ALIAS",
+              "input_usd_per_million": "YOUR_INPUT_USD_PER_MILLION",
+              "output_usd_per_million": "YOUR_OUTPUT_USD_PER_MILLION"}]}
+```
+
+`output_limit` is a hard wire ceiling between 1 and 1024 and also bounds reserved
+output. `max_input_tokens` and `request_bytes` bound one request. A prospective
+operating grant requires at least four input tokens reserved per permitted request
+byte. `max_cost_usd` is the cumulative ceiling over metered API commitments in the
+approved period; `since: null` includes all recorded API history. Subscription
+requests are excluded only with matching immutable native usage evidence, and
+their missing costs remain visible in historical reports. A non-null `since`
+must be a past aware UTC instant covered by a protected operating grant. Earlier
+unknown costs are not settled or forgiven by a new allowance. Each admitted gateway request reserves
+`(max_input_tokens × input_usd_per_million + output_limit × output_usd_per_million) / 1000000`
+and keeps that reservation until a recorded receipt replaces it. Failed and
+unknown attempts are never refunded; only a proven pre-dispatch `not_dispatched`
+attempt releases the reservation.
+
+Only routes with a tariff are admitted. The pinned Codex subscription profile
+drops `max_tokens`, so subscription routes cannot prove the output ceiling and are
+refused; use a gateway route with a declared tariff. Set the two prices from the
+provider's current tariff for that alias; the budget does not discover vendor
+prices, so a wrong quote either blocks work or admits more spend than intended.
+The worker and broker sign and compare the complete budget digest, so a partial
+rollout fails closed rather than using two different ceilings. A different digest
+identifies different configuration, not permission to replenish an allowance.
+Its start and ceiling do not advance on restart or upgrade. Recorded spend,
+reservations, consumed requests and any earlier qualification remain unchanged.
+
+### Exported runtime policies
+
+Both `configure --from-env` and automatic first `up` retain the selected model,
+compute and identity policies. An explicit route's `alias` is the UI/default
+selection; its `model` is the upstream model checked against the selected
+transport. LiteLLM preflight checks the upstream models in the gateway catalog.
+Subscription routes retain their explicit account and report
+`authorization_required`: authorize the account after sign-in and verify a real
+task separately. Subscription-only configuration does not contact a LiteLLM
+gateway. Compute preflight still runs for every selected provider.
+
+Computers use configured prepared runners, not a Docker daemon or cloud guest.
+Existing references use `TASKONAUT_RUNNER_BINDINGS`. Fresh sessions use prepared
+slots in `TASKONAUT_RUNNER_CAPACITY`; a retained runner is not free capacity.
+The [Compose procedure](#one-shell-slot-on-compose) creates one shell slot.
+For externally managed slots, follow the [runner contract](../../../images/runner/README.md).
+
+OIDC sign-in requires split topology. Remove the retired `AUTH_LOGIN_POLICY` and
+`PASSWORD_LOGIN_ENABLED` settings before upgrading. During offline source migration,
+set `AUTH_LOGIN_POLICY_BOOTSTRAP` to `local`, `sso`, or `both` when the saved policy
+does not yet exist. It does not override an existing row or runtime policy; later
+policy changes use Settings. Standalone supports only absent or `local` bootstrap.
+Export `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`,
+`OIDC_ALLOWED_ENDPOINT_ORIGINS`, `ORGANIZATION_ALLOWED_DOMAINS` and
+`ORGANIZATION_ADMIN_EMAILS`; optional `OIDC_DISPLAY_NAME` and `ORGANIZATION_NAME`
+are retained too. Optional `ORGANIZATION_ALLOWED_EMAILS` is forwarded and persisted
+by the same installer. A nonempty exact CSV list restricts the allowed domains
+further; it never permits a different domain. For a one-account deployment, set
+the domain, exact email and administrator email explicitly. The default is empty;
+no deployment account is built into the product. See
+[authentication](../../docs/authentication.md) for validation and session revocation.
+Endpoint origins use a JSON list. The runtime's OIDC policy
+validates complete HTTPS configuration and organization membership. OIDC and
+Access login remain mutually exclusive. Bootstrap validates usable administrator
+readiness and the methods required by the selected mode.
+Standalone trial mode does not support OIDC.
+
+`OIDC_CLIENT_SECRET` and the gateway key are credentials. With
+`--secrets-from-env`, the override contains only their names; keep them exported
+for later starts. Without it, they remain in the private mode-0600 `.env` file.
+
+A separate non-admin machine API client additionally exports
+`OIDC_MACHINE_CLIENT_ID`, `OIDC_MACHINE_AUDIENCE`, `OIDC_MACHINE_SUBJECT` and
+`OIDC_MACHINE_USER_ID` together with the OIDC settings above. Provision the
+canonical `machine:` account first, register the exact service-account client,
+audience mapper and subject with the provider, then enable those names. The
+installer forwards all four; it creates no client, binding or credential. See
+[the machine-client profile](../../docs/authentication.md#machine-api-clients).
+
+### Example: external services
+
+Provide these through your secret manager or private shell environment:
+
+```sh
+export TASKONAUT_PUBLIC_URL=https://taskonaut.example.com
+export TASKONAUT_DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/DATABASE
+export OBJECT_STORAGE_BUCKET=your-private-bucket
+export OBJECT_STORAGE_REGION=us-east-1
+# Export storage credentials, or use your AWS workload credentials.
+export TEMPORAL_ADDRESS=your-namespace.tmprl.cloud:7233
+export TEMPORAL_NAMESPACE=your-namespace
+export TEMPORAL_TLS=true
+export TEMPORAL_API_KEY=YOUR_TEMPORAL_KEY
+export LITELLM_API_BASE=https://your-gateway.example.com/v1
+export LITELLM_API_KEY=YOUR_MODEL_KEY
+export AGENT_MODEL=YOUR_RESPONSES_MODEL
+export MODAL_TOKEN_ID=YOUR_MODAL_ID
+export MODAL_TOKEN_SECRET=YOUR_MODAL_SECRET
+export TASKONAUT_INSTALL_TOPOLOGY=split
+export AUTH_LOGIN_POLICY_BOOTSTRAP=local
+sh taskonaut.sh up
+```
+
+For bundled Temporal, omit the external Temporal connection settings and export
+`TASKONAUT_TEMPORAL_MODE=bundled` before the same `up` command. For S3-compatible
+storage, export `OBJECT_STORAGE_ENDPOINT` too.
+
+### Optional separate configuration
+
+To generate and inspect configuration before startup:
+
+```sh
+sh taskonaut.sh configure --from-env --secrets-from-env --topology split --temporal bundled
+sh taskonaut.sh up
+```
+
+This writes a `compose.environment.json` override containing credential names
+without values. Keep the credentials exported whenever starting, recreating, or
+upgrading containers. If you export `TASKONAUT_TEMPORAL_DATABASE_PASSWORD`, it also
+stays in the invoking environment; otherwise the generated internal database
+password is retained in private `.env`.
+Database URLs and initial signing/encryption/password values are also kept in
+the environment. Missing application keys are still generated once and retained
+in the private installation volume.
+
+Omit `--secrets-from-env` to store supplied credentials in private `.env` instead.
+Automatic first startup uses the environment-credential mode.
+
+You can append a custom Compose override to `COMPOSE_FILE` in `.env`, for example
+to mount a private certificate bundle. The helper uses this directory's
+configured project, image and Compose files.
+
+Place your existing HTTPS ingress in front of the bound proxy port and preserve
+the incoming Host header. The default binding is `127.0.0.1:8787`. Set
+`TASKONAUT_BIND_ADDRESS` to the appropriate private interface when ingress runs on a
+different host. Keep the database, Temporal, and individual application services
+private. Configure the ingress for streaming and WebSockets.
+Compose restarts the proxy when it replaces an upstream application container,
+so Nginx resolves the new container addresses.
+
+### White-label identity
+
+`TASKONAUT_BRANDING` sets the name, favicon, in-app mark and accent from the first
+page load, before sign-in. Leave it unset for the Taskonaut brand. Export the
+value before the initial `sh taskonaut.sh up`, or add one line to the
+installation's private `.env` and run `sh taskonaut.sh up` to apply the change:
+
+```
+TASKONAUT_BRANDING={"name":"Acme Operations","mark_png":"<raw base64 of the PNG>","accent":"plum"}
+```
+
+The value is one JSON object on one line. `name` is 1–48 characters after
+trimming; control and bidirectional formatting characters are rejected.
+`mark_png` contains raw base64 for a square, single-frame PNG, 16–512 pixels on
+each side and at most 64 KiB decoded. The server strips metadata and uses the
+same re-encoded icon for browser tabs and in-app marks. `accent` is `blue`
+(default), `teal` or `plum`. These values are public in the served page. An
+invalid configuration is refused before serving the application; URLs and
+filesystem paths are not accepted.
+
+### One shell slot on Compose
+
+Use a rootful Linux Docker host without user-namespace remapping. The host needs
+Bash, ext4 tools, loop devices, passwordless `sudo` for storage provisioning,
+and a Docker Engine with isolated bridge gateway mode. Choose a **new** storage
+directory under an existing, operator-controlled parent on a persistent ext4
+filesystem. Preparation reserves backing space for all four images before
+formatting any of them.
+
+Build the [runner image](../../../images/runner/README.md) from your chosen source
+and push it to a registry you control, or use a verified release image. Set
+`TASKONAUT_RUNNER_IMAGE` to its full `repository@sha256:…` reference. Export
+the database, bucket, model route, Temporal and public origin settings described
+above. Before configuring, export your [standing inference budget](#standing-inference-budget)
+or [finite qualification policy](#finite-inference-qualification). Without either,
+Taskonaut refuses the first turn. For a fresh installation using password login:
+
+```sh
+export TASKONAUT_INSTALL_TOPOLOGY=split AUTH_LOGIN_POLICY_BOOTSTRAP=local
+export TASKONAUT_RUNNER_IMAGE="$RUNNER_REPOSITORY_DIGEST"
+export TASKONAUT_RUNNER_STORAGE_ROOT="$PERSISTENT_DISK/taskonaut-shell"
+sh taskonaut.sh configure --from-env --secrets-from-env
+sh taskonaut.sh prepare-runner 268435456 16384
+sh taskonaut.sh initialize
+sh taskonaut.sh install-first-graph "$AGENT_MODEL"
+sh taskonaut.sh up
+```
+
+`initialize` prepares the schemas but keeps admission closed. Supply the desired
+model alias explicitly and enter the local administrator password at the prompt.
+If setup generated the password, retrieve it with `sh taskonaut.sh password` in
+a private terminal. For unattended setup the graph command accepts
+`--password-stdin`. It installs the [authored default workflow](../../docs/default-workflow.md)
+on a fresh installation; it cannot replace an existing default.
+
+In this example each of the projects, home, downloads and journal filesystems
+has a 256 MiB image and at most 16,384 inodes. The installer verifies the image's
+source and helper metadata and writes the same slot identity into the controller
+inventory and the runner configuration. `prepare-runner` refuses existing storage.
+`up` reattaches and verifies the recorded filesystems; it does not prepare them
+again. If another filesystem occupies a recorded loop device, startup stops.
+
+The signer stores its key in a separate named volume and runs without a network.
+Only the worker mounts the renewed assertion. The API reads a public readiness
+file. The runner receives public verification material, bounded writable storage
+and an internal network shared only with the worker. It has no published port,
+Docker socket or connection credentials.
+
+In a new session, ask Taskonaut to write a short file and return its contents.
+Ask it to read the same file in a later turn. A second session cannot use this
+slot while it belongs to the first. Keep the signing volume, project name, slot
+configuration and filesystem images across restarts. To detach storage after
+`docker compose down`, run `bash runner-storage.sh release "$TASKONAUT_RUNNER_STORAGE_ROOT" "$COMPOSE_PROJECT_NAME"`
+with the saved project name. This leaves both data and volume definitions intact.
+
+### Choose the topology
+
+Before the first `sh taskonaut.sh up`, leave `TASKONAUT_INSTALL_TOPOLOGY` unset or export
+`TASKONAUT_INSTALL_TOPOLOGY=standalone` for one application container with an embedded
+worker and dispatcher. The helper selects `compose.yaml`. This mode uses the
+fresh native application's account and conversation model.
+
+Export `TASKONAUT_INSTALL_TOPOLOGY=split` for the API, coordinator, broker, and worker
+as separate containers. The helper selects `compose.split.yaml`. This mode
+prepares both canonical product and native execution schemas and uses the
+product's identity, storage, and accounting adapters. It starts the coordinator
+before the other roles and resumes execution
+only after all four report the same release identity.
+The proxy exposes broker routing before activation, while browser and webhook
+requests receive maintenance HTTP 503. Activation checks the public
+`/broker/health` route against the internal broker's build and owner before
+resuming work and opening ingress. `/health` stays available for your load
+balancer during this check. If Cloudflare Access protects the public origin,
+configure `CLOUDFLARE_ACCESS_CLIENT_ID` and `CLOUDFLARE_ACCESS_CLIENT_SECRET`
+with permission to reach the broker routes.
+
+These modes have different identity/schema contracts. Changing the topology
+variable or `COMPOSE_FILE` does not migrate an existing standalone installation
+into the split topology. Use a new installation or an explicitly verified
+migration.
+
+### Choose Temporal
+
+For Temporal Cloud or an existing self-hosted server, keep
+`TASKONAUT_TEMPORAL_MODE=external`. Configure `TEMPORAL_ADDRESS`,
+`TEMPORAL_NAMESPACE`, and the appropriate TLS/API-key settings. The namespace
+must already exist. Taskonaut does not request cloud-administration credentials.
+
+For the included server, export `TASKONAUT_TEMPORAL_MODE=bundled` before the first
+`sh taskonaut.sh up`. The helper adds `compose.temporal.yaml` automatically and
+generates a database password, or uses `TASKONAUT_TEMPORAL_DATABASE_PASSWORD` if you
+export one. Leave `TEMPORAL_NAMESPACE` empty to use an
+installation-specific name, or choose one. The package starts a separate
+PostgreSQL service for Temporal persistence/visibility, applies the pinned
+Temporal schemas, and registers the namespace. Its database volume survives
+container restarts. Temporal remains internal to the Compose network.
+
+If you prepare `.env` manually instead of using automatic configuration, select
+the topology's Compose file in `COMPOSE_FILE`, append `:compose.temporal.yaml`
+for bundled Temporal, and supply its database password yourself.
+
+### Start
+
+```sh
+sh taskonaut.sh up
+docker compose ps -a
+docker compose logs setup
+```
+
+The helper first validates configuration and any existing installation's image
+and data destination. It then waits for service health and, in split mode, the
+activation job's successful completion. It does not treat a running activation
+job as completed. A final HTTP/readiness check reports the application URL and
+explicitly states that model execution has not been checked.
+
+Use `sh taskonaut.sh up --timeout 600` to set the timeout, in seconds, for each
+readiness wait phase. A timeout leaves services and volumes in place for
+inspection. `sh taskonaut.sh status` checks HTTP/activation readiness without waiting
+behind a maintenance command's file lock.
+
+For a fresh split installation, explicitly select `AUTH_LOGIN_POLICY_BOOTSTRAP`
+before configuration; choose a mode supported by the configured administrator
+credentials and identity provider. The setup service checks PostgreSQL, reads and writes a small encrypted storage
+probe, checks the Temporal namespace and selected gateway model, and then
+prepares application schemas. These
+checks do not execute a model or start a computer.
+
+Retrieve the generated initial password only in your private terminal:
+
+```sh
+sh taskonaut.sh password
+```
+
+Run `sh taskonaut.sh status`, open `TASKONAUT_PUBLIC_URL`, and sign in. This
+checks readiness and access without sending a model request or starting a
+computer.
+
+To check the computer workflow, first configure a model route and a prepared
+slot in [`TASKONAUT_RUNNER_CAPACITY`](../../../images/runner/README.md#bounded-capacity-for-new-sessions).
+An empty capacity list leaves new sessions without a computer. Ask Taskonaut to
+create a small file in its computer and save it for download. Restart the app,
+then reopen the session and download the file again.
+
+Run connection and schema checks again with:
+
+```sh
+sh taskonaut.sh check
+```
+
+Use `sh taskonaut.sh validate` for offline configuration validation only. A retried
+initial activation reconciles its original native resume receipt, so a lost
+acknowledgement does not cause another resume or leave a confirmed activation
+permanently pending.
+
+## State and recovery
+
+The `taskonaut-state` logical volume contains private `installation.json` with stable signing
+and encryption keys, the data-destination fingerprint, and installation/upgrade
+receipts. Back it up together with PostgreSQL and the referenced object population.
+For bundled Temporal, retain a consistent backup of its persistence database too.
+Do not remove volumes to resolve startup failures.
+
+An ordinary restart retains the same keys and verifies the prepared schema.
+Changing the database destination, topology, bucket/prefixes, namespace, or
+public origin requires an explicit migration. Credentials may be rotated while
+retaining those destinations and keys.
+
+If initialization failed after writing its receipt, inspect the database and
+service error first. Keep runtime containers stopped, correct the underlying
+problem, then explicitly resume preparation with the original image:
+
+```sh
+sh taskonaut.sh recover-setup
+sh taskonaut.sh up
+```
+
+This command retains the original keys and uses the same migration guards.
+Missing installation state alongside populated schemas requires restoring the
+original state backup; the package does not generate replacement keys for that
+data.
+
+## Maintenance upgrades
+
+### Stopped Docker runtime-source capture
+
+Administrative runtime repair captures the current stopped computer, not an older
+answer checkpoint's filesystem. In the trusted initialized installation context,
+use the reviewed `RuntimeSourceCapture` manifest and its exact file SHA-256:
+
+```sh
+python -m taskonaut.deployment capture-workspace-runtime-source \
+  --manifest /protected/source-manifest.json --evidence-sha256 REVIEWED_SHA256
+```
+
+The owner fences the source principal, actor, idle revision/checkpoint binding and
+native paused generation/request/source policy with zero unsettled work. Actual
+guest receipts must be terminal. It commits a dispatch intent before the sole
+Docker commit, then persists the returned immutable image ID in a separate ACK
+Event before inspecting the image or re-exporting the source. Config/state hashes
+and the same-original export hash bind that ACK without storing environment
+values in the receipt. Original containers, images, conversations and effects
+are not rewritten or deleted.
+
+For Docker API v1.47, expected image-inspect Config explicitly sets container
+provenance fields `Hostname` and `Image` to empty strings and supplies
+`OnBuild: null` only when the source omits hooks; actual hooks remain exact. Functional Config
+fields remain exact; unsupported nondefault container-only settings refuse.
+The original container's Config is separately required to remain exactly intact.
+Expected image shape is derived from that source-bound Config, not a redundant
+stored output-projection hash. Existing ACK Events are not rewritten.
+Source-image to candidate-image Config comparisons remain exact, without this
+container-to-image projection.
+
+If post-commit validation failed but the native ACK exists, finalize that exact
+image with no Docker mutation:
+
+```sh
+python -m taskonaut.deployment finalize-workspace-runtime-source \
+  --manifest /protected/source-manifest.json --evidence-sha256 REVIEWED_SHA256
+```
+
+Finalization rechecks current authority, unchanged before-image, pause, source
+Config/state/export, image ownership, functional Config and parent layer ancestry
+before recording the final capture receipt. Exact completed retries return the
+receipt; an ACK-present capture retry uses the same finalizer, never another
+commit. A begin without an ACK remains unknown and blocked, including attempts
+from earlier versions. Neither command reconstructs missing ACKs from labels,
+adopts an old begin, clears a barrier or replays a guest/model action. A separately
+authorized new capture must use a new operation ID and preserve the earlier
+attempt's evidence. Capture/finalization do not publish a repaired workspace or
+reopen admission.
+
+### Preactivation carried-request recovery repair
+
+Imported financial requests have receipt-bound membership and remain historical:
+native receipt recovery does not poll, settle or reconcile them. Their existing
+charges and reservations still contribute to the standing budget. If a carry
+receipt has missing or invalid membership, recovery stops rather than treating
+those rows as native requests.
+
+An operator can repair accidental scheduler changes before the first activation.
+Keep admission closed and stop the runtime writers, including the broker. Use
+the protected original export manifest and its source image/revision, the current
+installation-file digest, and the accepted repair image. The command starts no
+runtime owner and plans without changing rows:
+
+```sh
+python -m taskonaut.deployment repair-financial-recovery-metadata \
+  --manifest "$MANIFEST" --manifest-sha256 "$MANIFEST_SHA256" \
+  --source-image "$SOURCE_IMAGE" --source-revision "$SOURCE_REVISION" \
+  --installation-sha256 "$INSTALLATION_SHA256"
+```
+
+Inspect and independently accept the returned plan, then repeat the command with
+`--apply-plan-sha256` set to that plan's digest. The transaction locks the closed
+control row and financial tables. It permits only `recovery_attempts` and
+`next_attempt_at` differences, restores their original manifest values, and binds
+exact imported membership. Any other request, usage, receipt, grant, history or
+standing-budget difference aborts the operation. Original financial hashes are
+verified, not replaced. A failure rolls back both repairs and membership; an
+unknown outcome requires readback and a new plan before another apply.
+
+Restart only the fixed runtime after verification. Repair does not activate the
+installation, refund reservations or change the operating grant.
+
+### Inference failure reconciliation
+
+An older broker could record a finished JSON HTTP error as an unknown stream.
+Before requesting a drain, an installation operator can reconcile a specific
+request using independently checked gateway evidence:
+
+```sh
+python -m taskonaut.deployment reconcile-inference-failure --request-id REQUEST_UUID \
+  --gateway-evidence /protected/gateway-evidence.json --evidence-sha256 REVIEWED_SHA256
+```
+
+This administrative command does not fetch receipts with the application key or
+expand its permissions. A trusted operator collects a content-free projection
+from the owning gateway database in a read-only transaction. Independent
+verification must compare it with the original gateway record and native request
+before approving the exact evidence SHA-256. The file is not self-authenticating.
+
+The evidence object contains `format: 1`, `source: litellm_database_readonly`,
+`gateway_scope`, `gateway_pod_uid`, `collected_at`, and `record`. The record contains
+only `request_id`, hashed `api_key`, optional `litellm_call_id`, `metadata`, `status`,
+and UTC `endTime`; metadata retains request correlation and structured error
+classification, never prompts, raw errors or credentials. No cost field is accepted.
+
+Run the command in the installation's deployment context. It verifies the file
+hash and existing schemas without migrations or runtime startup. Reconciliation
+requires a failed turn, matching response identity and completion timestamps,
+no partial-model-response or coverage-error evidence, and a scoped gateway
+`failure` with `BadRequestError`/`400` and a completion timestamp. Local capture
+finalization or zero spend alone is insufficient. The command records the evidence
+hash in an audit event and changes only delivery status to `failed`. Missing cost
+stays missing, and replay protection remains. An ineligible request is unchanged;
+inspect `failure_reconciled` before proceeding.
+
+### Approve one operating API allowance
+
+A separately authorized operating allowance funds new ordinary user work; it
+does not restart an earlier qualification or bound lifetime expenditure. Preserve
+the original qualification evidence and all historical missing-cost records.
+
+During a recorded, drained upgrade, stop all serving roles and retain a private,
+hash-pinned snapshot of the actual predecessor configuration and installation
+state. Project the reviewed target configuration with its fixed allowance start,
+then use the target image's protected installer operation before `apply-upgrade`:
+
+```sh
+python -m taskonaut.deployment approve-operating-grant \
+  --manifest /private/operating-grant.json --manifest-sha256 MANIFEST_SHA256 \
+  --predecessor-configuration /private/predecessor-configuration.json \
+  --predecessor-sha256 PREDECESSOR_SHA256 --state-sha256 SOURCE_STATE_SHA256 \
+  --timeout 60
+```
+
+The strict `OperatingInferenceGrant` manifest contains `version: 1`, a stable
+`grant_id`, `owner_reference`, `acceptance_reference`, the complete `budget` and
+`budget_digest`, `predecessor_budget` and `predecessor_digest`,
+`predecessor_configuration_sha256`, `source_state_sha256`, `source_revision` and
+the recorded upgrade's `target_revision`. The prospective grant has a ceiling
+no greater than USD 10, output limit 1024, conservative input bounds and explicit
+tariff ceilings. File hashes bind reviewed inputs; they do not establish financial
+authority or prove that a supplied snapshot matches the stopped installation.
+Independent acceptance must check those facts before approval.
+
+Approval uses the existing installation and stopped/drained fences and preserves
+unrelated state and secrets. It starts no runtime, model request, migration or
+qualification and does not reopen admission. An identical retry is idempotent;
+a replacement grant or configuration drift is refused. Normal loading verifies
+the protected pin. Continue the ordinary paused upgrade and health checks before
+resuming; another allowance requires a separate owner decision and review.
+
+### Amend one operating API allowance
+
+An existing operating grant can be amended only by tightening its input bounds
+and adding explicitly accepted metered routes. The amendment does not create a
+new allowance, change the fixed start or total ceiling, reset settled spend,
+refund a failed or unpriced reservation, or reinstall the product. It keeps the
+same `grant_id`, `owner_reference`, `since`, `max_cost_usd` and `output_limit`.
+Every existing tariff alias must remain at its exact input/output price; only
+new aliases may be added, and each added alias must resolve to a literal
+`litellm` route, never a subscription route. `max_input_tokens` and
+`request_bytes` may only decrease, and the grant must keep
+`max_input_tokens >= request_bytes * 4`.
+
+Use the same protected stopped, drained upgrade as approval: a real release
+whose source and target revisions differ, all roles stopped, the installed
+schema receipt, and the source/drain/writer fences. Keep a private hash-pinned
+snapshot of the actual predecessor configuration and installation state. The
+full amended `OperatingInferenceGrant` manifest must name the current active
+grant's complete budget as `predecessor_budget` and its canonical
+`predecessor_digest`, carry the predecessor configuration and source-state
+SHA-256 pins, the recorded source/target revisions, and a new
+`acceptance_reference` for this decision:
+
+```sh
+python -m taskonaut.deployment amend-operating-grant \
+  --manifest /private/operating-amendment.json --manifest-sha256 MANIFEST_SHA256 \
+  --predecessor-configuration /private/predecessor-configuration.json \
+  --predecessor-sha256 PREDECESSOR_SHA256 --state-sha256 SOURCE_STATE_SHA256 \
+  --timeout 60
+```
+
+The command appends the full previous grant and its canonical SHA-256 to
+`operating_inference_grant_history`; it never rewrites prior entries and does
+not claim raw file-byte preservation. Normal configuration loading validates
+the same chain, so a corrupt history or a current grant that does not link to
+the history tail refuses startup. An identical retry returns `already_amended`
+without another history entry or state-byte change. A stale state or
+configuration snapshot, changed identity, start, ceiling or output, removed or
+repriced alias, widened input bound, inconsistent input/byte pair, missing or
+subscription route, malformed chain, wrong tail or failed fence refuses without
+mutating protected state. The existing `approve-operating-grant` still refuses
+to replace an installed grant. No schema migration or runtime start is
+performed; continue the ordinary paused upgrade and health checks.
+
+### Replace a failed, drained upgrade target
+
+If preparation failed while all roles remain stopped and the recorded upgrade is
+still `drained`, inspect the actual protected state before selecting another
+candidate. Independently accept the replacement source, image and unchanged pause,
+then run this command from that exact replacement image and configuration:
+
+```sh
+python -m taskonaut.deployment replace-upgrade-target \
+  --expected-old-target PREVIOUS_TARGET_SHA --new-target REPLACEMENT_SHA \
+  --state-sha256 CURRENT_STATE_SHA256 --acceptance-reference ACCEPTANCE_REFERENCE \
+  --timeout 60
+python -m taskonaut.deployment apply-upgrade
+```
+
+The command rechecks the state hash, embedded image revision, native schema and
+stopped/drained ownership under the installation locks. It changes only the
+pending target and appends an audit receipt preserving the previous target. An
+existing operating grant, including its original approval target, fixed start
+and budget, remains unchanged. This operation does not migrate data, start roles
+or resume admission. A changed state hash or already-replaced target is refused;
+after an interrupted command, inspect the actual state rather than replaying the
+original invocation. Continue with the normal paused apply and role-health checks.
+
+### Planned package upgrades
+
+The package supports planned maintenance upgrades within the Pydantic
+core. Download and inspect the candidate release before the maintenance window.
+Back up application data, objects, `.env`, and installation state. Keep the old image
+digest and current bundle for recovery.
+
+```sh
+sh taskonaut.sh upgrade registry.example/taskonaut@sha256:THE_CANDIDATE_DIGEST
+```
+
+For split mode, the helper requests a generation-bound drain from the live worker, waits for
+safe saved boundaries, stops ingress and the four old owners, prepares schemas
+with the new image, and starts matching new roles. It resumes only after their
+health identities match and the public broker route reaches the new broker.
+Browser/webhook ingress opens only after resume is confirmed. A separate
+`taskonaut-ingress` volume shares a nonsecret readiness marker with Nginx; the proxy
+never mounts the private installation state. Existing queued/parked native work remains preserved.
+The helper updates `TASKONAUT_IMAGE` in `.env` after successful schema preparation.
+It does not switch execution cores, automatically roll back, or bypass unknown
+external effects.
+
+If the controller fails, its last native operation may already have committed.
+In particular, a lost resume acknowledgement can leave execution running while
+browser/webhook ingress remains closed. Inspect the recorded upgrade phase and
+database migration state before continuing; do not rerun a
+possibly applied migration or resume command blindly. Use the installed image's
+`status` command while the schemas remain readable. Restore a consistent backup
+or complete a reviewed repair for a partial migration. A changed schema may
+prevent rollback to the old image.
+
+Harness 0.59 preparation adds `step_persistence_messages` to the SDK store and
+records its columns and primary index in the native provisioning receipt.
+Serving startup verifies that receipt before using the SDK; it does not repair
+missing tables. The new SDK reads existing inline conversation snapshots, but
+writes content-addressed message references that Harness 0.55 cannot read.
+After new snapshot writes, recovery to 0.55 requires restoring the consistent
+pre-upgrade backup, not just restarting the old image. This SDK store transition
+is separate from the product's native schema version.
+
+If `begin-upgrade` times out or its controller exits while the original roles
+are still healthy, rerun the helper's `upgrade` command with the same candidate digest. The saved
+drain command retains its original worker, generation, and request key. Recovery
+checks the native receipt before sending anything: an accepted pause is observed
+without requesting another generation, and an uncommitted request can be retried
+only against the same worker and generation.
+
+If the candidate controller exits during `resume`, run:
+
+```sh
+sh taskonaut.sh resume
+```
+
+This also checks the saved command against the native receipt. A confirmed
+resume opens ingress without repeating the operation. An unconfirmed or still
+paused result keeps the upgrade pending. Changed generations/workers and older
+interrupted records without an exact command require inspection; recovery does
+not invent their original intent. These retry rules do not retry an uncertain
+schema migration.
+
+`sh taskonaut.sh maintenance-status` reads the native maintenance generation and
+counts. `sh taskonaut.sh pause` requests a coordinated drain. These commands, along
+with `resume`, apply to split installations.
+
+Use the candidate bundle's Compose, proxy configuration, and upgrade helper
+together. Starting the proxy with `--no-deps` during replacement avoids rerunning
+setup and activation jobs after execution has resumed. If public broker
+verification fails after schema preparation, fix the route and use the candidate
+image's `resume` command; it rechecks routing before opening ingress.
+
+For standalone mode, finish all work first. The same helper stops ingress and
+the application, verifies that the application released its runtime lock, and
+refuses to migrate while unfinished turns or uncertain effects/requests remain.
+If that check fails before migration, restart the old image and settle the work.
+Standalone replicas are unsupported; the shared runtime lock prevents a second
+container in the installation from starting.
+
+The execution worker contains four Temporal pollers. Their sequential shutdown
+shares a total 240-second grace allowance; HTTP shutdown has 270 seconds and
+Docker allows 300 seconds. The API/coordinator/broker/worker remain four
+application roles using the same image.
+
+Bundled Temporal version/database upgrades are a separate maintenance
+operation; an application image upgrade does not update the pinned Temporal
+services. Existing PostgreSQL 18 Temporal data must be migrated separately to
+PostgreSQL 19 before using this Compose configuration. Do not delete or reset
+the data; retain the old copy and configuration. This procedure covers only
+the Compose bundle's Temporal database, not Taskonaut data or Kubernetes.
+
+### Retained computer references
+
+Retained guests are historical and terminal. Do not execute, repair, restore or rebind them.
+
+## Build from a checkout
+
+From the Taskonaut repository root (use a clean checkout for release artifacts),
+set `TASKONAUT_SOURCE_URL` to the URL of this product repository,
+`TASKONAUT_PYTHON_BASE_IMAGE` to a digest-pinned Python 3.13 image,
+`TASKONAUT_UV_IMAGE` to a digest-pinned uv image and `TASKONAUT_RUST_IMAGE`
+to a digest-pinned Rust image. The [image toolchain](../../../images/toolchain.yml)
+lists the image pins used for release builds. `@piping-space/ui` is served by the
+public Design System registry configured in `server/.npmrc`; the Docker build
+needs no registry secret.
+
+```sh
+docker build -f images/server/Dockerfile \
+  --build-arg TASKONAUT_PYTHON_BASE_IMAGE="$TASKONAUT_PYTHON_BASE_IMAGE" \
+  --build-arg TASKONAUT_UV_IMAGE="$TASKONAUT_UV_IMAGE" \
+  --build-arg TASKONAUT_RUST_IMAGE="$TASKONAUT_RUST_IMAGE" \
+  --build-arg TASKONAUT_BUILD_SHA="$(git rev-parse HEAD)" \
+  --build-arg TASKONAUT_SOURCE_URL="$TASKONAUT_SOURCE_URL" \
+  -t taskonaut-local .
+```
+
+Export the service settings from this guide, then start the checked-out bundle:
+
+```sh
+cd server/deploy/docker
+TASKONAUT_IMAGE=taskonaut-local sh taskonaut.sh up
+```
+
+Release
+images contain the actual Git revision; do not override it to bypass admission.
+The Docker Node stage runs `npm ci` and `npm run build`. The runtime image
+contains generated assets and the shared, locked Python environment, without
+Node or `node_modules`.
+
+`TASKONAUT_PYTHON_BASE_IMAGE` selects the Python 3.13 build image.
+`TASKONAUT_UV_IMAGE` and `TASKONAUT_RUST_IMAGE` supply the build tools.
+`TASKONAUT_SOURCE_URL` sets the OCI source label to the product repository.
+`TASKONAUT_BUILD_SHA` identifies the source used for the image. `UPSTREAM.toml`
+records the original server repository and imported revision. The image carries unchanged project,
+shadcn and sandbox-proto license files, Harness Apache license/NOTICE, and upstream
+metadata in the installed `taskonaut/resources/legal` package directory. Emitted UI
+dependency notices ship beside the installed static assets.
+
+After publishing an image to an approved registry, set `TASKONAUT_IMAGE` to its
+immutable digest reference and create an installation bundle from the same clean
+source revision:
+
+```sh
+python3 server/scripts/build_docker_bundle.py --image "$TASKONAUT_IMAGE" \
+  --revision "$(git rev-parse HEAD)" \
+  --source-url "$TASKONAUT_SOURCE_URL" \
+  --output ../taskonaut-docker.tar.gz
+```
+
+Run that command from the product root after building the UI. The bundle's
+`release.json` records image, source URL, source revision and upstream
+provenance. Its `LICENSE` and `notices/` retain the existing notices verbatim.
+Identical inputs produce identical bundle bytes with the same Python/zlib
+toolchain, independent of output name and build time. This does not promise
+byte-identical Docker images: OS package downloads and image builds have their
+own reproducibility constraints.
+
+The helper accepts a local image for checkout testing. A release bundle requires
+a digest-pinned image, matching source/image identity and the relevant CI and
+artifact checks before distribution. Repository placement, registry access policy
+and release publication are deployment-owner decisions; no public destination is
+required by the installer.
+
+## Release checks
+
+The root GitLab pipeline owns Harness image publication. Qualify the exact source
+revision with the required CI checks, inspect the built image's legal resources,
+and run `server/scripts/docker_smoke.py` against that image. The in-image probe
+`/app/verify_runtime.py` checks installed dependencies, notices and resources;
+it does not replace authentication/persistence smoke or a real model/computer task.
+Qualify each CPU architecture that a release claims to support. Registry access
+must match the owner's chosen access policy; public visibility is not required.
+Publishing an image or bundle does not deploy the application or migrate data.

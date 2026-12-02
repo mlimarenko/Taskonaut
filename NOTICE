@@ -1,0 +1,16 @@
+Taskonaut
+Copyright 2026 Piping Space Infrastructure Team
+
+This product includes software developed at Piping Space (https://piping.space).
+
+The server under server/ includes upstream software by Berri AI.
+Copyright (c) 2026 Berri AI. The original MIT license is in server/LICENSE.
+The source and imported revision are recorded in server/UPSTREAM.toml.
+Taskonaut modifications and integration are distributed under Apache-2.0;
+the included upstream components retain their respective licenses.
+
+The server UI build generates THIRD-PARTY-LICENSES.json beside its static assets.
+That artifact records bundled third-party package versions, license identifiers,
+and upstream LICENSE, LICENCE, COPYING and NOTICE files. It is included in the
+wheel and server image with the panel assets; third-party components retain
+their respective licenses.

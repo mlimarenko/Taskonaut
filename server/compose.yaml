@@ -1,0 +1,24 @@
+services:
+  workspace:
+    build:
+      context: ..
+      dockerfile: images/server/Dockerfile
+      args:
+        TASKONAUT_PYTHON_BASE_IMAGE: ${TASKONAUT_PYTHON_BASE_IMAGE:?Set the Python 3.13 base image}
+        TASKONAUT_UV_IMAGE: ${TASKONAUT_UV_IMAGE:?Set the digest-pinned uv image}
+        TASKONAUT_RUST_IMAGE: ${TASKONAUT_RUST_IMAGE:?Set the digest-pinned Rust image}
+        TASKONAUT_BUILD_SHA: ${TASKONAUT_BUILD_SHA:?Set the Taskonaut source revision}
+        TASKONAUT_SOURCE_URL: ${TASKONAUT_SOURCE_URL:?Set the Taskonaut project source URL}
+    init: true
+    command: ["taskonaut", "dev", "--host", "0.0.0.0", "--port", "8787"]
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - workspace-data:/data
+    restart: unless-stopped
+    stop_grace_period: 90s
+volumes:
+  workspace-data:

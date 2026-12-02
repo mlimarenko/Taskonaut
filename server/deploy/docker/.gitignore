@@ -1,0 +1,7 @@
+.env
+.env.*
+!.env.example
+compose.environment.json
+installation.json
+.taskonaut-config-*
+.taskonaut-config-*

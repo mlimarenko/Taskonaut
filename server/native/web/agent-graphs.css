@@ -1,0 +1,205 @@
+.agent-graphs-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; min-width: 0; }
+.agent-graphs-page .agent-graphs-search { flex: 1 1 220px; min-width: 0; }
+.agent-graph-default { display: grid; gap: 8px; min-width: 0; padding: 16px; border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-subtle); }
+.agent-graph-default h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.agent-graph-default p { margin: 0; color: var(--ui-muted); font-size: 13px; }
+.agent-graph-default [data-slot="select-trigger"] { width: 100%; max-width: 360px; }
+
+/* Editor shell: the toolbar stays put, the stage and the inspector own their scrolling. */
+.agent-graph-editor { display: grid; gap: 12px; min-width: 0; }
+.ns-content[data-layout="workbench"] > div { min-block-size: 0; }
+.ns-content[data-layout="workbench"] .agent-graphs-page.agent-graph-editor { display: flex; flex-direction: column; gap: 12px; block-size: 100%; min-block-size: 0; padding: 14px clamp(12px, 2vw, 24px) 16px; }
+
+/* Bar: one graph title, one state line, then validate / save / publish. */
+.agent-graph-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 20px; min-width: 0; padding-bottom: 12px; border-bottom: 1px solid var(--ui-border); }
+.ns-content[data-layout="workbench"] .agent-graph-bar { flex: 0 0 auto; }
+.agent-graph-bar-id { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.agent-graph-back { flex: 0 0 auto; margin-inline-start: -8px; color: var(--ui-muted); }
+.agent-graph-back:hover { color: var(--ui-foreground); }
+.agent-graph-bar-title { display: grid; gap: 3px; min-width: 0; }
+.agent-graph-bar-title h1 { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.3; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.agent-graph-bar-title h1:focus { outline: none; }
+.agent-graph-editor-state { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.agent-graph-bar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.agent-graph-bar-actions [data-variant="ghost"] { color: var(--ui-muted); }
+.agent-graph-bar-actions [data-variant="ghost"]:hover { color: var(--ui-foreground); }
+.agent-graph-bar-actions [data-variant="default"]:disabled { opacity: 1; color: var(--ui-muted); background: var(--ui-secondary); }
+.agent-graph-action-short { display: none; }
+.agent-graph-bar-status { display: flex; flex-wrap: wrap; gap: 4px 16px; flex-basis: 100%; color: var(--ui-muted); font-size: 12px; overflow-wrap: anywhere; }
+
+.agent-graph-error, .agent-graph-notice { display: grid; gap: 10px; min-width: 0; }
+.agent-graph-notices { display: grid; align-content: start; gap: 10px; min-block-size: 0; overflow-y: auto; overscroll-behavior: contain; }
+.ns-content[data-layout="workbench"] .agent-graph-notices { flex: 0 1 auto; max-block-size: 38%; padding-inline-end: 4px; }
+.agent-graph-error h3, .agent-graph-notice h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.agent-graph-notice { padding: 14px 16px; border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-background); }
+.agent-graph-notice p, .agent-graph-error p { margin: 0; }
+.agent-graph-notice ul { margin: 0; padding-left: 18px; }
+.agent-graphs-page .agent-graph-error .ns-error { margin-block: 0; }
+.agent-graph-inline-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.agent-graph-pending [data-slot="button"] { justify-self: start; }
+
+/* Stage and inspector share one row; below 1024px the breakpoint swaps them. */
+.agent-graph-workbench { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 0; min-width: 0; }
+.ns-content[data-layout="workbench"] .agent-graph-workbench { flex: 1 1 auto; min-block-size: 0; }
+
+/* The stage is the working plane itself: one surface and one divider, no card
+   wrapping a second canvas. */
+.agent-graph-stage { display: flex; flex-direction: column; min-block-size: 0; min-width: 0; background: var(--ui-subtle); }
+.agent-graph-stage-bar { display: flex; flex-wrap: wrap; align-items: center; flex: 0 0 auto; gap: 8px 12px; min-width: 0; min-block-size: 46px; padding: 7px 14px; border-bottom: 1px solid var(--ui-border); }
+.agent-graph-stage-meta { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.agent-graph-stage-open { display: none; margin-inline-start: auto; }
+.agent-graph-stage > .agent-graph-topology { flex: 1 1 auto; min-block-size: 0; max-block-size: none; }
+
+.agent-graph-palette { display: grid; align-content: start; gap: 8px; width: min(348px, calc(100vw - 16px)); max-height: min(420px, var(--radix-popover-content-available-height)); overflow: auto; padding: 12px; }
+.agent-graph-palette-head { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.agent-graph-palette-head [data-slot="input"] { flex: 1 1 auto; min-width: 0; }
+.agent-graph-palette > p { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.5; }
+.agent-graph-palette-list { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.agent-graph-palette-list [data-slot="button"] { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 2px 10px; width: 100%; height: auto; padding: 8px 10px; text-align: left; white-space: normal; }
+.agent-graph-palette-list svg { grid-row: 1 / span 2; width: 16px; height: 16px; margin-top: 2px; color: var(--ui-muted); }
+.agent-graph-palette-name { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.agent-graph-palette-use { color: var(--ui-muted); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+
+/* Inspector: docked column on the shell surface, separated from the stage by
+   one structural rule. */
+.agent-graph-inspector { min-width: 0; }
+.agent-graph-workbench > .agent-graph-inspector { display: flex; flex-direction: column; gap: 0; min-block-size: 0; overflow: hidden; }
+.agent-graph-inspector-bar { display: flex; align-items: stretch; flex-wrap: wrap; gap: 8px; flex: 0 0 auto; min-width: 0; min-block-size: 46px; border-bottom: 1px solid var(--ui-border); }
+.agent-graph-inspector-back { display: none; align-self: center; margin-inline-start: -8px; color: var(--ui-muted); }
+.agent-graph-scopes, .agent-graph-block-tabs { display: flex; flex-wrap: nowrap; align-items: stretch; gap: 2px; min-width: 0; }
+.agent-graph-scopes [role="tab"], .agent-graph-block-tabs [role="tab"] { height: auto; padding-inline: 10px; border-radius: 0; color: var(--ui-muted); font-weight: 500; }
+.agent-graphs-page .agent-graph-scopes [role="tab"] { height: auto; align-self: stretch; font-size: 12px; }
+.agent-graphs-page .agent-graph-block-tabs [role="tab"] { height: 36px; font-size: 13px; }
+.agent-graph-scopes [role="tab"]:hover, .agent-graph-block-tabs [role="tab"]:hover { background: transparent; color: var(--ui-foreground); }
+.agent-graph-scopes [role="tab"][aria-selected="true"], .agent-graph-block-tabs [role="tab"][aria-selected="true"] { background: transparent; color: var(--ui-foreground); box-shadow: inset 0 -2px var(--ui-primary); }
+.agent-graph-block-tabs { flex: 0 0 auto; border-bottom: 1px solid var(--ui-border); }
+
+.agent-graph-inspector-body { display: flex; flex-direction: column; gap: 0; flex: 1 1 auto; min-block-size: 0; min-width: 0; overflow: hidden; }
+.agent-graph-inspector-body[hidden], .agent-graph-inspector-panel[hidden] { display: none; }
+.agent-graph-block-content { display: flex; flex-direction: column; flex: 1 1 auto; min-block-size: 0; min-width: 0; }
+.agent-graph-inspector-panel { display: grid; align-content: start; flex: 1 1 auto; min-block-size: 0; gap: 16px; min-width: 0; padding-block: 14px 24px; padding-inline-end: 4px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; scroll-padding-block: 8px; }
+.agent-graph-inspector-body[data-editor-panel="graph"]:not([hidden]) { display: block; overflow-y: auto; padding-block: 14px 24px; overscroll-behavior: contain; scrollbar-gutter: stable; }
+
+/* The selected block is the inspector's anchor: glyph, firm name, quiet meta. */
+.agent-graph-block-head { display: flex; align-items: flex-start; gap: 10px; min-width: 0; padding-block: 14px 12px; }
+.agent-graph-block-glyph { display: grid; place-items: center; flex: none; width: 22px; height: 22px; margin-top: 1px; color: var(--ui-muted); }
+.agent-graph-block-glyph svg { width: 16px; height: 16px; }
+.agent-graph-block-title { flex: 1 1 auto; min-width: 0; }
+.agent-graph-block-head h3 { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.agent-graph-block-head h3:focus { outline: none; }
+.agent-graph-block-meta { margin: 2px 0 0; color: var(--ui-muted); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.agent-graph-block-head [data-slot="button"] { flex: none; color: var(--ui-muted); }
+.agent-graph-block-head [data-slot="button"]:hover { color: var(--ui-foreground); }
+
+/* Sections inside the inspector are separated by rules, not by nested cards. */
+.agent-graph-panel { display: grid; gap: 10px; align-content: start; min-width: 0; padding-block-start: 16px; border-top: 1px solid var(--ui-border); }
+.agent-graph-panel:first-child { padding-block-start: 0; border-top: 0; }
+.agent-graph-panel > h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.agent-graph-panel > p, .agent-graph-panel-body > p { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.55; }
+.agent-graph-panel [data-slot="select-trigger"] { width: 100%; }
+.agent-graph-panel > [data-slot="button"] { justify-self: start; }
+.agent-graph-panel-body { display: grid; gap: 12px; min-width: 0; }
+.agent-graph-disclosure > summary { font-size: 13px; font-weight: 600; cursor: pointer; }
+.agent-graph-disclosure > summary:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; border-radius: 4px; }
+
+.agent-graph-editor :is(.ns-muted, .ns-field-hint) { color: var(--ui-muted); font-size: 12px; line-height: 1.55; }
+.agent-graph-editor .ns-field { display: grid; gap: 6px; min-width: 0; }
+.agent-graph-editor .ns-field > label { color: var(--ui-foreground); font-size: 13px; font-weight: 500; line-height: 1.35; }
+.agent-graph-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; min-width: 0; border: 0; padding: 0; margin: 0; }
+.agent-graph-fields legend { font-size: 13px; font-weight: 600; padding: 0 0 10px; }
+.agent-graph-result-contract { min-width: 0; border: 0; padding: 0; margin: 0; }
+.agent-graph-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 14px; }
+.agent-graph-check { display: flex; align-items: start; gap: 8px; font-size: 13px; line-height: 1.45; cursor: pointer; }
+.agent-graph-check [data-slot="checkbox"] { flex: 0 0 auto; margin-top: 2px; }
+.agent-graph-check small { display: block; color: var(--ui-muted); font-size: 11px; }
+.agent-graph-tools { display: grid; gap: 10px; min-width: 0; padding-block-start: 16px; border-top: 1px solid var(--ui-border); }
+.agent-graph-tool-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 8px 12px; max-height: 280px; overflow: auto; padding: 2px; }
+.agent-graph-tool-list span { overflow-wrap: anywhere; }
+.agent-graph-tool { display: grid; gap: 6px; min-width: 0; }
+.agent-graph-tool [data-slot="select-trigger"] { width: 100%; }
+
+/* One transition per row: leaving outcome, a named destination, remove. */
+.agent-graph-outcomes { display: grid; gap: 0; min-width: 0; }
+.agent-graph-outcome { display: grid; grid-template-columns: minmax(0, 0.85fr) auto minmax(0, 1.15fr) auto; align-items: end; gap: 4px 10px; min-width: 0; padding-block: 12px; }
+.agent-graph-outcome [data-slot="select-trigger"] { width: 100%; min-width: 0; }
+.agent-graph-outcome:first-child { padding-block-start: 0; }
+.agent-graph-outcome + .agent-graph-outcome { border-top: 1px solid var(--ui-border); }
+.agent-graph-outcome-arrow { color: var(--ui-muted); font-size: 13px; line-height: 36px; }
+.agent-graph-outcome-remove { color: var(--ui-muted); }
+.agent-graph-outcome-remove:hover { color: var(--ui-foreground); }
+.agent-graph-destination { text-align: start; }
+.agent-graph-destination-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-graph-outcome-hint { grid-column: 1 / -1; margin: 0; }
+.agent-graph-transitions > [data-slot="button"] { justify-self: start; }
+
+/* Compact route summary: the same pairs the canvas captions name. */
+.agent-graph-incoming ul { display: flex; flex-wrap: wrap; gap: 2px 6px; margin: 0; padding: 0; list-style: none; }
+.agent-graph-incoming li { min-width: 0; max-width: 100%; }
+.agent-graph-incoming .agent-graph-incoming-link { height: auto; min-height: 28px; max-width: 100%; padding: 2px 6px; border-radius: 6px; color: var(--ui-muted); font-size: 12px; white-space: normal; text-align: left; overflow-wrap: anywhere; }
+.agent-graph-incoming .agent-graph-incoming-link:hover { background: var(--ui-subtle); color: var(--ui-foreground); }
+.agent-graph-next-step-outcome { min-width: 0; color: var(--ui-foreground); font-family: var(--ui-font-mono); font-size: 11px; }
+.agent-graph-next-step-arrow { flex: none; color: var(--ui-muted); }
+.agent-graph-incoming { display: grid; gap: 6px; min-width: 0; padding-block-start: 14px; border-top: 1px solid var(--ui-border); }
+.agent-graph-incoming h4 { margin: 0; color: var(--ui-muted); font-size: 12px; font-weight: 600; }
+@media (max-width: 600px) {
+  .agent-graph-incoming .agent-graph-incoming-link, .agent-graph-pending [data-slot="button"] { min-height: 44px; }
+}
+.agent-graph-revisions { list-style: none; padding: 0; margin: 0; display: grid; gap: 0; }
+.agent-graph-revisions li { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--ui-border); font-size: 12px; }
+.agent-graph-revisions li:last-child { border-bottom: 0; padding-bottom: 0; }
+.agent-graph-revisions code { flex-basis: 100%; color: var(--ui-muted); overflow-wrap: anywhere; font-size: 11px; }
+
+.agent-graph-node-fields, .agent-graph-binding, .agent-graph-binding-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
+.agent-graph-node-fields { padding-block-start: 16px; border-top: 1px solid var(--ui-border); }
+.agent-graph-fields > .agent-graph-node-fields { padding-block-start: 0; border-top: 0; }
+.agent-graph-node-fields:first-child { padding-block-start: 0; border-top: 0; }
+.agent-graph-node-fields h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.agent-graph-binding-row { padding: 12px; border: 1px solid var(--ui-border); border-radius: 10px; }
+.agent-graph-output-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+.agent-graph-result-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(140px, 200px) auto; gap: 8px; align-items: end; }
+.agent-graph-result-artifact-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 140px auto; gap: 8px; align-items: end; }
+.agent-graph-node-fields > button, .agent-graph-binding-row > button { justify-self: start; }
+.agent-graphs-page [data-slot="button"]:not([role="tab"]), .agent-graph-import [data-slot="button"] { min-width: 0; max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+.agent-graphs-page :is(p, label, legend, code, summary) { overflow-wrap: anywhere; }
+
+@media (min-width: 1024px) {
+  .agent-graph-workbench { grid-template-columns: minmax(0, 1fr) clamp(300px, 32%, 400px); }
+  .agent-graph-stage { border-inline-end: 1px solid var(--ui-border); }
+  .agent-graph-workbench > .agent-graph-inspector { padding-inline-start: 20px; }
+}
+@media (max-width: 1023px) {
+  .agent-graph-workbench[data-pane="stage"] > .agent-graph-inspector { display: none; }
+  .agent-graph-workbench[data-pane="inspector"] > .agent-graph-stage { display: none; }
+  .agent-graph-stage-open, .agent-graph-inspector-back { display: inline-flex; }
+}
+/* Short viewports (landscape phones, open touch keyboard): go back to one page
+   scroll so the focused field and the toolbar stay reachable. */
+@media (max-height: 600px) {
+  .ns-content[data-layout="workbench"] .agent-graphs-page.agent-graph-editor { block-size: auto; }
+  .ns-content[data-layout="workbench"] .agent-graph-workbench { flex: none; grid-template-rows: none; }
+  .ns-content[data-layout="workbench"] .agent-graph-notices { max-block-size: none; }
+  .agent-graph-workbench > .agent-graph-inspector, .agent-graph-inspector-body, .agent-graph-block-content,
+  .agent-graph-inspector-panel, .agent-graph-inspector-body[data-editor-panel]:not([hidden]) { overflow: visible; }
+  .agent-graph-inspector-panel, .agent-graph-inspector-body[data-editor-panel]:not([hidden]) { scrollbar-gutter: auto; }
+  .agent-graph-stage > .agent-graph-topology { max-block-size: 60vh; min-block-size: 240px; }
+}
+@media (max-width: 640px) {
+  .agent-graph-palette { max-height: min(340px, var(--radix-popover-content-available-height)); }
+  .agent-graph-stage-meta { display: none; }
+  .agent-graph-back { width: 44px; padding-inline: 0; }
+  .agent-graph-back span, .agent-graph-bar-actions svg, .agent-graph-action-full { display: none; }
+  .agent-graph-action-short { display: inline; }
+  .agent-graph-bar-actions { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 0.95fr) minmax(0, 1.15fr); flex: 1 1 100%; gap: 4px; }
+  .agent-graph-bar-actions [data-slot="button"] { padding-inline: 5px; font-size: 13px; }
+  .agent-graph-action-short { white-space: nowrap; }
+  .agent-graph-outcome { grid-template-columns: minmax(0, 1fr) auto; }
+  .agent-graph-outcome > .ns-field { grid-column: 1 / -1; }
+  .agent-graph-outcome-arrow { display: none; }
+  .agent-graph-outcome > [data-slot="button"] { grid-column: 2; justify-self: end; }
+  .agent-graph-result-row, .agent-graph-result-artifact-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .agent-graph-result-row > .ns-field, .agent-graph-result-artifact-row > .ns-field { grid-column: 1 / -1; }
+  .agent-graph-result-row > button, .agent-graph-result-artifact-row > button { grid-column: 2; justify-self: end; }
+}
+@media (max-width: 480px) {
+  .agent-graphs-page input, .agent-graphs-page textarea, .agent-graphs-page [data-slot="select-trigger"] { font-size: 16px; }
+}

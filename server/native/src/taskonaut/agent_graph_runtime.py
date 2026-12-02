@@ -1,0 +1,494 @@
+"""Native capability policy and durable visit boundaries; no model dispatch engine."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any, cast
+
+from app.piping_mcp import MCP_OPERATION
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    SetToolMetadata,
+    ToolSearch,
+    durable_operation,
+)
+from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.messages import ModelMessage, ToolCallPart
+from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.openai import OpenAIResponsesModelSettings
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai_harness import SummarizingCompaction
+from temporalio import activity
+
+from .agent_graph_contracts import AgentNode, GraphAuthorityPolicy, GraphNode, NodeResult, WaitDecision
+from .connections import admitted_catalog_operation, canonical_connection_operation, resolve_scoped_name
+from .contracts import PreparedTurn, RunScope
+from .database import Database
+from .goal_contracts import connector_goal_effect
+from .model_catalog import SDKReasoningEffort
+from .telemetry import scope_attributes
+
+
+def connector_ref_grants(node: AgentNode, scope: RunScope, operation: str) -> set[str]:
+    """Resolve explicit refs without choosing between eligible sibling grants."""
+    refs = [item for item in node.tools if item.kind == "connector" and item.operation == operation]
+    if not refs:
+        return set()
+    if operation == MCP_OPERATION and (len(refs) != 1 or refs[0].grant_id is None):
+        return set()
+    from .connection_policy import ConnectionPolicy
+    from .connections import SelectedConnection
+
+    matches = set()
+    for grant in scope.grants:
+        if not any(ref.grant_id is None or grant.id == ref.grant_id for ref in refs):
+            continue
+        try:
+            connection = SelectedConnection(grant, ConnectionPolicy.model_validate(grant.policy))
+            descriptor = admitted_catalog_operation(connection, operation)
+        except ValueError:
+            continue
+        if descriptor is not None and (grant.policy.get("product") or grant.credential):
+            matches.add(grant.id)
+    if refs[0].grant_id is None and len(matches) != 1:
+        return set()
+    return matches
+
+
+def permits(node: GraphNode, scope: RunScope, definition: ToolDefinition) -> bool:
+    if not isinstance(node, AgentNode):
+        return False
+    from pydantic_ai.exceptions import ToolFailed
+
+    try:
+        operation = canonical_connection_operation(scope, definition.name, definition)
+    except ToolFailed:
+        return False
+    if operation is not None:
+        if node.connector_tools_default:
+            if operation[0] == MCP_OPERATION:
+                return False
+            resolved = resolve_scoped_name(scope, definition.name)
+            if resolved is None:
+                return False
+            connection, name = resolved
+            descriptor = admitted_catalog_operation(connection, name, reads_only=node.connector_reads_only)
+            return (
+                name == operation[0] and connection.grant.id == operation[1]
+                and descriptor is not None and not descriptor.remote_inference
+                and bool(connection.grant.policy.get("product") or connection.grant.credential)
+            )
+        return operation[1] in connector_ref_grants(node, scope, operation[0])
+    return any(ref.kind == "builtin" and ref.name == definition.name for ref in node.tools)
+
+
+def permits_wire_tool(
+    node: GraphNode, scope: RunScope, policy: GraphAuthorityPolicy | None, name: object,
+) -> bool:
+    """Check the tools on the model request, including the SDK output tool."""
+    if not isinstance(node, AgentNode) or not isinstance(name, str):
+        return False
+    if name == "final_result":
+        return True
+    if any(ref.kind == "builtin" and ref.name == name for ref in node.tools):
+        return policy is None or name in policy.tools
+    return permits_scoped_connector(node, scope, policy, name)
+
+
+def permits_scoped_connector(
+    node: AgentNode, scope: RunScope, policy: GraphAuthorityPolicy | None, name: str,
+) -> bool:
+    """Share the connector check between discovery and wire admission."""
+    resolved = resolve_scoped_name(scope, name)
+    if resolved is None:
+        return False
+    connection, operation = resolved
+    if policy is not None and (operation not in policy.tools or connection.grant.id not in policy.grants):
+        return False
+    if not connection.grant.policy.get("product") and not connection.grant.credential:
+        return False
+    descriptor = admitted_catalog_operation(connection, operation, reads_only=node.connector_reads_only)
+    if descriptor is None:
+        return False
+    if node.connector_tools_default:
+        # A default-all node has no explicit ref; without retained authority the
+        # admitted operation set is unknown, so the wire cannot advertise it.
+        if policy is None or descriptor.remote_inference or operation == MCP_OPERATION:
+            return False
+    elif connection.grant.id not in connector_ref_grants(node, scope, operation):
+        return False
+    if policy is None:
+        return True
+    pinned = next((pin.digest for pin in policy.capability_pins if pin.operation == operation), None)
+    return pinned is not None and pinned == descriptor.authority_digest()
+
+
+class NodePolicy(AbstractCapability[RunScope]):
+    id = "taskonaut_node_policy"
+
+    def __init__(self, database: Database):
+        self.database = database
+
+    @durable_operation("binding")
+    async def binding(self, scope: RunScope) -> GraphNode:
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(scope, db=db)
+            return await self.database.graphs.authorize(db, scope)
+
+    @durable_operation("permitted_tool")
+    async def permitted_tool(self, scope: RunScope, definition: ToolDefinition) -> bool:
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(scope, db=db)
+            node = await self.database.graphs.authorize(db, scope)
+            if not permits(node, scope, definition):
+                return False
+            binding = canonical_connection_operation(scope, definition.name, definition)
+            if scope.authority_id is None:
+                # A default-all connector op has no explicit ref; without the
+                # retained authority there is no admitted operation set to
+                # check, so fail closed. Builtins and explicit subsets keep
+                # their existing behavior.
+                return not (
+                    isinstance(node, AgentNode)
+                    and node.connector_tools_default
+                    and binding is not None
+                )
+            from pydantic_ai.exceptions import ToolFailed
+
+            try:
+                operation, grant_id = binding if binding is not None else (definition.name, None)
+                await self.database.graphs.authorize_authority(
+                    db, scope, operation=operation, grant_id=grant_id, tool_definition=definition,
+                )
+            except (PermissionError, ToolFailed):
+                return False
+            return True
+
+    @durable_operation("context_effect")
+    async def context_effect(self, scope: RunScope) -> None:
+        """Refuse an external connector write without a still-reusable admitted context."""
+        if scope.graph is None:
+            return  # Host-owned reviewer and maintenance paths have no task node.
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(scope, db=db)
+            node = await self.database.graphs.authorize(db, scope)
+        if not isinstance(node, AgentNode) or node.context is None:
+            return
+        captures = getattr(self.database.product_connections, "source_captures", None)
+        if captures is None:
+            raise PermissionError("Project context is required for this write but is not configured.")
+        from .context.wiring import ContextWiring
+
+        await ContextWiring(captures).before_effect(scope, node)
+
+    def get_ordering(self) -> CapabilityOrdering:
+        # Discovery must index only authorized definitions. Their pins include the final activity metadata.
+        return CapabilityOrdering(wrapped_by=[ToolSearch], wraps=[SetToolMetadata])
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[RunScope]) -> AbstractToolset[RunScope]:
+        return toolset.prepared(self.filter_definitions)
+
+    async def filter_definitions(
+        self, ctx: RunContext[RunScope], tool_defs: list[ToolDefinition]
+    ) -> list[ToolDefinition]:
+        if ctx.deps.graph is None:
+            return tool_defs
+        return [definition for definition in tool_defs if await self.permitted_tool(ctx.deps, definition)]
+
+    async def before_model_request(
+        self, ctx: RunContext[RunScope], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if ctx.deps.graph is None:
+            return request_context  # Host-owned reviewer/maintenance is not a task node.
+        node = await self.binding(ctx.deps)
+        if not isinstance(node, AgentNode):
+            raise PermissionError("Non-agent graph nodes cannot dispatch model inference.")
+        parameters = replace(
+            request_context.model_request_parameters,
+            native_tools=[],
+            function_tools=[
+                definition
+                for definition in request_context.model_request_parameters.function_tools
+                if await self.permitted_tool(ctx.deps, definition)
+            ],
+        )
+        settings = dict(request_context.model_settings or {})
+        # Omission remains provider default; it is not explicit reasoning "none".
+        settings.pop("openai_reasoning_effort", None)
+        if node.selection.effort is not None:
+            settings["openai_reasoning_effort"] = node.selection.effort.value
+        return replace(request_context, model_request_parameters=parameters, model_settings=settings)
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[RunScope],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        if ctx.deps.graph is not None:
+            if not await self.permitted_tool(ctx.deps, tool_def):
+                raise PermissionError("The active graph node does not permit this tool or connector operation.")
+            binding = canonical_connection_operation(ctx.deps, tool_def.name, tool_def)
+            if binding is not None:
+                from app.capabilities import descriptor_for
+
+                descriptor = descriptor_for(binding[0])
+                if descriptor is not None and connector_goal_effect(binding[0], args, descriptor.effect) != "read":
+                    await self.context_effect(ctx.deps)
+        return args
+
+    async def after_output_validate(self, ctx: RunContext[RunScope], *, output_context, output: Any) -> Any:
+        if ctx.deps.graph is not None and isinstance(output, NodeResult):
+            node = await self.binding(ctx.deps)
+            if output.outcome not in node.outcomes:
+                raise ModelRetry("Choose one of this node's declared outcomes: " + ", ".join(node.outcomes))
+        return output
+
+
+class GraphCompaction(SummarizingCompaction[RunScope]):
+    """Keep native summarization on the originating node's admitted selection."""
+
+    @durable_operation("summarize")
+    async def _summarize(
+        self,
+        messages: list[ModelMessage],
+        ctx: RunContext[RunScope],
+        *,
+        previous_summary: str | None = None,
+    ) -> str:
+        configured = self
+        if ctx.deps.graph is not None:
+            if ctx.deps.graph.selection is None:
+                raise PermissionError("Non-agent graph nodes cannot dispatch model compaction.")
+            settings = OpenAIResponsesModelSettings()
+            effort = ctx.deps.graph.selection.effort if ctx.deps.graph.selection is not None else None
+            if effort is not None:
+                # Admission intersects the configured model capability and
+                # pinned SDK enum before this derived native activity runs.
+                settings["openai_reasoning_effort"] = cast(SDKReasoningEffort, effort.value)
+            configured = replace(self, model_settings=settings)
+        # Preserve the SDK's prompt rendering, summary validation, usage and
+        # incremental compaction. Only the portable selection binding changes.
+        return await super(GraphCompaction, configured)._summarize(
+            messages,
+            ctx,
+            previous_summary=previous_summary,
+        )
+
+
+@activity.defn(name="taskonaut_startup_graph_binding_v1")
+async def startup_graph_binding(scope: RunScope) -> GraphNode:
+    """Resolve fresh graph authority before the SDK installs run operations."""
+    from .runtime import current
+
+    return await NodePolicy(current().database).binding(scope)
+
+
+@activity.defn(name="taskonaut_begin_graph_visit_v1")
+async def begin_graph_visit(prepared: PreparedTurn) -> PreparedTurn:
+    from .runtime import current
+
+    runtime = current()
+    attributes = scope_attributes(prepared.scope)
+    if prepared.scope.graph is not None:
+        attributes.update({
+            "taskonaut.graph.node": prepared.scope.graph.node_id,
+            "taskonaut.graph.visit": prepared.scope.graph.visit,
+        })
+    with runtime.database.tracer.start_as_current_span("taskonaut.graph.visit", attributes=attributes):
+        return await _begin_graph_visit(runtime, prepared)
+
+
+async def _begin_graph_visit(runtime: Any, prepared: PreparedTurn) -> PreparedTurn:
+    prepared = await runtime.database.graphs.begin(prepared, runtime.objects)
+    captures = getattr(getattr(runtime, "product_connections", None), "source_captures", None)
+    if isinstance(prepared.graph_node, AgentNode) and prepared.graph_node.context is not None:
+        if captures is None:
+            raise PermissionError("This graph node requires project context that is not configured.")
+        from .context.wiring import ContextWiring
+
+        prepared = await ContextWiring(captures).bind(prepared, "input")
+    if prepared.scope.graph is not None and prepared.scope.graph.invocation_id is not None:
+        # Child preparation is invocation-owned: no root images, attachments or
+        # shared turn checkpoint may enter or be overwritten by a sibling.
+        return prepared
+    if prepared.scope.graph is not None and isinstance(prepared.graph_node, AgentNode) and not prepared.deferred_results:
+        from .images import hydrate
+
+        prepared.images = await runtime.database.input_images(
+            prepared.scope.graph.run_id,
+            session_id=prepared.scope.session_id,
+        )
+        await hydrate(runtime, prepared)
+    async with runtime.database.sessions.begin() as db:
+        from pydantic import TypeAdapter
+
+        from .models import Turn
+
+        turn = await db.get(Turn, prepared.scope.turn_id)
+        assert turn is not None
+        turn.preparation = runtime.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
+    return prepared
+
+
+@activity.defn(name="taskonaut_resume_graph_context_v1")
+async def resume_graph_context(prepared: PreparedTurn) -> PreparedTurn:
+    """Rebind a resumed visit to the retained captures before it dispatches again."""
+    from .runtime import current
+
+    runtime = current()
+    captures = getattr(getattr(runtime, "product_connections", None), "source_captures", None)
+    if isinstance(prepared.graph_node, AgentNode) and prepared.graph_node.context is not None:
+        if prepared.context is None or captures is None:
+            raise PermissionError("The resumed visit has no admitted project context; refresh before inference.")
+        from .context.wiring import ContextWiring
+
+        prepared = await ContextWiring(captures).bind(prepared, "resume")
+    return prepared
+
+
+@activity.defn(name="taskonaut_complete_graph_visit_v1")
+async def complete_graph_visit(scope: RunScope, output: NodeResult, conversation: str) -> bool:
+    from .runtime import current
+
+    runtime = current()
+    return await runtime.database.graphs.complete(scope, output, conversation, runtime.objects)
+
+
+@activity.defn(name="taskonaut_graph_usage_v1")
+async def graph_usage(scope: RunScope, conversation: str) -> dict:
+    from .runtime import current
+
+    runtime = current()
+    return await runtime.database.graphs.usage(scope, conversation, runtime.objects)
+
+
+@activity.defn(name="taskonaut_execute_deterministic_node_v1")
+async def execute_deterministic_node(scope: RunScope, input_id: str | None = None) -> NodeResult:
+    from .runtime import current
+
+    runtime = current()
+    output = await runtime.database.graphs.execute_deterministic(scope, input_id)
+    captures = getattr(getattr(runtime, "product_connections", None), "source_captures", None)
+    if input_id is not None and output.error is None and captures is not None:
+        from .context.wiring import ContextWiring
+
+        # A collection visit retains its capture; every other node is a no-op here.
+        await ContextWiring(captures).refresh_input(scope, input_id)
+    return output
+
+
+@activity.defn(name="taskonaut_execute_condition_node_v1")
+async def execute_condition_node(scope: RunScope, input_id: str | None = None) -> NodeResult:
+    from .runtime import current
+
+    runtime = current()
+    return await runtime.database.graphs.execute_condition(scope, input_id)
+
+
+@activity.defn(name="taskonaut_plan_subworkflow_v1")
+async def plan_subworkflow(scope: RunScope):
+    """Freeze or restore one caller visit's bounded child identities."""
+    from .runtime import current
+
+    return await current().database.graphs.plan_subworkflow(scope)
+
+
+@activity.defn(name="taskonaut_join_subworkflow_v1")
+async def join_subworkflow(scope: RunScope):
+    """Read the ordered, all-settled join of the caller's durable children."""
+    from .runtime import current
+
+    return await current().database.graphs.join_subworkflow(scope)
+
+
+@activity.defn(name="taskonaut_cancel_undispatched_subworkflow_v1")
+async def cancel_undispatched_subworkflow(scope: RunScope) -> int:
+    from .runtime import current
+
+    return await current().database.graphs.cancel_undispatched(scope)
+
+
+@activity.defn(name="taskonaut_fail_graph_invocation_v1")
+async def fail_graph_invocation(root_turn_id: str, invocation_id: str, error_code: str) -> None:
+    from .runtime import current
+
+    await current().database.graphs.settle_invocation_state(
+        root_turn_id, invocation_id, "failed", error_code,
+    )
+
+
+@activity.defn(name="taskonaut_cancel_graph_invocation_v1")
+async def cancel_graph_invocation(root_turn_id: str, invocation_id: str, error_code: str) -> None:
+    from .runtime import current
+
+    await current().database.graphs.settle_invocation_state(
+        root_turn_id, invocation_id, "cancelled", error_code,
+    )
+
+
+@activity.defn(name="taskonaut_recover_deterministic_node_v1")
+async def recover_deterministic_node(scope: RunScope, input_id: str | None = None) -> NodeResult:
+    """Recover an original confirmed receipt without invoking a provider."""
+    from .runtime import current
+
+    return await current().database.graphs.recover_deterministic(scope, input_id)
+
+
+@activity.defn(name="taskonaut_advance_graph_wait_v1")
+async def advance_graph_wait(scope: RunScope, input_id: str) -> WaitDecision:
+    from .agent_graph_wait import GraphWaits
+    from .runtime import current
+
+    return await GraphWaits(current().database).advance(scope, input_id)
+
+
+@activity.defn(name="taskonaut_prepare_graph_wait_deferred_v1")
+async def prepare_graph_wait_deferred(prepared: PreparedTurn, decision: WaitDecision) -> str:
+    from .graph_wait_deferred import GraphWaitDeferred
+    from .runtime import current
+
+    return await GraphWaitDeferred(current().database).prepare(prepared, decision)
+
+
+@activity.defn(name="taskonaut_recover_graph_wait_v1")
+async def recover_graph_wait(scope: RunScope, input_id: str) -> WaitDecision:
+    """Observe retained wait state; recovery cannot issue another provider check."""
+    from .agent_graph_wait import GraphWaits
+    from .runtime import current
+
+    return await GraphWaits(current().database).advance(scope, input_id, recover=True)
+
+
+@activity.defn(name="taskonaut_consume_graph_wait_deferred_v1")
+async def consume_graph_wait_deferred(prepared: PreparedTurn) -> str:
+    from .graph_wait_deferred import GraphWaitDeferred
+    from .runtime import current
+
+    return await GraphWaitDeferred(current().database).conversation(prepared)
+
+
+GRAPH_ACTIVITIES = [
+    startup_graph_binding,
+    begin_graph_visit,
+    resume_graph_context,
+    complete_graph_visit,
+    graph_usage,
+    execute_deterministic_node,
+    execute_condition_node,
+    plan_subworkflow,
+    join_subworkflow,
+    cancel_undispatched_subworkflow,
+    fail_graph_invocation,
+    cancel_graph_invocation,
+    recover_deterministic_node,
+    advance_graph_wait,
+    prepare_graph_wait_deferred,
+    consume_graph_wait_deferred,
+    recover_graph_wait,
+]

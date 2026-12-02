@@ -1,0 +1,417 @@
+"""Optional, library-scoped IronRAG source reads through the pinned MCP client.
+
+Grounded answers are deliberately absent: they need an execution/budget contract.
+Every wire request, including SDK handshake and cleanup, enters request().
+"""
+
+import asyncio
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from typing import Annotated, Literal
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx2
+from mcp.client import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from pydantic import Field, model_validator
+
+from .connector_errors import ConnectorError
+from .connector_schemas import UUID, Args
+
+MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_REQUESTS = 12
+MAX_WINDOW_CHARS = 16_000
+OPERATION_TIMEOUT_SECONDS = 45
+PROTOCOL_VERSION = "2025-11-25"
+REF_PATTERN = r"[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*"
+LibraryRef = Annotated[str, Field(pattern=f"^{REF_PATTERN}$", max_length=256)]
+
+
+def failure(message="IronRAG returned an invalid or incomplete source response.", *, code="invalid_response", dispatched=True):
+    return ConnectorError(message, code=code, dispatched=dispatched)
+
+
+@dataclass(frozen=True)
+class IronRAGConnection:
+    base_url: str
+    library_refs: tuple[str, ...]
+    api_key: str = field(repr=False)
+
+    def narrowed(self, library_refs):
+        """Validate a nonempty subset without changing endpoint or credential."""
+        selected = ironrag_connection({"base_url": self.base_url, "api_key": self.api_key,
+                                      "library_refs": library_refs})
+        if not set(selected.library_refs) <= set(self.library_refs):
+            raise failure("Select only configured IronRAG libraries.", code="scope_denied", dispatched=False)
+        return replace(self, library_refs=selected.library_refs)
+
+
+def ironrag_connection(credentials: Mapping[str, object]) -> IronRAGConnection:
+    """Canonical onboarding/grant validation. No discovery, inference or OAuth."""
+    message = "Configure an explicit HTTPS base URL, dedicated API key and allowed IronRAG library refs."
+    if not isinstance(credentials, Mapping) or credentials.get("enabled") is False:
+        raise failure(message, code="not_configured", dispatched=False)
+    base, key, refs = (credentials.get(name) for name in ("base_url", "api_key", "library_refs"))
+    if not isinstance(base, str) or base != base.strip():
+        raise failure(message, code="invalid_configuration", dispatched=False)
+    try:
+        url = urlsplit(base)
+        port = url.port
+    except ValueError:
+        raise failure(message, code="invalid_configuration", dispatched=False) from None
+    path = url.path.rstrip("/")
+    if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
+            or url.query or url.fragment or port == 0 or "%" in base or "\\" in base
+            or any(ord(char) <= 32 or ord(char) == 127 for char in base)
+            or any(part in {".", ".."} for part in path.split("/")) or "//" in path
+            or path.endswith("/v1/mcp")):
+        raise failure(message, code="invalid_configuration", dispatched=False)
+    if (not isinstance(key, str) or not key or len(key) > 4096 or key.lower() == "oauth"
+            or any(ord(char) <= 32 or ord(char) >= 127 for char in key)
+            or not isinstance(refs, list) or not 1 <= len(refs) <= 20
+            or any(not isinstance(ref, str) or len(ref) > 256 or re.fullmatch(REF_PATTERN, ref) is None for ref in refs)
+            or len(set(refs)) != len(refs)):
+        raise failure(message, code="invalid_configuration", dispatched=False)
+    return IronRAGConnection(urlunsplit((url.scheme, url.netloc.lower(), path, "", "")), tuple(sorted(refs)), key)
+
+
+class SearchDocuments(Args):
+    library: LibraryRef
+    query: str = Field(min_length=1, max_length=4000)
+    limit: int = Field(default=5, ge=1, le=10, strict=True)
+
+
+class ReadDocument(Args):
+    library: LibraryRef
+    document_id: UUID
+    mode: Literal["full", "excerpt"] = "full"
+    start_offset: int = Field(default=0, ge=0, strict=True)
+    length: int = Field(default=8000, ge=1, le=MAX_WINDOW_CHARS, strict=True)
+    continuation_token: str | None = Field(default=None, min_length=1, max_length=8192)
+    expected_library_ref: LibraryRef | None = None
+    expected_library_id: UUID | None = None
+    expected_workspace_id: UUID | None = None
+    expected_document_id: UUID | None = None
+    expected_revision_id: UUID | None = None
+    expected_start_offset: int | None = Field(default=None, ge=0, strict=True)
+    expected_total_length: int | None = Field(default=None, ge=0, strict=True)
+
+    @model_validator(mode="after")
+    def continuation(self):
+        pins = (self.expected_library_ref, self.expected_library_id, self.expected_workspace_id,
+                self.expected_document_id, self.expected_revision_id, self.expected_start_offset)
+        if self.continuation_token is None:
+            if any(pin is not None for pin in pins) or self.expected_total_length is not None:
+                raise ValueError("Window expectations require a continuation token.")
+        elif (self.start_offset or any(pin is None for pin in pins)
+              or "expected_total_length" not in self.model_fields_set
+              or self.expected_library_ref != self.library or self.expected_document_id != self.document_id
+              or (self.expected_total_length is not None
+                  and self.expected_start_offset >= self.expected_total_length)):
+            raise ValueError("Continuation must preserve the library, document, revision and next window.")
+        return self
+
+
+TOOLS = {
+    "ironrag_search_documents": (
+        "ironrag", False, SearchDocuments,
+        "Find source candidates in one allowed library. Hits are not complete body evidence or an exhaustive inventory.",
+    ),
+    "ironrag_read_document": (
+        "ironrag", False, ReadDocument,
+        "Read one revision-pinned source window. Follow next_arguments while has_more; full mode may still be partial.",
+    ),
+}
+READS = frozenset(TOOLS)
+SOURCE_KINDS = {"ironrag_search_documents": "search", "ironrag_read_document": "read"}
+
+
+def source_capture(name, value):
+    """Keep validated original provider coordinates even after redaction changes length."""
+    data = value.get("data", {})
+    if not isinstance(data, dict):
+        data = {}
+    start, end, total = (data.get(key) for key in ("sliceStartOffset", "sliceEndOffset", "totalContentLength"))
+    complete = (name == "ironrag_read_document" and data.get("readabilityState") == "readable"
+                and start == 0 and total is not None and end == total and data.get("hasMore") is False)
+    return value, {
+        "observed_scope": {key: data[key] for key in
+                           ("documentId", "libraryId", "workspaceId", "sourceUri") if key in data},
+        "source_revision": data.get("latestRevisionId"),
+        "source_coordinates": ({"unit": "chars", "start": start, "end": end, "total": total,
+                                "has_more": data.get("hasMore")} if name == "ironrag_read_document" else {}),
+        "readability": data.get("readabilityState", "unknown"),
+        "source_completeness": ("complete" if complete else "partial"
+                                if name == "ironrag_read_document" and data.get("content") is not None else "unknown"),
+    }
+RETRY_SAFE_READS = READS
+
+
+def identity(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value)
+
+
+def scoped(value, library, *, document_id=None):
+    if (not isinstance(value, dict) or value.get("libraryId") != library["libraryId"]
+            or value.get("workspaceId") != library["workspaceId"]
+            or not identity(value.get("documentId"))
+            or (document_id is not None and value["documentId"] != document_id)):
+        raise failure("IronRAG source identity is outside the selected library.", code="scope_denied")
+
+
+def preserved_failure(error):
+    if isinstance(error, (ConnectorError, PermissionError, asyncio.CancelledError)):
+        return error
+    if isinstance(error, BaseExceptionGroup):
+        for child in error.exceptions:
+            found = preserved_failure(child)
+            if found is not None:
+                return found
+    return None
+
+
+def source_projection(result, api_key):
+    """Redact only after raw scope/window validation; coordinates stay original.
+
+    Opaque navigation and provenance values cannot be rewritten safely. Reject
+    a pathological credential collision there instead of leaking or corrupting it.
+    """
+    applied = False
+    protected = {"documentId", "libraryId", "workspaceId", "latestRevisionId", "continuationToken",
+                 "continuation_token", "revisionId", "chunkId", "entityId", "relationId", "library",
+                 "document_id", "mode", "expected_library_ref", "expected_library_id", "expected_workspace_id",
+                 "expected_document_id", "expected_revision_id", "sourceUri", "next_arguments", "coverage",
+                 "sliceStartOffset", "sliceEndOffset", "totalContentLength", "hasMore", "start_offset", "length",
+                 "expected_start_offset", "expected_total_length"}
+
+    def sanitize(value, key=None, navigation=False):
+        nonlocal applied
+        navigation = navigation or key == "next_arguments"
+        if isinstance(value, str):
+            if api_key not in value:
+                return value
+            if navigation or key in protected:
+                raise failure("IronRAG source navigation conflicts with credential redaction.", code="source_unavailable")
+            applied = True
+            return value.replace(api_key, "[redacted]")
+        if isinstance(value, list):
+            return [sanitize(item, navigation=navigation) for item in value]
+        if isinstance(value, dict):
+            if any(isinstance(name, str) and (navigation or name in protected) and api_key in name for name in value):
+                raise failure("IronRAG source navigation conflicts with credential redaction.", code="source_unavailable")
+            return {sanitize(name): sanitize(item, name, navigation) for name, item in value.items()}
+        return value
+
+    projected = sanitize(result)
+    projected["redaction"] = {"applied": applied, "source_offsets": "original",
+                              "visible_text_is_source_identical": not applied}
+    return projected
+
+
+class IronRAG:
+    def __init__(self, connectors):
+        self.connectors = connectors
+
+    async def request(self, method, path, *, credentials, headers=None, content=None, params=None):
+        """Only network owner; CanonicalConnectorExecution must guard this method.
+
+        Buffer at most one bounded response; never follow even same-origin
+        redirects (the SDK otherwise follows them independently of client flags).
+        """
+        config = ironrag_connection(credentials)
+        if not (path == "/v1/mcp" and method in {"POST", "GET", "DELETE"}) and not (
+            method == "GET" and re.fullmatch(r"/v1/content/libraries/[a-f0-9-]{36}/documents", path)
+        ):
+            raise failure("Invalid internal IronRAG request.", dispatched=False)
+        selected_headers = {key: value for key, value in (headers or {}).items()
+                            if key.lower() not in {"authorization", "cookie", "origin", "host"}}
+        selected_headers["Authorization"] = f"Bearer {config.api_key}"
+        try:
+            async with (
+                httpx2.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client,
+                client.stream(method, config.base_url + path, headers=selected_headers,
+                              content=content, params=params) as response,
+            ):
+                if not 200 <= response.status_code < 300:
+                    raise ConnectorError("IronRAG rejected the source request.", code="provider_rejected",
+                                         dispatched=True, status_code=response.status_code)
+                raw = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(raw) + len(chunk) > MAX_RESPONSE_BYTES:
+                        raise failure("IronRAG response exceeds the bounded source limit.", code="response_too_large")
+                    raw.extend(chunk)
+                # aiter_bytes decoded the body; do not make the SDK decode it twice.
+                response_headers = {key: value for key, value in response.headers.items()
+                                    if key not in {"content-encoding", "content-length"}}
+                return httpx2.Response(response.status_code, headers=response_headers, content=bytes(raw))
+        except httpx2.HTTPError:
+            raise failure("IronRAG source transport failed.", code="transport_error") from None
+
+    async def _operation(self, credentials, operation):
+        config = ironrag_connection(credentials)
+        requests = 0
+        denied = None
+
+        async def send(request):
+            nonlocal requests, denied
+            if denied is not None:
+                raise denied
+            try:
+                requests += 1
+                if requests > MAX_REQUESTS:
+                    raise failure("IronRAG request budget exceeded.", code="request_limit")
+                if str(request.url) != config.base_url + "/v1/mcp":
+                    raise failure("IronRAG transport attempted an unexpected endpoint.", code="scope_denied", dispatched=False)
+                return await self.request(request.method, "/v1/mcp", credentials=credentials,
+                                          headers=request.headers, content=await request.aread())
+            except Exception as error:
+                # The SDK can consume background GET/cleanup errors. Preserve
+                # authority denial and never return a payload after that denial.
+                denied = error
+                raise
+
+        try:
+            async with (
+                asyncio.timeout(OPERATION_TIMEOUT_SECONDS),
+                httpx2.AsyncClient(transport=httpx2.MockTransport(send), timeout=15) as client,
+                streamable_http_client(config.base_url + "/v1/mcp", http_client=client,
+                                       max_sse_event_size=MAX_RESPONSE_BYTES) as streams,
+                ClientSession(*streams, read_timeout_seconds=20) as session,
+            ):
+                initialized = await session.initialize()
+                if initialized.protocol_version != PROTOCOL_VERSION:
+                    raise failure("IronRAG negotiated an unsupported protocol.", code="protocol_error")
+                listing = await session.list_tools()
+                names = {tool.name for tool in listing.tools}
+                required = {"list_libraries", "search_documents", "read_document"}
+                if not required <= names or listing.next_cursor is not None:
+                    raise failure("IronRAG key lacks a finite source tool catalog.", code="scope_denied")
+                # The current canonical descriptors have no outputSchema. Do not
+                # let an untrusted schema cause the SDK's validator to fetch $refs
+                # outside request(). A changed contract needs explicit review.
+                if any(tool.output_schema is not None for tool in listing.tools if tool.name in required):
+                    raise failure("IronRAG source output contract changed.", code="protocol_error")
+                result = await operation(session, config)
+                if denied is not None:
+                    raise denied
+                return result
+        except BaseException as error:
+            if denied is not None:
+                raise denied from None
+            known = preserved_failure(error)
+            if known is not None:
+                raise known from None
+            if not isinstance(error, Exception):
+                raise
+            raise failure("IronRAG source protocol failed.", code="protocol_error") from None
+
+    async def _tool(self, session, name, arguments):
+        result = await session.call_tool(name, arguments)
+        if result.is_error or not isinstance(result.structured_content, dict):
+            raise failure("IronRAG could not return the requested source.", code="source_unavailable")
+        return result.structured_content
+
+    async def _libraries(self, session, config):
+        # Discovery is not exposed to the model and never widens configured refs.
+        payload = await self._tool(session, "list_libraries", {})
+        rows = payload.get("libraries")
+        if not isinstance(rows, list):
+            raise failure()
+        found = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise failure()
+            ref = row.get("ref")
+            if ref in config.library_refs:
+                if (ref in found or not identity(row.get("libraryId")) or not identity(row.get("workspaceId"))
+                        or row.get("supportsRead") is not True or row.get("supportsSearch") is not True):
+                    raise failure()
+                found[ref] = row
+        if set(found) != set(config.library_refs):
+            raise failure("IronRAG key cannot discover the configured libraries.", code="scope_denied")
+        return found
+
+    async def verify(self, credentials):
+        async def verify(session, config):
+            await self._libraries(session, config)
+            return "IronRAG libraries: " + ", ".join(config.library_refs)
+        return await self._operation(credentials, verify)
+
+    async def call(self, name, arguments, *, instance_id: str, run=None):
+        if name not in TOOLS:
+            raise failure("Unsupported IronRAG source operation.", code="unsupported_operation", dispatched=False)
+        args = TOOLS[name][2].model_validate(arguments)
+        credentials = await self.connectors.credentials(instance_id)
+        config = ironrag_connection(credentials)
+        if args.library not in config.library_refs:
+            raise failure("Select only configured IronRAG libraries.", code="scope_denied", dispatched=False)
+
+        async def read(session, config):
+            library = (await self._libraries(session, config))[args.library]
+            if isinstance(args, ReadDocument) and args.continuation_token is not None and (
+                library["libraryId"].lower() != args.expected_library_id
+                or library["workspaceId"].lower() != args.expected_workspace_id
+            ):
+                raise failure("IronRAG continuation library identity changed.", code="source_changed")
+            if isinstance(args, SearchDocuments):
+                payload = await self._tool(session, "search_documents", {
+                    "libraries": [args.library], "query": args.query, "limit": args.limit,
+                    "includeReferences": True, "includeUnreadable": False,
+                })
+                hits = payload.get("hits")
+                if (payload.get("query") != args.query or payload.get("libraries") != [args.library]
+                        or not isinstance(hits, list) or len(hits) > args.limit):
+                    raise failure()
+                for hit in hits:
+                    scoped(hit, library)
+                return {"data": payload, "scope": {"library": args.library},
+                        "coverage": {"has_more": None}, "next_arguments": None}
+            response = await self.request(
+                "GET", f"/v1/content/libraries/{library['libraryId']}/documents", credentials=credentials,
+                params={"ids": args.document_id, "limit": 1},
+            )
+            membership = response.json()
+            items = membership.get("items") if isinstance(membership, dict) else None
+            if (not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)
+                    or items[0].get("id") != args.document_id
+                    or items[0].get("libraryId") != library["libraryId"]
+                    or items[0].get("workspaceId") != library["workspaceId"]):
+                raise failure("Document is not a member of the selected IronRAG library.", code="scope_denied")
+            remote = {"documentId": args.document_id, "includeReferences": True}
+            if args.continuation_token:
+                remote["continuationToken"] = args.continuation_token
+            else:
+                remote.update(mode=args.mode, startOffset=args.start_offset, length=args.length)
+            payload = await self._tool(session, "read_document", remote)
+            scoped(payload, library, document_id=args.document_id)
+            start, end, total = (payload.get(key) for key in ("sliceStartOffset", "sliceEndOffset", "totalContentLength"))
+            more, token, content = (payload.get(key) for key in ("hasMore", "continuationToken", "content"))
+            if (type(more) is not bool or type(start) is not int or type(end) is not int or not 0 <= start <= end
+                    or payload.get("readabilityState") not in {"readable", "processing", "failed", "unavailable"}
+                    or (content is not None and (not isinstance(content, str) or len(content) != end - start
+                                                or len(content) > MAX_WINDOW_CHARS
+                                                or (not args.continuation_token and len(content) > args.length)))
+                    or (payload.get("readabilityState") == "readable" and content is None)
+                    or (total is not None and (type(total) is not int or not end <= total
+                                              or (content is not None and more != (end < total))))
+                    or (more and (not isinstance(token, str) or not 1 <= len(token) <= 8192
+                                  or token == args.continuation_token or content is None or end <= start))
+                    or (content is not None and not identity(payload.get("latestRevisionId")))):
+                raise failure()
+            expected_start = args.expected_start_offset if args.continuation_token else args.start_offset
+            if (start != expected_start or (args.continuation_token and (
+                not identity(payload.get("latestRevisionId"))
+                or payload["latestRevisionId"].lower() != args.expected_revision_id
+                or (args.expected_total_length is not None and total != args.expected_total_length)
+            ))):
+                raise failure("IronRAG source revision or window changed; restart the read.", code="source_changed")
+            next_args = ({**args.model_dump(), "start_offset": 0, "continuation_token": token,
+                          "expected_library_ref": args.library, "expected_library_id": library["libraryId"],
+                          "expected_workspace_id": library["workspaceId"], "expected_document_id": args.document_id,
+                          "expected_revision_id": payload["latestRevisionId"], "expected_start_offset": end,
+                          "expected_total_length": total} if more else None)
+            return {"data": payload, "scope": {"library": args.library},
+                    "coverage": {"has_more": more}, "next_arguments": next_args}
+
+        return source_projection(await self._operation(credentials, read), config.api_key)

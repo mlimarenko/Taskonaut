@@ -1,0 +1,276 @@
+"""Durable cross-worker fencing for one canonical engineering target.
+
+The claim is an additive row keyed by the canonical target. It is not a second
+parallel gate: ``effect_gate`` still serialises sibling workflow effects and the
+computer keeps its advisory lease. This row only lets every worker see one
+holder and one fencing epoch before provider I/O.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .contracts import RunScope
+from .models import Effect, Session, Turn, now
+from .target_claim_models import TargetClaim
+
+if TYPE_CHECKING:
+    from .database import Database
+
+# Routine reversible workspace writes obtain bounded pre-authorization; a
+# higher-risk effect still needs the explicit contract allowance that
+# ``goals.authorize_tool`` checks before this service is reached.
+WRITE_TTL_SECONDS = 60
+CLAIM_TTL_SECONDS = 120
+MUTATING_EFFECTS = frozenset({"write", "publish", "deploy", "delete"})
+TARGET = re.compile(r"^(?:grant|workspace):[^\s]+$")
+
+
+class TargetClaimRefused(PermissionError):
+    """The target is held by another writer or the presented claim is stale."""
+
+
+@dataclass(frozen=True)
+class TargetClaimGrant:
+    target: str
+    epoch: int
+    digest: str
+    policy_generation: int
+    policy_key: str
+    expires_at: int
+
+
+def inputs_digest(name: str, args: dict[str, Any], *, grant_id: str | None = None) -> str:
+    """Bind one dispatch to its tool, arguments and selected grant."""
+    try:
+        encoded = json.dumps(
+            {"grant": grant_id, "arguments": args, "operation": name},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+        )
+    except (TypeError, ValueError, RecursionError) as error:
+        raise TargetClaimRefused("The target claim inputs are not bounded stable JSON.") from error
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _validate(target: str, effect: str) -> None:
+    if not isinstance(target, str) or len(target) > 550 or TARGET.fullmatch(target) is None:
+        raise TargetClaimRefused("A target claim requires one canonical engineering target.")
+    if effect not in MUTATING_EFFECTS:
+        raise TargetClaimRefused("A target claim requires a mutating engineering effect.")
+
+
+def _policy(scope: RunScope) -> tuple[int, str]:
+    return scope.goal_generation or 0, scope.grants_key
+
+
+MAX_ADMITTED_PAIRS = 8
+"""One holder may have several calls in flight; each admitted pair stays verifiable."""
+
+
+def _admitted(value: str | None) -> list[dict[str, str]]:
+    """The bounded (effect, digest) pairs admitted under the current holder."""
+    if not value:
+        return []
+    try:
+        items = json.loads(value)
+    except ValueError:
+        return []
+    if not isinstance(items, list):
+        return []
+    return [
+        {"effect": item["effect"], "digest": item["digest"]}
+        for item in items
+        if isinstance(item, dict)
+        and isinstance(item.get("effect"), str) and isinstance(item.get("digest"), str)
+    ][-MAX_ADMITTED_PAIRS:]
+
+
+def _admitted_json(pairs: list[dict[str, str]]) -> str:
+    return json.dumps(pairs[-MAX_ADMITTED_PAIRS:], sort_keys=True, separators=(",", ":"))
+
+
+class TargetClaims:
+    def __init__(self, database: Database):
+        self.database = database
+
+    @asynccontextmanager
+    async def _session(self, db: AsyncSession | None) -> AsyncIterator[AsyncSession]:
+        if db is not None:
+            yield db
+            return
+        async with self.database.sessions.begin() as session:
+            yield session
+
+    async def admit(
+        self, scope: RunScope, *, target: str, effect: str, name: str, args: dict[str, Any],
+        grant_id: str | None = None,
+    ) -> TargetClaimGrant | None:
+        """Take the pre-dispatch claim for one admitted mutating call."""
+        if effect not in MUTATING_EFFECTS:
+            return None
+        from .connection_policy import PROHIBITED_TOOLS
+
+        if name in PROHIBITED_TOOLS:
+            raise TargetClaimRefused("This operation is prohibited by connection policy.")
+        ttl = WRITE_TTL_SECONDS if effect == "write" and target.startswith("workspace:") else CLAIM_TTL_SECONDS
+        return await self.claim(
+            scope, target=target, effect=effect, intent=name,
+            digest=inputs_digest(name, args, grant_id=grant_id), ttl=ttl,
+        )
+
+    async def claim(
+        self, scope: RunScope, *, target: str, effect: str, intent: str,
+        digest: str, ttl: int = CLAIM_TTL_SECONDS,
+    ) -> TargetClaimGrant:
+        """Insert epoch 1, renew the current holder, or take over an expired claim."""
+        _validate(target, effect)
+        if len(intent) > 200:
+            raise TargetClaimRefused("The target claim intent is too long.")
+        stamp = int(time.time())
+        expires_at = stamp + max(1, int(ttl))
+        generation, key = _policy(scope)
+        pair = {"effect": effect, "digest": digest}
+        async with self._session(None) as db:
+            row = await db.get(TargetClaim, target, populate_existing=True)
+            if row is None:
+                db.add(TargetClaim(
+                    target=target, epoch=1, actor_id=scope.actor_id, session_id=scope.session_id,
+                    turn_id=scope.turn_id, intent=intent, effect=effect, digests=_admitted_json([pair]),
+                    policy_generation=generation, policy_key=key, state="claimed",
+                    expires_at=expires_at,
+                ))
+                try:
+                    await db.flush()
+                except IntegrityError as error:
+                    raise TargetClaimRefused("Another worker claimed this target.") from error
+                return TargetClaimGrant(target, 1, digest, generation, key, expires_at)
+            seen = row.epoch
+            same_holder = (
+                row.actor_id == scope.actor_id and row.session_id == scope.session_id
+                and row.turn_id == scope.turn_id
+            )
+            if row.state == "claimed" and same_holder:
+                # The same task keeps its claim across expiry: an expired row of
+                # the caller's own turn is a renewal, never a takeover, so its own
+                # unresolved effect cannot refuse its next step.
+                admitted = _admitted(row.digests)
+                if pair not in admitted:
+                    admitted.append(pair)
+                epoch = await db.scalar(update(TargetClaim).where(
+                    TargetClaim.target == target, TargetClaim.epoch == seen,
+                    TargetClaim.state == "claimed",
+                    TargetClaim.actor_id == scope.actor_id,
+                    TargetClaim.session_id == scope.session_id,
+                    TargetClaim.turn_id == scope.turn_id,
+                ).values(
+                    epoch=seen + 1, intent=intent, effect=effect, digests=_admitted_json(admitted),
+                    policy_generation=generation, policy_key=key, expires_at=expires_at,
+                    settled_at=None,
+                ).returning(TargetClaim.epoch))
+                if epoch is None:
+                    raise TargetClaimRefused("The target claim changed during renewal.")
+                return TargetClaimGrant(target, epoch, digest, generation, key, expires_at)
+            if row.state == "claimed" and row.expires_at > stamp:
+                # A live holder keeps the target until its expiry. A finished turn
+                # loses it early, so the next turn needs no TTL wait.
+                turn = await db.get(Turn, row.turn_id)
+                session = await db.get(Session, row.session_id)
+                if (turn is not None and turn.status == "running"
+                        and session is not None and session.active_turn == turn.id):
+                    raise TargetClaimRefused("Another task holds this engineering target.")
+            # An unresolved effect of the previous holder turn is never preempted:
+            # its outcome must be reconciled before another task may write the
+            # target. The claimant's own pending effect is not the holder's.
+            if await db.scalar(select(Effect.id).where(
+                Effect.session_id == row.session_id, Effect.turn_id == row.turn_id,
+                Effect.state == "pending",
+            ).limit(1)):
+                raise TargetClaimRefused(
+                    "The previous holder still has an unresolved effect on this target."
+                )
+            epoch = await db.scalar(update(TargetClaim).where(
+                TargetClaim.target == target, TargetClaim.epoch == seen,
+            ).values(
+                epoch=seen + 1, actor_id=scope.actor_id, session_id=scope.session_id,
+                turn_id=scope.turn_id, intent=intent, effect=effect,
+                digests=_admitted_json([pair]),
+                policy_generation=generation, policy_key=key, state="claimed",
+                expires_at=expires_at, settled_at=None,
+            ).returning(TargetClaim.epoch))
+            if epoch is None:
+                raise TargetClaimRefused("The target claim changed during takeover.")
+            return TargetClaimGrant(target, epoch, digest, generation, key, expires_at)
+
+    async def verify(
+        self, scope: RunScope, *, target: str, epoch: int, digest: str, effect: str,
+    ) -> TargetClaimGrant:
+        """Refuse a dispatch whose authority, holder, epoch or inputs changed."""
+        _validate(target, effect)
+        return await self._verify(scope, target=target, epoch=epoch, digest=digest, effect=effect)
+
+    async def verify_holder(
+        self, scope: RunScope, *, target: str, digest: str, effect: str,
+    ) -> TargetClaimGrant:
+        """Recheck the current holder immediately before provider I/O.
+
+        The dispatch does not need to carry an epoch: a stale or competing
+        holder, an expired claim, changed inputs and a changed policy revision
+        all refuse. An explicit ``verify(epoch=...)`` remains available where a
+        caller does carry the acquisition epoch.
+        """
+        _validate(target, effect)
+        return await self._verify(scope, target=target, epoch=None, digest=digest, effect=effect)
+
+    async def _verify(
+        self, scope: RunScope, *, target: str, epoch: int | None, digest: str, effect: str,
+    ) -> TargetClaimGrant:
+        generation, key = _policy(scope)
+        async with self._session(None) as db:
+            row = await db.get(TargetClaim, target, populate_existing=True)
+            if row is None:
+                raise TargetClaimRefused("This engineering target has no claim.")
+            if epoch is not None and row.epoch != epoch:
+                raise TargetClaimRefused("The target claim epoch moved; this dispatch is stale.")
+            if row.state != "claimed":
+                raise TargetClaimRefused("This engineering target claim is no longer active.")
+            if row.expires_at <= int(time.time()):
+                raise TargetClaimRefused("The engineering target claim expired; reauthorize before dispatch.")
+            if (row.actor_id != scope.actor_id or row.session_id != scope.session_id
+                    or row.turn_id != scope.turn_id):
+                raise TargetClaimRefused("This dispatch does not hold the engineering target claim.")
+            if {"effect": effect, "digest": digest} not in _admitted(row.digests):
+                raise TargetClaimRefused("The target claim inputs or effect changed.")
+            if row.policy_generation != generation or row.policy_key != key:
+                raise TargetClaimRefused("The engineering target policy revision changed.")
+            return TargetClaimGrant(
+                row.target, row.epoch, digest, row.policy_generation, row.policy_key, row.expires_at,
+            )
+
+    async def settle(self, scope: RunScope, *, target: str, epoch: int) -> None:
+        await self._finish(scope, target=target, epoch=epoch, state="settled")
+
+    async def release(self, scope: RunScope, *, target: str, epoch: int) -> None:
+        await self._finish(scope, target=target, epoch=epoch, state="released")
+
+    async def _finish(self, scope: RunScope, *, target: str, epoch: int, state: str) -> None:
+        if TARGET.fullmatch(target) is None:
+            raise TargetClaimRefused("A target claim requires one canonical engineering target.")
+        async with self._session(None) as db:
+            changed = await db.scalar(update(TargetClaim).where(
+                TargetClaim.target == target, TargetClaim.epoch == epoch,
+                TargetClaim.state == "claimed", TargetClaim.actor_id == scope.actor_id,
+                TargetClaim.session_id == scope.session_id, TargetClaim.turn_id == scope.turn_id,
+            ).values(state=state, settled_at=now(), expires_at=int(time.time()) - 1).returning(TargetClaim.epoch))
+            if changed is None:
+                raise TargetClaimRefused("The target claim is not held by this dispatch.")

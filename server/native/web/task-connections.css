@@ -1,0 +1,49 @@
+.task-connections { display: flex; min-width: 0; flex-direction: column; gap: 6px; color: var(--ui-foreground); }
+
+/* Toolbar action for this task's sources: a name, a count and its own popover. */
+.task-connections-trigger { display: inline-flex; align-items: center; gap: 6px; height: 36px; max-width: 100%; padding-inline: 8px; color: var(--ui-muted); font-size: 13px; font-weight: 500; }
+.task-connections-trigger:hover, .task-connections-trigger[aria-expanded="true"] { color: var(--ui-foreground); }
+.task-connections-trigger[aria-expanded="true"] { background: var(--ui-secondary); }
+.task-connections-trigger[data-connection-state="selected"] { color: var(--ui-foreground); }
+.task-connections-trigger[data-connection-state="failed"] { color: var(--ui-warning); }
+.task-connections-trigger-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-connections-trigger-count { flex: none; color: var(--ui-foreground); font-weight: 600; font-variant-numeric: tabular-nums; }
+.task-connections-trigger[data-connection-state="none-selected"] .task-connections-trigger-count,
+.task-connections-trigger[data-connection-state="none-available"] .task-connections-trigger-count { color: var(--ui-muted); }
+.task-connections-spinner { animation: task-connections-spin 1s linear infinite; }
+@keyframes task-connections-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .task-connections-spinner { animation: none; } }
+
+.task-connections-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; max-width: 100%; font-size: 12px; line-height: 1.5; }
+.task-connections-status > span { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.task-connections-status > button { max-width: 100%; min-width: 0; height: auto; min-height: 32px; white-space: normal; overflow-wrap: anywhere; }
+
+.task-connections-panel { display: flex; flex-direction: column; gap: 0; width: min(23rem, calc(100vw - 1.5rem)); max-height: min(28rem, var(--radix-popover-content-available-height)); overflow: hidden; padding: 0; }
+.task-connections-panel-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 6px 8px; padding: 12px; border-bottom: 1px solid var(--ui-border); }
+.task-connections-panel-head h2 { margin: 0; font-size: 13px; line-height: 1.5; font-weight: 600; }
+.task-connections-panel-head p { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.5; }
+.task-connections-panel-body { display: grid; gap: 10px; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 8px 12px 12px; }
+.task-connections-close { color: var(--ui-muted); }
+.task-connections-list { display: flex; flex-direction: column; gap: 2px; }
+.task-connection-row { display: flex; align-items: flex-start; gap: 8px; min-width: 0; padding: 6px 8px; border-radius: 8px; font-size: 13px; line-height: 1.45; cursor: pointer; }
+.task-connection-row:hover { background: var(--ui-secondary); }
+.task-connection-row [data-slot="checkbox"] { margin-top: 2px; }
+.task-connection-copy { display: grid; gap: 2px; min-width: 0; }
+.task-connection-name { overflow-wrap: anywhere; color: var(--ui-foreground); }
+.task-connection-meta { display: flex; flex-wrap: wrap; gap: 2px 4px; color: var(--ui-muted); font-size: 12px; }
+.task-connections-empty { margin: 0; color: var(--ui-muted); font-size: 13px; line-height: 1.5; }
+.task-connections-empty a { color: var(--ui-primary); text-underline-offset: 2px; }
+.task-connections-clear { justify-self: start; }
+
+/* The composer establishes this container, so the action follows the pane, not
+   the window. Hiding the name keeps the icon and count in the same slot. */
+@container composer (max-width: 440px) {
+  .task-connections-trigger { padding-inline: 6px; }
+  .task-connections-trigger-label { display: none; }
+}
+@media (max-width: 600px) {
+  .task-connections-trigger, .task-connections-close { min-inline-size: 44px; min-height: 44px; }
+  .task-connection-row { min-height: 44px; padding-block: 8px; }
+  .task-connections-panel [data-slot="button"] { min-height: 44px; }
+  .task-connections-status > button { min-height: 44px; }
+}

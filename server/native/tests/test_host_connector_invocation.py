@@ -1,0 +1,1184 @@
+"""Host calls retain the same authority and durable connector identity as tools."""
+
+import base64
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import httpx2
+import test_gitlab_account_authority
+from app.capabilities import CapabilityDescriptor
+from app.connectors import TOOLS
+from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
+from pydantic_ai.exceptions import ToolFailed
+from sqlalchemy import select, update
+
+from taskonaut.agent import Authority, HarnessActivityContext
+from taskonaut.agent_graph_contracts import (
+    AgentEdge,
+    AgentGraphDefinition,
+    AgentNode,
+    ConditionNode,
+    ConnectorToolRef,
+    DeterministicNode,
+    GraphLimits,
+    GraphReference,
+    LiteralBinding,
+    NodeLimits,
+    PredicateWait,
+    ReferenceBinding,
+    WaitNode,
+)
+from taskonaut.agent_graph_models import (
+    AgentGraphAdmission,
+    AgentGraphReservation,
+    AgentGraphRun,
+    AgentGraphVisit,
+)
+from taskonaut.agent_graph_service import GraphBudgetExceeded
+from taskonaut.connector_effects import load_evidence
+from taskonaut.contracts import NativeToolInvocation, NewMessage, PreparedTurn
+from taskonaut.inference_usage import (
+    INFERENCE_ACTIVITY,
+    InferenceActivity,
+    InferenceUsage,
+    InferenceUsageTransport,
+)
+from taskonaut.model_catalog import ModelSelection
+from taskonaut.models import Effect, Session, Turn, User
+from taskonaut.product_connector_execution import HostInvocation
+
+
+class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        task_tmpdir = os.environ.get("TMPDIR", tempfile.gettempdir())
+        environment = patch.dict(os.environ, {"TMPDIR": task_tmpdir}, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        tempdir = patch.object(tempfile, "tempdir", task_tmpdir)
+        tempdir.start()
+        self.addCleanup(tempdir.stop)
+        await test_gitlab_account_authority.AccountAuthorityTests.asyncSetUp(self)
+        self.database.settings.artifact_bucket = ""
+        writes = ("write", "confirmed", "retains", "changed_original", "oversized", "uncertain")
+        operation = ("gitlab_create_merge_request" if any(part in self._testMethodName for part in writes)
+                     else "gitlab_projects")
+        if "unknown_and_inference" in self._testMethodName or "refusal_preserves" in self._testMethodName:
+            operation = "gitlab_api_read"
+        if "repository_file_context" in self._testMethodName:
+            operation = "gitlab_context_read"
+        if "unknown_and_inference" not in self._testMethodName and "refusal_preserves" not in self._testMethodName:
+            # This suite exercises host authority, not capability classification.
+            # The generic API read has no confirmed mechanical policy in production,
+            # so pin the fixture's operation explicitly and restore it afterwards.
+            original_api_read = TOOLS["gitlab_api_read"]
+            TOOLS["gitlab_api_read"] = CapabilityDescriptor(
+                "gitlab", False, original_api_read[2], original_api_read[3],
+                operation="gitlab_api_read", remote_inference=False,
+            )
+            self.addCleanup(TOOLS.__setitem__, "gitlab_api_read", original_api_read)
+        self.client_patch.stop()
+        saved_mr = {}
+
+        def respond(request):
+            self.calls.append((request.method, request.url.path, dict(request.url.params)))
+            self.assertEqual(request.url.host, "git.example.test")
+            self.assertEqual(request.headers["PRIVATE-TOKEN"], self.credential)
+            path = request.url.path.removeprefix("/installation/api/v4")
+            if path == "/user" and request.method == "GET":
+                return httpx.Response(200, json={"id": 918, "username": "synthetic", "name": "Synthetic"})
+            if path == "/projects" and request.method == "GET":
+                return httpx.Response(200, json=list(self.projects.values()), headers={"x-next-page": ""})
+            if path == "/projects/9876/repository/files/readme.txt" and request.method == "GET":
+                content = (f"Привет {self.credential}" + ("x" * 30000 if getattr(self, "large_file", False) else "")).encode()
+                commit = ("b" if getattr(self, "large_file", False) else "a") * 40
+                return httpx.Response(200, json={"file_name": "readme.txt", "file_path": "readme.txt",
+                    "ref": request.url.params["ref"], "encoding": "base64",
+                    "content": base64.b64encode(content).decode(),
+                    "size": len(content), "content_sha256": hashlib.sha256(content).hexdigest(),
+                    "blob_id": "c" * 40, "commit_id": commit, "last_commit_id": commit})
+            if path == "/projects/9876/repository/branches/main" and request.method == "GET":
+                return httpx.Response(200, json={"name": "main", "commit": {
+                    "id": ("b" if getattr(self, "large_file", False) else "a") * 40}})
+            if path == "/projects/9876/merge_requests" and request.method == "POST":
+                body = json.loads(request.content)
+                saved_mr.update(id=741, iid=7, project_id=9876, updated_at="2026-01-01T00:00:00Z", **body)
+                if self.lose_ack:
+                    raise httpx.ReadTimeout("Synthetic lost acknowledgement", request=request)
+                return httpx.Response(201, json=saved_mr)
+            if path == "/projects/9876/merge_requests/7" and request.method == "GET":
+                return httpx.Response(200, json=saved_mr)
+            raise AssertionError(f"Unexpected synthetic GitLab request: {request.method} {path}")
+
+        transport = httpx.MockTransport(respond)
+        client_patch = patch("app.gitlab.httpx.AsyncClient", side_effect=lambda **kw: self.original_client(transport=transport, **kw))
+        client_patch.start()
+        self.addCleanup(client_patch.stop)
+        await self.admit(operation, grant_id="other" if "graph_grant_mismatch" in self._testMethodName else None)
+
+    async def admit(self, operation, *, grant_id=None):
+        output = "observations" if operation == "gitlab_context_read" else "projects" if operation == "gitlab_projects" else "data"
+        arguments = (self.context_arguments() if operation == "gitlab_context_read" else
+                     {"path": "/user"} if operation == "gitlab_api_read" else
+                     {"project_id": "9876", "file_path": "readme.txt", "ref": "main"}
+                     if operation == "gitlab_repository_file" else {})
+        fetch = DeterministicNode(id="fetch", label="Fetch", operation=operation, grant_id=grant_id or self.grant.id,
+                                  inputs={key: LiteralBinding(value=value) for key, value in arguments.items()},
+                                  outputs=(output,), outcomes=("success",))
+        check = ConditionNode(id="check", label="Check", predicate="len(item) > 0",
+                              inputs={"item": ReferenceBinding(node_id="fetch", field=output)},
+                              outcomes=("true", "false", "missing", "error"))
+        definition = AgentGraphDefinition(id="test-graph", name="Test graph", entry_node_id="fetch",
+            nodes=(fetch, check), edges=(AgentEdge(id="next", source_node_id="fetch", on_outcome="success", target_node_id="check"),
+            *(AgentEdge(id=f"end-{outcome}", source_node_id="check", on_outcome=outcome, target_node_id=None)
+              for outcome in check.outcomes)))
+        graphs = self.database.graphs
+        routes = graphs.route_pins(definition)
+        async with self.database.sessions.begin() as db:
+            turn = await db.get(Turn, "turn")
+            turn.prompt = self.database.security.seal("fixture")
+            db.add(AgentGraphAdmission(turn_id="turn", root_turn_id="turn", graph_id=definition.id, revision=1,
+                revision_digest="a" * 64, manifest=definition.model_dump_json(), routes=routes,
+                manifest_digest=graphs.manifest_digest(definition, routes),
+                deadline=(datetime.now(UTC) + timedelta(hours=1)).isoformat()))
+            db.add(AgentGraphRun(turn_id="turn", node_id="fetch", visit=1, transitions=0, state="active"))
+            db.add(AgentGraphVisit(turn_id="turn", ordinal=1, node_id="fetch", started_at=datetime.now(UTC).isoformat()))
+        async with self.database.sessions() as db:
+            binding, _ = await graphs.binding(db, "turn")
+        self.scope = replace(self.scope, graph=binding)
+
+    def identity(self, operation, args, *, input_id="turn", call_id="visit_1"):
+        return HostInvocation(self.scope.root_run_id, call_id, input_id,
+                              f"gitlab_{self.grant.id[:8]}_{operation.removeprefix('gitlab_')}", args)
+
+    def effect_id(self):
+        return hashlib.sha256(f"turn:{self.scope.root_run_id}:visit_1".encode()).hexdigest()
+
+    @staticmethod
+    def write_args(*, title="Created"):
+        return {"project_id": "9876", "source_branch": "feature", "target_branch": "main", "title": title}
+
+    @staticmethod
+    def context_arguments():
+        limits = {"requests": 10, "pages": 10, "items": 10, "bytes": 100000, "seconds": 60}
+        facet = {"name": "file", "operation": "gitlab_repository_file",
+                 "arguments": {"project_id": "9876", "file_path": "readme.txt", "ref": "main"},
+                 "required": True, "max_age_seconds": 300, "refresh": "input", "limits": limits}
+        return {"facets": [facet], "limits": limits, "native_input_bytes": 100000}
+
+    async def test_host_unknown_and_inference_refused_before_provider(self):
+        from app.capabilities import CapabilityDescriptor
+        from app.connectors import TOOLS
+
+        args = {"path": "/user"}
+        name = "gitlab_api_read"
+        provider, write, schema, description = TOOLS[name]
+        for classification in (None, True):
+            descriptor = CapabilityDescriptor(provider, write, schema, description, operation=name,
+                                              remote_inference=classification)
+            with (patch("app.capabilities.descriptor_for", return_value=descriptor),
+                  self.assertRaisesRegex(ToolFailed, "not confirmed mechanical")):
+                await self.service.execution.tool(self.scope, self.grant, name, args,
+                                                  host_invocation=self.identity(name, args))
+        self.assertEqual(self.calls, [])
+
+    async def test_sdk_unknown_and_inference_refused_before_provider(self):
+        from app.capabilities import CapabilityDescriptor
+        from app.connectors import TOOLS
+
+        name, args = "gitlab_api_read", {"path": "/user"}
+        provider, write, schema, description = TOOLS[name]
+        for classification in (None, True):
+            descriptor = CapabilityDescriptor(provider, write, schema, description, operation=name,
+                                              remote_inference=classification)
+            with (patch("app.capabilities.descriptor_for", return_value=descriptor),
+                  self.assertRaisesRegex(ToolFailed, "not confirmed mechanical")):
+                ctx = test_gitlab_account_authority.AccountAuthorityTests.call_context(self)
+                await self.service.execution.tool(self.scope, self.grant, name, args, ctx=ctx)
+        self.assertEqual(self.calls, [])
+
+    async def test_refusal_preserves_existing_reservation_and_failed_effect(self):
+        async with self.database.sessions.begin() as db:
+            db.add(AgentGraphReservation(id="reserved", turn_id="turn", visit=1, kind="tool", identity="prior"))
+            db.add(Effect(id="failed", session_id="session", turn_id="turn", actor_id="actor",
+                          tool_name="prior", arguments="{}", fingerprint="f", state="failed"))
+        args = {"path": "/user"}
+        with self.assertRaisesRegex(ToolFailed, "not confirmed mechanical"):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_api_read", args,
+                                              host_invocation=self.identity("gitlab_api_read", args))
+        async with self.database.sessions() as db:
+            reservation = await db.get(AgentGraphReservation, "reserved")
+            effect = await db.get(Effect, "failed")
+            self.assertEqual((reservation.kind, reservation.identity, effect.state), ("tool", "prior", "failed"))
+        self.assertEqual(self.calls, [])
+
+    async def test_mechanical_projects_reaches_synthetic_provider(self):
+        self.projects[42] = {"id": 42, "name": "Sample", "path_with_namespace": "group/sample"}
+        result = await self.service.execution.tool(self.scope, self.grant, "gitlab_projects", {},
+                                                   host_invocation=self.identity("gitlab_projects", {}))
+        self.assertEqual(result["projects"][0]["id"], 42)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_sdk_mechanical_projects_reaches_synthetic_provider(self):
+        self.projects[42] = {"id": 42, "name": "Sample", "path_with_namespace": "group/sample"}
+        ctx = test_gitlab_account_authority.AccountAuthorityTests.call_context(self)
+        result = await self.service.execution.tool(self.scope, self.grant, "gitlab_projects", {}, ctx=ctx)
+        self.assertEqual(result["projects"][0]["id"], 42)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_host_unbound_and_forged_identities_denied_before_io(self):
+        args = {}
+        identity = self.identity("gitlab_projects", args)
+        for scope, forged in (
+            (replace(self.scope, graph=None), identity),
+            (self.scope, replace(identity, run_id="forged")),
+            (self.scope, replace(identity, call_id="visit_2")),
+        ):
+            with self.assertRaises(ToolFailed):
+                await self.service.execution.tool(scope, self.grant, "gitlab_projects", args, host_invocation=forged)
+        self.assertEqual(self.calls, [])
+
+    async def test_host_write_preserves_approval_policy_before_io(self):
+        args = self.write_args()
+        self.grant.policy["require_approval"] = True
+        with self.assertRaisesRegex(PermissionError, "requires an approved"):
+            await self.service.execution.tool(
+                self.scope, self.grant, "gitlab_create_merge_request", args,
+                host_invocation=self.identity("gitlab_create_merge_request", args),
+            )
+        self.assertEqual(self.calls, [])
+
+    async def test_host_preserves_allowed_tools_and_effects_before_io(self):
+        args = {}
+        for key, value in (("allowed_tools", []), ("allowed_effects", ["write"])):
+            self.grant.policy[key] = value
+            with self.assertRaisesRegex(PermissionError, "policy does not permit"):
+                await self.service.execution.tool(
+                    self.scope, self.grant, "gitlab_projects", args,
+                    host_invocation=self.identity("gitlab_projects", args),
+                )
+            self.grant.policy.pop(key)
+        self.assertEqual(self.calls, [])
+
+    async def test_graph_executes_connector_and_condition_from_persisted_output(self):
+        from pydantic_ai import Conversation, ConversationTypeAdapter
+        self.projects[42] = {"id": 42, "name": "Sample", "path_with_namespace": "group/sample"}
+        with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)):
+            result = await self.database.graphs.execute_deterministic(self.scope, "turn")
+        self.assertEqual(result.data["projects"][0]["id"], 42)
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id="turn")).decode()
+        objects = SimpleNamespace(put=AsyncMock(return_value="a" * 64))
+        self.assertFalse(await self.database.graphs.complete(self.scope, result, conversation, objects))
+        async with self.database.sessions() as db:
+            binding, _ = await self.database.graphs.binding(db, "turn")
+        condition = await self.database.graphs.execute_condition(replace(self.scope, graph=binding), "turn")
+        self.assertEqual(condition.outcome, "true")
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_submitted_root_narrowed_connector_dispatch_accounts_output(self):
+        async with self.database.engine.begin() as connection:
+            await connection.run_sync(InferenceUsage.metadata.create_all)
+        node = DeterministicNode(id="fetch", label="Fetch", operation="gitlab_api_read", grant_id=self.grant.id,
+                                 inputs={"path": LiteralBinding(value="/user")}, outputs=("data",),
+                                 outcomes=("success",))
+        definition = AgentGraphDefinition(id="child-seam", name="Child seam", entry_node_id="fetch",
+            nodes=(node,), edges=(AgentEdge(id="end", source_node_id="fetch", on_outcome="success",
+                                           target_node_id=None),), limits=GraphLimits(tool_calls=1))
+        await self.database.graphs.save(definition, 0, self.user)
+        await self.database.graphs.publish(definition.id, 1, self.user)
+        async with self.database.sessions.begin() as db:
+            db.add(Session(id="seam-session", owner_id="actor", model=self.database.settings.default_model,
+                           visibility="private", surface="web"))
+        turn = await self.database.submit(self.user, "seam-session", NewMessage(
+            prompt="Read the selected account", request_key="seam", connections=[self.grant.id],
+            graph=GraphReference(id=definition.id, revision=1),
+        ))
+        async with self.database.sessions.begin() as db:
+            current = await db.get(Turn, turn.id)
+            current.status = "starting"
+            session = await db.get(Session, "seam-session")
+            session.active_turn = turn.id
+            session.status = "queued"
+        prepared = await self.database.prepare(turn.id)
+        self.assertIsNotNone(prepared.scope.authority_id)
+        with self.assertRaisesRegex(PermissionError, "authority reference is missing"):
+            await self.database.graphs.execute_deterministic(replace(prepared.scope, authority_id=None), turn.id)
+        with self.assertRaisesRegex(PermissionError, "authority reference is missing"):
+            await self.database.authorize_scope(replace(prepared.scope, graph=None, authority_id=None))
+        self.assertEqual(self.calls, [])
+        async with self.database.sessions.begin() as db:
+            policy = await self.database.graphs.authorize_authority(db, prepared.scope)
+            denied = await self.database.graphs.narrow_authority(
+                db, prepared.scope, "denied", policy.model_copy(update={"tools": (), "capability_pins": ()}),
+            )
+            child = await self.database.graphs.narrow_authority(db, prepared.scope, "child", policy)
+        with self.assertRaises(PermissionError), patch(
+            "taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service),
+        ):
+            await self.database.graphs.execute_deterministic(replace(prepared.scope, authority_id=denied.id), turn.id)
+        self.assertEqual(self.calls, [])
+        class ChangedArguments(BaseModel):
+            path: int
+
+        original = TOOLS["gitlab_api_read"]
+        changed = CapabilityDescriptor(original[0], original[1], ChangedArguments, original[3],
+                                       operation="gitlab_api_read", remote_inference=False)
+        with patch.dict(TOOLS, {"gitlab_api_read": changed}), self.assertRaisesRegex(PermissionError, "schema or policy"):
+            await self.database.graphs.execute_deterministic(replace(prepared.scope, authority_id=child.id), turn.id)
+        changed_policy = CapabilityDescriptor(original[0], original[1], original[2], original[3],
+                                              operation="gitlab_api_read", approval="always", remote_inference=False)
+        with patch.dict(TOOLS, {"gitlab_api_read": changed_policy}), self.assertRaisesRegex(PermissionError, "schema or policy"):
+            await self.database.graphs.execute_deterministic(replace(prepared.scope, authority_id=child.id), turn.id)
+        self.assertEqual(self.calls, [])
+        child_scope = replace(prepared.scope, authority_id=child.id)
+        with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)):
+            result = await self.database.graphs.execute_deterministic(child_scope, turn.id)
+        self.assertEqual(result.data["data"]["id"], 918)
+        self.assertEqual(len(self.calls), 1)
+        async with self.database.sessions() as db:
+            rows = (await db.scalars(select(AgentGraphReservation).where(
+                AgentGraphReservation.turn_id == turn.id))).all()
+            self.assertEqual({row.kind for row in rows}, {"tool", "output"})
+            self.assertEqual(next(row for row in rows if row.kind == "output").settled_units,
+                             len(result.model_dump_json().encode()))
+        async with self.database.sessions.begin() as db:
+            with self.assertRaises(GraphBudgetExceeded):
+                await self.database.graphs.reserve(db, prepared.scope, "tool", "another-operation", fingerprint="other")
+            await self.database.graphs.reserve(db, prepared.scope, "output", "remaining-output", fingerprint="other",
+                                              units=policy.output_bytes - len(result.model_dump_json().encode()))
+        async with self.database.sessions.begin() as db:
+            with self.assertRaises(GraphBudgetExceeded):
+                await self.database.graphs.reserve(db, child_scope, "output", "excess-output", fingerprint="other", units=1)
+        with self.assertRaises(PermissionError), patch(
+            "taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service),
+        ):
+            await self.database.graphs.execute_deterministic(prepared.scope, turn.id)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_submitted_multinode_keeps_authority_across_transition(self):
+        from pydantic_ai import Conversation, ConversationTypeAdapter
+
+        async with self.database.engine.begin() as connection:
+            await connection.run_sync(InferenceUsage.metadata.create_all)
+        fetch = DeterministicNode(id="fetch", label="Fetch", operation="gitlab_api_read", grant_id=self.grant.id,
+            inputs={"path": LiteralBinding(value="/user")}, outputs=("data",), outcomes=("success",))
+        condition = ConditionNode(id="check", label="Check", predicate="len(item) > 0",
+            inputs={"item": ReferenceBinding(node_id="fetch", field="data")},
+            outcomes=("true", "false", "missing", "error"))
+        graph = AgentGraphDefinition(id="multi-seam", name="Multi seam", entry_node_id="fetch",
+            nodes=(fetch, condition), edges=(AgentEdge(id="next", source_node_id="fetch", on_outcome="success",
+                target_node_id="check"), *(AgentEdge(id=f"end-{outcome}", source_node_id="check",
+                    on_outcome=outcome, target_node_id=None) for outcome in condition.outcomes)))
+        await self.database.graphs.save(graph, 0, self.user)
+        await self.database.graphs.publish(graph.id, 1, self.user)
+        async with self.database.sessions.begin() as db:
+            db.add(Session(id="multi-session", owner_id="actor", model=self.database.settings.default_model,
+                           visibility="private", surface="web"))
+        turn = await self.database.submit(self.user, "multi-session", NewMessage(
+            prompt="Read and check", request_key="multi", connections=[self.grant.id],
+            graph=GraphReference(id=graph.id, revision=1),
+        ))
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, turn.id)).status = "starting"
+            session = await db.get(Session, "multi-session")
+            session.active_turn, session.status = turn.id, "queued"
+        prepared = await self.database.prepare(turn.id)
+        authority_id = prepared.scope.authority_id
+        self.assertIsNotNone(authority_id)
+        with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)):
+            result = await self.database.graphs.execute_deterministic(prepared.scope, turn.id)
+        objects = SimpleNamespace(put=AsyncMock(return_value="a" * 64))
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id=turn.id)).decode()
+        self.assertFalse(await self.database.graphs.complete(prepared.scope, result, conversation, objects))
+        next_prepared = await self.database.graphs.begin(prepared, objects)
+        self.assertEqual(next_prepared.scope.authority_id, authority_id)
+        condition_result = await self.database.graphs.execute_condition(next_prepared.scope, turn.id)
+        self.assertEqual(condition_result.outcome, "true")
+        self.assertTrue(await self.database.graphs.complete(next_prepared.scope, condition_result, conversation, objects))
+
+    async def test_narrowed_model_request_uses_native_transport_and_shared_limits(self):
+        async with self.database.engine.begin() as connection:
+            await connection.run_sync(InferenceUsage.metadata.create_all)
+        route = self.database.settings.route_for(self.database.settings.default_model)
+        node = AgentNode(id="agent", label="Agent", selection=ModelSelection(model=route.alias), outcomes=("done",),
+                         limits=NodeLimits(inference_requests=4))
+        graph = AgentGraphDefinition(id="inference-seam", name="Inference seam", entry_node_id="agent",
+            nodes=(node,), edges=(AgentEdge(id="end", source_node_id="agent", on_outcome="done", target_node_id=None),),
+            limits=GraphLimits(model_steps=2, inference_requests=4))
+        await self.database.graphs.save(graph, 0, self.user)
+        await self.database.graphs.publish(graph.id, 1, self.user)
+        async with self.database.sessions.begin() as db:
+            db.add(Session(id="inference-session", owner_id="actor", model=route.alias,
+                           visibility="private", surface="web"))
+        turn = await self.database.submit(self.user, "inference-session", NewMessage(
+            prompt="Synthetic request", request_key="inference", graph=GraphReference(id=graph.id, revision=1),
+        ))
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, turn.id)).status = "starting"
+            session = await db.get(Session, "inference-session")
+            session.active_turn, session.status = turn.id, "queued"
+        prepared = await self.database.prepare(turn.id)
+        async with self.database.sessions.begin() as db:
+            policy = await self.database.graphs.authorize_authority(db, prepared.scope)
+            child = await self.database.graphs.narrow_authority(db, prepared.scope, "child", policy)
+        child_scope = replace(prepared.scope, authority_id=child.id)
+        calls = []
+
+        class ResponseStream(httpx2.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"id":"synthetic","output":[],"usage":{"input_tokens":1}}'
+
+        async def external(request):
+            calls.append(request.url.path)
+            if json.loads(request.content).get("input") == "fail":
+                raise httpx2.ReadTimeout("Synthetic unavailable upstream", request=request)
+            return httpx2.Response(200, stream=ResponseStream(), headers={"content-type": "application/json"})
+
+        transport = InferenceUsageTransport(httpx2.MockTransport(external), route=route, settings=self.database.settings)
+
+        async def send(scope, identity, payload):
+            activity = InferenceActivity(self.database, scope, identity, logical_identity=identity)
+            token = INFERENCE_ACTIVITY.set(activity)
+            try:
+                request = httpx2.Request("POST", "https://synthetic.invalid/v1/responses", json=payload)
+                response = await transport.handle_async_request(request)
+                return await response.aread()
+            finally:
+                INFERENCE_ACTIVITY.reset(token)
+
+        self.assertIn(b"synthetic", await send(child_scope, "operation", {"model": route.model}))
+        self.assertEqual(len(calls), 1)
+        with self.assertRaises(PermissionError):
+            await send(child_scope, "operation", {"model": route.model, "input": "changed"})
+        # TSK-711: an identical retry of the same logical request reuses its
+        # reservation and dispatches again; only a changed fingerprint conflicts.
+        self.assertIn(b"synthetic", await send(child_scope, "operation", {"model": route.model}))
+        with self.assertRaises(httpx2.ReadTimeout):
+            await send(child_scope, "failed-operation", {"model": route.model, "input": "fail"})
+        with self.assertRaises(httpx2.ReadTimeout):
+            await send(child_scope, "failed-operation", {"model": route.model, "input": "fail"})
+        with self.assertRaises(GraphBudgetExceeded):
+            await send(prepared.scope, "another", {"model": route.model})
+        self.assertEqual(len(calls), 4)
+        async with self.database.sessions() as db:
+            rows = (await db.scalars(select(InferenceUsage).where(InferenceUsage.turn_id == turn.id))).all()
+            self.assertEqual({row.status for row in rows}, {"completed", "failed"})
+            usage = next(row for row in rows if row.status == "completed")
+            self.assertEqual((usage.graph_run_id, usage.authority_root_id, usage.authority_id),
+                             (turn.id, turn.id, child.id))
+
+    async def test_narrowed_predicate_wait_uses_connector_and_shared_reservations(self):
+        from taskonaut.agent_graph_wait import GraphWaits
+
+        async with self.database.engine.begin() as connection:
+            await connection.run_sync(InferenceUsage.metadata.create_all)
+        node = WaitNode(id="wait", label="Wait", outcomes=("satisfied", "timeout", "unavailable"),
+            wait=PredicateWait(operation="gitlab_api_read", grant_id=self.grant.id,
+                               predicate='result["data"]["id"] == 918', interval_seconds=5, max_attempts=2),
+            timeout_seconds=30, reason="Wait for account", inputs={"path": LiteralBinding(value="/user")})
+        graph = AgentGraphDefinition(id="wait-seam", name="Wait seam", entry_node_id="wait", nodes=(node,),
+            edges=tuple(AgentEdge(id=outcome, source_node_id="wait", on_outcome=outcome, target_node_id=None)
+                        for outcome in node.outcomes))
+        await self.database.graphs.save(graph, 0, self.user)
+        await self.database.graphs.publish(graph.id, 1, self.user)
+        async with self.database.sessions.begin() as db:
+            db.add(Session(id="wait-session", owner_id="actor", model=self.database.settings.default_model,
+                           visibility="private", surface="web"))
+        turn = await self.database.submit(self.user, "wait-session", NewMessage(
+            prompt="Wait for account", request_key="wait", connections=[self.grant.id],
+            graph=GraphReference(id=graph.id, revision=1),
+        ))
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, turn.id)).status = "starting"
+            session = await db.get(Session, "wait-session")
+            session.active_turn, session.status = turn.id, "queued"
+        prepared = await self.database.prepare(turn.id)
+        async with self.database.sessions.begin() as db:
+            policy = await self.database.graphs.authorize_authority(db, prepared.scope)
+            child = await self.database.graphs.narrow_authority(db, prepared.scope, "child", policy)
+        child_scope = replace(prepared.scope, authority_id=child.id)
+        with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)):
+            decision = await GraphWaits(self.database).advance(child_scope, turn.id)
+        self.assertEqual((decision.kind, decision.result.outcome), ("complete", "satisfied"))
+        self.assertEqual(len(self.calls), 1)
+        prepared.scope = child_scope
+        async with self.database.sessions.begin() as db:
+            row = await db.get(Turn, turn.id)
+            row.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
+        resumed = await self.database.prepare(turn.id)
+        self.assertEqual(resumed.scope.authority_id, child.id)
+        with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)):
+            replay = await GraphWaits(self.database).advance(resumed.scope, turn.id)
+        self.assertEqual(replay.result, decision.result)
+        self.assertEqual(replay.progress.deadline, decision.progress.deadline)
+        self.assertEqual(len(self.calls), 1)
+        async with self.database.sessions() as db:
+            rows = (await db.scalars(select(AgentGraphReservation).where(
+                AgentGraphReservation.turn_id == turn.id))).all()
+            self.assertEqual({row.kind for row in rows}, {"tool", "output"})
+            self.assertEqual(len(rows), 2)
+            self.assertGreater(next(row.settled_units for row in rows if row.kind == "output"), 0)
+
+    async def test_agent_connector_uses_one_retained_invocation(self):
+        from pydantic_ai import RunContext
+        from pydantic_ai.durable_exec.temporal._toolset import CallToolParams
+        from pydantic_ai.messages import ToolCallPart
+        from pydantic_ai.models.test import TestModel
+        from pydantic_ai.usage import RunUsage
+        from temporalio.worker import ExecuteActivityInput
+
+        from taskonaut.execution import AuthorizedActivity
+
+        async with self.database.engine.begin() as connection:
+            await connection.run_sync(InferenceUsage.metadata.create_all)
+        route = self.database.settings.route_for(self.database.settings.default_model)
+        node = AgentNode(id="agent", label="Agent", selection=ModelSelection(model=route.alias),
+                         tools=(ConnectorToolRef(operation="gitlab_api_read"),), outcomes=("done",))
+        graph = AgentGraphDefinition(id="agent-connector", name="Agent connector", entry_node_id="agent",
+            nodes=(node,), edges=(AgentEdge(id="end", source_node_id="agent", on_outcome="done", target_node_id=None),))
+        await self.database.graphs.save(graph, 0, self.user)
+        await self.database.graphs.publish(graph.id, 1, self.user)
+        async with self.database.sessions.begin() as db:
+            db.add(Session(id="agent-connector-session", owner_id="actor", model=route.alias,
+                           visibility="private", surface="web"))
+        turn = await self.database.submit(self.user, "agent-connector-session", NewMessage(
+            prompt="Read account", request_key="agent-connector", connections=[self.grant.id],
+            graph=GraphReference(id=graph.id, revision=1),
+        ))
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, turn.id)).status = "starting"
+            session = await db.get(Session, "agent-connector-session")
+            session.active_turn, session.status = turn.id, "queued"
+        prepared = await self.database.prepare(turn.id)
+        async with self.database.sessions.begin() as db:
+            policy = await self.database.graphs.authorize_authority(db, prepared.scope)
+            child = await self.database.graphs.narrow_authority(db, prepared.scope, "child", policy)
+        scope = replace(prepared.scope, authority_id=child.id)
+        grant = scope.grants[0]
+        toolset = self.service._canonical_tools(scope, grant)
+        name = f"gitlab_{grant.id[:8]}_api_read"
+        definition = replace(toolset.tools["api_read"].tool_def, name=name)
+        ctx = RunContext(deps=scope, model=TestModel(), usage=RunUsage(), run_id=scope.root_run_id,
+                         tool_call_id="call-1", metadata={})
+        call = ToolCallPart(name, {"path": "/user"}, tool_call_id="call-1")
+        authority = Authority(self.database)
+        args = await authority.before_tool_execute(ctx, call=call, tool_def=definition, args={"path": "/user"})
+        first_receipt = ctx.metadata["taskonaut_tool_invocations"]["call-1"]
+
+        async def handler(arguments):
+            wire = CallToolParams(name=name, tool_args=arguments, tool_def=definition,
+                serialized_run_context=HarnessActivityContext.serialize_run_context(ctx))
+
+            async def execute_activity(_input):
+                return await self.service.execution.tool(scope, grant, "gitlab_api_read", arguments, ctx=ctx)
+
+            downstream = SimpleNamespace(execute_activity=execute_activity)
+            interceptor = AuthorizedActivity(downstream, self.database)
+            activity_input = ExecuteActivityInput(fn=execute_activity, args=[wire, scope], executor=None, headers={})
+            info = SimpleNamespace(activity_type="agent__taskonaut__toolset__taskonaut_connections__call_tool",
+                workflow_namespace="test", workflow_id="workflow", workflow_run_id="run",
+                activity_id="activity", attempt=1)
+            with patch("taskonaut.execution.activity.info", return_value=info):
+                return await interceptor.execute_activity(activity_input)
+
+        result = await authority.wrap_tool_execute(ctx, call=call, tool_def=definition, args=args, handler=handler)
+        self.assertEqual(result["data"]["id"], 918)
+        self.assertEqual(len(self.calls), 1)
+        async with self.database.sessions() as db:
+            rows = (await db.scalars(select(AgentGraphReservation).where(
+                AgentGraphReservation.turn_id == turn.id))).all()
+            self.assertEqual({row.kind for row in rows}, {"tool", "output"})
+            self.assertEqual(len(rows), 2)
+            self.assertGreater(next(row.settled_units for row in rows if row.kind == "output"), 0)
+        tampered = {**first_receipt, "arguments_json": '{"path":"/changed"}'}
+        tampered_ctx = replace(ctx, metadata={
+            **ctx.metadata,
+            "taskonaut_tool_invocations": {**ctx.metadata.get("taskonaut_tool_invocations", {}), "call-1": tampered},
+            "taskonaut_tool_invocation": tampered,
+        })
+        with self.assertRaises(ValidationError):
+            await self.service.execution.tool(scope, grant, "gitlab_api_read", {"path": "/user"}, ctx=tampered_ctx)
+        tampered["fingerprint"] = NativeToolInvocation.request_fingerprint(
+            operation=tampered["operation"], grant_id=tampered["grant_id"],
+            definition_digest=tampered["definition_digest"], arguments={"path": "/changed"},
+            input_id=tampered["input_id"],
+        )
+        with self.assertRaises(PermissionError):
+            await self.service.execution.tool(scope, grant, "gitlab_api_read", {"path": "/changed"}, ctx=tampered_ctx)
+        self.assertEqual(len(self.calls), 1)
+        await authority.before_tool_execute(ctx, call=call, tool_def=definition, args={"path": "/user"})
+        self.assertEqual(ctx.metadata["taskonaut_tool_invocation"], first_receipt)
+        with self.assertRaises(PermissionError):
+            await self.service.execution.tool(scope, grant, "gitlab_api_read", {"path": "/user"}, ctx=ctx)
+        with self.assertRaises(PermissionError):
+            await authority.before_tool_execute(ctx, call=call, tool_def=definition, args={"path": "/changed"})
+        root_ctx = replace(ctx, deps=prepared.scope, metadata={})
+        with self.assertRaises(PermissionError):
+            await authority.before_tool_execute(root_ctx, call=call, tool_def=definition, args={"path": "/user"})
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_host_denied_before_provider_io(self):
+        args = {}
+        for identity in (None, self.identity("gitlab_projects", args, input_id="stale"),
+                         self.identity("gitlab_project", args)):
+            with self.assertRaises((PermissionError, ToolFailed)):
+                await self.service.execution.tool(self.scope, self.grant, "gitlab_projects", args,
+                                                  host_invocation=identity)
+        self.assertEqual(self.calls, [])
+
+    async def test_host_capture_uses_original_identity(self):
+        args = {}
+        capture = AsyncMock()
+        self.service.source_captures = capture
+        before = datetime.now(UTC)
+        await self.service.execution.tool(self.scope, self.grant, "gitlab_projects", args,
+                                          host_invocation=self.identity("gitlab_projects", args))
+        after = datetime.now(UTC)
+        binding = capture.retain.await_args.args[0]
+        self.assertEqual((binding.run_id, binding.call_id, binding.input_id), (self.scope.root_run_id, "visit_1", "turn"))
+        self.assertLessEqual(before, binding.invocation_started_at)
+        self.assertLessEqual(binding.invocation_started_at, binding.invocation_finished_at)
+        self.assertLessEqual(binding.invocation_finished_at, after)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_host_capture_persists_input_and_invocation_interval(self):
+        from sqlalchemy import select
+
+        from taskonaut.models import Artifact
+        from taskonaut.source_captures import SourceCaptures
+        from taskonaut.storage import ObjectStore
+
+        objects = ObjectStore(self.database.settings, self.database.security)
+        self.assertIsNone(objects.client)
+        self.service.source_captures = SourceCaptures(self.database, objects, self.service)
+        before = datetime.now(UTC)
+        await self.service.execution.tool(self.scope, self.grant, "gitlab_projects", {},
+                                          host_invocation=self.identity("gitlab_projects", {}))
+        after = datetime.now(UTC)
+        async with self.database.sessions() as db:
+            artifact = (await db.scalars(select(Artifact))).one()
+        envelope = json.loads(await objects.get(artifact.digest))
+        self.assertEqual((envelope["input_id"], envelope["run_id"], envelope["call_id"]),
+                         ("turn", self.scope.root_run_id, "visit_1"))
+        start = datetime.fromisoformat(envelope["invocation_started_at"])
+        finish = datetime.fromisoformat(envelope["invocation_finished_at"])
+        self.assertTrue(before <= start <= finish <= after)
+        self.assertNotIn(self.credential, json.dumps(envelope))
+        await self.service.execution.tool(self.scope, self.grant, "gitlab_projects", {},
+                                          host_invocation=self.identity("gitlab_projects", {}))
+        async with self.database.sessions() as db:
+            artifacts = list(await db.scalars(select(Artifact)))
+        self.assertEqual([item.id for item in artifacts], [artifact.id])
+        self.assertEqual(json.loads(await objects.get(artifacts[0].digest)), envelope)
+
+    async def test_repository_file_context_roundtrip(self):
+        from app.context_contracts import ContextRequirements
+        from fastapi import HTTPException
+        from pydantic import TypeAdapter
+        from sqlalchemy import select
+
+        from taskonaut.artifact_materialization import ArtifactMaterialization
+        from taskonaut.context.contracts import CaptureRef
+        from taskonaut.context.preparation import ContextPreparation
+        from taskonaut.contracts import PreparedTurn
+        from taskonaut.models import Artifact
+        from taskonaut.source_captures import SourceCaptures
+        from taskonaut.storage import ObjectStore
+
+        objects = ObjectStore(self.database.settings, self.database.security)
+        self.assertIsNone(objects.client)
+        captures = SourceCaptures(self.database, objects, self.service)
+        self.service.source_captures = captures
+        async with self.database.sessions.begin() as db:
+            turn = await db.get(Turn, "turn")
+            turn.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(
+                PreparedTurn(scope=self.scope, prompt="")))
+        args = self.context_arguments()
+        with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)):
+            dispatched = await self.database.graphs.execute_deterministic(self.scope, "turn")
+        self.assertEqual(dispatched.outcome, "success")
+        self.assertEqual(dispatched.data["observations"][0]["coverage"]["state"], "complete")
+        async with self.database.sessions() as db:
+            reservations = list(await db.scalars(select(AgentGraphReservation)))
+        self.assertEqual([(item.kind, item.visit) for item in reservations], [("tool", 1)])
+        async with self.database.sessions() as db:
+            capture = (await db.scalars(select(Artifact))).one()
+        ref = CaptureRef(turn_id="turn", run_id=self.scope.root_run_id, call_id="visit_1",
+                         capture_id=capture.id, digest=capture.digest)
+        facet = args["facets"][0]
+        requirements = ContextRequirements.model_validate(args)
+        service = ContextPreparation(captures)
+        manifest = await service.prepare(self.scope, "turn", requirements, {"file": ref}, boundary="input")
+        self.assertEqual(manifest, await service.prepare(self.scope, "turn", requirements, {"file": ref}, boundary="input"))
+        package = await service.package(self.scope, "turn", manifest, boundary="input", max_input_bytes=100000)
+        self.assertIn("Привет", package.content)
+        self.assertNotIn(self.credential, package.content)
+        self.assertEqual(package.bytes, len(package.content.encode()))
+        self.assertEqual(package.sha256, hashlib.sha256(package.content.encode()).hexdigest())
+        self.assertEqual(json.loads(package.content)["manifest"]["evidence"][0]["current_state"], "unknown")
+        with self.assertRaises(ValueError):
+            await service.package(self.scope, "turn", manifest, boundary="input", max_input_bytes=package.bytes - 1)
+        with self.assertRaises(PermissionError):
+            await service.package(self.scope, "turn", manifest, boundary="resume", max_input_bytes=100000)
+        manifest_path = objects.directory / manifest.digest[:2] / manifest.digest
+        manifest_bytes = manifest_path.read_bytes()
+        manifest_path.write_bytes(b"corrupt")
+        with self.assertRaises(HTTPException):
+            await service.package(self.scope, "turn", manifest, boundary="input", max_input_bytes=100000)
+        manifest_path.unlink()
+        with self.assertRaises(HTTPException):
+            await service.package(self.scope, "turn", manifest, boundary="input", max_input_bytes=100000)
+        manifest_path.write_bytes(manifest_bytes)
+        blocked = await service.prepare(self.scope, "turn", requirements, {}, boundary="input")
+        if facet["required"]:
+            with self.assertRaises(ValueError):
+                await service.package(self.scope, "turn", blocked, boundary="input", max_input_bytes=100000)
+        else:
+            optional_package = await service.package(
+                self.scope, "turn", blocked, boundary="input", max_input_bytes=100000,
+            )
+            self.assertTrue(optional_package.content)
+        optional = ContextRequirements.model_validate({**args, "facets": [{**facet, "required": False}]})
+        with self.assertRaises(PermissionError):
+            await service.prepare(self.scope, "wrong", optional, {}, boundary="input")
+        altered_kind = replace(self.grant, kind="github")
+        with (patch.object(self.service, "saved_source_credentials", new=AsyncMock()) as credentials,
+              self.assertRaises(PermissionError)):
+            await service.prepare(replace(self.scope, grants=[altered_kind]), "turn", optional, {}, boundary="input")
+        credentials.assert_not_awaited()
+        partial = await service.prepare(self.scope, "turn", optional, {}, boundary="input")
+        result = await service.package(self.scope, "turn", partial, boundary="input", max_input_bytes=100000)
+        self.assertEqual(json.loads(result.content)["manifest"]["status"], "partial")
+        async with self.database.sessions.begin() as db:
+            actor = await db.get(User, "actor")
+            original_auth_version = actor.auth_version
+            actor.auth_version += 1
+        with self.assertRaises(PermissionError):
+            await service.package(self.scope, "turn", partial, boundary="input", max_input_bytes=100000)
+        async with self.database.sessions.begin() as db:
+            (await db.get(User, "actor")).auth_version = original_auth_version
+        for change in ({"max_age_seconds": 0.000001}, {"refresh": "resume"},
+                       {"limits": {**facet["limits"], "bytes": 1}},
+                       {"limits": {**facet["limits"], "seconds": 0.0000001}}):
+            limited = ContextRequirements.model_validate({**args, "facets": [{**facet, **change}]})
+            incomplete = await service.prepare(self.scope, "turn", limited, {"file": ref}, boundary="input")
+            if facet["required"]:
+                with self.assertRaises(ValueError):
+                    await service.package(self.scope, "turn", incomplete, boundary="input", max_input_bytes=100000)
+            else:
+                # An optional gap may be packaged; a combined budget refusal is
+                # still valid because it bounds the whole collection.
+                try:
+                    packaged = await service.package(
+                        self.scope, "turn", incomplete, boundary="input", max_input_bytes=100000,
+                    )
+                except ValueError:
+                    pass
+                else:
+                    self.assertTrue(packaged.content)
+        with self.assertRaises((PermissionError, HTTPException)):
+            await service.package(self.scope, "wrong", manifest, boundary="input", max_input_bytes=100000)
+        with self.assertRaises((PermissionError, HTTPException)):
+            await service.package(replace(self.scope, actor_id="other"), "turn", manifest,
+                                  boundary="input", max_input_bytes=100000)
+        with self.assertRaises(PermissionError):
+            await service.package(replace(self.scope, model="other"), "turn", manifest,
+                                  boundary="input", max_input_bytes=100000)
+        with self.assertRaises(HTTPException):
+            await service.prepare(self.scope, "turn", requirements,
+                                  {"file": ref.model_copy(update={"digest": "0" * 64})}, boundary="input")
+        altered_grant = replace(self.grant, revision=self.grant.revision + 1)
+        with self.assertRaises((PermissionError, HTTPException)):
+            await service.package(replace(self.scope, grants=[altered_grant]), "turn", manifest,
+                                  boundary="input", max_input_bytes=100000)
+        async with self.database.sessions() as db:
+            existing_count = len(list(await db.scalars(select(Artifact))))
+        original_count = self.database.settings.source_turn_captures
+        self.database.settings.source_turn_captures = existing_count
+        changed = ContextRequirements.model_validate({**args, "facets": [{**facet, "max_age_seconds": 299}]})
+        with self.assertRaises(ValueError):
+            await service.prepare(self.scope, "turn", changed, {"file": ref}, boundary="input")
+        self.database.settings.source_turn_captures = original_count
+        with self.assertRaises(HTTPException):
+            await ArtifactMaterialization(SimpleNamespace(database=self.database, objects=objects)).materialize(
+                self.user, manifest.artifact_id)
+        self.large_file = True
+        self.database.settings.source_capture_bytes = 16384
+        await self.service.execution.tool(self.scope, self.grant, "gitlab_context_read", args,
+                                          host_invocation=self.identity("gitlab_context_read", args))
+        async with self.database.sessions() as db:
+            rows = list(await db.scalars(select(Artifact).where(Artifact.name == capture.name)))
+        newer = next(item for item in rows if item.id != capture.id)
+        newer_ref = ref.model_copy(update={"capture_id": newer.id, "digest": newer.digest})
+        clipped = await service.prepare(self.scope, "turn", requirements, {"file": newer_ref}, boundary="input")
+        self.assertEqual(json.loads(await objects.get(clipped.digest))["gaps"][0]["reason"], "retention")
+        with self.assertRaises(ValueError):
+            await service.package(self.scope, "turn", manifest, boundary="input", max_input_bytes=100000)
+        capture_path = objects.directory / capture.digest[:2] / capture.digest
+        saved = capture_path.read_bytes()
+        capture_path.write_bytes(b"corrupt")
+        with self.assertRaises(HTTPException):
+            await service.package(self.scope, "turn", manifest, boundary="input", max_input_bytes=100000)
+        capture_path.write_bytes(saved)
+        capture_path.unlink()
+        with self.assertRaises(HTTPException):
+            await service.package(self.scope, "turn", manifest, boundary="input", max_input_bytes=100000)
+        capture_path.write_bytes(saved)
+        async with self.database.sessions() as db:
+            count_before = len(list(await db.scalars(select(Artifact))))
+        original_put = objects.put
+
+        async def revoke_after_put(content):
+            digest = await original_put(content)
+            async with self.database.sessions.begin() as db:
+                await db.execute(update(User).where(User.id == "actor").values(enabled=False))
+            return digest
+
+        with patch.object(objects, "put", side_effect=revoke_after_put), self.assertRaises((PermissionError, HTTPException)):
+            await service.prepare(self.scope, "turn", changed, {"file": newer_ref}, boundary="input")
+        async with self.database.sessions() as db:
+            self.assertEqual(len(list(await db.scalars(select(Artifact)))), count_before)
+        with self.assertRaises((PermissionError, HTTPException)):
+            await service.package(self.scope, "turn", manifest, boundary="input", max_input_bytes=100000)
+
+    async def test_repository_file_context_release_freshness(self):
+        from app.context_contracts import ContextRequirements
+        from pydantic import TypeAdapter
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        from taskonaut.context.contracts import CaptureRef
+        from taskonaut.context.preparation import ContextPreparation
+        from taskonaut.contracts import PreparedTurn
+        from taskonaut.models import Artifact
+        from taskonaut.source_captures import SourceCaptures
+        from taskonaut.storage import ObjectStore
+
+        objects = ObjectStore(self.database.settings, self.database.security)
+        self.assertIsNone(objects.client)
+        captures = SourceCaptures(self.database, objects, self.service)
+        self.service.source_captures = captures
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, "turn")).preparation = self.database.security.seal(
+                TypeAdapter(PreparedTurn).dump_json(PreparedTurn(scope=self.scope, prompt="")))
+        args = self.context_arguments()
+        await self.service.execution.tool(self.scope, self.grant, "gitlab_context_read", args,
+                                          host_invocation=self.identity("gitlab_context_read", args))
+        async with self.database.sessions() as db:
+            capture = (await db.scalars(select(Artifact))).one()
+        ref = CaptureRef(turn_id="turn", run_id=self.scope.root_run_id, call_id="visit_1",
+                         capture_id=capture.id, digest=capture.digest)
+        facet = args["facets"][0]
+        service = ContextPreparation(captures)
+        manifests = []
+        for required in (True, False):
+            requirements = ContextRequirements.model_validate({**args, "facets": [{**facet, "required": required}]})
+            manifest = await service.prepare(self.scope, "turn", requirements, {"file": ref}, boundary="input")
+            manifests.append((requirements, manifest))
+            self.assertIn("Привет", (await service.package(
+                self.scope, "turn", manifest, boundary="input", max_input_bytes=100000)).content)
+
+        instant = datetime.now(UTC)
+
+        class Clock(datetime):
+            expired = False
+
+            @classmethod
+            def now(cls, tz=None):
+                return instant + timedelta(seconds=600 if cls.expired else 0)
+
+        original_authorize = service._authorize
+        for required, (_, manifest) in zip((True, False), manifests, strict=True):
+            with self.subTest(required=required):
+                Clock.expired = False
+                checks = 0
+
+                async def authorize_then_expire(scope, input_id):
+                    nonlocal checks
+                    await original_authorize(scope, input_id)
+                    checks += 1
+                    if checks == 4:
+                        Clock.expired = True
+
+                with (patch("taskonaut.context.preparation.datetime", Clock),
+                      patch.object(service, "_authorize", side_effect=authorize_then_expire),
+                      self.assertRaisesRegex(ValueError, "refresh")):
+                    await service.package(self.scope, "turn", manifest, boundary="input", max_input_bytes=100000)
+                self.assertEqual(checks, 4)
+
+        Clock.expired = False
+        requirements, manifest = manifests[0]
+        original_get = AsyncSession.get
+
+        async def get_then_expire(db, entity, ident, **kwargs):
+            value = await original_get(db, entity, ident, **kwargs)
+            if entity is Artifact and ident == manifest.artifact_id:
+                Clock.expired = True
+            return value
+
+        with (patch("taskonaut.context.preparation.datetime", Clock),
+              patch.object(AsyncSession, "get", get_then_expire),
+              self.assertRaisesRegex(ValueError, "refresh")):
+            await service.prepare(self.scope, "turn", requirements, {"file": ref}, boundary="input")
+        self.assertTrue(Clock.expired)
+
+        async with self.database.sessions() as db:
+            count_before = len(list(await db.scalars(select(Artifact))))
+        changed = ContextRequirements.model_validate({**args, "facets": [{**facet, "max_age_seconds": 299}]})
+        Clock.expired = False
+        original_execute = AsyncSession.execute
+
+        async def count_then_expire(db, statement, *args, **kwargs):
+            result = await original_execute(db, statement, *args, **kwargs)
+            if "count(" in str(statement).lower() and "artifact" in str(statement).lower():
+                Clock.expired = True
+            return result
+
+        with (patch("taskonaut.context.preparation.datetime", Clock),
+              patch.object(AsyncSession, "execute", count_then_expire),
+              self.assertRaisesRegex(ValueError, "refresh")):
+            await service.prepare(self.scope, "turn", changed, {"file": ref}, boundary="input")
+        self.assertTrue(Clock.expired)
+        async with self.database.sessions() as db:
+            self.assertEqual(len(list(await db.scalars(select(Artifact)))), count_before)
+        self.assertEqual(len(self.calls), 3)
+
+    async def test_repository_file_context_constituent_refusal(self):
+        from app.capabilities import CapabilityDescriptor, descriptor_for
+
+        original = descriptor_for("gitlab_repository_file")
+        unknown = CapabilityDescriptor(original.provider, False, original.schema, original.description,
+                                       operation=original.operation)
+        args = self.context_arguments()
+        with (patch("app.capabilities.descriptor_for", side_effect=lambda name: unknown
+                    if name == original.operation else descriptor_for(name)),
+              self.assertRaisesRegex(ToolFailed, "confirmed mechanical read")):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_context_read", args,
+                                              host_invocation=self.identity("gitlab_context_read", args))
+        self.assertEqual(self.calls, [])
+        ctx = test_gitlab_account_authority.AccountAuthorityTests.call_context(self)
+        with self.assertRaisesRegex(PermissionError, "deterministic visit"):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_context_read", args, ctx=ctx)
+        self.assertEqual(self.calls, [])
+
+    async def test_projects_capture_without_measured_observation_is_blocked(self):
+        from app.context_contracts import ContextRequirements
+        from pydantic import TypeAdapter
+        from sqlalchemy import select
+
+        from taskonaut.context.contracts import CaptureRef
+        from taskonaut.context.preparation import ContextPreparation
+        from taskonaut.contracts import PreparedTurn
+        from taskonaut.models import Artifact
+        from taskonaut.source_captures import SourceCaptures
+        from taskonaut.storage import ObjectStore
+
+        objects = ObjectStore(self.database.settings, self.database.security)
+        self.assertIsNone(objects.client)
+        captures = SourceCaptures(self.database, objects, self.service)
+        self.service.source_captures = captures
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, "turn")).preparation = self.database.security.seal(
+                TypeAdapter(PreparedTurn).dump_json(PreparedTurn(scope=self.scope, prompt="")))
+        await self.service.execution.tool(self.scope, self.grant, "gitlab_projects", {},
+                                          host_invocation=self.identity("gitlab_projects", {}))
+        async with self.database.sessions() as db:
+            capture = (await db.scalars(select(Artifact))).one()
+        ref = CaptureRef(turn_id="turn", run_id=self.scope.root_run_id, call_id="visit_1",
+                         capture_id=capture.id, digest=capture.digest)
+        limits = {"requests": 1, "pages": 1, "items": 10, "bytes": 100000, "seconds": 60}
+        requirements = ContextRequirements.model_validate({"facets": [{"name": "projects",
+            "operation": "gitlab_projects", "arguments": {"search": ""}, "required": True, "max_age_seconds": 300,
+            "refresh": "input", "limits": limits}], "limits": limits, "native_input_bytes": 100000})
+        service = ContextPreparation(captures)
+        manifest = await service.prepare(self.scope, "turn", requirements, {"projects": ref}, boundary="input")
+        saved = json.loads(await objects.get(manifest.digest))
+        self.assertEqual((saved["status"], saved["gaps"][0]["reason"]), ("blocked", "coverage"))
+        with self.assertRaises(ValueError):
+            await service.package(self.scope, "turn", manifest, boundary="input", max_input_bytes=100000)
+
+    async def test_host_revocation_denies_before_provider_io(self):
+        async with self.database.sessions.begin() as db:
+            await db.execute(update(User).where(User.id == "actor").values(enabled=False))
+        args = {}
+        with self.assertRaises(PermissionError):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_projects", args,
+                                              host_invocation=self.identity("gitlab_projects", args))
+        self.assertEqual(self.calls, [])
+
+    async def test_host_write_retained_without_replay(self):
+        args = self.write_args()
+        identity = self.identity("gitlab_create_merge_request", args)
+        first = await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        effect_id = self.effect_id()
+        async with self.database.sessions() as db:
+            evidence = load_evidence(self.database, await db.get(Effect, effect_id))
+            self.assertEqual(evidence.host_result, {"value": first})
+        repeated = await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        self.assertEqual(first, repeated)
+        self.assertEqual(sum(method == "POST" for method, _, _ in self.calls), 1)
+
+    async def test_host_recover_write_only_reads_confirmed_receipt(self):
+        args = self.write_args()
+        identity = self.identity("gitlab_create_merge_request", args)
+        result = await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        before = len(self.calls)
+        with (patch.object(self.service, "credentials", new=AsyncMock(side_effect=AssertionError("credentials"))),
+              patch.object(self.service, "bot_token", new=AsyncMock(side_effect=AssertionError("bot"))),
+              patch.object(self.service.connectors, "call", new=AsyncMock(side_effect=AssertionError("connector")))):
+            recovered = await self.service.execution.recover_host_result(
+                self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        self.assertEqual(recovered, result)
+        self.assertEqual(len(self.calls), before)
+
+    async def test_host_recover_write_missing_receipt_never_dispatches(self):
+        args = self.write_args()
+        with (patch.object(self.service, "credentials", new=AsyncMock(side_effect=AssertionError("credentials"))),
+              patch.object(self.service.connectors, "call", new=AsyncMock(side_effect=AssertionError("connector"))),
+              self.assertRaises(ToolFailed)):
+            await self.service.execution.recover_host_result(
+                self.scope, self.grant, "gitlab_create_merge_request", args,
+                host_invocation=self.identity("gitlab_create_merge_request", args))
+        self.assertEqual(self.calls, [])
+
+    async def test_host_recover_write_requires_confirmed_row_and_observation(self):
+        args = self.write_args()
+        identity = self.identity("gitlab_create_merge_request", args)
+        await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        async with self.database.sessions.begin() as db:
+            row = await db.get(Effect, self.effect_id())
+            row.state = "pending"
+        with (patch.object(self.service, "credentials", new=AsyncMock(side_effect=AssertionError("credentials"))),
+              self.assertRaises(ToolFailed)):
+            await self.service.execution.recover_host_result(self.scope, self.grant, "gitlab_create_merge_request", args,
+                                                              host_invocation=identity)
+        async with self.database.sessions.begin() as db:
+            row = await db.get(Effect, self.effect_id())
+            evidence = load_evidence(self.database, row)
+            evidence.observations = []
+            row.state = "confirmed"
+            row.resolution = self.database.security.seal(evidence.model_dump_json())
+        with self.assertRaises(ToolFailed):
+            await self.service.execution.recover_host_result(self.scope, self.grant, "gitlab_create_merge_request", args,
+                                                              host_invocation=identity)
+        self.assertEqual(sum(method == "POST" for method, _, _ in self.calls), 1)
+
+    async def test_host_recover_write_changed_identity_grant_or_guidance_denied(self):
+        args = self.write_args()
+        identity = self.identity("gitlab_create_merge_request", args)
+        await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        before = len(self.calls)
+        changed = self.write_args(title="Changed")
+        with patch.object(self.service, "credentials", new=AsyncMock(side_effect=AssertionError("credentials"))):
+            for grant, request, host in (
+                (self.grant, args, replace(identity, call_id="visit_2")),
+                (self.grant, changed, replace(identity, arguments=changed)),
+                (replace(self.grant, id="other"), args, identity),
+            ):
+                with self.assertRaises((PermissionError, ToolFailed)):
+                    await self.service.execution.recover_host_result(self.scope, grant, "gitlab_create_merge_request", request,
+                                                                      host_invocation=host)
+            with (patch.object(self.database.goals, "acceptance_input_frontier", new=AsyncMock(return_value="new")),
+                  self.assertRaises(PermissionError)):
+                await self.service.execution.recover_host_result(self.scope, self.grant, "gitlab_create_merge_request", args,
+                                                                  host_invocation=identity)
+        self.assertEqual(len(self.calls), before)
+
+    async def test_host_recover_read_refuses_without_provider_io(self):
+        args = {}
+        with (patch.object(self.service, "credentials", new=AsyncMock(side_effect=AssertionError("credentials"))),
+              self.assertRaises(ToolFailed)):
+            await self.service.execution.recover_host_result(self.scope, self.grant, "gitlab_projects", args,
+                host_invocation=self.identity("gitlab_projects", args))
+        self.assertEqual(self.calls, [])
+
+    async def test_host_confirmed_without_result_refuses_replay(self):
+        args = self.write_args()
+        identity = self.identity("gitlab_create_merge_request", args)
+        await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        effect_id = self.effect_id()
+        async with self.database.sessions.begin() as db:
+            row = await db.get(Effect, effect_id)
+            evidence = load_evidence(self.database, row)
+            evidence.host_result = None
+            row.resolution = self.database.security.seal(evidence.model_dump_json())
+        with self.assertRaises(ToolFailed):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        with (patch.object(self.service, "credentials", new=AsyncMock(side_effect=AssertionError("credentials"))),
+              patch.object(self.service.connectors, "call", new=AsyncMock(side_effect=AssertionError("connector"))),
+              self.assertRaises(ToolFailed)):
+            await self.service.execution.recover_host_result(self.scope, self.grant, "gitlab_create_merge_request", args,
+                                                              host_invocation=identity)
+        self.assertEqual(sum(method == "POST" for method, _, _ in self.calls), 1)
+
+    async def test_host_retains_redacted_result(self):
+        secret = "sensitive-host-value"
+        self.database.settings.gateway_key = SecretStr(secret)
+        args = self.write_args(title=secret)
+        identity = self.identity("gitlab_create_merge_request", args)
+        first = await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        effect_id = self.effect_id()
+        async with self.database.sessions() as db:
+            evidence = load_evidence(self.database, await db.get(Effect, effect_id))
+            self.assertNotIn(secret, json.dumps(evidence.host_result))
+        repeated = await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        self.assertEqual(first, repeated)
+        self.assertNotIn(secret, json.dumps(first))
+        self.assertEqual(sum(method == "POST" for method, _, _ in self.calls), 1)
+
+    async def test_host_changed_original_request_refuses_replay(self):
+        args = self.write_args()
+        await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args,
+                                          host_invocation=self.identity("gitlab_create_merge_request", args))
+        changed = self.write_args(title="Changed")
+        with self.assertRaises(ToolFailed):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", changed,
+                                              host_invocation=self.identity("gitlab_create_merge_request", changed))
+        self.assertEqual(sum(method == "POST" for method, _, _ in self.calls), 1)
+
+    async def test_host_oversized_result_refuses_replay(self):
+        args = self.write_args()
+        identity = self.identity("gitlab_create_merge_request", args)
+        with (patch("taskonaut.presentation.redact", return_value="x" * (256 * 1024 + 1)),
+              self.assertRaises(ToolFailed)):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        with self.assertRaises(ToolFailed):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        self.assertEqual(sum(method == "POST" for method, _, _ in self.calls), 1)
+
+    async def test_host_guidance_frontier_fences_before_io(self):
+        args = {}
+        with (patch.object(self.database.goals, "acceptance_input_frontier", new=AsyncMock(return_value="new-input")),
+              self.assertRaises(PermissionError)):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_projects", args,
+                                              host_invocation=self.identity("gitlab_projects", args))
+        self.assertEqual(self.calls, [])
+
+    async def test_host_graph_grant_mismatch_fences_before_io(self):
+        args = {}
+        with self.assertRaises(PermissionError):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_projects", args,
+                                              host_invocation=self.identity("gitlab_projects", args))
+        self.assertEqual(self.calls, [])
+
+    async def test_host_uncertain_write_never_replays(self):
+        args = self.write_args()
+        identity = self.identity("gitlab_create_merge_request", args)
+        self.lose_ack = True
+        with self.assertRaises(ToolFailed):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        with self.assertRaises(ToolFailed):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
+        with (patch.object(self.service, "credentials", new=AsyncMock(side_effect=AssertionError("credentials"))),
+              patch.object(self.service.connectors, "call", new=AsyncMock(side_effect=AssertionError("connector"))),
+              self.assertRaises(ToolFailed)):
+            await self.service.execution.recover_host_result(self.scope, self.grant, "gitlab_create_merge_request", args,
+                                                              host_invocation=identity)
+        self.assertEqual(sum(method == "POST" for method, _, _ in self.calls), 1)

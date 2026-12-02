@@ -1,0 +1,12 @@
+[tool.uv.workspace]
+members = ["server/native"]
+
+[tool.uv.sources]
+taskonaut-pydantic = { workspace = true }
+
+[dependency-groups]
+server-dev = [
+    "taskonaut-pydantic[postgres-migration]",
+    "ruff>=0.14,<1.0.0",
+    "pyright>=1.1",
+]

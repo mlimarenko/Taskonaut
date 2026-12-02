@@ -1,0 +1,9 @@
+/* The modal workspace drawer keeps the existing 56px strip and its floating
+   toggle position. Below the compact breakpoint the close control is the
+   visible control in that strip; the dialog trigger underneath fades out but
+   stays mounted so closing can return focus to it. */
+.navigation-drawer-close { position: fixed; top: 16px; right: 8px; z-index: 60; }
+.navigation-drawer:focus { outline: none; }
+@media (max-width: 600px) {
+  .app:has(.conversation) .navigation-drawer-close { top: 6px; width: 40px; height: 44px; }
+}

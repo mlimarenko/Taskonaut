@@ -1,0 +1,245 @@
+.agent-graph-topology {
+  --agent-graph-surface: var(--ui-background);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  max-height: 480px;
+  overflow: hidden auto;
+  scrollbar-gutter: stable;
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+  background: var(--agent-graph-surface);
+}
+.agent-graph-topology:focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 2px;
+}
+/* Editor surface: the canvas is the stage plane itself, so it keeps no frame,
+   fills the column and scrolls inside it. */
+.agent-graph-topology-workbench {
+  --agent-graph-surface: var(--ui-subtle);
+  flex: 1 1 auto;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overscroll-behavior: contain;
+}
+.agent-graph-topology-workbench:focus-visible {
+  outline-offset: -2px;
+}
+.agent-graph-topology-canvas {
+  position: relative;
+  flex: 0 0 auto;
+  margin-inline: auto;
+}
+.agent-graph-topology-canvas > svg {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+.agent-graph-arrow {
+  fill: var(--ui-muted);
+}
+.agent-graph-arrow-current {
+  fill: var(--ui-primary);
+}
+/* Routes stay neutral; the selected block's own routes carry the accent. */
+.agent-graph-edge {
+  fill: none;
+  stroke: var(--ui-muted);
+  stroke-width: 1.5px;
+  stroke-linejoin: round;
+}
+.agent-graph-edge-loop { stroke-dasharray: 4 3; }
+.agent-graph-edge-current { stroke: var(--ui-primary); stroke-width: 2px; }
+/* Transition captions name every outcome on the route. In the editor each
+   caption is a control that opens the transition it describes; the run
+   inspector keeps the same geometry as readable text. */
+.agent-graph-edge-caption {
+  position: absolute;
+  display: block;
+  margin: 0;
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--agent-graph-surface);
+  color: var(--ui-muted);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.25;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.agent-graph-edge-caption-current { color: var(--ui-foreground); }
+.agent-graph-edge-caption-lane { white-space: nowrap; }
+.agent-graph-edge-link {
+  /* The plan reserves this same box: a finger picks one transition, not two. */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  cursor: pointer;
+  text-decoration: underline dotted var(--ui-control-border);
+  text-underline-offset: 3px;
+}
+.agent-graph-edge-link:disabled { cursor: default; }
+.agent-graph-edge-link:not(:disabled):hover {
+  background: var(--ui-background);
+  color: var(--ui-foreground);
+  text-decoration-color: currentColor;
+}
+.agent-graph-edge-link:focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 1px;
+  color: var(--ui-foreground);
+}
+/* Cards are the only raised objects on the plane: one border, one surface. */
+.agent-graph-topology .agent-graph-node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 3px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: visible;
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+  background: var(--ui-background);
+  color: var(--ui-foreground);
+  font: inherit;
+  text-align: start;
+  white-space: normal;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.agent-graph-topology .agent-graph-node:hover {
+  border-color: var(--ui-control-border);
+}
+.agent-graph-node:focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 2px;
+}
+.agent-graph-node-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.agent-graph-node-glyph {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 18px;
+  color: var(--ui-muted);
+}
+.agent-graph-node-glyph svg {
+  width: 16px;
+  height: 16px;
+}
+.agent-graph-node-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.agent-graph-node-meta {
+  display: flex;
+  min-width: 0;
+  padding-inline-start: 24px;
+  color: var(--ui-muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.agent-graph-node-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-graph-node-state {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-top: auto;
+  padding-inline-start: 24px;
+}
+.agent-graph-node-badge {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--ui-muted);
+  font-size: 11px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-graph-node-badge-entry::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-inline-end: 5px;
+  border-radius: 50%;
+  background: var(--ui-control-border);
+  vertical-align: middle;
+}
+.agent-graph-node-entry .agent-graph-node-glyph {
+  color: var(--ui-foreground);
+}
+.agent-graph-node-visited .agent-graph-node-glyph {
+  color: var(--ui-foreground);
+}
+/* Selection: tinted surface, accent border and accent ports. */
+.agent-graph-node[aria-pressed="true"] {
+  border-color: var(--ui-primary);
+  background: var(--ui-selection);
+  box-shadow: inset 0 0 0 1px var(--ui-primary);
+}
+.agent-graph-node[aria-pressed="true"]:hover {
+  border-color: var(--ui-primary);
+}
+.agent-graph-node[aria-pressed="true"] .agent-graph-node-glyph {
+  color: var(--ui-primary);
+}
+.agent-graph-node[aria-pressed="true"] .agent-graph-node-port {
+  background: var(--ui-primary);
+}
+.agent-graph-node-active {
+  border-color: var(--ui-primary);
+}
+/* Connected ports mark where stored edges attach: input above, outcome below. */
+.agent-graph-node-port {
+  position: absolute;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  border: 2px solid var(--agent-graph-surface);
+  border-radius: 50%;
+  background: var(--ui-control-border);
+  pointer-events: none;
+}
+.agent-graph-node-port-in {
+  top: -5px;
+}
+.agent-graph-node-port-out {
+  bottom: -5px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-graph-topology .agent-graph-node { transition: none; }
+}

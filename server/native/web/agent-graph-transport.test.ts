@@ -1,0 +1,63 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { exportAgentGraph, importAgentGraph, validateAgentGraph } from "./generated/api"
+import { ApiError, validationIssues } from "./api"
+import { parsePortableDocument, portableImportBody } from "./agent-graph-editor-state"
+import { createGraphNode } from "./agent-graph-fields-model"
+import { exportGraphDocument } from "./agent-graph-portable-data"
+import { client } from "./generated/api/client.gen"
+
+test("portable download preserves integers outside JavaScript precision byte for byte", async () => {
+  const previous = globalThis.fetch, previousBase = client.getConfig().baseUrl
+  const raw = '{"definition":{"id":"precise","nodes":[{"inputs":{"value":{"kind":"literal","value":9007199254740993}}}]},"digest":"' + "a".repeat(64) + '"}'
+  client.setConfig({ baseUrl: "http://preview.test" })
+  globalThis.fetch = async () => new Response(raw, { headers: { "Content-Type": "application/json" } })
+  try {
+    const file = await exportGraphDocument({ id: "precise", revision: 1 })
+    assert.equal(await file.text(), raw)
+    assert.notEqual(JSON.stringify(JSON.parse(raw)), raw)
+  } finally { globalThis.fetch = previous; client.setConfig({ baseUrl: previousBase }) }
+})
+
+test("generated import submits original authored bytes once and preserves server error locations", async () => {
+  const previous = globalThis.fetch, requests: Request[] = []
+  const raw = '{"digest":"' + "a".repeat(64) + '","definition":{"id":"first","id":"second"}}'
+  globalThis.fetch = async (input, init) => {
+    requests.push(new Request(input, init))
+    return new Response(JSON.stringify({ detail: [{ loc: ["body", "document", "definition"], msg: "Ambiguous document", type: "value_error" }] }), { status: 422, headers: { "Content-Type": "application/json" } })
+  }
+  try {
+    await assert.rejects(importAgentGraph({ baseUrl: "http://preview.test", body: { expected_version: 7, document: parsePortableDocument(raw) },
+      bodySerializer: () => portableImportBody(raw, 7) }), (error: unknown) => {
+      assert.ok(error instanceof ApiError)
+      assert.deepEqual(validationIssues(error)[0].loc, ["body", "document", "definition"])
+      return true
+    })
+    assert.equal(requests.length, 1)
+    assert.equal(await requests[0].text(), portableImportBody(raw, 7))
+    assert.equal(requests[0].method, "POST")
+    assert.equal(new URL(requests[0].url).pathname, "/api/settings/agent-graphs/import")
+  } finally { globalThis.fetch = previous }
+})
+
+test("generated validation and export do not publish, select or dispatch", async () => {
+  const previous = globalThis.fetch, requests: Request[] = []
+  const node = createGraphNode("wait", "wait", "")
+  const definition = { id: "example", name: "Example", entry_node_id: node.id, nodes: [node],
+    edges: node.outcomes.map((on_outcome, index) => ({ id: `edge-${index}`, source_node_id: node.id, on_outcome, target_node_id: null })) }
+  const portable = { definition: { ...definition, custom_preserved: { nested: [0, false] } }, digest: "b".repeat(64) }
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init); requests.push(request)
+    return new Response(JSON.stringify(request.method === "GET" ? portable : { valid: true, installation_model_steps: 100 }), { headers: { "Content-Type": "application/json" } })
+  }
+  try {
+    const validation = await validateAgentGraph({ baseUrl: "http://preview.test", body: definition })
+    assert.equal(validation.data.valid, true)
+    const exported = await exportAgentGraph({ baseUrl: "http://preview.test", path: { graph_id: "example", revision: 3 } })
+    assert.deepEqual(exported.data, portable)
+    assert.deepEqual(JSON.parse(await requests[0].text()), definition)
+    assert.deepEqual(requests.map(request => [request.method, new URL(request.url).pathname]), [
+      ["POST", "/api/settings/agent-graphs/validate"], ["GET", "/api/settings/agent-graphs/example/revisions/3/export"],
+    ])
+  } finally { globalThis.fetch = previous }
+})

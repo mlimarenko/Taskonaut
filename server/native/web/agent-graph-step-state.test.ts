@@ -1,0 +1,78 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import type { GraphStep } from "./generated/api"
+import {
+  mergeVisits, parseStepSelection, readVisitCursor, resolveVisitSelection, withStepSelection, writeVisitCursor,
+} from "./agent-graph-step-state.ts"
+
+function step(ordinal: number, nodeId = "agent"): GraphStep {
+  return {
+    ordinal, node_id: nodeId, started_at: `2026-01-01T00:0${ordinal}:00+00:00`,
+    output_digest: null, conversation_ref: null, next_visit: null,
+    model_reservations: 0, tool_reservations: 0, inference_requests: 0,
+    input_tokens: null, output_tokens: null, cost_usd: null,
+    outcome: null, summary: null, output_data: null, artifacts: [], error: null,
+    wait: null, missing: [],
+    node_kind: "agent", operation: null, selection: null, recorded_models: [], response_models: [],
+    reasoning_tokens: null, plan: null, context: null,
+    attempts: [], attempts_limited: false,
+    cost: { state: "unknown", known_usd: null, priced_attempts: 0, unpriced_attempts: 0, pending_attempts: 0, not_dispatched_attempts: 0, reservation_usd: null },
+    retried_attempts: 0, delegated: false, updated_at: null,
+  }
+}
+
+test("replayed durable pages never duplicate a visit", () => {
+  const first = mergeVisits([], [step(1), step(2)])
+  const replayed = mergeVisits(first, [step(1), step(2)])
+  assert.deepEqual(replayed.map(item => item.ordinal), [1, 2])
+
+  const extended = mergeVisits(replayed, [step(3)])
+  assert.deepEqual(extended.map(item => item.ordinal), [1, 2, 3])
+})
+
+test("a newer read of the same ordinal replaces its stale snapshot", () => {
+  const running = { ...step(1), missing: ["node_output"] }
+  const settled = { ...step(1), summary: "Done.", missing: [] }
+  const merge = mergeVisits([running], [settled])
+  assert.equal(merge.length, 1)
+  assert.equal(merge[0].summary, "Done.")
+  assert.deepEqual(merge[0].missing, [])
+})
+
+test("step deep links round-trip through the query string and keep unrelated parameters", () => {
+  const search = withStepSelection("?tab=activity", { turnId: "turn-a", ordinal: 7 })
+  assert.deepEqual(parseStepSelection(search), { turnId: "turn-a", ordinal: 7 })
+  assert.equal(search.includes("tab=activity"), true)
+  assert.equal(parseStepSelection(withStepSelection(search, null)), null)
+  assert.equal(withStepSelection(search, null), "?tab=activity")
+})
+
+test("malformed or unrelated selection parameters are ignored", () => {
+  for (const value of ["", "step=", "step=turn", "step=turn.0", "step=turn.-2", "step=turn.abc", "step=.3"]) {
+    assert.equal(parseStepSelection(`?${value}`), null, value)
+  }
+})
+
+test("a selection resolves only inside its own turn and falls back to the current visit", () => {
+  const steps = [step(1), step(2), step(3)]
+  assert.equal(resolveVisitSelection(steps, { turnId: "turn", ordinal: 2 }, "turn", 3), 2)
+  assert.equal(resolveVisitSelection(steps, { turnId: "other", ordinal: 2 }, "turn", 3), 3)
+  assert.equal(resolveVisitSelection(steps, { turnId: "turn", ordinal: 9 }, "turn", 3), 3)
+  assert.equal(resolveVisitSelection(steps, null, "turn", 2), 2)
+  assert.equal(resolveVisitSelection(steps, null, "turn", 9), 3)
+  assert.equal(resolveVisitSelection([], { turnId: "turn", ordinal: 1 }, "turn", 1), null)
+})
+
+test("stored paging cursors survive a reload and denied storage is harmless", () => {
+  const values = new Map<string, string>()
+  const store = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value) } }
+  writeVisitCursor(store, "turn", 4)
+  assert.equal(readVisitCursor(store, "turn"), 4)
+  writeVisitCursor(store, "turn", 0)
+  assert.equal(readVisitCursor(store, "turn"), 4)
+
+  const denied = { getItem: () => { throw new Error("denied") }, setItem: () => { throw new Error("denied") } }
+  assert.equal(readVisitCursor(denied, "turn"), 0)
+  assert.doesNotThrow(() => writeVisitCursor(denied, "turn", 2))
+  assert.equal(readVisitCursor(null, "turn"), 0)
+})

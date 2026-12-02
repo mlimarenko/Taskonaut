@@ -1,0 +1,171 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import type { AcceptanceSummary, GoalView, PendingRequests, PlanStep } from "./generated/api"
+import {
+  acceptanceState, advertisedActions, classifyActionFailure, currentPlanStep, deliveryState, failureReason, goalReason,
+  laneLabelKey, laneTone, workStatus, type PlanStepView, type WorkStatusInput,
+} from "./work-status-model.ts"
+
+const gitSubject = { kind: "git", origin: "https://gitlab.example/group/project", project_id: "42", sha: "a".repeat(40) } as const
+
+function acceptance(overrides: Partial<AcceptanceSummary> = {}): AcceptanceSummary {
+  return {
+    advisories: [], candidate: { generation: 1, phase: "runtime", session_id: "session-1", subject: gitSubject },
+    decision_id: null, gaps: [], next_action: null, outcome: null,
+    pending: false, receipt_references: [], report_artifact_id: null, report_download_url: null,
+    research_report: null, settled_at: null, submission_id: "submission-1",
+    ...overrides,
+  }
+}
+
+function goal(status: GoalView["status"], summary?: AcceptanceSummary, reason = ""): NonNullable<WorkStatusInput["goal"]> {
+  return { status, acceptance: summary, reason }
+}
+
+function turn(status: string, created_at = "2026-11-07T10:00:00Z") {
+  return { id: `turn-${status}`, status, created_at }
+}
+
+function base(overrides: Partial<WorkStatusInput> = {}): WorkStatusInput {
+  return { session: { status: "idle", active_turn: null }, turns: [], plan: [], ...overrides }
+}
+
+test("a completed turn stays separate from an unaccepted task", () => {
+  const status = workStatus(base({ turns: [turn("completed")], goal: goal("active") }))
+  const lanes = Object.fromEntries(status.lanes.map(lane => [lane.key, lane.state]))
+  assert.equal(lanes.turn, "completed")
+  assert.equal(lanes.run, "idle")
+  assert.equal(lanes.task, "active")
+  assert.equal(lanes.acceptance, "no_submission")
+  assert.equal(lanes.delivery, "answer")
+  assert.equal(status.completedTurnNotAccepted, true)
+})
+
+test("acceptance is only accepted from its own summary", () => {
+  assert.equal(workStatus(base({ turns: [turn("completed")], goal: goal("complete", acceptance({ outcome: "accepted" })) })).completedTurnNotAccepted, false)
+  assert.equal(acceptanceState(goal("complete", acceptance({ outcome: "accepted" }))), "accepted")
+  assert.equal(acceptanceState(goal("active", acceptance({ pending: true }))), "pending")
+  assert.equal(acceptanceState(goal("blocked", acceptance({ outcome: "failed", gaps: [
+    { code: "check_not_successful:test:failed", category: "evidence_failed", next_action: "Repair the check." },
+  ] }))), "blocked")
+  assert.equal(acceptanceState(goal("active", acceptance())), "unsettled")
+  assert.equal(acceptanceState(goal("active")), "no_submission")
+  assert.equal(acceptanceState(null), "not_configured")
+})
+
+test("delivery reports the retained result, not acceptance", () => {
+  assert.equal(deliveryState(goal("active", acceptance()), "completed"), "candidate")
+  assert.equal(deliveryState(goal("active", acceptance({ report_artifact_id: "file-1", report_download_url: "/api/files/file-1" })), "completed"), "artifact")
+  assert.equal(deliveryState(null, "completed"), "answer")
+  assert.equal(deliveryState(null, "failed"), "none")
+})
+
+test("waiting actions come only from the advertised requests", () => {
+  const pending: Pick<PendingRequests, "questions" | "approvals" | "calls"> = {
+    questions: [{ id: "q1", questions: [{ header: "Choice", question: "?", options: [], multi_select: false }] }],
+    approvals: [{ tool_name: "write_file", args: {}, tool_call_id: "call-1", part_kind: "tool-call",
+      id: "part-1", provider_details: null, provider_name: null, tool_kind: "tool" }],
+    calls: [{ tool_name: "credentials_request", args: null, tool_call_id: "call-2", part_kind: "tool-call",
+      id: "part-2", provider_details: null, provider_name: null, tool_kind: "tool" }],
+  }
+  const actions = advertisedActions(base({ session: { status: "waiting", active_turn: "turn-1" }, pending }))
+  assert.deepEqual(actions, [
+    { kind: "provide_input", count: 2 },
+    { kind: "confirm_effect", count: 1 },
+    { kind: "cancel_run" },
+  ])
+})
+
+test("an unrecognised pending call offers no action", () => {
+  const pending: Pick<PendingRequests, "questions" | "approvals" | "calls"> = {
+    questions: [], approvals: [],
+    calls: [{ tool_name: "vendor_specific_prompt", args: null, tool_call_id: "call-9", part_kind: "tool-call",
+      id: "part-9", provider_details: null, provider_name: null, tool_kind: "tool" }],
+  }
+  assert.deepEqual(advertisedActions(base({ pending })), [])
+})
+
+test("budget denial offers a budget edit and never a replay", () => {
+  const status = workStatus(base({ goal: goal("budget_limited", undefined, "The goal's token budget was reached.") }))
+  assert.ok(status.reasons.includes("budget_denial"))
+  assert.deepEqual(status.actions, [{ kind: "adjust_budget" }])
+  assert.equal(status.actions.some(action => action.kind === "cancel_run"), false)
+})
+
+test("an unsettled external effect offers only observation", () => {
+  const effects = [{ id: "effect-1", tool_name: "gitlab_create_commit", turn_id: "turn-1" }]
+  const status = workStatus(base({ effects }))
+  assert.ok(status.reasons.includes("unknown_effect"))
+  assert.deepEqual(status.actions, [{ kind: "reconcile_effect", effectId: "effect-1", tool: "gitlab_create_commit" }])
+})
+
+test("a paused task offers the advertised resume", () => {
+  assert.deepEqual(advertisedActions(base({ goal: goal("paused") })), [{ kind: "resume_task" }])
+})
+
+test("stop is acknowledged from the durable turn state", () => {
+  const status = workStatus(base({ turns: [turn("stopped")] }))
+  assert.equal(status.stopAcknowledged, true)
+})
+
+test("the newest turn is the lifecycle turn", () => {
+  const status = workStatus(base({ turns: [
+    { id: "old", status: "completed", created_at: "2026-11-07T09:00:00Z" },
+    { id: "new", status: "failed", created_at: "2026-11-07T11:00:00Z" },
+  ] }))
+  assert.equal(status.lanes.find(lane => lane.key === "turn")?.state, "failed")
+})
+
+test("the current plan step prefers work in progress, then a blocker", () => {
+  const steps: Pick<PlanStep, "id" | "status">[] = [
+    { id: "a", status: "completed" }, { id: "b", status: "in_progress" }, { id: "c", status: "pending" },
+  ]
+  assert.equal(workStatus(base({ plan: steps })).lanes.find(lane => lane.key === "step")?.state, "in_progress")
+  assert.equal(workStatus(base({ plan: [{ id: "x", status: "blocked" }] })).lanes.find(lane => lane.key === "step")?.state, "blocked")
+  assert.equal(workStatus(base()).lanes.find(lane => lane.key === "step")?.state, "none")
+})
+
+test("the current step is the one the run is on, with its recorded wording", () => {
+  const steps: PlanStepView[] = [
+    { id: "a", content: "Read the change", active_form: "Reading the change", status: "completed" },
+    { id: "b", content: "Run the checks", active_form: "Running the checks", status: "in_progress" },
+    { id: "c", content: "Report the result", active_form: "Reporting the result", status: "pending" },
+  ]
+  assert.equal(currentPlanStep(steps)?.id, "b")
+  assert.equal(currentPlanStep(steps)?.active_form, "Running the checks")
+  assert.equal(currentPlanStep([]), undefined)
+})
+
+test("action failures keep stale, revoked, missing and unknown distinct", () => {
+  const failure = (status: number, details = "") => ({ status, details })
+  assert.equal(classifyActionFailure(failure(409, "That question is no longer available."), "answer"), "stale_approval")
+  assert.equal(classifyActionFailure(failure(422, "Unknown question."), "answer"), "stale_approval")
+  assert.equal(classifyActionFailure(failure(403), "answer"), "revoked_grant")
+  assert.equal(classifyActionFailure(failure(404), "reconcile"), "missing_resource")
+  assert.equal(classifyActionFailure(failure(409, "Stop the active task first."), "reconcile"), "unknown_effect")
+  assert.equal(classifyActionFailure(failure(403, "The standing inference budget is exhausted."), "goal"), "budget_denial")
+  assert.equal(classifyActionFailure(new Error("network"), "answer"), null)
+})
+
+test("failure diagnostics map only whitelisted exception identifiers", () => {
+  assert.equal(failureReason([{ type: "ActivityError", application_type: "GraphBudgetExceeded" }]), "budget_denial")
+  assert.equal(failureReason([{ type: "UncertainToolOutcome" }]), "unknown_effect")
+  assert.equal(failureReason([{ type: "PermissionError" }]), "revoked_grant")
+  assert.equal(failureReason([{ type: "FileNotFoundError" }]), "missing_resource")
+  assert.equal(failureReason([{ type: "ValueError" }]), null)
+})
+
+test("only exact application-owned goal reasons are classified", () => {
+  assert.equal(goalReason("Requester or account access changed. Clear the goal and start again."), "revoked_grant")
+  assert.equal(goalReason("The goal's token budget was reached."), "budget_denial")
+  assert.equal(goalReason("provider said: secret body"), null)
+  assert.equal(goalReason(""), null)
+})
+
+test("lanes carry their own labels and tones", () => {
+  const status = workStatus(base({ turns: [turn("waiting")], goal: goal("active") }))
+  const waiting = status.lanes.find(lane => lane.key === "turn")
+  assert.ok(waiting)
+  assert.equal(laneLabelKey(waiting), "status.lane.turn.waiting")
+  assert.equal(laneTone(waiting), "waiting")
+})

@@ -1,0 +1,86 @@
+# Supplied by the workspace toolchain matrix. Server qualification uses Python 3.13.
+ARG TASKONAUT_PYTHON_BASE_IMAGE
+ARG TASKONAUT_UV_IMAGE
+ARG TASKONAUT_RUST_IMAGE
+FROM ${TASKONAUT_UV_IMAGE} AS uv-source
+FROM ${TASKONAUT_RUST_IMAGE} AS rust-source
+FROM node:22-bookworm-slim@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392 AS ui
+WORKDIR /build/server
+COPY server/package.json server/package-lock.json server/.npmrc ./
+RUN npm ci
+COPY server/tsconfig.json ./
+COPY server/frontend ./frontend
+COPY server/native/web ./native/web
+COPY server/scripts ./scripts
+RUN npm run build
+
+FROM ${TASKONAUT_PYTHON_BASE_IMAGE} AS python-base
+ARG TASKONAUT_PYTHON_BASE_IMAGE
+RUN printf '%s\n' "$TASKONAUT_PYTHON_BASE_IMAGE" | grep -Eq '@sha256:[0-9a-f]{64}$'
+RUN apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+
+FROM python-base AS native-build
+ARG TASKONAUT_UV_IMAGE
+ARG TASKONAUT_RUST_IMAGE
+RUN test "$(printf '%s\n' "$TASKONAUT_UV_IMAGE" "$TASKONAUT_RUST_IMAGE" | grep -Ec '@sha256:[0-9a-f]{64}$')" -eq 2
+COPY --from=rust-source /usr/local/cargo /usr/local/cargo
+COPY --from=rust-source /usr/local/rustup /usr/local/rustup
+ENV CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup RUSTUP_AUTO_INSTALL=0 PATH="/usr/local/cargo/bin:${PATH}"
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+
+FROM native-build AS dependencies
+COPY pyproject.toml uv.lock ./
+COPY server/native/pyproject.toml ./server/native/
+# Propagate the approved owner's installed default into vendored build backends;
+# a dependency's floating rust-toolchain.toml must not initiate a channel install.
+RUN --mount=type=bind,from=uv-source,source=/uv,target=/usr/local/bin/uv \
+    --mount=type=cache,target=/root/.cache/uv \
+    toolchain="$(rustup default)" && \
+    rustup run "${toolchain%% *}" uv sync --frozen --no-dev --no-install-workspace --package taskonaut-pydantic
+
+FROM python-base AS server
+# Patch the shipped decoder without invalidating the native dependency build.
+RUN apt-get update && apt-get install -y --no-install-recommends libbrotli1=1.1.0-2+deb13u1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY pyproject.toml uv.lock LICENSE NOTICE ./
+COPY server/native/pyproject.toml ./server/native/
+COPY --from=dependencies /app/.venv /app/.venv
+COPY server/app ./server/app
+COPY server/native/src ./server/native/src
+COPY --from=ui /build/server/native/src/taskonaut/static ./server/native/src/taskonaut/static
+COPY server/native/skills ./server/native/skills
+COPY server/native/instructions.md server/native/desktop.py server/native/browser_guest.py server/native/browser_driver.py server/native/ocu_guest.py server/native/hatch_build.py ./server/native/
+COPY server/LICENSE server/UPSTREAM.toml ./server/
+COPY server/frontend/components/ui/LICENSE ./server/frontend/components/ui/LICENSE
+# Package installation needs uv, but the serving runtime needs neither the
+# build tool nor its dependency cache. Mounts keep both out of image layers.
+# The serving process also has no use for the base interpreter's pip bootstrap.
+RUN --mount=type=bind,from=uv-source,source=/uv,target=/usr/local/bin/uv \
+    --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-editable --package taskonaut-pydantic \
+    && /usr/local/bin/python3 -I -m pip --isolated --disable-pip-version-check uninstall --yes pip \
+    && /usr/local/bin/python3 -I -c "import shutil, sysconfig; from pathlib import Path; paths = (Path(sysconfig.get_path('stdlib')) / 'ensurepip', Path(sysconfig.get_path('purelib')) / 'pip'); [shutil.rmtree(path) for path in paths if path.exists()]"
+COPY server/render_start.py server/docker_start.py server/docker_healthcheck.py ./
+COPY images/server/verify_runtime.py ./verify_runtime.py
+RUN /app/.venv/bin/python -c "from taskonaut.product_deployment import check_runtime_dependencies; check_runtime_dependencies()"
+RUN useradd --uid 10001 --create-home workspace && mkdir /data && chown workspace:workspace /data
+ARG VERSION=""
+ARG TASKONAUT_BUILD_SHA
+ARG TASKONAUT_SOURCE_URL
+RUN test -n "$TASKONAUT_BUILD_SHA" && test -n "$TASKONAUT_SOURCE_URL" \
+    && printf '%s\n' "$TASKONAUT_BUILD_SHA" > /app/build-revision
+LABEL org.opencontainers.image.title="Taskonaut server" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.source="${TASKONAUT_SOURCE_URL}" \
+      org.opencontainers.image.revision="${TASKONAUT_BUILD_SHA}"
+ENV DATA_DIR=/data PYTHONUNBUFFERED=1 TASKONAUT_CORE=pydantic PATH="/app/.venv/bin:${PATH}"
+EXPOSE 8787
+HEALTHCHECK --interval=30s --timeout=5s CMD /app/.venv/bin/python /app/docker_healthcheck.py
+# Root adopts dedicated /data at bootstrap. docker_start.py clears supplementary
+# groups and drops to GID/UID 10001 before any command exec.
+# trivy:ignore:DS-0002
+USER 0
+ENTRYPOINT ["/app/.venv/bin/python", "/app/docker_start.py"]
