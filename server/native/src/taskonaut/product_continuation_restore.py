@@ -54,7 +54,7 @@ def repository_requested(context: dict[str, Any], plan: dict | None) -> bool:
 
 
 class WorkspaceRecoveryTransport:
-    """Only reviewed Modal APIs; no user-selected URL or credential in a guest."""
+    """Resolve the assigned runner; retained computers remain read-only."""
 
     def __init__(self, runtime: Any):
         self.runtime = runtime
@@ -336,7 +336,7 @@ class ProductWorkspaceRestorer:
             service = getattr(self.runtime, "product_connections", None)
             bootstrap = getattr(service, "prepare_repository", None)
             if service is None or not callable(bootstrap):
-                raise ValueError("Repository preparation is unavailable. Select a validated environment.")
+                raise ValueError("Repository preparation is unavailable for this runner.")
             await service.prepare_repository(scope, sandbox, context)
             await self.authorize(scope)
         reference = {"provider": getattr(sandbox, "provider", "modal"), "id": sandbox.object_id}

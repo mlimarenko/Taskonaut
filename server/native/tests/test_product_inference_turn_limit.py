@@ -76,7 +76,10 @@ class TurnLimitTests(unittest.IsolatedAsyncioTestCase):
         self.settings = SimpleNamespace(taskonaut_separate_broker=False, max_agent_iterations=0)
         self.service = ProductInferenceService(self.database, self.settings, None)
         self.service.validate_request = lambda request, capture: ("gateway", "key")
-        self.service.model_route = lambda scope: SimpleNamespace(authorize=lambda role: None)
+        self.service.model_route = lambda scope: SimpleNamespace(
+            alias="test", model="test", transport="litellm", protocol="responses", decision_bound=None,
+            authorize=lambda role: None,
+        )
         self.service.slots = SimpleNamespace(acquire=AsyncMock(return_value=object()),
             release_async=AsyncMock(), ownership=lambda: (1, now.isoformat()))
         self.scope = SimpleNamespace(turn_id="turn", session_id="session", actor_id="actor", model="test",

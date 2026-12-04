@@ -1,5 +1,4 @@
 @media (min-width: 601px) {
-  .app:not(.settings-open):not(.sidebar-collapsed) { grid-template-columns: var(--sidebar-width, 240px) minmax(0, 1fr); }
   .app > .sidebar { position: relative; min-width: 0; }
   .sidebar-resize-handle { position: absolute; z-index: 40; inset: 0 -4px 0 auto; width: 8px; cursor: col-resize; touch-action: none; user-select: none; }
   .sidebar-resize-handle::before { content: ""; position: absolute; inset: 0 3px; background: transparent; }

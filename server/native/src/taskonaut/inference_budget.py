@@ -22,9 +22,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .inference_wire import validate_wire
+from .inference_wire import MAX_DECISION_REQUEST_BYTES, validate_decision_wire, validate_wire
 
 DEFAULT_OUTPUT_LIMIT = 1024
+MAX_OPERATING_COST_USD = Decimal(10)
 
 
 class StandingInferenceBudget(BaseModel):
@@ -90,14 +91,22 @@ class InferenceBudget(BaseModel):
     def tariff(self, alias: str) -> RouteTariff | None:
         return next((tariff for tariff in self.tariffs if tariff.alias == alias), None)
 
-    def reservation(self, alias: str) -> Decimal | None:
-        """Worst-case USD charge for one admitted request; None without a tariff."""
+    def reservation(self, alias: str, *, output_tokens: int | None = None) -> Decimal | None:
+        """Worst-case USD charge for one admitted request; None without a tariff.
+
+        A Decisions route reserves its documented gateway bound; the bound may
+        not exceed the installation's own output ceiling.
+        """
         tariff = self.tariff(alias)
         if tariff is None:
             return None
+        if output_tokens is None:
+            output_tokens = self.output_limit
+        if type(output_tokens) is not int or not 1 <= output_tokens <= self.output_limit:
+            raise ValueError("The reserved output bound is outside the admitted ceiling.")
         return (
             Decimal(self.max_input_tokens) * tariff.input_usd_per_million
-            + Decimal(self.output_limit) * tariff.output_usd_per_million
+            + Decimal(output_tokens) * tariff.output_usd_per_million
         ) / Decimal(1_000_000)
 
     def validate_wire(self, alias: str, body: dict[str, Any], byte_count: int) -> None:
@@ -113,6 +122,18 @@ class InferenceBudget(BaseModel):
         ):
             # The reservation covers exactly one physical gateway attempt.
             raise ValueError("Gateway retries and fallbacks are not admitted.")
+
+    def validate_decision_wire(
+        self, alias: str, body: dict[str, Any], byte_count: int, *, output_tokens: int,
+    ) -> None:
+        """Admit one Decisions request only under its documented output bound."""
+        if self.tariff(alias) is None:
+            raise ValueError("This model route has no admitted tariff.")
+        if type(output_tokens) is not int or not 1 <= output_tokens <= self.output_limit:
+            raise ValueError("The Decisions bound is outside the admitted output ceiling.")
+        if byte_count > min(self.request_bytes, MAX_DECISION_REQUEST_BYTES):
+            raise ValueError("The Decisions request exceeds the admitted input bound.")
+        validate_decision_wire(body, output_tokens=output_tokens)
 
 
 class OperatingInferenceGrant(BaseModel):
@@ -139,7 +160,7 @@ class OperatingInferenceGrant(BaseModel):
             self.budget.since is None
             or self.budget.since.utcoffset() != timedelta(0)
             or self.budget.output_limit != DEFAULT_OUTPUT_LIMIT
-            or self.budget.max_cost_usd > Decimal(10)
+            or self.budget.max_cost_usd > MAX_OPERATING_COST_USD
             or self.budget.max_input_tokens < self.budget.request_bytes * 4
             or not self.budget.tariffs
             or self.budget.digest != self.budget_digest

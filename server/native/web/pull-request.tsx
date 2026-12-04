@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 import Markdown from "react-markdown"
 import remarkGfm from "remark-gfm"
 import { ArrowLeft, ChevronRight, ExternalLink, GitMerge, GitPullRequest, RefreshCw } from "lucide-react"
-import { Button, buttonVariants } from "@piping-space/ui"
+import { Button, Tabs, TabsList, TabsTrigger, TabsContent } from "@piping-space/ui"
 import { Badge } from "@/components/ui/badge"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { PanelTabRoot, PanelTabList, PanelTabTrigger, PanelTabContent } from "./panel-tabs"
 import { ApiError } from "./api"
+import { closeLayerOnEscape } from "./disclosure"
 import { useI18n, t, formatDate, formatNumber, localizedError } from "./i18n"
 import {
   getPullRequest, type GetPullRequestResponse, type PullRequestChecksSection, type PullRequestCommitsSection,
@@ -76,6 +76,14 @@ function sectionOf(value: Detail): Partial<Sections> | null {
 function stateLabel(detail: PRSummary) {
   return !detail.accessible || detail.state === "unknown" ? t("workspace.unavailable") : detail.state === "merged" ? t("workspace.prMerged")
     : detail.state === "closed" ? t("workspace.prClosed") : detail.draft ? t("workspace.prDraft") : t("workspace.prReady")
+}
+function closeReviewDisclosure(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.key !== "Escape" || event.currentTarget.dataset.state !== "open") return
+  const trigger = event.currentTarget.querySelector<HTMLButtonElement>('[data-slot="collapsible-trigger"][aria-expanded="true"]')
+  if (trigger) closeLayerOnEscape(event, () => {
+    trigger.click()
+    trigger.focus({ preventScroll: true })
+  })
 }
 function Panel({ sessionId, url, onBack, onUpdated }: Props) {
   const { t } = useI18n()
@@ -163,7 +171,7 @@ function Panel({ sessionId, url, onBack, onUpdated }: Props) {
         {detail?.state === "merged" ? <GitMerge size={16} /> : <GitPullRequest size={16} />}
         <h1 ref={heading} tabIndex={-1}>{detail?.title || t("workspace.prDetails")}</h1>
       </div>
-      {detail && <Collapsible className="pr-metadata">
+       {detail && <Collapsible className="pr-metadata" onKeyDown={closeReviewDisclosure}>
         <div className="pr-summary">
           <Badge variant="outline" className={`pr-state pr-state-${detail.accessible ? detail.draft && detail.state === "open" ? "draft" : detail.state : "unknown"}`}>{state}</Badge>
           {detail.accessible && <span className="pr-stats">
@@ -185,11 +193,11 @@ function Panel({ sessionId, url, onBack, onUpdated }: Props) {
     </header>
     {loading && <Notice role="status">{t("workspace.loadingPullRequest")}</Notice>}
     {Boolean(error || detail?.error) && <Notice error><p>{error ? localizedError(error) : detail?.error}</p><Button variant="outline" size="sm" disabled={loading} onClick={refresh}>{t("workspace.retry")}</Button></Notice>}
-    {detail?.accessible && !loading && <PanelTabRoot value={tab} onValueChange={value => { if (tabIds.some(id => id === value)) setTab(value as Tab) }}>
-      <PanelTabList className="pr-tabs" aria-label={t("workspace.prSections")}>
-        {tabs.map(item => <PanelTabTrigger data-slot="tabs-trigger" className={buttonVariants({ variant: "ghost", size: "sm" })} key={item.id} value={item.id}>{item.label}</PanelTabTrigger>)}
-      </PanelTabList>
-      {tabs.map(item => <PanelTabContent className="pr-content" key={item.id} value={item.id}
+    {detail?.accessible && !loading && <Tabs value={tab} onValueChange={value => { if (tabIds.some(id => id === value)) setTab(value as Tab) }}>
+      <TabsList className="pr-tabs" aria-label={t("workspace.prSections")}>
+        {tabs.map(item => <TabsTrigger key={item.id} value={item.id}>{item.label}</TabsTrigger>)}
+      </TabsList>
+      {tabs.map(item => <TabsContent className="pr-content" key={item.id} value={item.id}
         forceMount hidden={tab !== item.id}>
         {item.id === "description" ? <>
           {detail.description ? <Prose>{detail.description}</Prose> : <p className="pr-muted">{t("workspace.prNoDescription")}</p>}
@@ -204,8 +212,8 @@ function Panel({ sessionId, url, onBack, onUpdated }: Props) {
           {item.id === "commits" && sections.commits && <CommitList section={sections.commits} />}
           {item.id === "checks" && sections.checks && <Checks section={sections.checks} expansion={expansion} />}
         </>}
-      </PanelTabContent>)}
-    </PanelTabRoot>}
+      </TabsContent>)}
+    </Tabs>}
   </section>
 }
 
@@ -219,7 +227,7 @@ function Changes({ section, expansion }: { section: Sections["files"]; expansion
   const { t } = useI18n()
   return <div className="pr-files">
     {!section.items.length && !section.error && <p className="pr-muted">{t("workspace.prNoFiles")}</p>}
-    {section.items.map(file => <Collapsible className="pr-file" key={file.filename}
+     {section.items.map(file => <Collapsible className="pr-file" key={file.filename} onKeyDown={closeReviewDisclosure}
       open={expansion.values[`file:${file.filename}`] ?? section.items.length <= 3}
       onOpenChange={open => expansion.update(`file:${file.filename}`, open)}>
       <CollapsibleTrigger className="pr-file-trigger"><span className="pr-filename"><ChevronRight className="pr-chevron" aria-hidden="true" />{file.filename}{file.previous_filename && <small>{t("workspace.prRenamedFrom", { name: file.previous_filename })}</small>}</span>
@@ -270,7 +278,7 @@ function Checks({ section, expansion }: { section: Sections["checks"]; expansion
         <Badge variant="outline" className={`pr-check-${["success", "failure", "error"].includes(item.status) ? item.status : "pending"}`}>{providerState(item.status)}</Badge>
       </div>
       {item.title && <p>{item.title}</p>}
-      {(item.summary || item.text) && <Collapsible open={expansion.values[`check:${item.id}`] ?? false}
+       {(item.summary || item.text) && <Collapsible open={expansion.values[`check:${item.id}`] ?? false} onKeyDown={closeReviewDisclosure}
         onOpenChange={open => expansion.update(`check:${item.id}`, open)}>
         <CollapsibleTrigger className="pr-disclosure-trigger"><ChevronRight className="pr-chevron" aria-hidden="true" />{t("workspace.prCheckOutput")}</CollapsibleTrigger>
         <CollapsibleContent><Prose>{[item.summary, item.text].filter(Boolean).join("\n\n")}</Prose></CollapsibleContent>

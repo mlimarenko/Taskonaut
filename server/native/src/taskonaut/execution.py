@@ -31,6 +31,8 @@ from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
 from .performance import computer_timing
 from .telemetry import activity_attributes
 
+DECISION_ACTIVITY = "taskonaut_execute_decision_node_v1"
+
 
 def attempt_deadline(info: Any, graph_remaining: float | None = None) -> float | None:
     """The one deadline of an attempt: the closer of the graph budget and start-to-close."""
@@ -367,6 +369,49 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                     type="TaskonautGuidanceChanged" if isinstance(error, GuidanceChanged) else "TaskonautPermissionDenied",
                     non_retryable=True,
                 ) from error
+        if name == DECISION_ACTIVITY:
+            scope = next((arg for arg in input.args if isinstance(arg, RunScope)), None)
+            input_id = input.args[1] if len(input.args) > 1 and isinstance(input.args[1], str) else None
+            if scope is None or not input_id:
+                raise ApplicationError(
+                    "The decision activity did not carry an authorized graph input.",
+                    type="TaskonautMissingExecutionScope", non_retryable=True,
+                )
+            try:
+                await self.database.authorize_scope(scope, input_id=input_id)
+                if scope.graph is None:
+                    raise PermissionError("The decision activity has no admitted graph visit.")
+                async with self.database.sessions.begin() as db:
+                    from .agent_graph_contracts import DecisionNode
+
+                    node = await self.database.graphs.authorize(db, scope)
+                    if not isinstance(node, DecisionNode):
+                        raise PermissionError("The active graph visit is not a decision node.")
+                    deadline = attempt_deadline(
+                        info, await self.database.graphs.remaining_seconds(db, scope, node),
+                    )
+            except (PermissionError, HTTPException) as error:
+                from .agent_graph_service import GraphBudgetExceeded
+
+                if isinstance(error, GraphBudgetExceeded):
+                    await self.database.graphs.exhaust(scope)
+                raise ApplicationError(
+                    "Execution authority changed before this activity attempt.",
+                    type="TaskonautGuidanceChanged" if isinstance(error, GuidanceChanged) else "TaskonautPermissionDenied",
+                    non_retryable=True,
+                ) from error
+            assert scope.graph is not None
+            return await self.execute_model_activity(
+                input, scope, deadline, info,
+                identity=f"{info.workflow_namespace}/{info.workflow_id}/{info.activity_id}",
+                # The paid decision belongs to the visit, not a Temporal attempt:
+                # a broker retry must not buy a second answer.
+                logical_identity=(
+                    f"{info.workflow_namespace}/{info.workflow_id}/"
+                    f"{scope.graph.run_id}/{scope.graph.visit}"
+                ),
+                foreground=True,
+            )
         if prepared_attachment is not None:
             assert scope is not None and workspace_receipt is not None
             async with asyncio.timeout_at(deadline):
@@ -374,31 +419,18 @@ class AuthorizedActivity(ActivityInboundInterceptor):
             return prepared_attachment
         if scope is not None and model_activity:
             serialized = getattr(input.args[0], "serialized_run_context", {}) if input.args else {}
-            usage = InferenceActivity(
-                self.database, scope,
-                f"{info.workflow_namespace}/{info.workflow_id}/{info.workflow_run_id}/{info.activity_id}/{info.attempt}",
+            return await self.execute_model_activity(
+                input, scope, deadline, info,
+                identity=(
+                    f"{info.workflow_namespace}/{info.workflow_id}/"
+                    f"{info.workflow_run_id}/{info.activity_id}/{info.attempt}"
+                ),
                 # A workflow retry/reset changes run_id, but does not authorize
                 # paying again for this activity of the same admitted turn.
                 logical_identity=f"{info.workflow_namespace}/{info.workflow_id}/{scope.root_run_id}/{info.activity_id}",
                 foreground=(not name.endswith("__summarize") and isinstance(serialized, dict)
                             and serialized.get("run_id") == scope.root_run_id),
             )
-            token = INFERENCE_ACTIVITY.set(usage)
-            try:
-                attributes = activity_attributes(scope, info)
-                with self.database.tracer.start_as_current_span("taskonaut.model.attempt", attributes=attributes):
-                    result = await self.execute_with_deadline(input, deadline)
-                    await usage.result(result)
-                    return result
-            except Exception as error:
-                if usage.admission_error is not None:
-                    raise ApplicationError(
-                        "Product inference admission refused; no new model request was dispatched.",
-                        type="TaskonautInferenceAdmissionDenied", non_retryable=True,
-                    ) from error
-                raise
-            finally:
-                INFERENCE_ACTIVITY.reset(token)
         if scope is not None and name.endswith("__call_tool"):
             serialized = getattr(input.args[0], "serialized_run_context", {}) if input.args else {}
             call_id = serialized.get("tool_call_id") if isinstance(serialized, dict) else None
@@ -464,6 +496,37 @@ class AuthorizedActivity(ActivityInboundInterceptor):
             )
             return result
         return await self.execute_with_deadline(input, deadline)
+
+    async def execute_model_activity(
+        self, input: ExecuteActivityInput, scope: RunScope, deadline: float | None, info: Any,
+        *, identity: str, logical_identity: str, foreground: bool,
+    ) -> Any:
+        """Run one admitted model activity under its usage capture and deadline."""
+        usage = InferenceActivity(
+            self.database, scope, identity,
+            logical_identity=logical_identity, foreground=foreground,
+        )
+        token = INFERENCE_ACTIVITY.set(usage)
+        try:
+            attributes = activity_attributes(scope, info)
+            with self.database.tracer.start_as_current_span("taskonaut.model.attempt", attributes=attributes):
+                result = await self.execute_with_deadline(input, deadline)
+                await usage.result(result)
+                return result
+        except Exception as error:
+            if usage.admission_error is not None:
+                basis = getattr(usage.admission_error, "basis", "other")
+                error_type = (
+                    "TaskonautInferenceBudgetExhausted"
+                    if basis == "standing_budget" else "TaskonautInferenceAdmissionDenied"
+                )
+                raise ApplicationError(
+                    "Product inference admission refused; no new model request was dispatched.",
+                    type=error_type, non_retryable=True,
+                ) from error
+            raise
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
 
     async def _check_workspace_result(
         self, scope: RunScope, receipt: NativeToolInvocation | None, result: Any,

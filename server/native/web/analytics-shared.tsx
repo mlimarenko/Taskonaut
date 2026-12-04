@@ -1,10 +1,7 @@
 import React, { useMemo, useRef, useState } from "react"
 import parse, { Element } from "html-react-parser"
 import { CalendarDays, Check, ChevronDown } from "lucide-react"
-import { Popover, PopoverContent, PopoverTrigger } from "@piping-space/ui"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Button, Input, Popover, PopoverContent, PopoverTrigger, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow } from "@piping-space/ui"
 import { analyticsChart, analyticsLegend, analyticsMetrics } from "./analytics-render.js"
 import type { ChartOptions, ChartRow, ChartSeries } from "./analytics-render.js"
 import { analyticsPresets, customAnalyticsRange, presetAnalyticsRange, rangeDates, rangeLabel } from "./analytics-dates"
@@ -53,9 +50,9 @@ export function AnalyticsMetrics({ items }: { items: [string, string, string?][]
 }
 
 export function ReportTable({ label, columns, children }: { label: string; columns: React.ReactNode[]; children: React.ReactNode }) {
-  return <div className="analytics-table-frame" role="region" aria-label={label} tabIndex={0}><Table>
+  return <TableRegion className="analytics-table-frame" aria-label={label}><Table>
     <TableHeader><TableRow>{columns.map((column, index) => <TableHead scope="col" key={index}>{column}</TableHead>)}</TableRow></TableHeader><TableBody>{children}</TableBody>
-  </Table></div>
+  </Table></TableRegion>
 }
 
 export function AnalyticsLegend({ series, cumulative = false }: { series: ChartSeries[]; cumulative?: boolean }) {
@@ -127,9 +124,9 @@ export function AnalyticsChart({ rows, series, title, money = false, area = fals
     {markup}
     {missing && <p className="analytics-footnote">{t("billing.omittedObservations")}</p>}
     {money && cumulative && <p className="analytics-footnote">{t("billing.cumulativeHelp")}</p>}
-    <details className="analytics-breakdown"><summary>{t("billing.viewDailyValues")}</summary><div className="analytics-table-frame" role="region" aria-label={t("billing.dailyValuesFor", { title })} tabIndex={0}><Table>
+    <details className="analytics-breakdown"><summary>{t("billing.viewDailyValues")}</summary><TableRegion className="analytics-table-frame" aria-label={t("billing.dailyValuesFor", { title })}><Table>
       <TableHeader><TableRow><TableHead scope="col">{t("billing.dateUtc")}</TableHead>{cells.map(item => <TableHead scope="col" key={item.key}>{item.label}</TableHead>)}{cumulativeKey && <TableHead scope="col">{t("billing.cumulativeCost")}</TableHead>}</TableRow></TableHeader>
       <TableBody>{rows.map((row, index) => <TableRow key={`${row.date}:${index}`}><TableCell>{row.date}</TableCell>{cells.map(item => <TableCell key={item.key}>{format(row[item.key])}</TableCell>)}{cumulativeKey && <TableCell>{dollars(row[cumulativeKey])}</TableCell>}</TableRow>)}</TableBody>
-    </Table></div></details>
+    </Table></TableRegion></details>
   </div>
 }

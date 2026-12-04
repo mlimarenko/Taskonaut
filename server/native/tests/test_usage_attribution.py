@@ -253,6 +253,7 @@ class StepAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.sessions = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
         self.route = SimpleNamespace(
             authority_identity=("test", "test", "litellm", None, ("admin", "member")),
+            protocol="responses", decision_bound=None,
         )
         self.graphs = AgentGraphs(SimpleNamespace(
             settings=SimpleNamespace(route_for=lambda _alias: self.route),

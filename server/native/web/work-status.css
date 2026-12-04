@@ -1,33 +1,30 @@
-.work-status { display: flex; flex-direction: column; gap: 8px; min-width: 0; font-size: 12px; }
-.composer-context > .work-status { margin: 0 auto 6px; padding-inline: 8px; }
-.goal-panel > .work-status { padding: 4px 10px 6px; border-top: 1px solid var(--ui-border); }
+.work-status { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: start; gap: 4px 6px; min-width: 0; font-size: var(--ui-text-meta); }
+.composer-context > .work-status { margin-block-end: 6px; }
+.goal-panel > .work-status { padding-block-start: 2px; }
 
-.work-status-main { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; min-width: 0; min-height: 36px; }
-.work-status.is-settled { gap: 2px; }
-.work-status.is-settled .work-status-main { min-height: 28px; }
-.work-status.is-settled .work-status-tools > button { min-height: 32px; height: 32px; font-size: var(--ui-text-meta); }
+.work-status-main { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; min-width: 0; min-height: 34px; }
+.work-status-main:has(> .work-status-tools:only-child:empty) { display: none; }
 .work-status-summary { display: flex; align-items: center; gap: 7px; min-width: 0; margin: 0; }
 .work-status-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--ui-muted); }
 .work-status-dot.is-active { background: var(--ui-primary); }
 .work-status-dot.is-waiting { background: var(--ui-warning); }
 .work-status-dot.is-done { background: var(--ui-success); }
 .work-status-dot.is-blocked, .work-status-dot.is-failed { background: var(--ui-danger); }
-.work-status-state { min-width: 0; color: var(--ui-foreground); font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work-status-state { min-width: 0; color: var(--ui-foreground); font-size: var(--ui-text-control); font-weight: 600; overflow-wrap: anywhere; }
 .work-status-detail { flex: 1 1 120px; min-width: 0; color: var(--ui-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.work-status-progress { flex: none; color: var(--ui-muted); font-variant-numeric: tabular-nums; }
-.work-status-progress-details { display: none; margin: 2px 0 6px; }
-.work-status.is-settled .work-status-progress-details { display: block; }
 
-.work-status-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-left: auto; }
-.work-status-tools > [data-slot="button"] { color: var(--ui-muted); }
-.work-status-tools > [data-slot="button"]:hover,
-.work-status-tools > [data-slot="button"][aria-expanded="true"] { color: var(--ui-foreground); }
-.work-status-tools > [data-slot="button"]:focus-visible { outline-offset: 1px; }
-.work-status-stop { display: flex; align-items: center; padding-inline-start: 4px; margin-inline-start: 2px; border-inline-start: 1px solid var(--ui-border); }
+.work-status-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.work-status-tools:empty { display: none; }
+.work-status-tools > button { max-width: 100%; height: auto; min-height: 34px; white-space: normal; overflow-wrap: anywhere; }
+.work-status-stop { display: flex; align-items: center; }
 .work-status-stop > [data-slot="button"] { color: var(--ui-foreground); font-weight: 550; }
 
-.work-status-details { padding-block: 8px 4px; border-top: 1px solid var(--ui-border); }
-.work-status-lanes { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 6px 20px; margin: 2px 0 4px; }
+.work-status-details { grid-row: 1; grid-column: 2; justify-self: end; min-width: 0; }
+.work-status-details[open] { grid-row: auto; grid-column: 1 / -1; justify-self: stretch; padding-block-end: 5px; }
+.work-status-details > summary { cursor: pointer; min-height: 34px; padding: 7px 4px; font-size: var(--ui-text-control); color: var(--ui-muted); }
+.work-status-details > summary:hover { color: var(--ui-foreground); }
+.work-status-details > summary:focus-visible { outline-offset: -2px; }
+.work-status-lanes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 6px 20px; margin: 4px 0; }
 .work-status-lane { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
 .work-status-lane dt { flex-shrink: 0; color: var(--ui-muted); }
 .work-status-lane dd { margin: 0; min-width: 0; color: var(--ui-foreground); overflow-wrap: anywhere; }
@@ -37,31 +34,22 @@
 .work-status-lane.is-done dd::before { background: var(--ui-success); }
 .work-status-lane.is-blocked dd::before, .work-status-lane.is-failed dd::before { background: var(--ui-danger); }
 
-.work-status-note { margin: 0; color: var(--ui-muted); overflow-wrap: anywhere; }
-.work-status-reason { padding: 8px 10px; }
+.work-status-note { grid-column: 1 / -1; margin: 0; color: var(--ui-muted); overflow-wrap: anywhere; }
+.work-status-reason { grid-column: 1 / -1; padding: 6px 8px; }
 .work-status-reason [data-slot="alert-title"] { line-clamp: none; }
 .work-status-reason [data-slot="alert-description"] { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 
-.work-status-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-
-.work-status-effects { display: flex; flex-direction: column; gap: 4px; }
+.work-status-effects { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 4px; }
 .work-status-effect { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
 .work-status-effect-name { display: inline-flex; align-items: center; gap: 4px; min-width: 0; color: var(--ui-foreground); overflow-wrap: anywhere; }
 .work-status-effect small { color: var(--ui-muted); overflow-wrap: anywhere; }
 .work-status-effect p { flex-basis: 100%; margin: 0; color: var(--ui-muted); overflow-wrap: anywhere; }
 
 @media (max-width: 640px) {
-  .composer-context > .work-status { padding-inline: 5px; }
   .work-status-main { gap: 0 4px; }
   .work-status-detail { flex-basis: 100%; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-  .work-status-progress { display: none; }
-  .work-status-progress-details { display: block; }
-  .work-status-tools { max-width: 100%; gap: 0; }
-  .work-status-tools > [data-slot="button"],
-  .work-status.is-settled .work-status-tools > button,
-  .work-status-stop > [data-slot="button"],
-  .work-status-actions [data-slot="button"] { min-height: 44px; }
-  .work-status-tools > [data-slot="button"], .work-status-stop > [data-slot="button"] { gap: 3px; padding-inline: 6px; font-size: 12px; }
+  .work-status-tools > button, .work-status-stop > button, .work-status-details > summary, .work-status-details button { min-height: 44px; }
+  .work-status-details > summary { padding-block: 12px; }
   .work-status-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 10px; }
   .work-status-lane { display: block; }
 }

@@ -33,5 +33,6 @@ accepted inputs they own.
 
 Real admission and steering-receipt transitions, parent validation, checkpoint
 validation, unchanged saved rows and guarded resume now need observation on the
-actual application with a disposable PostgreSQL database; the regression module
-that exercised them is no longer in the repository.
+actual application with a disposable PostgreSQL database. The related
+`test_root_visit_maintenance.py` covers root-visit drain accounting but does not
+establish this accepted-steering scenario.

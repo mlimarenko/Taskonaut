@@ -135,14 +135,7 @@ workflows.
 
 ## Verification
 
-```sh
-uv run --frozen --directory native ruff check src
-uv run --frozen --directory native pyright
-npm run typecheck
-npm run build
-```
-
-The swarm regression modules are no longer in the repository. Worker
-replacement, history replay, PostgreSQL swarm admission and coordination need a
-real local Temporal server and disposable database, observed through the actual
-self-hosted application; source checks alone do not establish them.
+Run the [native source and frontend checks](verification.md) from the repository
+root. To verify worker replacement, history replay or PostgreSQL swarm admission,
+use a disposable database and a local Temporal server. Observe the swarm in
+the application; a successful build does not verify coordination.

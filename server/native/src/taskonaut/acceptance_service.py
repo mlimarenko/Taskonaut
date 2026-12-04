@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 from uuid import NAMESPACE_OID, uuid5
 
 from app.connector_errors import ConnectorError
+from app.gitlab import delivery_pipeline_ref
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from sqlalchemy import func, or_, select, update
 
 from .acceptance import (
@@ -22,6 +24,11 @@ from .acceptance import (
     Candidate,
     CheckReceipt,
     CheckState,
+    DeliveryStandReceipt,
+    ExternalDecisionReceipt,
+    ExternalIdentity,
+    MergeReceipt,
+    RequiredCheckResult,
     ResearchReceipt,
     ReviewerIdentity,
     ReviewReceipt,
@@ -31,6 +38,9 @@ from .acceptance import (
 )
 from .acceptance_contracts import (
     CommitSHA,
+    DeliveryAcceptancePolicy,
+    DeliveryCandidatePin,
+    DeliverySubject,
     DeploymentAcceptancePolicy,
     DeploymentSubject,
     GitAcceptancePolicy,
@@ -40,12 +50,16 @@ from .acceptance_contracts import (
     ResearchAcceptancePolicy,
     ResearchReport,
     ResearchSubject,
+    ReviewJudgment,
+    review_outcome,
 )
 from .acceptance_models import AcceptanceDispatch, AcceptanceRecord, AcceptanceSubmission
 from .contracts import RunScope
 from .delegation_models import DelegatedSession
+from .goal_contracts import OPERATOR_VERIFICATION_PHASES
 from .goal_models import Goal, GoalTurn
-from .models import Effect, Event, Session, Turn, User, now
+from .models import Effect, Event, ProductTurnAuthority, Session, Turn, User, now
+from .product_identity import ProductGrant
 from .storage import ObjectStore
 
 if TYPE_CHECKING:
@@ -54,7 +68,7 @@ if TYPE_CHECKING:
 
     from .database import Database
 
-PENDING_STATES = ("pending", "dispatched", "reviewing", "waiting_ci")
+PENDING_STATES = ("pending", "dispatched", "reviewing", "waiting_ci", "waiting_target")
 
 
 def identity(*parts: str) -> str:
@@ -81,6 +95,14 @@ class ReviewOpinion(BaseModel):
     outcome: Literal["accepted", "changes_requested"]
     reason: str = Field(min_length=1, max_length=20000)
     covered_items: tuple[str, ...] = ()
+    judgments: tuple[ReviewJudgment, ...] = Field(default=(), exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def overall_follows_judgments(self):
+        derived = review_outcome(self.judgments)
+        if derived is not None and derived != self.outcome:
+            raise ValueError("The review outcome must follow its technical and product judgments.")
+        return self
 
 
 class AcceptanceSummary(BaseModel):
@@ -101,6 +123,8 @@ class AcceptanceSummary(BaseModel):
     settled_at: str | None = None
     advisories: tuple[str, ...]
     receipt_references: tuple[str, ...]
+    review_judgments: tuple[ReviewJudgment, ...] = ()
+    required_checks: tuple[RequiredCheckResult, ...] = ()
     research_report: ResearchReport | None = None
     report_artifact_id: str | None = None
     report_download_url: str | None = None
@@ -114,6 +138,8 @@ def settlement_summary(
     *, submission_id: str, candidate: Candidate, decision: AcceptanceDecision, pending: bool,
     research_report: ResearchReport | None = None, report_artifact_id: str | None = None,
     report_download_url: str | None = None, recorded: bool = False,
+    review_judgments: tuple[ReviewJudgment, ...] = (),
+    required_checks: tuple[RequiredCheckResult, ...] = (),
 ) -> AcceptanceSummary:
     """Build the projection; the decision id names the immutable record when one exists."""
     return AcceptanceSummary(
@@ -121,9 +147,23 @@ def settlement_summary(
         gaps=decision.gaps, next_action=decision.gaps[0].next_action if decision.gaps else None,
         decision_id=identity(submission_id, "decision", "final") if recorded else None,
         settled_at=now() if recorded else None, advisories=decision.advisories,
-        receipt_references=decision.receipt_ids, research_report=research_report,
-        report_artifact_id=report_artifact_id, report_download_url=report_download_url,
+        receipt_references=decision.receipt_ids, review_judgments=review_judgments,
+        required_checks=required_checks,
+        research_report=research_report, report_artifact_id=report_artifact_id,
+        report_download_url=report_download_url,
     )
+
+
+def retained_judgments(retained: dict[str, Any]) -> tuple[ReviewJudgment, ...]:
+    """Carry retained structured judgments across a settlement rewrite."""
+    value = retained.get("review_judgments")
+    return tuple(ReviewJudgment.model_validate(item) for item in value) if isinstance(value, list) else ()
+
+
+def retained_checks(retained: dict[str, Any]) -> tuple[RequiredCheckResult, ...]:
+    """Carry the last required-check projection across a settlement rewrite."""
+    value = retained.get("required_checks")
+    return tuple(RequiredCheckResult.model_validate(item) for item in value) if isinstance(value, list) else ()
 
 
 def pending_decision(code: str) -> AcceptanceDecision:
@@ -154,6 +194,24 @@ class AcceptanceCIReceipt(BaseModel):
     expires_at: str
 
 
+def pinned_sha(subject: object) -> str | None:
+    """The one provider SHA a subject pins for review and owner checks."""
+    if isinstance(subject, GitSubject | DeliverySubject):
+        return subject.sha
+    if isinstance(subject, DeploymentSubject):
+        return subject.source_sha
+    return None
+
+
+def delivery_merge_args(subject: DeliverySubject, policy: DeliveryAcceptancePolicy) -> dict[str, object]:
+    """The one typed merge request for this owner-approved delivery identity."""
+    return {
+        "project_id": subject.project_id, "iid": subject.iid, "sha": subject.sha,
+        "ref": subject.source_branch, "source": policy.pipeline_source,
+        "pipeline_id": subject.pipeline_id, "target_branch": policy.target_branch,
+    }
+
+
 class AcceptanceService:
     def __init__(self, database: Database):
         self.database = database
@@ -172,9 +230,14 @@ class AcceptanceService:
                 raise HTTPException(403, "Only the selected candidate requester may notify CI.")
             policy, _grant = self.selected(value.scope)
             subject = value.candidate.subject
-            if not isinstance(subject, GitSubject) or (
-                body.input_id, body.project_id, body.ref, body.sha
-            ) != (row.input_id, subject.project_id, policy.ref, subject.sha):
+            external = isinstance(policy, DeliveryAcceptancePolicy) and policy.external_decision is not None
+            if external and isinstance(subject, DeliverySubject):
+                expected = (row.input_id, subject.project_id, subject.source_branch, subject.sha)
+            elif isinstance(subject, GitSubject) and isinstance(policy, GitAcceptancePolicy):
+                expected = (row.input_id, subject.project_id, policy.ref, subject.sha)
+            else:
+                raise HTTPException(409, "The notification does not identify the admitted candidate.")
+            if (body.input_id, body.project_id, body.ref, body.sha) != expected:
                 raise HTTPException(409, "The notification does not identify the admitted candidate.")
             await self.check(db, row, value, allow_origin_running=True)
             expiry = datetime.fromisoformat(row.created_at) + timedelta(hours=1)
@@ -295,10 +358,10 @@ class AcceptanceService:
             return True
 
     @staticmethod
-    def selected(scope: RunScope) -> tuple[GitAcceptancePolicy, Any]:
+    def selected(scope: RunScope) -> tuple[GitAcceptancePolicy | DeliveryAcceptancePolicy, Any]:
         terms = scope.goal_contract.terms if scope.goal_contract else None
         policy = terms.acceptance_policy if terms else None
-        if not isinstance(policy, GitAcceptancePolicy):
+        if not isinstance(policy, GitAcceptancePolicy | DeliveryAcceptancePolicy):
             raise PermissionError("Owner-selected GitLab acceptance policy is missing.")
         grants = [g for g in scope.grants if g.id == policy.grant_id and g.kind == "gitlab"]
         if len(grants) != 1:
@@ -314,6 +377,7 @@ class AcceptanceService:
     async def submit(
         self, scope: RunScope, *, run_id: str, call_id: str, input_id: str,
         sha: str | None, report: str | ResearchReport, evidence: tuple[str, ...],
+        merge_request_iid: int | None = None,
     ) -> str:
         if run_id != scope.root_run_id or scope.goal_contract is None or scope.delegation_depth or scope.swarm_id:
             raise PermissionError("Only the authenticated originating root run may submit a candidate.")
@@ -326,6 +390,28 @@ class AcceptanceService:
         ):
             raise ValueError("Retained report/evidence must be nonblank and bounded.")
         await self.database.authorize_scope(scope, input_id=input_id)
+        async with self.database.sessions() as db:
+            goal = await db.get(Goal, scope.session_id)
+            source = await db.get(Turn, goal.source_turn_id) if goal and goal.source_turn_id else None
+            child_event = await db.scalar(select(Event.id).where(
+                Event.identity == f"graph-terminal-delivery-child:{scope.turn_id}",
+            ))
+            source_event = await db.scalar(select(Event.id).where(
+                Event.identity == f"graph-terminal-delivery-child:{source.id}",
+            )) if source is not None else None
+            delivery_child = child_event is not None or source_event is not None or (
+                source is not None and source.request_key.startswith("terminal-delivery:")
+            )
+        delivery_candidate = None
+        if delivery_child:
+            policy, grant = self.selected(scope)
+            if not isinstance(policy, DeliveryAcceptancePolicy) or merge_request_iid is None:
+                raise PermissionError("Terminal delivery requires its created merge request.")
+            if self.database.product_connections is None:
+                raise PermissionError("Terminal delivery connector authority is unavailable.")
+            delivery_candidate = await self.database.product_connections.execution.terminal_delivery_candidate(
+                scope, grant, merge_request_iid, TypeAdapter(CommitSHA).validate_python(sha),
+            )
         if isinstance(report, ResearchReport) and any(
             source.evidence_index is not None and source.evidence_index >= len(evidence) for source in report.sources
         ):
@@ -352,7 +438,30 @@ class AcceptanceService:
         else:
             policy, grant = self.selected(scope)
             deployment = terms.deployment
-            if isinstance(deployment, DeploymentAcceptancePolicy):
+            if isinstance(policy, DeliveryAcceptancePolicy):
+                if terms.acceptance_phase != "source" or merge_request_iid is None:
+                    raise PermissionError("Reviewed delivery requires the source phase and an exact merge request IID.")
+                source_sha = TypeAdapter(CommitSHA).validate_python(sha)
+                facts = await self._delivery_facts(
+                    policy, grant, merge_request_iid, source_sha,
+                    lambda: self.database.authorize_scope(scope, input_id=input_id),
+                )
+                if delivery_candidate is not None and any(
+                    facts.get(key) != delivery_candidate[key]
+                    for key in ("project_id", "iid", "mr_id", "source_branch", "target_branch", "sha")
+                ):
+                    raise PermissionError("The submitted merge request differs from the retained delivery effect.")
+                if facts.get("state") != "opened" or facts.get("pipeline_id") is None:
+                    raise PermissionError("The delivery merge request is not open at its head pipeline.")
+                subject = DeliverySubject(
+                    grant_id=grant.id, origin=grant.policy["product"]["base_url"],
+                    project_id=facts["project_id"], iid=facts["iid"], mr_id=facts["mr_id"],
+                    source_branch=facts["source_branch"], target_branch=facts["target_branch"],
+                    sha=facts["sha"], pipeline_id=facts["pipeline_id"],
+                    pipeline_source=facts["pipeline_source"], target_protected=facts["target_protected"],
+                    web_url=facts.get("web_url"),
+                )
+            elif isinstance(deployment, DeploymentAcceptancePolicy):
                 source_sha = TypeAdapter(CommitSHA).validate_python(sha)
                 if source_sha != deployment.source_sha:
                     raise PermissionError("Deployment acceptance requires the owner-pinned source SHA.")
@@ -453,13 +562,59 @@ class AcceptanceService:
                     research_report=retained_report(current),
                     report_artifact_id=current.get("report_artifact_id"),
                     report_download_url=current.get("report_download_url"),
+                    review_judgments=retained_judgments(current),
+                    required_checks=retained_checks(current),
                 )
                 dispatch.summary = settled.model_dump_json()
                 goal.acceptance_summary = self.database.security.seal(settled.model_dump_json())
                 await self.record(db, row.id, "decision", "final", settled.model_dump(mode="json"))
 
+    async def _only_own_merge_effect(
+        self, db: AsyncSession, row: AcceptanceSubmission, value: Submission, pending: list[str],
+    ) -> bool:
+        """Allow only this order's own acknowledged merge effect to stay pending.
+
+        The saved acknowledgement is the result of this attempt's successful PUT
+        for the exact head/target. Ordinary pending writes, foreign merges and
+        unknown outcomes still block.
+        """
+        from pydantic_ai.exceptions import ToolFailed
+
+        subject = value.candidate.subject
+        contract = value.scope.goal_contract
+        policy = contract.terms.acceptance_policy if contract else None
+        if not isinstance(subject, DeliverySubject) or not isinstance(policy, DeliveryAcceptancePolicy):
+            return False
+        merge_turn = self.merge_turn_id(row.id)
+        expected = hashlib.sha256(f"{merge_turn}:{merge_turn}:acceptance_merge".encode()).hexdigest()
+        if set(pending) != {expected}:
+            return False
+        effect = await db.get(Effect, expected)
+        if effect is None:
+            return False
+        try:
+            from .connector_effects import load_evidence
+
+            evidence = load_evidence(self.database, effect)
+        except (ToolFailed, ValueError):
+            return False
+        binding = evidence.binding
+        acknowledgement = evidence.acknowledgement
+        if (binding.operation != "gitlab_merge_merge_request" or binding.grant_id != subject.grant_id
+                or binding.run_id != merge_turn or binding.call_id != "acceptance_merge"
+                or binding.input_turn_id != row.turn_id or not isinstance(acknowledgement, dict)):
+            return False
+        merge_sha = acknowledgement.get("merge_commit_sha")
+        return (
+            acknowledgement.get("source_branch") == subject.source_branch
+            and acknowledgement.get("target_branch") == subject.target_branch
+            and isinstance(merge_sha, str)
+            and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", merge_sha) is not None
+        )
+
     async def check(
-        self, db: AsyncSession, row: AcceptanceSubmission, value: Submission, *, allow_origin_running: bool = False,
+        self, db: AsyncSession, row: AcceptanceSubmission, value: Submission, *,
+        allow_origin_running: bool = False, allow_active_turn_id: str | None = None,
     ) -> Goal:
         goal = await self._goal(db, row.session_id)
         actor = await self.database.goals.saved_actor(db, goal)
@@ -474,6 +629,15 @@ class AcceptanceService:
             raise PermissionError("Server-retained owner direction is missing. Submit a fresh candidate on current input.")
         origin_running = (allow_origin_running and turn is not None and turn.status in {"running", "saving"}
                           and session.active_turn == turn.id)
+        active = await db.get(Turn, session.active_turn, populate_existing=True) if session.active_turn else None
+        own_continuation = (
+            allow_active_turn_id is not None and active is not None
+            and active.id == allow_active_turn_id and active.session_id == row.session_id
+            and active.actor_id == value.scope.actor_id
+            and active.workflow_id == "delivery-merge:" + row.id
+            and active.request_key == allow_active_turn_id
+            and active.status in {"running", "queued", "starting"}
+        )
         if not origin_running and (
             turn is None or turn.status != "completed" or not turn.result_accepted or not turn.result_fingerprint
         ):
@@ -503,12 +667,15 @@ class AcceptanceService:
             Turn.session_id == row.session_id, Turn.created_at > turn.created_at,
             Turn.status != "stopped",
             or_(Turn.status != "included", Turn.parent_turn.is_distinct_from(turn.id)),
+            *([Turn.id != allow_active_turn_id] if allow_active_turn_id else []),
         ).limit(1))
-        if (session.active_turn and not origin_running) or newer is not None or await self.database.latest_guidance(db, turn.id):
+        if ((session.active_turn and not origin_running and not own_continuation)
+                or newer is not None or await self.database.latest_guidance(db, turn.id)):
             raise PermissionError("New input or execution superseded this candidate.")
-        if await db.scalar(select(Effect.id).where(
+        pending = list(await db.scalars(select(Effect.id).where(
             Effect.session_id.in_([i.session_id for i in value.implementers]), Effect.state == "pending",
-        ).limit(1)):
+        )))
+        if pending and not await self._only_own_merge_effect(db, row, value, pending):
             raise PermissionError("An implementing action has an unresolved outcome.")
         links = list(await db.scalars(select(DelegatedSession.session_id).where(
             DelegatedSession.parent_session_id == row.session_id,
@@ -560,13 +727,9 @@ class AcceptanceService:
                 subject = value.candidate.subject
                 terms = value.scope.goal_contract.terms if value.scope.goal_contract else None
                 policy = terms.acceptance_policy if terms else None
-                sha = (
-                    subject.sha if isinstance(subject, GitSubject)
-                    else subject.source_sha if isinstance(subject, DeploymentSubject)
-                    else None
-                )
+                sha = pinned_sha(subject)
                 if name not in {"gitlab_repository_file", "gitlab_repository_tree"} or sha is None or not isinstance(
-                    policy, GitAcceptancePolicy,
+                    policy, GitAcceptancePolicy | DeliveryAcceptancePolicy,
                 ) or str(args.get("project_id")) != policy.project_id or args.get("ref") != sha:
                     raise PermissionError("Acceptance reviewers may only read pinned materials and submit their own opinion.")
             return True
@@ -583,7 +746,7 @@ class AcceptanceService:
         return await material(self, scope)
 
     async def runtime_fence(self, db: AsyncSession, row: AcceptanceSubmission, value: Submission) -> None:
-        if value.candidate.phase in {"runtime", "runnable", "operation"}:
+        if value.candidate.phase in OPERATOR_VERIFICATION_PHASES:
             from .runtime_verification import retained
 
             if await retained(self, db, row, value) is None:
@@ -657,11 +820,8 @@ class AcceptanceService:
                 raise PermissionError("This is not an assigned reviewer.")
             _, value = await self.load(db, dispatch.submission_id)
         subject = value.candidate.subject
-        if isinstance(subject, GitSubject):
-            ref = subject.sha
-        elif isinstance(subject, DeploymentSubject):
-            ref = subject.source_sha
-        else:
+        ref = pinned_sha(subject)
+        if ref is None:
             raise PermissionError("Review cannot read an unbound Git project.")
         policy, grant = self.selected(value.scope)
         service = self.database.product_connections
@@ -683,6 +843,14 @@ class AcceptanceService:
             dispatch = await self.authorize_reviewer(db, scope)
             if dispatch is None:
                 raise PermissionError("An ordinary delegated child is not an assigned reviewer.")
+            _row, value = await self.load(db, dispatch.submission_id)
+            terms = value.scope.goal_contract.terms if value.scope.goal_contract else None
+            policy = terms.acceptance_policy if terms is not None else None
+            required = isinstance(policy, DeliveryAcceptancePolicy) and policy.structured_review is not None
+            if required and review_outcome(opinion.judgments) is None:
+                raise ValueError("This owner policy requires one technical and one product judgment.")
+            if not required and opinion.judgments:
+                raise ValueError("The selected acceptance policy did not opt into structured review judgments.")
             await self.database.authorize_scope(scope, input_id=input_id, db=db)
             value = {"turn_id": scope.turn_id, "input_id": input_id, "opinion": opinion.model_dump(mode="json")}
             previous = await db.get(AcceptanceRecord, identity(dispatch.submission_id, "opinion", scope.turn_id))
@@ -721,16 +889,66 @@ class AcceptanceService:
                 AcceptanceSubmission.id == current.get("submission_id"), AcceptanceDispatch.state.in_(PENDING_STATES)))
         return await self.pending_for_turn(db, row.turn_id) if row is not None else None
 
-    async def observe(self, submission_id: str) -> dict[str, Any]:
+    @staticmethod
+    def merge_turn_id(submission_id: str) -> str:
+        """The one deterministic host continuation turn for this submission."""
+        return str(uuid5(NAMESPACE_OID, "taskonaut:delivery-merge:" + submission_id))
+
+    def _merge_effect_id(self, submission_id: str) -> str:
+        merge_turn = self.merge_turn_id(submission_id)
+        return hashlib.sha256(f"{merge_turn}:{merge_turn}:acceptance_merge".encode()).hexdigest()
+
+    async def _merge_dispatched(self, db: AsyncSession, row: AcceptanceSubmission) -> bool:
+        from pydantic_ai.exceptions import ToolFailed
+
+        from .connector_effects import load_evidence
+
+        effect = await db.get(Effect, self._merge_effect_id(row.id))
+        if effect is None:
+            return False
+        try:
+            evidence = load_evidence(self.database, effect)
+        except (ToolFailed, ValueError):
+            return False
+        return evidence.phase != "reserved" or evidence.acknowledgement is not None
+
+    async def _preflight_record(self, db: AsyncSession, submission_id: str) -> dict[str, Any] | None:
+        row = await db.get(AcceptanceRecord, identity(submission_id, "delivery_preflight", "receipt"))
+        if row is None:
+            return None
+        value = json.loads(await self.objects.get(row.object_id))
+        return value if isinstance(value, dict) else None
+
+    async def observe(self, submission_id: str, *, allow_active_turn_id: str | None = None) -> dict[str, Any]:
         async with self.database.sessions() as db:
             row, value = await self.load(db, submission_id)
-            await self.check(db, row, value)
+            await self.check(db, row, value, allow_active_turn_id=allow_active_turn_id)
+            policy, grant = self.selected(value.scope)
+            subject = value.candidate.subject
+            if isinstance(subject, DeliverySubject) and isinstance(policy, DeliveryAcceptancePolicy):
+                saved = await self._preflight_record(db, submission_id)
+                if saved is not None and await self._merge_dispatched(db, row):
+                    observation = saved.get("observation") if isinstance(saved, dict) else None
+                    if (not isinstance(observation, dict)
+                            or observation.get("project_id") != policy.project_id
+                            or observation.get("sha") != subject.sha
+                            or observation.get("ref") != delivery_pipeline_ref(
+                                subject.iid, subject.source_branch, subject.pipeline_source,
+                            )
+                            or observation.get("source") != policy.pipeline_source):
+                        raise PermissionError("The saved delivery CI receipt does not match the reviewed candidate.")
+                    return saved
         policy, grant = self.selected(value.scope)
         subject = value.candidate.subject
-        if isinstance(subject, DeploymentSubject):
-            sha = subject.source_sha
-        elif isinstance(subject, GitSubject):
-            sha = subject.sha
+        if isinstance(subject, DeploymentSubject | GitSubject):
+            if not isinstance(policy, GitAcceptancePolicy):
+                raise PermissionError("Git acceptance requires the owner Git policy.")
+            sha = subject.source_sha if isinstance(subject, DeploymentSubject) else subject.sha
+            ref, source = policy.ref, policy.pipeline_source
+        elif isinstance(subject, DeliverySubject):
+            if not isinstance(policy, DeliveryAcceptancePolicy):
+                raise PermissionError("A delivery candidate requires owner delivery terms.")
+            sha, ref, source = subject.sha, subject.source_branch, subject.pipeline_source
         else:
             raise PermissionError("GitLab observations require a Git or deployment subject.")
         service = self.database.product_connections
@@ -740,19 +958,490 @@ class AcceptanceService:
         async def authorize():
             async with self.database.sessions() as db:
                 current, saved = await self.load(db, submission_id)
-                await self.check(db, current, saved)
+                await self.check(db, current, saved, allow_active_turn_id=allow_active_turn_id)
 
         # Resolve current canonical credentials only after settled-origin
         # authorization; authorize_scope() intentionally requires a running turn.
         credentials = await service.credentials_for_grant(grant, authorize=authorize)
         started_at = now()
+        if isinstance(subject, DeliverySubject) and isinstance(policy, DeliveryAcceptancePolicy):
+            facts = await service.execution.call(
+                lambda bound: bound.gitlab.delivery_identity(
+                    policy.project_id, subject.iid, subject.sha, policy.target_branch,
+                    policy.pipeline_source, policy.expected_target_protected, credentials=credentials,
+                    allow_merged=True,
+                ), authorize=authorize, recheck=True,
+            )
+            identity = (facts["iid"], facts["mr_id"], facts["source_branch"], facts["target_branch"],
+                        facts["pipeline_source"], facts["target_protected"])
+            expected_identity = (subject.iid, subject.mr_id, subject.source_branch, subject.target_branch,
+                                 subject.pipeline_source, subject.target_protected)
+            if facts.get("state") == "merged":
+                pipeline_matches = facts.get("pipeline_id") in {None, subject.pipeline_id}
+            else:
+                pipeline_matches = (
+                    facts.get("sha") == subject.sha
+                    and facts.get("pipeline_id") == subject.pipeline_id
+                )
+            if identity != expected_identity or not pipeline_matches:
+                raise PermissionError("The observed delivery merge request drifted from the candidate.")
         observation = await service.execution.call(
             lambda bound: bound.gitlab.observe_acceptance(
-                policy.project_id, sha, policy.ref, policy.pipeline_source, credentials=credentials,
+                policy.project_id, sha, ref, source, credentials=credentials,
+                merge_request_iid=subject.iid if isinstance(subject, DeliverySubject) else None,
             ), authorize=authorize, recheck=True,
         )
         await authorize()
         return {"started_at": started_at, "finished_at": now(), "observation": observation}
+
+    async def require_external_review(self, db: AsyncSession, submission_id: str) -> None:
+        review, _, _ = await self.assigned_review(db, submission_id)
+        if review.outcome != "accepted":
+            raise PermissionError("The assigned independent review did not accept this candidate.")
+
+    async def external_decision(self, submission_id: str) -> dict[str, Any]:
+        """Read the provider decision for the saved delivery candidate."""
+        async with self.database.sessions() as db:
+            row, value = await self.load(db, submission_id)
+            await self.check(db, row, value)
+            policy, grant = self.selected(value.scope)
+            subject = value.candidate.subject
+            if (not isinstance(policy, DeliveryAcceptancePolicy) or policy.external_decision is None
+                    or not isinstance(subject, DeliverySubject)):
+                raise PermissionError("The external decision policy is missing.")
+            await self.require_external_review(db, submission_id)
+        service = self.database.product_connections
+        if service is None:
+            raise PermissionError("Authenticated GitLab access is unavailable for the external decision.")
+
+        async def authorize():
+            async with self.database.sessions() as db:
+                current, saved = await self.load(db, submission_id)
+                await self.check(db, current, saved)
+
+        credentials = await service.credentials_for_grant(grant, authorize=authorize)
+        from .acceptance_external import machine_principal, observe_decision
+
+        approvers = policy.external_decision.approvers
+        approver_ids = {approver.user_id for approver in approvers}
+        # The saved scope is the exact grant list the agent can act with. A
+        # writable GitLab principal that is also an authorized approver could
+        # post its own decision note, so the decision is refused before any note
+        # is read. Read-only grants cannot write and are not inspected here; the
+        # decision read grant's own principal is checked by observe_decision.
+        for candidate in value.scope.grants:
+            if candidate.kind != "gitlab" or candidate.read_only:
+                continue
+            candidate_credentials = await service.credentials_for_grant(candidate, authorize=authorize)
+            principal = await service.execution.call(
+                lambda bound, config=candidate_credentials: machine_principal(bound.gitlab, config),
+                authorize=authorize, recheck=True,
+            )
+            if principal in approver_ids:
+                return {
+                    "outcome": "machine_authority",
+                    "reason": "A writable GitLab grant uses an authorized approver account.",
+                }
+        decision = await service.execution.call(
+            lambda bound: observe_decision(
+                bound.gitlab, project_id=policy.project_id, iid=subject.iid, source_sha=subject.sha,
+                pipeline_id=subject.pipeline_id, target_branch=policy.target_branch,
+                pipeline_source=policy.pipeline_source,
+                expected_protected=policy.expected_target_protected,
+                marker=policy.external_decision.marker,
+                approvers=approvers, credentials=credentials,
+            ), authorize=authorize, recheck=True,
+        )
+        await authorize()
+        return decision
+
+    async def record_external_receipt(
+        self, submission_id: str, value: Submission, decision: dict[str, Any],
+    ) -> ExternalDecisionReceipt | None:
+        """Persist one terminal provider decision; pending or unproven reads mint nothing."""
+        outcome = decision.get("outcome")
+        if outcome not in {"accepted", "changes_requested"}:
+            return None
+        subject = value.candidate.subject
+        if not isinstance(subject, DeliverySubject):
+            raise PermissionError("The external decision requires a delivery candidate.")
+        if (decision.get("source_sha"), decision.get("pipeline_id")) != (subject.sha, subject.pipeline_id):
+            raise PermissionError("The external decision does not name the pinned head and pipeline.")
+        note_id = decision.get("note_id")
+        if type(note_id) is not int or note_id <= 0:
+            raise PermissionError("The external decision is missing its merge request note identity.")
+        receipt = ExternalDecisionReceipt(
+            receipt_id=identity(submission_id, "external_decision", "receipt"),
+            candidate=value.candidate, issuer="taskonaut:gitlab-review",
+            evidence_reference=f"gitlab-note:{note_id}",
+            grant_id=subject.grant_id, project_id=subject.project_id, iid=subject.iid,
+            mr_id=subject.mr_id, source_branch=subject.source_branch,
+            target_branch=subject.target_branch, source_sha=subject.sha,
+            pipeline_id=subject.pipeline_id, decision=outcome,
+            note_id=note_id, note_url=str(decision["note_url"]),
+            approvers=tuple(ExternalIdentity(provider="gitlab", user_id=item["user_id"], username=item["username"])
+                            for item in decision.get("approvers") or ()),
+            reviewers=tuple(ExternalIdentity(provider="gitlab", user_id=item["user_id"], username=item["username"])
+                            for item in decision.get("reviewers") or ()),
+        )
+        async with self.database.sessions.begin() as db:
+            await self.require_external_review(db, submission_id)
+            await self.record(db, submission_id, "external_decision", "receipt", receipt.model_dump(mode="json"))
+        return receipt
+
+    async def assigned_review(
+        self, db: AsyncSession, submission_id: str,
+    ) -> tuple[ReviewReceipt, ReviewOpinion, str | None]:
+        """Reconstruct one host-assigned independent review from retained evidence.
+
+        The reviewer turn must have settled an accepted answer and its structured
+        opinion is retained. Independence is checked against the recorded
+        implementers, never a model claim. Settlement and the reviewed-merge gate
+        share this receipt identity, so a merge cannot invent a review.
+        """
+        _row, value = await self.load(db, submission_id)
+        dispatch = await db.get(AcceptanceDispatch, submission_id, populate_existing=True)
+        if dispatch is None or dispatch.reviewer_turn_id is None:
+            raise PermissionError("No host-assigned independent review exists for this candidate.")
+        await self.check_review_consistency(db, submission_id, dispatch.reviewer_turn_id)
+        reviewer_turn = await db.get(Turn, dispatch.reviewer_turn_id, populate_existing=True)
+        if reviewer_turn is None or reviewer_turn.status != "completed" or not reviewer_turn.result_accepted:
+            raise PermissionError("The host-assigned review has not settled an accepted answer.")
+        opinion_row = await db.get(AcceptanceRecord, identity(submission_id, "opinion", reviewer_turn.id))
+        if opinion_row is None:
+            raise PermissionError("The host-assigned review supplied no structured opinion.")
+        opinion_data = json.loads(await self.objects.get(opinion_row.object_id))
+        opinion = ReviewOpinion.model_validate(opinion_data["opinion"])
+        terms = value.scope.goal_contract.terms if value.scope.goal_contract else None
+        policy = terms.acceptance_policy if terms is not None else None
+        if (isinstance(policy, DeliveryAcceptancePolicy) and policy.structured_review is not None
+                and review_outcome(opinion.judgments) is None):
+            raise PermissionError("The assigned review is missing its required technical and product judgments.")
+        reviewer = ReviewerIdentity(
+            principal_id=f"agent:{reviewer_turn.session_id}", session_id=reviewer_turn.session_id,
+        )
+        if any(
+            reviewer.principal_id == item.principal_id or reviewer.session_id == item.session_id
+            for item in value.implementers
+        ):
+            raise PermissionError("The assigned reviewer is not independent of every implementer.")
+        review = ReviewReceipt(
+            receipt_id=identity(submission_id, "review", reviewer.session_id), candidate=value.candidate,
+            issuer="taskonaut:assigned-review", evidence_reference=opinion_row.object_id,
+            reviewer=reviewer, outcome=opinion.outcome, judgments=opinion.judgments,
+        )
+        return review, opinion, reviewer_turn.result_fingerprint
+
+    async def _delivery_facts(self, policy, grant, iid, sha, authorize, *, allow_merged=False) -> dict[str, Any]:
+        """Read one exact delivery merge request through the selected grant."""
+        pin = policy.pinned_candidate
+        if isinstance(pin, DeliveryCandidatePin) and (iid, sha) != (pin.iid, pin.sha):
+            raise PermissionError("The submitted merge request or head differs from the owner's pinned candidate.")
+        service = self.database.product_connections
+        if service is None:
+            raise PermissionError("Authenticated GitLab access is unavailable for reviewed delivery.")
+        credentials = await service.credentials_for_grant(grant, authorize=authorize)
+        facts = await service.execution.call(
+            lambda bound: bound.gitlab.delivery_identity(
+                policy.project_id, iid, sha, policy.target_branch, policy.pipeline_source,
+                policy.expected_target_protected, credentials=credentials, allow_merged=allow_merged,
+            ),
+            authorize=authorize, recheck=True,
+        )
+        if isinstance(pin, DeliveryCandidatePin) and (
+            facts["mr_id"] != pin.mr_id or (facts["state"] == "opened" and facts["pipeline_id"] != pin.pipeline_id)
+        ):
+            raise PermissionError("GitLab returned a different merge request identity or pipeline than the owner pinned.")
+        return facts
+
+    async def _merge_record(self, db: AsyncSession, submission_id: str) -> MergeReceipt | None:
+        row = await db.get(AcceptanceRecord, identity(submission_id, "merge", "receipt"))
+        if row is None:
+            return None
+        return MergeReceipt.model_validate_json(await self.objects.get(row.object_id))
+
+    @staticmethod
+    def _required_checks_ready(value: Submission, observation: dict[str, Any]) -> tuple[bool, bool]:
+        """Return (ready, pending) for the required checks of the pinned head."""
+        try:
+            required, _advisory, receipts, pending = provider_checks(
+                value, observation["observation"], "external-decision",
+            )
+        except DeliveryPipelineMismatch:
+            return False, False
+        ready = not pending and all(
+            any(item.check == name and item.state == "success" for item in receipts) for name in required
+        )
+        return ready, pending
+
+    async def authorize_merge_continuation(
+        self, scope: RunScope, grant, name: str, args: dict[str, Any], input_turn_id: str,
+    ) -> None:
+        """Prove the host continuation from saved rows, never from a scope flag.
+
+        The saved AcceptanceSubmission, its origin turn and the deterministic
+        continuation turn must agree with the live scope, actor, goal generation,
+        input frontier, accepted assigned review, grant revision and the exact
+        typed merge request. Any mismatch blocks the provider write.
+        """
+        if name != "gitlab_merge_merge_request":
+            raise PermissionError("A reviewed delivery continuation has one supported operation.")
+        submission_id = scope.acceptance_continuation_id
+        if not submission_id or not input_turn_id:
+            raise PermissionError("A reviewed delivery continuation requires its saved submission and origin turn.")
+        async with self.database.sessions() as db:
+            row, value = await self.load(db, submission_id)
+            contract = value.scope.goal_contract
+            if contract is None:
+                raise PermissionError("The saved delivery submission has no admitted contract.")
+            if (row.session_id, value.scope.actor_id, row.generation, contract.generation) != (
+                scope.session_id, scope.actor_id, scope.goal_generation, scope.goal_generation,
+            ):
+                raise PermissionError("The continuation does not match the saved delivery order.")
+            if row.turn_id != input_turn_id:
+                raise PermissionError("The continuation origin turn does not match the saved submission.")
+            if contract != scope.goal_contract:
+                raise PermissionError("The continuation contract changed.")
+            if row.input_id != await self.database.goals.acceptance_input_frontier(db, row.turn_id):
+                raise PermissionError("New input superseded the reviewed delivery candidate.")
+            dispatch = await db.get(AcceptanceDispatch, submission_id, populate_existing=True)
+            if dispatch is None or dispatch.state not in PENDING_STATES:
+                raise PermissionError("The reviewed delivery dispatch is no longer current.")
+            review, _opinion, _fingerprint = await self.assigned_review(db, submission_id)
+        if review.outcome != "accepted":
+            raise PermissionError("The assigned review did not accept this delivery candidate.")
+        subject = value.candidate.subject
+        policy = contract.terms.acceptance_policy
+        if not isinstance(policy, DeliveryAcceptancePolicy) or not isinstance(subject, DeliverySubject):
+            raise PermissionError("The saved delivery subject or owner terms are missing.")
+        saved = next((item for item in value.scope.grants if item.id == subject.grant_id), None)
+        if saved is None or grant.id != saved.id or grant.revision != saved.revision:
+            raise PermissionError("The continuation grant identity or revision changed.")
+        if grant.read_only:
+            raise PermissionError("A reviewed delivery merge requires a writable grant.")
+        if args != delivery_merge_args(subject, policy):
+            raise PermissionError("The continuation merge arguments do not match the saved delivery identity.")
+
+    async def merge_delivery(self, submission_id: str) -> MergeReceipt | None:
+        """Host continuation: merge the one reviewed delivery head, once.
+
+        All owner terms are checked before any write: the assigned review is
+        accepted, the provider still names the pinned merge request and target
+        protection, and every owner-required check is successful. The merge then
+        runs through the normal connector dispatch with a writable grant and the
+        durable effect runtime. A previous receipt or a claimed effect prevents a
+        second provider write.
+        """
+        async with self.database.sessions() as db:
+            row, value = await self.load(db, submission_id)
+            merge_turn = self.merge_turn_id(submission_id)
+            await self.check(db, row, value, allow_active_turn_id=merge_turn)
+            existing = await self._merge_record(db, submission_id)
+            if existing is not None:
+                return existing
+            review, _opinion, _fingerprint = await self.assigned_review(db, submission_id)
+        if review.outcome != "accepted":
+            return None
+        policy, grant = self.selected(value.scope)
+        subject = value.candidate.subject
+        if not isinstance(policy, DeliveryAcceptancePolicy) or not isinstance(subject, DeliverySubject):
+            return None
+        if policy.external_decision is not None:
+            return None  # The external decision path never writes a merge.
+        if grant.read_only:
+            raise PermissionError("A reviewed delivery merge requires a writable grant.")
+        if (subject.grant_id, subject.project_id, subject.target_branch, subject.pipeline_source) != (
+            grant.id, policy.project_id, policy.target_branch, policy.pipeline_source,
+        ):
+            raise PermissionError("The delivery candidate does not match the owner delivery terms.")
+        args = delivery_merge_args(subject, policy)
+        # Owner-required checks and current provider identity must already pass.
+        preflight = await self.observe(submission_id, allow_active_turn_id=self.merge_turn_id(submission_id))
+        required, _advisory, receipts, pending = provider_checks(
+            value, preflight["observation"], "delivery-preflight",
+        )
+        if pending or any(
+            not any(item.check == name and item.state == "success" for item in receipts)
+            for name in required
+        ):
+            return None
+        async with self.database.sessions.begin() as db:
+            if await self._preflight_record(db, submission_id) is None:
+                try:
+                    await self.record(db, submission_id, "delivery_preflight", "receipt", preflight)
+                except ValueError:
+                    # Another attempt retained the immutable receipt first.
+                    pass
+        service = self.database.product_connections
+        if service is None:
+            raise PermissionError("Authenticated GitLab access is unavailable for reviewed delivery.")
+        from .connections import scoped_operation_name
+        from .product_connector_execution import HostInvocation
+
+        scope = await self._merge_scope(row, value)
+        invocation = HostInvocation(
+            run_id=scope.root_run_id, call_id="acceptance_merge", input_id=row.input_id,
+            tool_name=scoped_operation_name(grant.kind, grant.id, "gitlab_merge_merge_request"),
+            arguments=args, input_turn_id=row.turn_id, continuation_id=row.id,
+        )
+        merge_sha = None
+        outcome: Literal["merged", "failed", "foreign", "unknown"] = "failed"
+        try:
+            result = await service.execution.tool(
+                scope, grant, "gitlab_merge_merge_request", args, host_invocation=invocation,
+            )
+            candidate_sha = result.get("merge_commit_sha") if isinstance(result, dict) else None
+            if isinstance(candidate_sha, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", candidate_sha):
+                merge_sha, outcome = candidate_sha, "merged"
+        except ConnectorError as error:
+            if error.code == "merge_foreign":
+                outcome = "foreign"
+            elif isinstance(error.code, str) and error.code.startswith(("merge_unknown", "outcome_")):
+                outcome = "unknown"
+            else:
+                outcome = "failed"
+        except Exception as error:
+            from pydantic_ai.exceptions import ToolFailed
+
+            if not isinstance(error, ToolFailed):
+                raise
+            recovered_outcome, recovered = await self._recover_merge(row, subject, policy, grant, scope, args)
+            outcome = recovered_outcome
+            if recovered is not None:
+                candidate_sha = recovered.get("merge_commit_sha")
+                if isinstance(candidate_sha, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", candidate_sha):
+                    merge_sha, outcome = candidate_sha, "merged"
+        finally:
+            await self._close_merge_scope(scope, row.turn_id)
+        receipt_id = identity(submission_id, "merge", "receipt")
+        receipt = MergeReceipt(
+            receipt_id=receipt_id, candidate=value.candidate,
+            issuer="taskonaut:reviewed-delivery", evidence_reference=receipt_id,
+            grant_id=grant.id, project_id=subject.project_id, iid=subject.iid, mr_id=subject.mr_id,
+            source_branch=subject.source_branch, target_branch=subject.target_branch,
+            source_sha=subject.sha, merge_commit_sha=merge_sha, outcome=outcome,
+        )
+        async with self.database.sessions.begin() as db:
+            await self.record(db, submission_id, "merge", "receipt", receipt.model_dump(mode="json"))
+        return receipt
+
+    async def _recover_merge(
+        self, row, subject, policy, grant, scope, args,
+    ) -> tuple[Literal["merged", "failed", "foreign", "unknown"], dict[str, Any] | None]:
+        """Classify the same effect from its atomic evidence and the merged MR.
+
+        A saved acknowledgement for this exact effect/MR/branches with a matching
+        merge SHA is our proven write. No acknowledgement is foreign when our
+        effect never dispatched, and unknown when it did. No second write is sent.
+        """
+        from pydantic_ai.exceptions import ToolFailed
+
+        from .connections import scoped_operation_name
+        from .connector_effects import ConnectorBinding, ConnectorEffect
+
+        binding = ConnectorBinding(
+            scope=scope, operation="gitlab_merge_merge_request", grant_id=grant.id,
+            run_id=scope.root_run_id, call_id="acceptance_merge", input_id=row.input_id,
+            input_turn_id=row.turn_id,
+        )
+
+        async def authorize_scope_only() -> None:
+            await self.database.authorize_scope(scope)
+
+        effect = ConnectorEffect(
+            self.database, binding.effect_id(), binding,
+            scoped_operation_name(grant.kind, grant.id, "gitlab_merge_merge_request"), args,
+            authorize_scope_only,
+        )
+        try:
+            _state, retained = await effect.retained_state()
+        except ToolFailed:
+            return "unknown", None
+        try:
+            facts = await self._delivery_facts(
+                policy, grant, subject.iid, subject.sha, authorize_scope_only, allow_merged=True,
+            )
+        except (ConnectorError, PermissionError):
+            return "unknown", None
+        if facts.get("state") != "merged":
+            return "failed", None
+        acknowledgement = retained.acknowledgement
+        if not isinstance(acknowledgement, dict):
+            return ("foreign" if retained.phase == "reserved" else "unknown"), None
+        merge_sha = acknowledgement.get("merge_commit_sha")
+        if (acknowledgement.get("source_branch") != subject.source_branch
+                or acknowledgement.get("target_branch") != subject.target_branch
+                or not isinstance(merge_sha, str)
+                or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", merge_sha)
+                or facts.get("merge_commit_sha") != merge_sha):
+            return "unknown", None
+        if retained.host_result is None:
+            await effect.observe(
+                "confirmed", "current_state", acknowledgement,
+                host_result={"value": acknowledgement},
+            )
+        return "merged", acknowledgement
+
+    async def _merge_scope(self, row: AcceptanceSubmission, value: Submission) -> RunScope:
+        """Open one host-owned continuation turn for the reviewed merge."""
+        contract = value.scope.goal_contract
+        if contract is None:
+            raise PermissionError("The reviewed delivery has no admitted owner contract.")
+        turn_id = self.merge_turn_id(row.id)
+        async with self.database.sessions.begin() as db:
+            turn = await db.get(Turn, turn_id)
+            if turn is None:
+                db.add(Turn(
+                    id=turn_id, session_id=row.session_id, actor_id=value.scope.actor_id,
+                    model=value.scope.model, status="running", request_key=turn_id,
+                    request_fingerprint=turn_id,
+                    prompt=self.database.security.seal("Host reviewed delivery merge"),
+                    workflow_id="delivery-merge:" + row.id,
+                ))
+                await db.flush()
+                db.add(GoalTurn(
+                    turn_id=turn_id, session_id=row.session_id, generation=contract.generation,
+                    settled=True, decision="complete",
+                    contract_snapshot=self.database.security.seal(contract.model_dump_json()),
+                ))
+                await db.flush()
+            session = await db.get(Session, row.session_id)
+            if session is None:
+                raise PermissionError("The reviewed delivery session is unavailable.")
+            session.active_turn = turn_id
+            session.status = "running"
+            turn = await db.get(Turn, turn_id, populate_existing=True)
+            if turn is None:
+                raise PermissionError("The reviewed delivery continuation turn is unavailable.")
+            turn.status = "running"
+            source_turn = await db.get(Turn, row.turn_id)
+            if source_turn is None:
+                raise PermissionError("The reviewed delivery origin turn is unavailable.")
+            await self.database.inherit_product_authority(db, source_turn, turn)
+            inherited = await db.get(ProductTurnAuthority, turn_id)
+        scope = RunScope(
+            row.session_id, turn_id, value.scope.actor_id, value.scope.model,
+            value.scope.grants, value.scope.visibility, value.scope.surface,
+            product_grant=ProductGrant(inherited.actor_id, inherited.authority_version)
+            if inherited is not None else None,
+        )
+        scope.goal_generation = contract.generation
+        scope.goal_contract = contract
+        scope.acceptance_continuation_id = row.id
+        return scope
+
+    async def _close_merge_scope(self, scope: RunScope, origin_turn_id: str) -> None:
+        async with self.database.sessions.begin() as db:
+            session = await db.get(Session, scope.session_id)
+            if session is not None and session.active_turn == scope.turn_id:
+                session.active_turn = None
+            turn = await db.get(Turn, scope.turn_id)
+            if turn is not None and turn.status == "running":
+                # The host continuation is not newer owner input: mark it included
+                # under the origin turn so the accepted candidate is not superseded.
+                turn.status = "included"
+                turn.parent_turn = origin_turn_id
+                turn.result_fingerprint = "delivery-merge"
 
     async def advance(self, submission_id: str) -> bool:
         """One durable activity step; no network/model work holds goal locks."""
@@ -772,37 +1461,76 @@ class AcceptanceService:
                 binding = await db.get(GoalTurn, row.turn_id)
                 if binding is not None and not binding.settled:
                     return False
-                await self.check(db, row, value)
+                await self.check(db, row, value, allow_active_turn_id=self.merge_turn_id(submission_id))
             await DelegationService(self.database).start_acceptance_review(submission_id)
             async with self.database.sessions() as db:
                 dispatch = await db.get(AcceptanceDispatch, submission_id)
                 assert dispatch is not None
                 review_turn = await db.get(Turn, dispatch.reviewer_turn_id)
-                if value.candidate.phase in {"runtime", "runnable", "operation"} and review_turn is not None and review_turn.status == "waiting":
+                if value.candidate.phase in OPERATOR_VERIFICATION_PHASES and review_turn is not None and review_turn.status == "waiting":
                     return False  # The assigned reviewer awaits the privileged operator observation.
                 if review_turn is None or review_turn.status in {"queued", "starting", "running", "saving"}:
                     return False
                 if review_turn.status != "completed" or not review_turn.result_accepted:
                     raise PermissionError("The assigned review did not settle an accepted answer.")
-                await self.check_review_consistency(db, submission_id, review_turn.id)
-                opinion_row = await db.get(AcceptanceRecord, identity(submission_id, "opinion", review_turn.id))
-                if opinion_row is None:
-                    raise PermissionError("The assigned review supplied no structured opinion.")
-                opinion_data = json.loads(await self.objects.get(opinion_row.object_id))
-                opinion = ReviewOpinion.model_validate(opinion_data["opinion"])
-                reviewer = ReviewerIdentity(principal_id=f"agent:{review_turn.session_id}", session_id=review_turn.session_id)
-                review = ReviewReceipt(receipt_id=identity(submission_id, "review", reviewer.session_id), candidate=value.candidate,
-                                       issuer="taskonaut:assigned-review", evidence_reference=opinion_row.object_id,
-                                       reviewer=reviewer, outcome=opinion.outcome)
-                review_fingerprint = review_turn.result_fingerprint
-            observation = await self.observe(submission_id) if isinstance(
-                value.candidate.subject, GitSubject | DeploymentSubject,
-            ) else None
+                review, opinion, review_fingerprint = await self.assigned_review(db, submission_id)
+            contract = value.scope.goal_contract
+            policy = contract.terms.acceptance_policy if contract is not None else None
+            external = None
+            if isinstance(policy, DeliveryAcceptancePolicy):
+                if policy.external_decision is not None:
+                    if review.outcome != "accepted":
+                        return await self.database.goals.settle_acceptance(
+                            submission_id, review, review_fingerprint, opinion, None,
+                        )
+                    try:
+                        external = await self.external_decision(submission_id)
+                    except (ConnectorError, TimeoutError):
+                        external = {"outcome": "temporary"}
+                else:
+                    merge = await self.merge_delivery(submission_id)
+                    if policy.stand is not None and merge is not None and merge.outcome == "merged":
+                        from .delivery_stand import observe
+
+                        await observe(self, row, value, merge)
+            observation = None
+            if isinstance(value.candidate.subject, GitSubject | DeliverySubject | DeploymentSubject):
+                try:
+                    observation = await self.observe(submission_id)
+                except (ConnectorError, TimeoutError):
+                    if external is None:
+                        raise
+                except PermissionError:
+                    if external is None or external.get("outcome") != "unverifiable":
+                        raise
             if observation is not None:
                 async with self.database.sessions.begin() as db:
                     await self.check(db, row, value)
                     await self.record(db, submission_id, "provider", identity(json.dumps(observation, sort_keys=True)), observation)
-            return await self.database.goals.settle_acceptance(submission_id, review, review_fingerprint, opinion, observation)
+            external_receipt = None
+            if external is not None:
+                outcome = external.get("outcome")
+                ci_ready = observation is not None and self._required_checks_ready(value, observation)[0]
+                final = outcome == "changes_requested" or (outcome == "accepted" and ci_ready)
+                if final:
+                    try:
+                        confirmed = await self.external_decision(submission_id)
+                    except (ConnectorError, TimeoutError):
+                        confirmed = {"outcome": "temporary"}
+                    external = confirmed
+                    confirmed_outcome = confirmed.get("outcome")
+                    record_decision = confirmed_outcome == "changes_requested"
+                    if confirmed_outcome == "accepted" and observation is not None and (
+                        self._required_checks_ready(value, observation)[0]
+                    ):
+                        record_decision = True
+                    if record_decision:
+                        external_receipt = await self.record_external_receipt(submission_id, value, confirmed)
+            return await self.database.goals.settle_acceptance(
+                submission_id, review, review_fingerprint, opinion, observation,
+                external_receipt=external_receipt,
+                external_status=external.get("outcome") if external is not None else None,
+            )
         except (FileNotFoundError, InvalidToken):
             await self.database.goals.block_acceptance(submission_id, "Required retained acceptance material is missing or corrupt.")
             return True
@@ -816,6 +1544,8 @@ class AcceptanceService:
     async def decision(
         self, db: AsyncSession, row: AcceptanceSubmission, value: Submission, review: ReviewReceipt,
         review_fingerprint: str | None, opinion: ReviewOpinion, observation: dict[str, Any] | None,
+        *, external_receipt: ExternalDecisionReceipt | None = None,
+        external_status: str | None = None,
     ) -> tuple[AcceptanceDecision, bool]:
         origin = await db.get(Turn, row.turn_id)
         assert origin is not None
@@ -827,8 +1557,9 @@ class AcceptanceService:
             "candidate": value.candidate.model_dump(mode="json"), "input_id": row.input_id,
             "answer_fingerprint": origin.result_fingerprint, "implementers": [i.model_dump() for i in value.implementers],
         })
+        receipt = review.model_dump(mode="json")
         await self.record(db, row.id, "review", review.reviewer.session_id, {
-            "receipt": review.model_dump(mode="json"), "answer_fingerprint": review_fingerprint,
+            "receipt": receipt, "answer_fingerprint": review_fingerprint,
         })
         terms = value.scope.goal_contract.terms if value.scope.goal_contract else None
         if terms is None:
@@ -837,14 +1568,25 @@ class AcceptanceService:
         checks: tuple[str, ...] = ()
         advisory: tuple[str, ...] = ()
         pending = False
-        if isinstance(value.candidate.subject, GitSubject | DeploymentSubject):
+        pipeline_mismatch = False
+        delivery = terms.acceptance_policy if isinstance(terms.acceptance_policy, DeliveryAcceptancePolicy) else None
+        external = delivery.external_decision if delivery is not None else None
+        if isinstance(value.candidate.subject, GitSubject | DeliverySubject | DeploymentSubject):
             if observation is None:
-                raise PermissionError("Provider observation is missing.")
-            provider = await self.record(db, row.id, "provider", identity(json.dumps(observation, sort_keys=True)), observation)
-            checks, advisory, check_receipts, pending = provider_checks(value, observation["observation"], provider.object_id)
-            receipts.update({r.receipt_id: r for r in check_receipts})
-            for receipt in check_receipts:
-                await self.record(db, row.id, "check", identity(provider.object_id, receipt.check), receipt.model_dump(mode="json"))
+                if external is None:
+                    raise PermissionError("Provider observation is missing.")
+            else:
+                provider = await self.record(db, row.id, "provider", identity(json.dumps(observation, sort_keys=True)), observation)
+                try:
+                    checks, advisory, check_receipts, pending = provider_checks(
+                        value, observation["observation"], provider.object_id,
+                    )
+                except DeliveryPipelineMismatch:
+                    pipeline_mismatch = True
+                else:
+                    receipts.update({r.receipt_id: r for r in check_receipts})
+                    for receipt in check_receipts:
+                        await self.record(db, row.id, "check", identity(provider.object_id, receipt.check), receipt.model_dump(mode="json"))
         elif isinstance(terms.acceptance_policy, ResearchAcceptancePolicy):
             await self.research_materials(db, row, value, dispatch.reviewer_turn_id)
             coverage = set(opinion.covered_items)
@@ -862,9 +1604,31 @@ class AcceptanceService:
                                   research_coverage=terms.acceptance_policy.coverage
                                   if isinstance(terms.acceptance_policy, ResearchAcceptancePolicy) else (),
                                   runtime_requirement=terms.runtime_requirement,
-                                  deployment=terms.deployment, operation=terms.operation,
+                                  deployment=terms.deployment,
+                                  delivery=delivery,
+                                  external_decision=external,
+                                  operation=terms.operation,
                                   required_deliverables=terms.required_deliverables)
-        if value.candidate.phase in {"runtime", "runnable", "operation"} and review.outcome == "accepted" and not pending and all(
+        if delivery is not None and external is None:
+            merge_receipt = await self._merge_record(db, row.id)
+            if merge_receipt is not None:
+                receipts[merge_receipt.receipt_id] = merge_receipt
+            if delivery.stand is not None:
+                from .delivery_stand import receipt, selected
+
+                stand_record = await receipt(self, db, row.id)
+                if stand_record is not None:
+                    stand_receipt = DeliveryStandReceipt.model_validate_json(await self.objects.get(stand_record.object_id))
+                    grant, _, target = selected(terms, value.scope.grants)
+                    if (stand_receipt.receipt_id, stand_receipt.grant_id, stand_receipt.target_sha256) != (
+                        stand_record.id, grant.id, target,
+                    ):
+                        raise PermissionError("The retained stand receipt does not match the admitted target.")
+                    receipts[stand_receipt.receipt_id] = stand_receipt
+        review_accepted = review.outcome == "accepted"
+        if external is not None and review_accepted and external_receipt is not None:
+            receipts[external_receipt.receipt_id] = external_receipt
+        if value.candidate.phase in OPERATOR_VERIFICATION_PHASES and review_accepted and not pending and all(
             item.state == "success" for item in receipts.values()
             if isinstance(item, CheckReceipt) and item.check in checks
         ):
@@ -872,7 +1636,46 @@ class AcceptanceService:
 
             for runtime_receipt in await receipt(self, db, row, value):
                 receipts[runtime_receipt.receipt_id] = runtime_receipt
-        return evaluate_acceptance(policy, tuple(receipts), trusted_receipts=receipts), pending
+        decision = evaluate_acceptance(policy, tuple(receipts), trusted_receipts=receipts)
+        if external is not None and not review_accepted:
+            return decision, False
+        checks_ready = bool(checks) and not pending and all(
+            any(item.check == name and item.state == "success" for item in receipts.values()
+                if isinstance(item, CheckReceipt)) for name in checks
+        )
+        external_pending = False
+        if pipeline_mismatch and external is not None:
+            external_status = "pipeline_mismatch"
+        if external is not None and external_receipt is not None:
+            if external_receipt.decision == "accepted" and observation is None:
+                decision = decision.with_gap("external_decision_pending")
+                external_pending = True
+        elif external is not None:
+            if external_status == "unverifiable":
+                decision = decision.with_gap("external_decision_unverifiable")
+            elif external_status == "machine_authority":
+                decision = decision.with_gap("external_decision_machine_authority")
+            elif external_status == "pipeline_mismatch":
+                decision = decision.with_gap("external_decision_pipeline_mismatch")
+            elif terms.deadline is not None and datetime.now(UTC) >= terms.deadline:
+                decision = decision.with_gap("external_decision_expired")
+            elif external_status == "accepted":
+                if observation is not None and not pending and not checks_ready:
+                    pass  # A failed required check blocks without a second external gap.
+                else:
+                    decision = decision.with_gap("external_decision_pending")
+                    external_pending = True
+            elif external_status in {"pending", "withdrawn", "temporary", None}:
+                decision = decision.with_gap("external_decision_pending")
+                external_pending = True
+            else:
+                decision = decision.with_gap("external_decision_unverifiable")
+        external_terminal = external is not None and not external_pending and not (
+            external_receipt is not None and external_receipt.decision == "accepted"
+        )
+        if external_terminal:
+            pending = False
+        return decision, pending or external_pending or tuple(gap.code for gap in decision.gaps) == ("delivery_stand_pending",)
 
 
 class ProviderChecks(NamedTuple):
@@ -882,25 +1685,37 @@ class ProviderChecks(NamedTuple):
     pending: bool
 
 
+class DeliveryPipelineMismatch(ValueError):
+    """The newest provider pipeline is not the pinned delivery pipeline."""
+
+
 def provider_checks(value: Submission, observation: dict[str, Any], reference: str) -> ProviderChecks:
     """Fail-closed current provider policy, independent of model-selected names."""
     subject = value.candidate.subject
     terms = value.scope.goal_contract.terms if value.scope.goal_contract else None
     policy = terms.acceptance_policy if terms else None
-    if not isinstance(subject, GitSubject | DeploymentSubject) or not isinstance(policy, GitAcceptancePolicy):
+    if isinstance(policy, DeliveryAcceptancePolicy) and isinstance(subject, DeliverySubject):
+        sha, source = subject.sha, policy.pipeline_source
+        ref = delivery_pipeline_ref(subject.iid, subject.source_branch, source)
+    elif isinstance(policy, GitAcceptancePolicy) and isinstance(subject, GitSubject | DeploymentSubject):
+        sha = subject.sha if isinstance(subject, GitSubject) else subject.source_sha
+        ref, source = policy.ref, policy.pipeline_source
+    else:
         raise PermissionError("GitLab policy/subject mismatch.")
-    sha = subject.sha if isinstance(subject, GitSubject) else subject.source_sha
     if observation.get("complete") is not True or any(observation.get(k) != expected for k, expected in (
-        ("project_id", policy.project_id), ("sha", sha), ("ref", policy.ref), ("source", policy.pipeline_source),
+        ("project_id", policy.project_id), ("sha", sha), ("ref", ref), ("source", source),
     )):
         raise ValueError("Provider observation is incomplete or does not match the owner-selected candidate.")
     pipeline = observation.get("pipeline")
     if not isinstance(pipeline, dict) or type(pipeline.get("id")) is not int:
         raise PermissionError("No applicable exact-SHA pipeline is available.")
     if any(str(pipeline.get(k)) != str(expected) for k, expected in (
-        ("project_id", policy.project_id), ("sha", sha), ("ref", policy.ref), ("source", policy.pipeline_source),
+        ("project_id", policy.project_id), ("sha", sha), ("ref", ref), ("source", source),
     )):
         raise PermissionError("Pipeline identity mismatch.")
+    if (isinstance(policy, DeliveryAcceptancePolicy) and policy.external_decision is not None
+            and isinstance(subject, DeliverySubject) and pipeline["id"] != subject.pipeline_id):
+        raise DeliveryPipelineMismatch("The observed pipeline is not the pinned delivery head pipeline.")
     known = {"created", "waiting_for_resource", "preparing", "pending", "running", "success", "failed",
               "canceled", "canceling", "skipped", "manual", "scheduled"}
     in_progress = {"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled", "canceling"}
@@ -936,7 +1751,7 @@ def provider_checks(value: Submission, observation: dict[str, Any], reference: s
                 raise ValueError("Malformed or duplicate provider check.")
             seen_ids.add((collection, item["id"]))
             for key, expected in (("project_id", policy.project_id), ("pipeline_id", pipeline["id"]),
-                                  ("sha", sha), ("ref", policy.ref), ("source", policy.pipeline_source)):
+                                  ("sha", sha), ("ref", ref), ("source", source)):
                 if key in item and str(item[key]) != str(expected):
                     raise ValueError("Provider check identity mismatch.")
             name, status = item["name"], item.get("status")
@@ -979,5 +1794,5 @@ def provider_checks(value: Submission, observation: dict[str, Any], reference: s
     # complete required evidence. A failed required check is returned as a
     # receipt, so the acceptance decision blocks it; identity, coverage and
     # required-failure evidence stay fail-closed above.
-    pending = any(current_states[name] in in_progress for name in required)
+    pending = any(current_states.get(name) in in_progress for name in required)
     return ProviderChecks(tuple(sorted(required)), tuple(sorted(advisory)), receipts, pending)

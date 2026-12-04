@@ -10,10 +10,10 @@ import tempfile
 from contextvars import ContextVar
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from .branding import Branding
@@ -27,6 +27,18 @@ from .runner_contracts import PreparedRunnerSlot, RunnerBinding, endpoint_key
 from .runtime_verification_contracts import SelfRuntimeBinding
 
 _operating_candidate: ContextVar[dict | None] = ContextVar("operating_candidate", default=None)
+
+# Discovered gateway identifiers grant the installer's initial authority only;
+# broader roles require an explicit route declaration.
+DISCOVERED_ROUTE_ROLES: tuple[str, ...] = ("admin",)
+UNPROVISIONED_MODELS = "The model catalog is not provisioned; read the gateway model list first."
+RETIRED_STATIC_CATALOG = (
+    "TASKONAUT_MODELS is retired; the gateway model list is the only model source. "
+    "Declare TASKONAUT_MODEL_ROUTES to narrow it."
+)
+RETIRED_SUBSCRIPTION_ROUTE = (
+    "Direct subscription routes are retired; configure the provider as a model at the LiteLLM gateway."
+)
 
 
 def validate_runner_configuration(bindings: list[RunnerBinding], capacity: list[PreparedRunnerSlot] | None = None) -> None:
@@ -45,9 +57,6 @@ def validate_runner_configuration(bindings: list[RunnerBinding], capacity: list[
     if (any(len(values) != len(set(values)) for values in (all_ids, storage, endpoints))
             or historical_storage.intersection(storage) or historical_endpoints.intersection(endpoints)):
         raise ValueError("Runner capacity identities, storage and endpoints must be unique")
-
-if TYPE_CHECKING:
-    from .openai_subscription import SubscriptionStore
 
 
 class Settings(BaseSettings):
@@ -112,12 +121,29 @@ class Settings(BaseSettings):
         default=64, ge=1, le=1000, validation_alias="TASKONAUT_SOURCE_TURN_CAPTURES",
     )
     default_model: str = Field(
-        default="openai/gpt-6-astra", validation_alias=AliasChoices("TASKONAUT_MODEL", "AGENT_MODEL")
+        # No catalogue fallback: a missing explicit model is never replaced.
+        default="", validation_alias=AliasChoices("TASKONAUT_MODEL", "AGENT_MODEL")
     )
-    model_catalog: str = Field(default="", validation_alias="TASKONAUT_MODELS")
+    model_catalog: str = Field(default="", exclude=True, validation_alias="TASKONAUT_MODELS")
     model_routes: list[InferenceRoute] = Field(
         default_factory=list, max_length=256, validation_alias="TASKONAUT_MODEL_ROUTES",
     )
+    _provisioned_routes: tuple[InferenceRoute, ...] | None = PrivateAttr(default=None)
+
+    @field_validator("model_catalog")
+    @classmethod
+    def retire_static_catalog(cls, value: str) -> str:
+        if value.strip():
+            raise ValueError(RETIRED_STATIC_CATALOG)
+        return ""
+
+    @field_validator("model_routes")
+    @classmethod
+    def gateway_routes_only(cls, routes: list[InferenceRoute]) -> list[InferenceRoute]:
+        if any(route.transport != "litellm" for route in routes):
+            raise ValueError(RETIRED_SUBSCRIPTION_ROUTE)
+        return routes
+
     temporal_address: str = Field(default="127.0.0.1:7233", validation_alias="TEMPORAL_ADDRESS")
     temporal_namespace: str = Field(default="default", validation_alias="TEMPORAL_NAMESPACE")
     temporal_queue: str = Field(default="taskonaut-native-v1", validation_alias="TEMPORAL_TASK_QUEUE")
@@ -230,20 +256,29 @@ class Settings(BaseSettings):
                 raise ValueError("A standing inference budget requires canonical PostgreSQL product admission.")
             for tariff in budget.tariffs:
                 try:
-                    route = self.route_for(tariff.alias)
+                    self.policy_route(tariff.alias)
                 except ValueError:
                     raise ValueError("Each budget tariff needs a configured model route.") from None
-                if route.transport != "litellm":
-                    raise ValueError("Subscription routes cannot carry a per-token budget tariff.")
         aliases = [route.alias for route in self.model_routes]
         if len(aliases) != len(set(aliases)):
             raise ValueError("Model route aliases must be unique.")
         if aliases and self.default_model not in aliases:
             raise ValueError("The default model must have an explicit route.")
+        for route in self.model_routes:
+            bound = route.decision_bound
+            if bound is not None and self.inference_output_limit is not None and (
+                bound.max_output_tokens > self.inference_output_limit
+            ):
+                raise ValueError("A Decisions output bound may not exceed the admitted output ceiling.")
+        if aliases and self.default_model and self.policy_route(self.default_model).protocol != "responses":
+            raise ValueError("The default model must use the Responses protocol.")
         if policy := self.inference_acceptance:
-            route = self.route_for(policy.selection.model)
-            if route.transport != "litellm":
-                raise ValueError("Inference qualification requires a gateway route with an enforceable output ceiling.")
+            try:
+                route = self.policy_route(policy.selection.model)
+            except ValueError:
+                raise ValueError("Inference qualification requires a configured model route.") from None
+            if route.protocol != "responses":
+                raise ValueError("Inference qualification supports only the Responses protocol.")
             validate_selection(route, policy.selection)
         if bool(self.worker_deployment) != bool(self.worker_build_id):
             raise ValueError("Worker deployment name and build ID must be configured together.")
@@ -262,34 +297,56 @@ class Settings(BaseSettings):
 
     @property
     def models(self) -> list[str]:
+        """The aliases provisioned for this process; never an invented fallback."""
+        return [route.alias for route in self._route_table()]
+
+    def provision_models(self, ids: tuple[str, ...]) -> None:
+        """Bind the gateway's actual model IDs to the declared route policy.
+
+        An empty route policy exposes each public gateway ID under its own name
+        with the closed initial role. A nonempty policy is a strict allowlist:
+        only declared routes whose model the gateway still lists are visible.
+        Replacing the table keeps one ordered view for the process lifetime.
+        """
+        listed = list(dict.fromkeys(ids))
         if self.model_routes:
-            return [route.alias for route in self.model_routes]
-        return list(dict.fromkeys([
-            self.default_model,
-            *(value.strip() for value in self.model_catalog.split(",") if value.strip()),
-        ]))
+            available = set(listed)
+            routes = [route for route in self.model_routes if route.model in available]
+        else:
+            routes = [
+                InferenceRoute(
+                    alias=model, model=model, transport="litellm", roles=DISCOVERED_ROUTE_ROLES,
+                )
+                for model in listed
+            ]
+        self._provisioned_routes = tuple(routes)
 
     def route_for(self, alias: str) -> InferenceRoute:
-        # Without an explicit route table, the configured gateway catalog remains
-        # gateway-only. This is a configuration default, never failure recovery.
+        for route in self._route_table():
+            if route.alias == alias:
+                return route
+        raise ValueError("Choose an explicitly enabled model route.")
+
+    def policy_route(self, alias: str) -> InferenceRoute:
+        """Declared route for offline budget, acceptance and build validation.
+
+        It reads no gateway and authorizes no inference: only provisioned routes
+        do that.
+        """
         for route in self.model_routes:
             if route.alias == alias:
                 return route
-        if not self.model_routes and alias in self.models:
-            return InferenceRoute(alias=alias, model=alias, transport="litellm")
-        raise ValueError("Choose an explicitly enabled model route.")
+        raise ValueError("The route policy declares no model with this alias.")
+
+    def _route_table(self) -> tuple[InferenceRoute, ...]:
+        if self._provisioned_routes is None:
+            raise ValueError(UNPROVISIONED_MODELS)
+        return self._provisioned_routes
 
     def authorize_model(self, alias: str, role: str) -> InferenceRoute:
         route = self.route_for(alias)
         route.authorize(role)
         return route
-
-    def subscription_store(self, account: str) -> SubscriptionStore:
-        from .openai_subscription import SubscriptionStore
-        from .security import Security
-        if not any(route.account == account for route in self.model_routes):
-            raise ValueError("Choose a configured subscription account.")
-        return SubscriptionStore(self.data_dir / "subscriptions", account, Security(self.master_key))
 
     @property
     def sqlalchemy_url(self) -> str:
@@ -337,8 +394,8 @@ class Settings(BaseSettings):
         return value
 
     def validate_worker(self, *, brokered: bool = False) -> None:
-        if not any(self.route_for(name).transport == "litellm" for name in self.models):
-            return
+        # Every admitted transport is the LiteLLM gateway, so its endpoint is
+        # required before provisioning and does not depend on the model list.
         if not self.gateway_url.strip():
             raise ValueError("Set LITELLM_API_BASE before starting an execution worker.")
         if not self.gateway_key.get_secret_value() and not (

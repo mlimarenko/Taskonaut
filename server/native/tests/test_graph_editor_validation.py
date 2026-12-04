@@ -10,6 +10,7 @@ from test_graph_historical_integrity import BASE_GRAPH
 
 from taskonaut.agent_graph_api import routes
 from taskonaut.agent_graph_service import AgentGraphs
+from taskonaut.inference_routes import InferenceRoute
 from taskonaut.models import User
 
 
@@ -18,7 +19,7 @@ class EditorValidationTests(unittest.IsolatedAsyncioTestCase):
         def no_database_access(*args, **kwargs):
             raise AssertionError("Validation must not open a database transaction")
 
-        route = SimpleNamespace(alias="test", authority_identity="route", authorize=lambda role: None)
+        route = InferenceRoute(alias="test", model="test", transport="litellm")
         settings = SimpleNamespace(model_request_limit=100, route_for=lambda alias: route)
         database = SimpleNamespace(settings=settings, sessions=no_database_access)
         database.graphs = AgentGraphs(database)
@@ -49,6 +50,48 @@ class EditorValidationTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/api/settings/agent-graphs/validate", json=definition)
         self.assertEqual(response.status_code, 422)
         self.assertEqual(response.json()["detail"][0]["loc"], ["body", "unknown_policy"])
+
+    async def test_preflight_reports_stable_wait_timeout_reason(self):
+        definition = copy.deepcopy(BASE_GRAPH)
+        definition["nodes"] = [
+            {
+                "kind": "wait",
+                "id": "worker",
+                "label": "Approval",
+                "wait": {"kind": "approval", "message": "Confirm the candidate."},
+                "timeout_seconds": 5000,
+                "reason": "Await the release manager.",
+                "outcomes": ["satisfied", "timeout", "unavailable"],
+                "limits": {"visits": 16, "inference_requests": 32, "deadline_seconds": 3600},
+            },
+            {
+                "kind": "condition",
+                "id": "gate",
+                "label": "Readiness",
+                "predicate": 'checks == "green"',
+                "outcomes": ["ready", "blocked", "missing", "error"],
+                "true_outcome": "ready",
+                "false_outcome": "blocked",
+                "missing_outcome": "missing",
+                "error_outcome": "error",
+            },
+        ]
+        definition["edges"] = [
+            {"id": "satisfied-gate", "source_node_id": "worker", "on_outcome": "satisfied", "target_node_id": "gate"},
+            {"id": "timeout-end", "source_node_id": "worker", "on_outcome": "timeout", "target_node_id": None},
+            {"id": "unavailable-end", "source_node_id": "worker", "on_outcome": "unavailable", "target_node_id": None},
+            *({"id": outcome, "source_node_id": "gate", "on_outcome": outcome, "target_node_id": None}
+              for outcome in ("ready", "blocked", "missing", "error")),
+        ]
+        response = await self.client.post("/api/settings/agent-graphs/validate", json=definition)
+        self.assertEqual(response.status_code, 422)
+        issues = response.json()["detail"]
+        self.assertEqual(len(issues), 1)
+        self.assertEqual({key: issues[0][key] for key in ("type", "loc", "msg")}, {
+            "type": "wait_timeout_exceeds_deadline",
+            "loc": ["body", "nodes", 0, "wait"],
+            "msg": "Wait timeout must be shorter than the node deadline.",
+        })
 
     async def test_preflight_bounds_subworkflow_contracts(self):
         definition = copy.deepcopy(BASE_GRAPH)

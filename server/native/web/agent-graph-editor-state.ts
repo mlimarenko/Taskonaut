@@ -122,3 +122,80 @@ export function incomingTransitions(nodes: readonly GraphNode[], edges: readonly
       sourceLabel: nodes.find(node => node.id === edge.source_node_id)?.label ?? edge.source_node_id,
     }))
 }
+
+const outcomeKey = (edge: GraphEdge) => `${edge.source_node_id}\u0000${edge.on_outcome}`
+
+/** A reference input whose producer was deleted can no longer resolve a visit. */
+function withoutNodeReferences(node: GraphNode, nodeId: string): GraphNode {
+  const inputs = Object.entries(node.inputs).filter(([, binding]) => binding.kind !== "reference" || binding.node_id !== nodeId)
+  if (node.kind === "evidence_gate" && node.rework?.from_nodes.includes(nodeId)) {
+    const from_nodes = node.rework.from_nodes.filter(id => id !== nodeId)
+    return { ...node, inputs: Object.fromEntries(inputs), rework: from_nodes.length ? { ...node.rework, from_nodes } : null }
+  }
+  if (inputs.length === Object.keys(node.inputs).length) return node
+  return { ...node, inputs: Object.fromEntries(inputs) }
+}
+
+/**
+ * Deleting this step would erase the last external declaration. An empty list
+ * is the historical "any external source starts at the dialog step" protocol,
+ * so removal must stay fail-closed rather than widen admission.
+ */
+export function nodeRemovalBlock(definition: AgentGraphDefinitionOutput, nodeId: string): "entries" | null {
+  if (definition.entries.length === 0) return null
+  return definition.entries.every(entry => entry.target_node_id === nodeId) ? "entries" : null
+}
+
+/**
+ * Delete one step from the authored draft. A transition that pointed at it goes
+ * away; an outcome keeps one explicit end only when no other target and no end
+ * remain for that outcome, so a fan-out is never left mixing an end with a
+ * target. Declarations naming the step or its outputs go with it.
+ */
+export function removeGraphNode(definition: AgentGraphDefinitionOutput, nodeId: string): AgentGraphDefinitionOutput {
+  if (nodeRemovalBlock(definition, nodeId)) return definition
+  const nodes = definition.nodes.filter(node => node.id !== nodeId)
+  if (nodes.length === definition.nodes.length || nodes.length === 0) return definition
+  // What stays for each outcome decides whether a removed target becomes an end.
+  const liveTargets = new Map<string, number>()
+  const ends = new Set<string>()
+  for (const edge of definition.edges) {
+    if (edge.source_node_id === nodeId || edge.target_node_id === nodeId) continue
+    if (edge.target_node_id === null) ends.add(outcomeKey(edge))
+    else liveTargets.set(outcomeKey(edge), (liveTargets.get(outcomeKey(edge)) ?? 0) + 1)
+  }
+  const removedEdges = new Set<string>()
+  const edges: GraphEdge[] = []
+  for (const edge of definition.edges) {
+    if (edge.source_node_id === nodeId) {
+      removedEdges.add(edge.id)
+      continue
+    }
+    if (edge.target_node_id !== nodeId) {
+      edges.push(edge)
+      continue
+    }
+    const outcome = outcomeKey(edge)
+    if ((liveTargets.get(outcome) ?? 0) > 0 || ends.has(outcome)) {
+      removedEdges.add(edge.id)
+      continue
+    }
+    edges.push({ ...edge, target_node_id: null })
+    ends.add(outcome)
+  }
+  let result_contract = definition.result_contract
+  if (result_contract && result_contract.terminal_edges.some(id => removedEdges.has(id))) {
+    const terminal_edges = result_contract.terminal_edges.filter(id => !removedEdges.has(id))
+    result_contract = terminal_edges.length ? { ...result_contract, terminal_edges } : null
+  }
+  return {
+    ...definition,
+    entry_node_id: definition.entry_node_id === nodeId ? nodes[0].id : definition.entry_node_id,
+    nodes: nodes.map(node => withoutNodeReferences(node, nodeId)),
+    edges,
+    entries: definition.entries.filter(entry => entry.target_node_id !== nodeId),
+    artifact_outputs: definition.artifact_outputs.filter(output => output.node_id !== nodeId),
+    needs: definition.needs.filter(need => need.node_id !== nodeId && need.source_node_id !== nodeId),
+    result_contract,
+  }
+}

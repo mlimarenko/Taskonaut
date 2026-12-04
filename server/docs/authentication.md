@@ -13,26 +13,29 @@ authentication succeeds.
 
 ### Offline sign-in policy change
 
-A saved policy is normally changed in Settings by an authenticated
-administrator. When no browser administrator session exists, for example after a
-recovery that lost the only session, one bounded operator command performs the
-same change through the same owner (`app.authentication.apply_policy_in`), so
-there is no second mutation path:
+A signed-in administrator normally changes the policy in Settings. If the
+administrator cannot sign in, an installation operator can use the API role's
+CLI. It uses the same policy writer as Settings and requires an existing-product
+installation with verified schemas.
 
-```sh
-kubectl -n taskonaut exec -i deploy/api-server -- python -m taskonaut.product_auth_cli status < body.json
-kubectl -n taskonaut exec -i deploy/api-server -- python -m taskonaut.product_auth_cli policy < body.json
+Set `NAMESPACE` and `API_DEPLOYMENT` to the installation's namespace and API
+deployment. In `status.json`, use only the protocol and the two installed schema
+names. For example:
+
+```json
+{"protocol": 1, "native_schema": "taskonaut_native", "product_schema": "taskonaut"}
 ```
 
-The command reads one bounded JSON document from stdin and prints one JSON
-receipt. It runs only with `TASKONAUT_PRODUCT_MODE=existing` and the `api` role,
-after the ordinary startability gate and the verified schema receipt, and only
-for the installation's own product and native schema names. `status` reports the
-stored policy, its revision, local/SSO readiness, supported modes, the
-administrator list and whether a workspace password is configured; it never
-prints the password.
+```sh
+kubectl -n "$NAMESPACE" exec -i "deploy/$API_DEPLOYMENT" -- python -m taskonaut.product_auth_cli status < status.json
+```
 
-`policy` requires the expected before-image:
+`status` reports the stored policy and revision, local/SSO readiness, supported
+modes, administrators and whether a password is configured. It does not print the password.
+
+For an authorized change, use a separate `policy.json`. Take `expected_revision`
+and `expected_policy` from the status response; replace the example administrator
+and reason:
 
 ```json
 {"protocol": 1, "native_schema": "taskonaut_native", "product_schema": "taskonaut",
@@ -40,10 +43,14 @@ prints the password.
  "actor": "admin@example.org", "reason": "recover browser sign-in"}
 ```
 
+```sh
+kubectl -n "$NAMESPACE" exec -i "deploy/$API_DEPLOYMENT" -- python -m taskonaut.product_auth_cli policy < policy.json
+```
+
 The write holds the same exclusive schema advisory lock as the Settings route,
 re-reads the policy row inside that lock, refuses a stale revision, a mode whose
-credential is not configured (`local`/`both` need `WORKSPACE_PASSWORD`, `sso`
-needs OIDC) and any change that would leave no usable administrator, then
+credential is not configured (`local` needs `WORKSPACE_PASSWORD`, `sso` needs
+OIDC, and `both` needs both) and any change that would leave no usable administrator, then
 increments the revision, records `operator:<email>` in `updated_by` and the time
 in `updated_at`, and clears pending login states. The policy row durably records
 only that operator string and the time: `reason` is receipt-only and is not
@@ -125,46 +132,35 @@ access through a saved identity or personal Slack connection. Apply the same
 configuration to every service; this is local policy enforcement, not live IdP
 introspection.
 
-### Reviewed identity migration required before activation
+### Identity bindings on the fresh baseline
 
-The source adaptation requires a canonical `external_identities` table with
-`issuer`, `subject`, `email`, `user_id` and `created_at` columns. Its primary key
-is `(issuer, subject)`; `(issuer, user_id)` and `(issuer, email)` must be unique,
-and `user_id` references the existing `users.id`.
+`external_identities` is part of the single fresh source baseline, not a
+historical migration target. `server/app/schema_migrations.py` keeps
+`SCHEMA_REVISION = 2` and lists `external_identities` in `COMPONENTS`;
+`server/app/schema_initializers.py` creates the table only when it is absent.
+The native baseline is `taskonaut-baseline-v1` in
+`server/native/src/taskonaut/product_schema.py`. There is no in-place conversion
+from the historical `access_identities` relation and no revision 23. Provisioning
+admits only an empty source namespace or the exact clean/dirty baseline receipt;
+see [fresh baseline provisioning](schema-migrations.md).
 
-Migrate existing Access bindings into this relation and install explicitly
-reviewed issuer-subject bindings for historical accounts before activating the
-new authentication path. Preserve historical `google:` and `cloudflare:` account
-IDs, ownership, credentials, role assignments and Slack links. The old Google
-cookie/route is not an alternate sign-in path; users must sign in again.
-New OIDC accounts use an issuer-subject-derived `oidc:` ID in the same directory.
-An unbound subject asserting an existing account's email is rejected, not adopted.
-Changed email, subject collisions and ambiguous mappings require review.
+The table has `issuer`, `subject`, `email`, `user_id` and `created_at`. Its
+primary key is `(issuer, subject)`; `(issuer, user_id)` and `(issuer, email)` are
+unique; `user_id` references `users.id`.
 
-Canonical source schema revision 23 provisions this relation on fresh installs.
-For existing PostgreSQL installations, drain and stop all runtime owners, back up
-the database and run `python -m app.schema_migrations --apply` from the target
-release with the original database/schema and signing/encryption keys. This
-maintenance transition renames `access_identities` in place, preserving every
-binding and constraint; it neither copies a second directory nor guesses Google
-subjects. If both binding tables exist, migration refuses to reconcile them and
-keeps the schema dirty until an operator reviews the conflict. Compatibility
-floor 23 prevents old verified binaries and old migrators from reopening it.
-It is not an online/additive migration. SQLite local trials initialize the same
-canonical table and upgrade an existing binding table transactionally.
+`Store.external_identity` in `server/app/db.py` is the product enrollment path.
+A new account is created from the configured provider's verified issuer, subject
+and email only when no `google`, `cloudflare` or `oidc` user has that email and
+the issuer has no binding for it. `external_actor_in` confirms a
+returning binding against the same issuer, subject, canonical email and user.
+An unbound subject asserting an existing account's email is rejected, not
+adopted. A same-email account or subject collision requires administrator review.
+Subject and email come only from the configured provider's verified claims, never
+from chat text or another provider. No callback or native projection installs
+historical-account bindings, and this baseline has no manual SQL rebinding
+procedure.
 
-After the structural migration, existing Google accounts are deliberately unable
-to sign in until their issuer-subject bindings have been reviewed and installed.
-An operator must verify the configured provider's immutable subject independently
-for the exact existing account ID, then insert the reviewed issuer, subject,
-canonical email, unchanged user ID and review timestamp into `external_identities`
-under maintenance ownership. An asserted same-email callback is not that review.
-Preserve any existing Cloudflare binding exactly; it is already issuer-qualified.
-No callback or native projection installs historical-account bindings.
-
-Do not reopen OIDC ingress until the administrator binding is installed and
-independent access-control/data-preservation acceptance is complete. Live
-configured-provider login and target verification remain deployment checks.
+Live configured-provider login and target verification remain deployment checks.
 
 ## Machine API clients
 

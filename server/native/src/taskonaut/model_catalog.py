@@ -8,7 +8,7 @@ from typing import Literal, get_args, get_origin
 from openai.types.shared import ReasoningEffort as SDKReasoningEffort
 from pydantic import BaseModel, ConfigDict, Field
 
-from .inference_routes import InferenceRoute, InferenceTransport
+from .inference_routes import InferenceProtocol, InferenceRoute, InferenceTransport
 
 
 class ReasoningEffort(StrEnum):
@@ -36,9 +36,13 @@ class ModelDescriptor(BaseModel):
     provider: str
     model_id: str
     transport: InferenceTransport
+    protocol: InferenceProtocol
     supported_efforts: tuple[ReasoningEffort, ...]
     default_effort: ReasoningEffort | None
     capability_source: str | None
+    # None means the gateway has no documented output bound, so the route is
+    # visible but not admitted for Decisions inference.
+    decision_output_tokens: int | None
 
 
 # Public capability facts from OpenAI's immutable Codex model catalog. These do
@@ -74,21 +78,26 @@ def describe_model(route: InferenceRoute) -> ModelDescriptor:
     known = _OPENAI_MODELS.get(route.model) if route.transport == "openai_subscription" else None
     efforts = tuple(value for value in known[1] if value.value in _SDK_EFFORTS) if known else ()
     default = known[2] if known and known[2] in efforts else None
+    bound = route.decision_bound
     return ModelDescriptor(
         alias=route.alias,
         label=route.label or (known[0] if known else route.model),
         provider=route.provider or ("OpenAI" if route.transport == "openai_subscription" else "LiteLLM"),
         model_id=route.model,
         transport=route.transport,
+        protocol=route.protocol,
         supported_efforts=efforts,
         default_effort=default,
         capability_source=OPENAI_CATALOG_SOURCE if known else None,
+        decision_output_tokens=bound.max_output_tokens if bound else None,
     )
 
 
 def validate_selection(route: InferenceRoute, selection: ModelSelection) -> None:
-    """Reject unsupported explicit effort before any model request is constructed."""
+    """Reject a route or effort that the agent/Responses path cannot serve."""
     if selection.model != route.alias:
         raise ValueError("The model selection does not match its configured route.")
+    if route.protocol != "responses":
+        raise ValueError("The selected route does not serve agent model inference.")
     if selection.effort is not None and selection.effort not in describe_model(route).supported_efforts:
         raise ValueError("The selected model does not support this reasoning effort.")

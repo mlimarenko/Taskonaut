@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from "react"
+import React, { useEffect, useId, useRef, useState } from "react"
 import { SkillMarkdown } from "./skill-markdown"
-import { Check, ChevronDown, ChevronRight, Circle, ExternalLink, Terminal, X } from "lucide-react"
+import { Check, ChevronDown, ChevronRight, Circle, Copy, ExternalLink, Terminal, X } from "lucide-react"
 import { Button } from "@piping-space/ui"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import type { Turn } from "./conversation-state"
@@ -8,7 +8,8 @@ import type { LiveTranscript } from "./live-transcript"
 import { AgentAvatar } from "./workspace"
 import { currentWorkTool, liveWorkText, workItems, type AgentProgress, type ToolProgress, type WorkEntry, type WorkSegment } from "./work-timeline"
 import type { ActionSelection } from "./workspace-types"
-import { useI18n, t, formatNumber } from "./i18n"
+import { useI18n, t, formatDate, formatNumber } from "./i18n"
+import { closeDetailsOnEscape, closeLayerOnEscape } from "./disclosure"
 import { toolLabel } from "./tool-labels"
 import { TurnFailure, type TurnFailureInput } from "./turn-failure"
 import "./turn-progress.css"
@@ -29,7 +30,7 @@ export function ModelEvidence({ turn }: { turn: Turn }) {
       ? <dl className="model-evidence-metrics">{available.map(({ key, label, value }) =>
         <div key={key}><dt>{label}</dt><dd>{counter(value)}</dd></div>)}</dl>
       : <p className="model-evidence-empty">{t("workspace.modelEvidenceEmpty")}</p>}
-    <details className="model-evidence-details">
+    <details className="model-evidence-details" onKeyDown={closeDetailsOnEscape}>
       <summary>{t("workspace.modelEvidenceDetails")}</summary>
       <dl>{entries.map(({ key, label, value }) => <React.Fragment key={key}><dt>{label}</dt><dd>{counter(value)}</dd></React.Fragment>)}</dl>
       <p className="muted">{t("workspace.modelEvidenceDescription")}</p>
@@ -40,7 +41,7 @@ function statusLabel(status: string) {
   const labels: Record<string, string> = {
     running: t("workspace.statusWorking"), starting: t("workspace.statusStarting"), completed: t("workspace.statusCompleted"), failed: t("workspace.statusFailed"), interrupted: t("workspace.statusInterrupted"), stopped: t("workspace.statusStopped"), stopping: t("workspace.progressStopping"), waiting: t("workspace.statusWaiting"), queued: t("workspace.statusQueued"), saving: t("workspace.progressSaving"), idle: t("workspace.statusIdle"),
   }
-  return labels[status] ?? status
+  return labels[status] ?? t("goals.workUnknown")
 }
 function duration(start?: string | number | null, end?: string | number | null): string {
   const from = typeof start === "number" ? start : Date.parse(start ?? "")
@@ -79,9 +80,12 @@ function ToolList({ tools, onAction, selectedAction, turnId, agent }: { tools: T
 function ToolGroup({ tools, ...controls }: { tools: ToolProgress[] } & ActionControls) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
   const running = tools.some(tool => tool.status === "running")
-  return <Collapsible open={open} onOpenChange={setOpen} className="work-tool-group">
-    <CollapsibleTrigger asChild><Button type="button" variant="ghost" className="work-detail-toggle">
+  return <Collapsible open={open} onOpenChange={setOpen} className="work-tool-group" onKeyDown={event => {
+    if (open) closeLayerOnEscape(event, () => { setOpen(false); trigger.current?.focus({ preventScroll: true }) })
+  }}>
+    <CollapsibleTrigger asChild><Button ref={trigger} type="button" variant="ghost" className="work-detail-toggle">
       <Terminal size={14} aria-hidden="true" />
       <span>{t("workspace.actionCount", { count: tools.length })}</span>
       {running && <span className="running-dot" aria-hidden="true" />}
@@ -96,12 +100,15 @@ function AgentWork({ agent, now, onOpen, ...controls }: {
 } & ActionControls) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
   const working = ["running", "starting", "stopping"].includes(agent.status)
   const elapsed = duration(agent.created_at, working ? now : agent.updated_at)
   const currentTool = agent.tools.filter(tool => tool.status === "running").at(-1)
-  return <Collapsible open={open} onOpenChange={setOpen} className="work-agent" data-agent-id={agent.id}>
+  return <Collapsible open={open} onOpenChange={setOpen} className="work-agent" data-agent-id={agent.id} onKeyDown={event => {
+    if (open) closeLayerOnEscape(event, () => { setOpen(false); trigger.current?.focus({ preventScroll: true }) })
+  }}>
     <div className="work-agent-heading">
-      <CollapsibleTrigger asChild><Button type="button" variant="ghost" className="work-detail-toggle">
+      <CollapsibleTrigger asChild><Button ref={trigger} type="button" variant="ghost" className="work-detail-toggle">
         <AgentAvatar avatar={agent.avatar} />
         <strong>{agent.name}</strong>
         <span className="work-agent-state">{statusLabel(agent.status)}{elapsed ? ` · ${elapsed}` : ""}</span>
@@ -126,8 +133,9 @@ function AgentWork({ agent, now, onOpen, ...controls }: {
 }
 
 /** Show the live preview in the thread and the saved activity on demand. */
-export function TurnProgress({ segment, entry, live, visible, request, onSubagent, canOpenChildChat, onContentChange, onAction, selectedAction, runStatusInBar = false, failure }: {
+export function TurnProgress({ segment, runNumber, entry, live, visible, request, onSubagent, canOpenChildChat, onContentChange, onAction, selectedAction, runStatusInBar = false, failure, trace, currentTrace, linkedVisit }: {
   segment: WorkSegment; entry?: WorkEntry; live?: LiveTranscript; visible: boolean
+  runNumber: number
   request: (turn: Turn) => Promise<void>
   onSubagent?: (agent: AgentProgress) => void
   canOpenChildChat: boolean
@@ -137,6 +145,9 @@ export function TurnProgress({ segment, entry, live, visible, request, onSubagen
   runStatusInBar?: boolean
   /** The failed turn this segment belongs to, with its diagnostics entry. */
   failure?: TurnFailureInput
+  trace?: React.ReactNode
+  currentTrace: boolean
+  linkedVisit: number | null
 }) {
   const { t } = useI18n()
   const { turn, earlier, hasFinalAnswer } = segment
@@ -144,7 +155,12 @@ export function TurnProgress({ segment, entry, live, visible, request, onSubagen
   const statusInBar = runStatusInBar && !earlier
   const preview = visible ? liveWorkText(segment, live) : undefined
   // The preview stays in the thread. Saved activity opens on demand.
-  const [open, setOpen] = useState(false)
+  const [disclosure, setDisclosure] = useState({ linked: linkedVisit, open: linkedVisit !== null })
+  const open = disclosure.open || (linkedVisit !== null && linkedVisit !== disclosure.linked)
+  if (disclosure.linked !== linkedVisit) setDisclosure({ linked: linkedVisit, open })
+  const disclosureId = useId()
+  const trigger = useRef<HTMLButtonElement>(null)
+  const [copyState, setCopyState] = useState<"copied" | "failed">()
   const [now, setNow] = useState(Date.now)
   const requested = useRef("")
   useEffect(() => {
@@ -162,10 +178,13 @@ export function TurnProgress({ segment, entry, live, visible, request, onSubagen
     : item.kind === "tools" ? item.tools.map(tool => `${tool.id}:${tool.status}`).join(",")
       : `${item.id}:${item.agent.status}:${item.agent.updated_at}`).join("|")
   useEffect(() => { if (visible) onContentChange?.() }, [signature, visible, onContentChange])
-  const elapsed = duration(segment.after ?? turn.created_at, segment.before ?? turn.finished_at ?? now)
-  const label = statusInBar ? t("chat.turnLog") : earlier ? t("workspace.progressActivity") : hasFinalAnswer ? t("workspace.progressWorked")
-    : running ? t("workspace.statusWorking") : turn.status === "waiting" ? t("workspace.waitingResponse")
-      : failure ? t("workspace.progressActivity") : turn.status === "failed" ? t("workspace.workError") : turn.status === "stopped" ? t("workspace.workStopped") : t("workspace.progressActivity")
+  const started = segment.after ?? Date.parse(turn.created_at)
+  const date = Number.isFinite(started) ? formatDate(started, { dateStyle: "medium", timeStyle: "medium" }) : undefined
+  const elapsed = duration(started, segment.before ?? turn.finished_at ?? (running && !statusInBar ? now : undefined))
+  const runLabel = t("workspace.runNumber", { number: formatNumber(runNumber) })
+  const label = earlier ? t("workspace.runBeforeGuidance", { run: runLabel })
+    : segment.after !== null ? t("workspace.runAfterGuidance", { run: runLabel })
+      : hasFinalAnswer ? t("workspace.runForAnswer", { run: runLabel }) : runLabel
   const latest = items.filter(item => item.kind === "message").at(-1)
   // Steering splits history, but an earlier action or subagent can still be
   // running. Describe that work in the current segment without moving its card.
@@ -178,26 +197,38 @@ export function TurnProgress({ segment, entry, live, visible, request, onSubagen
   const activeWork = continuingAgents.length
     ? t("workspace.agentsWorking", { count: continuingAgents.length, names: continuingAgents.map(agent => agent.name).join(", ") })
     : !items.length && currentTool ? `${toolLabel(currentTool.name)}…` : undefined
-  // A shared background refresh is not new activity in every historical segment.
-  const showActivity = !statusInBar || items.length > 0 || Boolean(activeWork || entry?.error)
-  if (turn.status === "queued" || (earlier && !items.length) || (!preview && !showActivity)) return null
-  return <section className={`turn-progress ${running ? "is-working" : "is-finished"}`}
-     aria-label={t("workspace.workProgress")} data-turn-id={turn.id} data-segment-id={segment.id}>
+  if (turn.status === "queued") return null
+  return <Collapsible asChild open={open} onOpenChange={open => setDisclosure({ linked: linkedVisit, open })}
+    onKeyDown={event => {
+      if (open) closeLayerOnEscape(event, () => {
+        setDisclosure({ linked: linkedVisit, open: false })
+        trigger.current?.focus({ preventScroll: true })
+      })
+    }}><section className={`turn-progress ${running ? "is-working" : "is-finished"}`}
+     aria-label={label} data-turn-id={turn.id} data-segment-id={segment.id}>
     {failure && <TurnFailure key={failure.turn.id} {...failure} />}
     {preview && <div className="turn-progress-preview">
       <p className="turn-progress-preview-label">{t(preview.draftAnswer ? "chat.answerDraft" : "chat.liveProgress")}</p>
       <div className="message-content">{preview.text}</div>
     </div>}
-    {showActivity && <Collapsible open={open} onOpenChange={setOpen}>
-      <CollapsibleTrigger asChild><Button type="button" variant="ghost" className="turn-progress-toggle">
-        {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-        <span>{!earlier && !statusInBar && elapsed ? t("workspace.progressDuration", { label, duration: elapsed }) : label}</span>
-        {running && !statusInBar && <span className="running-dot" aria-hidden="true" />}
-      </Button></CollapsibleTrigger>
-       {!preview && !open && running && latest?.kind === "message" && <div className="turn-progress-latest message-content">
+    {!preview && !open && running && latest?.kind === "message" && <div className="turn-progress-latest message-content">
         <SkillMarkdown>{latest.message.text}</SkillMarkdown>
-      </div>}
-      <CollapsibleContent className="turn-progress-history">
+    </div>}
+    <CollapsibleTrigger asChild aria-controls={`${disclosureId}-log`}>
+      <Button ref={trigger} type="button" variant="ghost" className="turn-progress-toggle">
+        {open ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
+        <span className="turn-progress-caption"><span>{label}</span>
+          <span className="turn-progress-meta">
+            {!earlier && !statusInBar && <span>{statusLabel(turn.status)}</span>}
+            {date && <time dateTime={new Date(started).toISOString()}>{date}</time>}
+            {elapsed && <span>{elapsed}</span>}
+          </span>
+        </span>
+      </Button>
+    </CollapsibleTrigger>
+    <CollapsibleContent forceMount hidden={!open} className="turn-progress-history" id={`${disclosureId}-log`}>
+        {trace && (currentTrace || open) && trace}
+        {open && <>
         {items.map(item => item.kind === "message"
           ? <div className="turn-progress-entry message-content" key={item.id}>
             <SkillMarkdown>{item.message.text}</SkillMarkdown>
@@ -205,17 +236,28 @@ export function TurnProgress({ segment, entry, live, visible, request, onSubagen
           : item.kind === "tools" ? <ToolGroup key={item.id} tools={item.tools} turnId={turn.id} onAction={onAction} selectedAction={selectedAction} />
             : <AgentWork key={item.id} agent={item.agent} now={running ? now : Date.now()} onOpen={item.agent.session_id && !canOpenChildChat ? undefined : onSubagent} turnId={turn.id} onAction={onAction} selectedAction={selectedAction} />)}
         {activeWork && <p className="muted" role="status">{activeWork}</p>}
-        {!items.length && !activeWork && !entry?.error && <p className="muted">{running
-          ? segment.after !== null ? t("workspace.continuingTask") : t("workspace.waitingFirstUpdate")
-          : entry?.loading ? t("workspace.loadingSavedActivity") : t("workspace.noProgress")}</p>}
+        {!items.length && !activeWork && !entry?.error && <p className="muted" role="status">{entry?.loading || !entry?.data && !running
+          ? t("workspace.loadingSavedActivity") : running
+            ? segment.after !== null ? t("workspace.continuingTask") : t("workspace.waitingFirstUpdate")
+            : t("workspace.noProgress")}</p>}
         {entry?.error && <p className="error" role="alert">{t("workspace.refreshWorkError")}
           <Button variant="ghost" size="sm" onClick={() => void request(turn)}>{t("workspace.retry")}</Button></p>}
          {(entry?.data?.tools_limited || entry?.data?.subagents_limited) && <p className="muted">{t("workspace.recentWorkDetails")}</p>}
-         {!earlier && !statusInBar && (turn.model || recordedUsage) && <details className="turn-evidence">
+         {!earlier && (turn.model || recordedUsage) && <details className="turn-evidence" onKeyDown={closeDetailsOnEscape}>
            <summary>{t("workspace.modelAndUsage")}<span className="turn-evidence-model">{turn.model || t("workspace.unavailable")}</span></summary>
            <ModelEvidence turn={turn} />
          </details>}
-       </CollapsibleContent>
-    </Collapsible>}
-  </section>
+        <details className="turn-evidence" onKeyDown={closeDetailsOnEscape}>
+          <summary>{t("workspace.diagnostics")}</summary>
+          <dl className="turn-progress-identifiers"><div><dt>{t("workspace.turnId")}</dt><dd><code>{turn.id}</code>
+            <Button type="button" size="sm" variant="ghost" onClick={async () => {
+              try { await navigator.clipboard.writeText(turn.id); setCopyState("copied") }
+              catch { setCopyState("failed") }
+            }}><Copy size={14} aria-hidden="true" />{t("workspace.copyTurnId")}</Button>
+            <span role="status">{copyState ? t(copyState === "copied" ? "workspace.copiedTurnId" : "workspace.copyTurnIdFailed") : null}</span>
+          </dd></div></dl>
+        </details>
+        </>}
+    </CollapsibleContent>
+  </section></Collapsible>
 }

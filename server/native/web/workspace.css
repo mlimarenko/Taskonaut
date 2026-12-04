@@ -18,7 +18,7 @@
 .workspace-picker .workspace-picker-heading h3 { margin: 0; flex: 1; color: var(--ui-foreground); font-size: 11px; font-weight: 400; letter-spacing: .16em; text-transform: uppercase; }
 .workspace-picker .workspace-picker-heading > span { color: var(--ui-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .workspace-picker .workspace-picker-heading > button { flex: none; height: 26px; width: 26px; min-height: 26px; padding: 0; }
-.workspace-picker .workspace-picker-row { display: flex; align-items: center; min-width: 0; gap: 2px; border-radius: 8px; }
+.workspace-picker .workspace-picker-row { display: flex; align-items: center; min-width: 0; gap: 2px; border-radius: var(--ui-radius-row); }
 .workspace-picker .workspace-picker-row:is(:hover, :focus-within) { background: var(--ui-secondary); }
 .workspace-picker .workspace-resource-action {
   display: flex;
@@ -31,7 +31,7 @@
   min-height: 44px;
   height: auto;
   padding: 4px 8px;
-  border-radius: 8px;
+  border-radius: var(--ui-radius-row);
   text-align: start;
   white-space: normal;
   font-weight: 400;
@@ -54,12 +54,12 @@
 .workspace-picker button:focus-visible,
 .workspace-subagent-panel :is(button, a, summary):focus-visible,
 .workspace-link-dialog :is(button, input):focus-visible { outline-offset: -2px; }
-.workspace-agent-avatar { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 8px; background: var(--ui-secondary); color: var(--ui-primary); }
+.workspace-agent-avatar { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: var(--ui-radius-field); background: var(--ui-secondary); color: var(--ui-primary); }
 .workspace-agent-avatar.avatar-1 { color: var(--ui-success); }
 .workspace-agent-avatar.avatar-2 { color: var(--ui-warning); }
 .workspace-agent-avatar.avatar-3 { color: var(--ui-foreground); }
-.workspace-picker .workspace-agent-avatar { width: 24px; height: 24px; border-radius: 6px; }
-.workspace-picker-error { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px; margin-bottom: 8px; border: 1px solid var(--ui-danger-border); border-radius: 8px; background: var(--ui-danger-bg); color: var(--ui-danger); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.workspace-picker .workspace-agent-avatar { width: 24px; height: 24px; }
+.workspace-picker-error { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px; margin-bottom: 8px; border: 1px solid var(--ui-danger-border); border-radius: var(--ui-radius-surface); background: var(--ui-danger-bg); color: var(--ui-danger); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 
 /* This dialog opens from a Popover, which the shared theme places at 1002. */
 .pui-dialog-overlay:has(+ .workspace-link-dialog) { z-index: 1004; }

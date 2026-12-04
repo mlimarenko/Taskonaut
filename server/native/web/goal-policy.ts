@@ -29,12 +29,20 @@ export type GoalPolicyDraft = {
   effects: Effect[]
   deadline: string
   phase: EngineeringGoalTermsInput["acceptance_phase"]
-  policy: "none" | "git" | "research" | "browser"
+  policy: "none" | "git" | "delivery" | "research" | "browser"
   grant: string
   project: string
   ref: string
   pipeline: string
   checks: string
+  expectedTargetProtected: boolean
+  externalDecision: boolean
+  structuredReview: boolean
+  externalMarker: string
+  externalApprovers: string
+  verifyStand: boolean
+  standGrant: string
+  standResultSha: string
   coverage: string
   browserTarget: string
   browserOrigins: string
@@ -51,16 +59,30 @@ export type GoalPolicyDraft = {
   artifact: string
   sha: string
   deliverables: RequiredDeliverableInput[]
+  deployment: EngineeringGoalTermsOutput["deployment"]
+  operation: EngineeringGoalTermsOutput["operation"]
 }
 
 export function goalPolicyDraft(terms: EngineeringGoalTermsOutput | null | undefined): GoalPolicyDraft {
   const policy = terms?.acceptance_policy
+  const shared = policy?.kind === "git" || policy?.kind === "delivery" ? policy : null
+  const stand = policy?.kind === "delivery" ? policy.stand : null
   return {
     enabled: Boolean(terms), targets: terms?.allowed_targets.join("\n") ?? "", effects: [...(terms?.allowed_effects ?? [])],
     deadline: terms?.deadline ?? "", phase: terms?.acceptance_phase ?? "source", policy: policy?.kind ?? "none",
-    grant: policy?.kind === "git" ? policy.grant_id : "", project: policy?.kind === "git" ? policy.project_id : "",
-    ref: policy?.kind === "git" ? policy.ref : "", pipeline: policy?.kind === "git" ? policy.pipeline_source : "",
-    checks: policy?.kind === "git" ? policy.extra_required_checks.join("\n") : "",
+    grant: shared?.grant_id ?? "", project: shared?.project_id ?? "",
+    ref: shared ? (shared.kind === "git" ? shared.ref : shared.target_branch) : "",
+    pipeline: shared?.pipeline_source ?? "",
+    checks: shared?.extra_required_checks.join("\n") ?? "",
+    expectedTargetProtected: policy?.kind === "delivery" ? policy.expected_target_protected : true,
+    externalDecision: policy?.kind === "delivery" && Boolean(policy.external_decision),
+    structuredReview: policy?.kind === "delivery" && Boolean(policy.structured_review),
+    externalMarker: policy?.kind === "delivery" && policy.external_decision ? policy.external_decision.marker : "taskonaut-decision",
+    externalApprovers: policy?.kind === "delivery" && policy.external_decision
+      ? policy.external_decision.approvers.map(item => `${item.user_id} ${item.username}`).join("\n") : "",
+    verifyStand: Boolean(stand),
+    standGrant: stand?.grant_id ?? "",
+    standResultSha: stand?.result_sha256 ?? "",
     coverage: policy?.kind === "research" ? policy.coverage.join("\n") : "",
     browserTarget: policy?.kind === "browser" ? policy.target_url : "",
     browserOrigins: policy?.kind === "browser" ? policy.allowed_origins.join("\n") : "",
@@ -76,6 +98,8 @@ export function goalPolicyDraft(terms: EngineeringGoalTermsOutput | null | undef
     runtime: Boolean(terms?.runtime_requirement), runtimeTarget: terms?.runtime_requirement?.target ?? "",
     artifact: terms?.runtime_requirement?.artifact_id ?? "", sha: terms?.runtime_requirement?.source_sha ?? "",
     deliverables: [...(terms?.required_deliverables ?? [])],
+    deployment: terms?.deployment ? { ...terms.deployment } : null,
+    operation: terms?.operation ? { ...terms.operation } : null,
   }
 }
 
@@ -88,6 +112,29 @@ function identifier(value: string): string {
   const result = value.trim()
   if (!result || result.length > 512) throw new InterfaceError("goalPolicy.requiredFields")
   return result
+}
+export function externalDecision(draft: Pick<GoalPolicyDraft, "externalMarker" | "externalApprovers">) {
+  const marker = draft.externalMarker.trim()
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$/.test(marker)) throw new InterfaceError("goalPolicy.invalidApprovers")
+  const ids = new Set<number>()
+  const approvers = lines(draft.externalApprovers, 32, 255).map(line => {
+    const parts = line.split(/\s+/)
+    const rawId = parts[0] ?? "", username = parts[1] ?? ""
+    const userId = Number(rawId)
+    if (parts.length !== 2 || !/^[1-9][0-9]*$/.test(rawId) || !Number.isSafeInteger(userId) ||
+      !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(username) || username.length > 255 || ids.has(userId)) {
+      throw new InterfaceError("goalPolicy.invalidApprovers")
+    }
+    ids.add(userId)
+    return { user_id: userId, username }
+  })
+  if (!approvers.length) throw new InterfaceError("goalPolicy.invalidApprovers")
+  return { kind: "gitlab_review" as const, marker, approvers }
+}
+export function goalPolicyDeadline(value: string, now: number): string | null {
+  const deadline = value.trim() || null
+  if (deadline && (!/(?:Z|[+-]\d\d:\d\d)$/i.test(deadline) || !Number.isFinite(Date.parse(deadline)) || Date.parse(deadline) <= now)) throw new InterfaceError("goalPolicy.invalidDeadline")
+  return deadline
 }
 function browserPolicy(draft: GoalPolicyDraft): EngineeringGoalTermsInput["acceptance_policy"] {
   if (draft.policy !== "browser") return null
@@ -149,13 +196,31 @@ function browserPolicy(draft: GoalPolicyDraft): EngineeringGoalTermsInput["accep
     artifacts,
   }
 }
-export function goalPolicyTerms(draft: GoalPolicyDraft, now: number): EngineeringGoalTermsInput | null {
+export function goalPolicyTerms(draft: GoalPolicyDraft, now: number, original?: EngineeringGoalTermsOutput | null): EngineeringGoalTermsInput | null {
+  if (original && (original.deployment || original.operation)) {
+    if (JSON.stringify(draft) === JSON.stringify(goalPolicyDraft(original))) return original
+    throw new InterfaceError("goalPolicy.unsupportedTargetTerms")
+  }
   if (!draft.enabled) return null
   const targets = lines(draft.targets, 100, 550)
   if (targets.some(target => target.length > 550 || !/^(grant|workspace):\S+$/.test(target))) throw new InterfaceError("goalPolicy.invalidTargets")
-  const deadline = draft.deadline.trim() || null
-  if (deadline && (!/(?:Z|[+-]\d\d:\d\d)$/i.test(deadline) || !Number.isFinite(Date.parse(deadline)) || Date.parse(deadline) <= now)) throw new InterfaceError("goalPolicy.invalidDeadline")
-  const acceptance_policy: EngineeringGoalTermsInput["acceptance_policy"] = draft.policy === "git" ? {
+  const deadline = goalPolicyDeadline(draft.deadline, now)
+  const stand = draft.policy === "delivery" && draft.verifyStand ? {
+    grant_id: identifier(draft.standGrant), result_sha256: draft.standResultSha.trim(),
+  } : null
+  if (stand && (!/^[a-f0-9]{64}$/.test(stand.result_sha256) || !targets.includes(`grant:${stand.grant_id}`))) {
+    throw new InterfaceError("goalPolicy.invalidStand")
+  }
+  const external = draft.policy === "delivery" && draft.externalDecision ? externalDecision(draft) : null
+  if (external && stand) throw new InterfaceError("goalPolicy.externalExcludesStand")
+  const structured = draft.policy === "delivery" && draft.structuredReview ? { kind: "technical_product" as const } : null
+  if (structured && !external) throw new InterfaceError("goalPolicy.structuredRequiresExternal")
+  const acceptance_policy: EngineeringGoalTermsInput["acceptance_policy"] = draft.policy === "delivery" ? {
+    kind: "delivery", grant_id: identifier(draft.grant), project_id: identifier(draft.project),
+    target_branch: identifier(draft.ref), pipeline_source: identifier(draft.pipeline),
+    expected_target_protected: draft.expectedTargetProtected, extra_required_checks: lines(draft.checks, Infinity),
+    stand, external_decision: external, structured_review: structured,
+  } : draft.policy === "git" ? {
     kind: "git", grant_id: identifier(draft.grant), project_id: identifier(draft.project), ref: identifier(draft.ref),
     pipeline_source: identifier(draft.pipeline), extra_required_checks: lines(draft.checks, Infinity),
   } : draft.policy === "research" ? { kind: "research", coverage: lines(draft.coverage, 100) } : browserPolicy(draft)
@@ -168,11 +233,14 @@ export function goalPolicyTerms(draft: GoalPolicyDraft, now: number): Engineerin
       if (acceptance_policy.kind === "browser" && (
         !targets.some(target => target.startsWith("workspace:")) || !draft.effects.includes("read") ||
         (acceptance_policy.allow_mutations && !draft.effects.includes("write")))) throw new InterfaceError("goalPolicy.invalidCombination")
+    } else if (acceptance_policy.kind === "delivery") {
+      if (draft.phase !== "source" || runtime_requirement || !/^[1-9][0-9]*$/.test(acceptance_policy.project_id) ||
+        !targets.includes(`grant:${acceptance_policy.grant_id}`) || !draft.effects.includes("read")) throw new InterfaceError("goalPolicy.invalidCombination")
     } else {
       if (acceptance_policy.kind !== "git" || !/^[1-9][0-9]*$/.test(acceptance_policy.project_id) ||
         !targets.includes(`grant:${acceptance_policy.grant_id}`) || !draft.effects.includes("read") ||
         (draft.phase === "runtime") !== Boolean(runtime_requirement)) throw new InterfaceError("goalPolicy.invalidCombination")
     }
   }
-  return { version: 1, allowed_targets: targets, allowed_effects: draft.effects, deadline, acceptance_phase: draft.phase, acceptance_policy, runtime_requirement, deployment: null, operation: null, required_deliverables: draft.deliverables }
+  return { version: 1, allowed_targets: targets, allowed_effects: draft.effects, deadline, acceptance_phase: draft.phase, acceptance_policy, runtime_requirement, deployment: draft.deployment ? { ...draft.deployment } : null, operation: draft.operation ? { ...draft.operation } : null, required_deliverables: draft.deliverables }
 }

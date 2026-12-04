@@ -1,23 +1,26 @@
 import { SlackMessage } from "./slack-content"
 import React, { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
-import { Download, Eye, EyeOff, FileText, Check, Circle, Clock, ExternalLink, Info, Link2, LockKeyhole, Menu, MessageCircleQuestion, MessageSquare, PanelRight, Plus, Search, SquarePen, Users, X } from "lucide-react"
-import type { LucideIcon } from "lucide-react"
-import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Textarea } from "@piping-space/ui"
+import { Download, Eye, EyeOff, Check, Circle, ExternalLink, Info, LockKeyhole, Menu, MessageCircleQuestion, MessageSquare, PanelRight, Plus, Search, Users, X } from "lucide-react"
+import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Field, Input, Textarea, TextField } from "@piping-space/ui"
 import { SkillComposer } from "./skill-composer"
 import { Composer, ComposerSubmit } from "./composer"
 import { ConversationLifecycle, GoalChip, GoalEditor, GoalMessageLabel, GoalPanel, StopControl, goalCommandAction, type Goal } from "./goal"
 import { SkillMessage } from "./skill-content"
 import { SkillMarkdown, SkillMarkdownProvider } from "./skill-markdown"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { TooltipProvider } from "@/components/ui/tooltip"
 import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
 import "./turn-failure.css"
+import "./question-choices.css"
 import { ApiError, csrfToken, setCsrf } from "./api"
 import { getMe, listPullRequestStatuses, startOidcSignIn, listSessionFolders, markSessionRead, type Me, type PullRequestStatus } from "./generated/api"
-import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, getSessionActivity, getSessionPlan, listConnections, listSessionMessages, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type ConnectionView, type PendingRequests as Pending, type PlanStep, type SessionDetail } from "./generated/api"
-import { TaskConnectionsControl, TaskConnectionsNotice, useTaskConnections } from "./task-connections"
+import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, getSessionActivity, getSessionPlan, listSessionMessages, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type PendingRequests as Pending, type PlanStep, type SessionDetail } from "./generated/api"
+import { ProcessLaunchControl, useLaunchParameters } from "./process-launch"
+import { messageLaunchFields } from "./process-launch-state"
+import { TaskConnectionsNotice, taskConnectionsReady, useTaskConnections } from "./task-connections"
 import { listHistorySessions, searchHistory, type HistorySessionList, type SourcedHistorySession } from "./generated/api"
 import { downloadDebugTrace } from "./debug-trace"
 import { newestFailedTurn, SaveWarningNotice, TurnFailure } from "./turn-failure"
@@ -33,7 +36,6 @@ import { activeSession, pollVisible } from "./polling"
 import { SessionSidebar, SessionFolder, SidebarSession, SessionListView } from "./sidebar"
 import { SessionActionsProvider, SessionMenu, sessionIsReadOnly, sessionKey, useSessionActions } from "./session-actions"
 import { SessionTitle } from "./session-title"
-import { sessionCreatedByMe } from "./sidebar-drag"
 import { useSessionUpdates } from "./use-session-updates"
 import { WorkspaceOverview, SubagentPanel, WorkspaceResourceProvider, WorkspaceMenuKey } from "./workspace"
 import { SwarmPanel } from "./swarm"
@@ -42,26 +44,29 @@ import { FilesPanel, OutputPanel } from "./output"
 import { PanelTabs, emptyPanelState, panelReducer, type AddTabKind, type PanelAction } from "./panel-tabs"
 import type { ActionSelection, OutputResource, WorkspaceTab } from "./workspace-types"
 import { CommandPalette, COMMAND_PALETTE_ID, type PaletteCurrentSession, type PaletteSearchAdapter, type PaletteSession } from "./command-palette"
-import { settingsSection, settingsSectionRoute, settingsSectionVisible, visibleSettingsSections, type SettingsPageId } from "./settings-navigation"
+import { settingsPageTarget, settingsSection, settingsSectionRoute, settingsSectionVisible, visibleSettingsSections } from "./settings-navigation"
+import { ShellNavigation } from "./shell-nav"
 import { applyLiveEvent, activityItems, emptyLiveTranscript, mergeActivity, type ActivityEvent, type ActivityItem, type LiveEvent } from "./live-transcript"
 import { ModelEvidence, TurnProgress } from "./turn-progress"
+import { closeDetailsOnEscape } from "./disclosure"
 import { toolLabel } from "./tool-labels"
 import { ActionPanel } from "./action-panel"
 import { useWorkProgress } from "./use-work-progress"
-import { currentWorkTool, orderedWorkMessages, positionWorkSegments, rootTurn, unanchoredWorkSegments, workSegments, type WorkSegment } from "./work-timeline"
+import { currentWorkTool, isSavedAnswer, orderedWorkMessages, positionWorkSegments, rootTurn, unanchoredWorkSegments, workSegments, type AgentProgress, type WorkSegment } from "./work-timeline"
 import { PanelRatioProvider, PanelResizeHandle } from "./panel-resize"
 import { SidebarResizeHandle } from "./sidebar-resize"
 import { WorkspaceOverlay, WorkspaceOverlayContent, WorkspaceOverlayTrigger } from "./workspace-overlay"
-import { NavigationDrawer, NavigationDrawerContent, NavigationDrawerTrigger } from "./navigation-drawer"
+import { compactWorkspaceNavigation, NavigationDrawer, NavigationDrawerContent, NavigationDrawerTrigger } from "./navigation-drawer"
 import { previewFileLink, type OpenFile } from "./file-links"
 import { firstMessage, reconcileHistory, waitsBehindActive, type Session, type Turn, type Message, type NewConversation } from "./conversation-state"
 import { classifyActionFailure, type FailureReason } from "./work-status-model"
 import { ProductCredentialRequest } from "./product-credentials"
-import { QuestionChoices } from "./question-choices"
+import { QuestionChoices, pendingQuestionVisibility } from "./question-choices"
 import { BrowserLoginCard, type BrowserLoginMetadata, type LoginOutcome } from "./browser-login"
 import { useI18n, t as translate, formatDate, formatNumber, localizedError } from "./i18n"
 import { LanguageProvider, LanguageSelector, useAccountLocale } from "./language-selector"
 import { SidebarAccount } from "./sidebar-account"
+import { UtilityAction } from "./utility-action"
 import { reconcileAccountPreferences } from "./general-preferences"
 import { en as chatEn } from "./locales/chat"
 
@@ -75,8 +80,8 @@ class UiIssue extends Error {
 const issueText = localizedError
 
 const ComputerPanel = React.lazy(() => import("./computer").then(module => ({ default: module.ComputerPanel })))
-import { AgentGraphSelectionControl, AgentGraphSelectionNotice, AgentGraphSelectionSummary, useAgentGraphSelection } from "./agent-graph-selection"
-import { AgentGraphRun } from "./agent-graph-run"
+import { AgentGraphSelectionNotice, resetHomeGraphDraft, useAgentGraphSelection } from "./agent-graph-selection"
+import { AgentGraphRun, useLinkedGraphStep } from "./agent-graph-run"
 
 const SettingsPage = React.lazy(() => import("./settings").then(module => ({ default: module.SettingsPage })))
 const ProductHistory = React.lazy(() => import("./product-history").then(module => ({ default: module.ProductHistory })))
@@ -84,7 +89,6 @@ const ProductHistoryPrefix = React.lazy(() => import("./product-history").then(m
 
 type WorkspaceRequest = { sessionId: string; sequence: number; tab: "computer" | "pull-request" | "side-chat"; url?: string; child?: { id: string; title: string } }
 
-type Connection = ConnectionView
 /** A loaded session detail, or the optimistic view of a just-created conversation. */
 type View = Partial<Omit<SessionDetail, "session" | "turns" | "messages">> & { session: Session; turns: Turn[]; messages?: Message[] | null }
 type Activity = ActivityEvent
@@ -96,9 +100,6 @@ function browserLoginMetadata(value: { [key: string]: unknown } | undefined): Br
   return value && { kind: metadataText(value, "kind"), site: metadataText(value, "site"), reason: metadataText(value, "reason"), workspace_id: metadataText(value, "workspace_id") }
 }
 
-/** Sections the workspace rail offers as quick links; label and visibility come from the catalog. */
-const railSections = ["skills", "automations", "connections"] as const satisfies readonly SettingsPageId[]
-const railIcons: Record<typeof railSections[number], LucideIcon> = { skills: FileText, automations: Clock, connections: Link2 }
 function currentRoute() {
   const hash = location.hash.slice(1)
   if (hash === "tasks") return ""
@@ -162,17 +163,16 @@ function App() {
   const [inventoryState, setInventoryState] = useState({ hasMore: false, loading: false, loaded: false, notice: "" })
   const [selected, setSelected] = useState(currentRoute)
   const [startPrivate, setStartPrivate] = useState(false)
+  const [newChatIndex, setNewChatIndex] = useState(0)
   const [workspaceRequest, setWorkspaceRequest] = useState<WorkspaceRequest | null>(null)
   const [prStates, setPrStates] = useState<Record<string, PullRequestStatus[]>>({})
   const [prRefresh, setPrRefresh] = useState(0)
-  const [connections, setConnections] = useState<Connection[]>([])
   const [listView, setListView] = useState<SessionListView>("active")
   const listViewRef = useRef(listView)
   listViewRef.current = listView
   const [mobileNav, setMobileNav] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [sidebarHidden, setSidebarHidden] = useState(false)
-  const [sidebarReset, setSidebarReset] = useState(0)
   const [currentSession, setCurrentSession] = useState<Session | null>(null)
   const [initialConversation, setInitialConversation] = useState<{ scope: string; value: NewConversation } | null>(null)
   const [routeRevision, setRouteRevision] = useState(0)
@@ -180,8 +180,8 @@ function App() {
   const continuedNow = useRef(continued)
   continuedNow.current = continued
   const [nativeRoute, setNativeRoute] = useState<{ key: string; ready?: boolean; error?: unknown; view?: View } | null>(null)
-  const lastConversation = useRef("")
   const settingsOpen = selected === "settings" || selected.startsWith("settings/")
+  const settingsPage = settingsOpen ? selected.slice("settings/".length) || "overview" : undefined
   const historical = selected.startsWith("run=")
   const scopeKey = `${me?.user.id}:${me?.user.role}:${me?.user.individual}:${me?.csrf}`
   const sessionUpdates = useSessionUpdates(scopeKey)
@@ -231,7 +231,6 @@ function App() {
     setContinued({ scope: routeScope, original: originalId, id: authorized.id })
     void refresh()
   }
-  useEffect(() => { if (selected && !settingsOpen) lastConversation.current = selected }, [selected, settingsOpen])
   // Shared inventory refreshes own their errors here and resolve after handling
   // them. Consumers must not recast an inventory failure as a send/history error.
   const refresh = useCallback(async (signal?: AbortSignal) => {
@@ -267,9 +266,7 @@ function App() {
     }
     try {
       const current = () => !signal?.aborted && version === refreshVersion.current && listViewRef.current === listView
-      // Publish the list independently; a slow account catalog must not leave
-      // the rail empty after its authenticated inventory has arrived.
-      const [historyRead, connectionsRead, foldersRead] = await Promise.allSettled([
+      const [historyRead, foldersRead] = await Promise.allSettled([
         inventory().then(result => {
           if (result && current()) {
             sessionUpdates.acceptRead(updateCheckpoint, result.rows)
@@ -280,16 +277,10 @@ function App() {
           if (current() && reason instanceof ApiError && [401, 403, 404].includes(reason.status)) setSessions([])
           throw reason
         }),
-        listConnections({ signal }).then(({ data: accounts }) => { if (current()) setConnections(accounts) }),
         listSessionFolders({ signal }).then(({ data: groups }) => { if (current()) setFolders(groups) }),
       ])
       if (!current()) return
-      if (connectionsRead.status === "rejected") setConnections([])
-      // Connection 5xx is recoverable in the composer, which uses its own scoped
-      // catalog and only proceeds without connections after an explicit choice.
-      const accountUnavailable = connectionsRead.status === "rejected"
-        && connectionsRead.reason instanceof ApiError && connectionsRead.reason.status >= 500
-      const failure = [historyRead, foldersRead, ...(accountUnavailable ? [] : [connectionsRead])].find(result => result.status === "rejected")
+      const failure = [historyRead, foldersRead].find(result => result.status === "rejected")
       if (failure?.status === "rejected") throw failure.reason
       setRefreshError("")
     } catch (reason) {
@@ -307,12 +298,12 @@ function App() {
     getMe().then(({ data: value }) => { setCsrf(value.csrf); setMe(value) }).catch(() => {}).finally(() => setReady(true))
     const signedOut = (event: Event) => {
       setAuthenticationApplied(event instanceof CustomEvent && event.detail === "authentication-policy-applied")
-      ++refreshVersion.current; lastConversation.current = ""; setCsrf(""); setMe(null); setSessions([]); setSessionPageCount(1); setInventoryState({ hasMore: false, loading: false, loaded: false, notice: "" }); setFolders([]); setConnections([]); setWorkspaceRequest(null); setPrStates({}); setCurrentSession(null); setInitialConversation(null); setPaletteOpen(false); setContinued(null); setNativeRoute(null); setRouteRevision(value => value + 1)
+      ++refreshVersion.current; setCsrf(""); setMe(null); setSessions([]); setSessionPageCount(1); setInventoryState({ hasMore: false, loading: false, loaded: false, notice: "" }); setFolders([]); setWorkspaceRequest(null); setPrStates({}); setCurrentSession(null); setInitialConversation(null); setPaletteOpen(false); setContinued(null); setNativeRoute(null); setRouteRevision(value => value + 1)
     }
     const accessChanged = () => {
       const requestCsrf = csrfToken()
       ++refreshVersion.current
-      setSessions([]); setConnections([]); setFolders([]); setPrStates({}); setPrRefresh(value => value + 1); setCurrentSession(null); setInitialConversation(null); setPaletteOpen(false)
+      setSessions([]); setFolders([]); setPrStates({}); setPrRefresh(value => value + 1); setCurrentSession(null); setInitialConversation(null); setPaletteOpen(false)
       setSessionPageCount(1); setInventoryState({ hasMore: false, loading: false, loaded: false, notice: "" })
       setContinued(null); setNativeRoute(null); setRouteRevision(value => value + 1)
       const readRevision = localeRevision.current
@@ -328,23 +319,38 @@ function App() {
         setSelected(`run=${alias.original}`); setMobileNav(false)
         return
       }
-      if (id && id !== "settings" && !id.startsWith("settings/")) lastConversation.current = id
       setSelected(id); setMobileNav(false); setCurrentSession(null)
       if (id) setStartPrivate(false)
       setContinued(null); setNativeRoute(null)
       setWorkspaceRequest(request => request?.sessionId === id ? request : null)
     }
-    const shortcut = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.repeat || document.querySelector('[data-slot="dialog-content"][data-state="open"]')) return
-      if (!(event.metaKey || event.ctrlKey)) return
-      if (event.shiftKey && event.key.toLowerCase() === "o") { event.preventDefault(); location.hash = "" }
-    }
     window.addEventListener("taskonaut:signed-out", signedOut)
     window.addEventListener("taskonaut:access-changed", accessChanged)
     window.addEventListener("hashchange", navigate)
-    window.addEventListener("keydown", shortcut)
-    return () => { window.removeEventListener("taskonaut:access-changed", accessChanged); window.removeEventListener("taskonaut:signed-out", signedOut); window.removeEventListener("hashchange", navigate); window.removeEventListener("keydown", shortcut) }
+    return () => { window.removeEventListener("taskonaut:access-changed", accessChanged); window.removeEventListener("taskonaut:signed-out", signedOut); window.removeEventListener("hashchange", navigate) }
   }, [])
+  const userId = me?.user.id
+  const newSession = useCallback(() => {
+    if (!userId) return
+    resetHomeGraphDraft(userId)
+    setNewChatIndex(value => value + 1)
+    setStartPrivate(false)
+    setMobileNav(false)
+    setWorkspaceRequest(null)
+    location.hash = ""
+  }, [userId])
+  useEffect(() => {
+    if (!userId) return
+    const shortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat || document.querySelector('[data-slot="dialog-content"][data-state="open"]')) return
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "o") {
+        event.preventDefault()
+        newSession()
+      }
+    }
+    window.addEventListener("keydown", shortcut)
+    return () => window.removeEventListener("keydown", shortcut)
+  }, [newSession, userId])
   useEffect(() => {
     if (!me) return
     const stop = pollVisible(refresh, () => sessionsNow.current.some(row => activeSession(row.status)) ? 4000 : 15000, reason => setRefreshError(reason))
@@ -352,7 +358,7 @@ function App() {
   }, [me, refresh])
 
   const prSessionIds = [...new Set([...sessions.filter(row => !row.deleted && !sessionIsReadOnly(row)).map(row => row.id), ...(nativeSelected ? [nativeSelected] : [])])].sort().join(",")
-  const connectionVersion = JSON.stringify(connections.map(item => [item.id, item.name, item.kind, item.enabled, item.shared, item.revision]))
+  const connectionVersion = String(routeRevision)
   useEffect(() => {
     setPrStates({})
     if (!me || !prSessionIds) return
@@ -368,26 +374,21 @@ function App() {
 
   if (!ready) return <div className="center muted" role="status">{t('nav.openingWorkspace')}</div>
   if (!me) return <Login policyApplied={authenticationApplied} onLogin={value => { setCsrf(value.csrf); setMe(value); setAuthenticationApplied(false); setError(""); setRefreshError("") }} />
-  const newSession = () => { setStartPrivate(false); location.hash = ""; setMobileNav(false); setWorkspaceRequest(null); setSidebarReset(value => value + 1) }
-  const navigateSettings = (page: string) => { if (selected && !settingsOpen) lastConversation.current = selected; setMobileNav(false); location.hash = `settings/${page}` }
-  const toggleSidebar = () => { if (matchMedia("(max-width: 600px)").matches) setMobileNav(value => !value); else setSidebarHidden(value => !value) }
-  return <PanelRatioProvider key={JSON.stringify([me.product_mode || "standalone", me.user.id])} scope={me.product_mode || "standalone"} userId={me.user.id}><SessionActionsProvider key={scopeKey} userId={me.user.id} folders={folders} refresh={refresh} updates={sessionUpdates} optimisticSession={optimisticSession} onNewSession={newSession} onDeleted={id => { if (nativeSelected === id) newSession() }} onOpenComputer={sessionId => {
+  const closeNavigation = () => setMobileNav(false)
+  const navigateSettings = (page: string) => { location.hash = `settings/${page}`; closeNavigation() }
+  const processesVisible = settingsSectionVisible(settingsSection("agent-graphs"), me.user.role)
+  const processesOpen = Boolean(settingsPage && settingsPageTarget(settingsPage).id === "agent-graphs")
+  const toggleSidebar = () => { if (matchMedia(compactWorkspaceNavigation).matches) setMobileNav(value => !value); else setSidebarHidden(value => !value) }
+  return <PanelRatioProvider key={JSON.stringify([me.product_mode || "standalone", me.user.id])} scope={me.product_mode || "standalone"} userId={me.user.id}><SessionActionsProvider key={scopeKey} userId={me.user.id} folders={folders} refresh={refresh} updates={sessionUpdates} optimisticSession={optimisticSession} onDeleted={id => { if (nativeSelected === id) newSession() }} onOpenComputer={sessionId => {
     setWorkspaceRequest(previous => ({ sessionId, sequence: (previous?.sequence ?? 0) + 1, tab: "computer" }))
     location.hash = sessionId; setMobileNav(false)
-  }}><div className={`app ${settingsOpen ? "settings-open" : ""} ${sidebarHidden ? "sidebar-collapsed" : ""}`}>
-    <NavigationDrawer contentId="session-sidebar" breakpoint="(max-width: 600px)" open={mobileNav} onOpenChange={setMobileNav}>
-    {!settingsOpen && <NavigationDrawerContent as="aside" className="sidebar" label={t('nav.conversations')} closeLabel={t('nav.closeConversations')} showClose>
-      <SidebarResizeHandle key={`${scopeKey}:${selected}:${sidebarReset}`} enabled={!sidebarHidden} />
-      <div className="sidebar-brand-row"><BrandLink /><Button variant="ghost" size="icon-sm" className="rail-palette-trigger" aria-label={t('nav.searchCommands')} title={t('nav.searchCommandsShortcut')} aria-haspopup="dialog" aria-controls={COMMAND_PALETTE_ID} onClick={() => setPaletteOpen(true)}><Search size={15} /></Button><SidebarToggle collapsed={sidebarHidden} onToggle={toggleSidebar} /></div>
-      <Button variant="secondary" className="new-chat" title={t('nav.newSession')} aria-label={t('nav.newSession')} onClick={newSession}><Plus /><span className="nav-label">{t('nav.newSession')}</span><span className="key-hint">⌘⇧O</span></Button>
-      <nav className="rail-destinations" aria-label={t('nav.workspaceTools')}>
-        {railSections.map(id => {
-          const section = settingsSection(id), Icon = railIcons[id], label = t(section.labelKey)
-          if (!settingsSectionVisible(section, me.user.role)) return null
-          return <Button key={id} variant="ghost" className="rail-button" title={label} aria-label={label} onClick={() => navigateSettings(id)}><Icon /><span className="nav-label">{label}</span></Button>
-        })}
-      </nav>
-      <SessionSidebar key={me.user.id} sessions={sessions.map(row => ({ ...sessionUpdates.apply(row), pull_requests: sessionIsReadOnly(row) ? [] : prStates[row.id] ?? [] }))} folders={folders} selected={nativeSelected || selected} userId={me.user.id} view={listView}
+  }}><div className={`app${sidebarHidden ? " sidebar-collapsed" : ""}`}>
+    <NavigationDrawer open={mobileNav} onOpenChange={setMobileNav}>
+    <NavigationDrawerContent label={t('nav.workspaceNavigation')}>
+      <SidebarResizeHandle enabled={!sidebarHidden} />
+      <div className="sidebar-brand-row"><SidebarToggle collapsed={sidebarHidden} onToggle={toggleSidebar} /><BrandLink onClick={closeNavigation} /><Button variant="ghost" size="icon-sm" className="rail-palette-trigger" aria-label={t('nav.searchCommands')} title={t('nav.searchCommandsShortcut')} aria-haspopup="dialog" aria-controls={COMMAND_PALETTE_ID} onClick={() => { closeNavigation(); setPaletteOpen(true) }}><Search size={15} aria-hidden="true" /></Button></div>
+      <ShellNavigation onNewChat={newSession} showProcesses={processesVisible} processesOpen={processesOpen} onNavigate={closeNavigation} />
+      <SessionSidebar key={me.user.id} sessions={sessions.map(row => ({ ...sessionUpdates.apply(row), pull_requests: sessionIsReadOnly(row) ? [] : prStates[row.id] ?? [] }))} folders={folders} selected={settingsOpen ? "" : nativeSelected || selected} userId={me.user.id} view={listView}
         hasMore={inventoryState.hasMore} loading={inventoryState.loading} notice={inventoryState.notice} onLoadMore={() => {
           ++refreshVersion.current
           setInventoryState(previous => ({ ...previous, loading: true }))
@@ -402,32 +403,27 @@ function App() {
           setMobileNav(false)
         }}
         onOpenPullRequest={(sessionId, url) => { setWorkspaceRequest(previous => ({ sessionId, url, tab: "pull-request", sequence: (previous?.sequence ?? 0) + 1 })); location.hash = sessionId; setMobileNav(false) }} />
-      <SidebarAccount name={me.user.name} onSettings={() => navigateSettings("overview")} onSignOut={async () => {
+      <SidebarAccount name={me.user.name} settingsActive={settingsOpen && !processesOpen} onNavigate={closeNavigation} onSignOut={async () => {
         try { const { data: result } = await logout(); window.dispatchEvent(new Event("taskonaut:signed-out")); if (result.logout_url) navigateAuth(result.logout_url, true) }
         catch (reason) { setError(reason) }
       }} />
-    </NavigationDrawerContent>}
+    </NavigationDrawerContent>
     <main className="main">
-      {!settingsOpen && <NavigationDrawerTrigger><Button className="mobile-menu" variant="outline" size="icon" aria-label={t('nav.toggleConversations')}>{mobileNav ? <X /> : <Menu />}</Button></NavigationDrawerTrigger>}
+      <NavigationDrawerTrigger><Button className="mobile-menu" variant="outline" size="icon" aria-label={t('nav.toggleWorkspaceNavigation')}><Menu aria-hidden="true" /></Button></NavigationDrawerTrigger>
       {Boolean(error || (selected && refreshError)) && <div className="error global-error" role="alert">{issueText(error || refreshError)}<Button variant="ghost" onClick={() => error ? setError("") : setRefreshError("")}>{t('nav.dismiss')}</Button></div>}
-      {settingsOpen
-        ? <React.Suspense fallback={<div className="center muted">{t('nav.openingSettings')}</div>}><SettingsPage onStartChat={privateChat => { newSession(); setStartPrivate(privateChat) }} user={me.user} productMode={me.product_mode} page={selected.slice("settings/".length) || "overview"} onNavigate={page => { location.hash = `settings/${page}` }} onBack={() => { location.hash = lastConversation.current }} sidebarCollapsed={sidebarHidden} onToggleSidebar={toggleSidebar} onPreferences={preferences => setMe(current => current?.user.id === me.user.id && current.csrf === me.csrf ? { ...current, preferences: { ...current.preferences, ...preferences } } : current)} /></React.Suspense>
+      {settingsPage
+        ? <React.Suspense fallback={<div className="center muted">{t('nav.openingSettings')}</div>}><SettingsPage onStartChat={privateChat => { newSession(); setStartPrivate(privateChat) }} user={me.user} productMode={me.product_mode} page={settingsPage} onNavigate={navigateSettings} onPreferences={preferences => setMe(current => current?.user.id === me.user.id && current.csrf === me.csrf ? { ...current, preferences: { ...current.preferences, ...preferences } } : current)} /></React.Suspense>
         : historical && !nativeSelected
         ? <React.Suspense fallback={<div className="center muted">{t('nav.openingHistory')}</div>}><ProductHistory key={`${routeScope}:${selected}`} sessionId={originalId} scopeKey={routeScope} onOpenSession={openHistorySession} onStartNewNative={newSession} /></React.Suspense>
         : nativeSelected
-        ? <Conversation key={`${scopeKey}:${nativeSelected}`} id={nativeSelected} me={me} connections={connections} connectionVersion={connectionVersion} refreshList={refresh} workspaceRequest={workspaceRequest?.sessionId === nativeSelected ? workspaceRequest : null} pullRequests={prStates[nativeSelected] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)}
+        ? <Conversation key={`${scopeKey}:${nativeSelected}`} id={nativeSelected} me={me} connectionVersion={connectionVersion} refreshList={refresh} workspaceRequest={workspaceRequest?.sessionId === nativeSelected ? workspaceRequest : null} pullRequests={prStates[nativeSelected] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)}
           originalSessionId={originalId || undefined} authorityKey={routeScope}
           resolved={nativeRoute?.key === routeKey ? nativeRoute.view : undefined}
           initial={initialConversation?.scope === scopeKey && initialConversation.value.session.id === nativeSelected ? initialConversation.value : undefined}
           onSession={session => { setCurrentSession(session); setInitialConversation(previous => previous?.value.session.id === (session?.id ?? nativeSelected) ? null : previous) }} />
         : selected
-        ? <div className="center" role={routeError ? "alert" : "status"}>{routeError ? issueText(routeError) : t('nav.openingConversation')}{Boolean(routeError) && <Button variant="outline" onClick={() => setRouteRevision(value => value + 1)}>{t('chat.retry')}</Button>}</div>
-        : <Home authScope={`${me.user.id}:${me.user.role}`} userId={me.user.id} initiallyPrivate={startPrivate} preferences={me.preferences} admin={me.user.role === "admin"} individual={me.user.individual !== false} productMode={me.product_mode} connectionVersion={connectionVersion} onCreated={refresh} workspaceError={refreshError} onRetryWorkspace={() => void refresh()}
-          recentSessions={listView === "active" ? sessions.map(row => sessionUpdates.apply(row))
-            .filter(row => sessionCreatedByMe(row, me.user.id) && !row.parent_session_id && !row.archived && !row.deleted)
-            .sort((a, b) => (Date.parse(b.updated_at ?? "") || 0) - (Date.parse(a.updated_at ?? "") || 0)).slice(0, 5)
-            .map(row => ({ key: sessionKey(row), title: row.title, href: `#${sessionReferenceHash(row)}`, updatedAt: row.updated_at })) : []}
-          recentLoading={!inventoryState.loaded && inventoryState.loading} onSearchSessions={() => setPaletteOpen(true)}
+         ? <ConversationReadState error={routeError} onRetry={() => setRouteRevision(value => value + 1)} />
+        : <Home key={`${scopeKey}:${newChatIndex}`} authScope={`${me.user.id}:${me.user.role}`} initiallyPrivate={startPrivate} preferences={me.preferences} admin={me.user.role === "admin"} individual={me.user.individual !== false} connectionVersion={connectionVersion} onCreated={refresh} workspaceError={refreshError} onRetryWorkspace={() => void refresh()}
           onStarted={value => { setInitialConversation({ scope: scopeKey, value }); setSelected(value.session.id); location.hash = value.session.id }} />}
     </main>
     </NavigationDrawer>
@@ -482,10 +478,15 @@ function Login({ onLogin, policyApplied }: { onLogin: (me: Me) => void; policyAp
     void getAuthConfig({ signal: controller.signal }).then(({ data: value }) => { if (!controller.signal.aborted) setConfig(value) }, reason => { if (!controller.signal.aborted) setError(reason) })
     return () => controller.abort()
   }, [retry])
-  return <main className="login-screen"><div className="login-layout">
-    <div className="login-tools"><LanguageSelector /><AppearanceToggle /></div>
+  return <main className="login-screen">
     <section className="login" aria-labelledby="login-title">
-    <header className="login-header"><BrandIdentity size={40} /><h1 id="login-title">{t('chat.signInTitle')}</h1></header>
+    <header className="login-header">
+      <div className="login-chrome">
+        <BrandIdentity size={28} />
+        <div className="login-tools"><LanguageSelector /><AppearanceToggle /></div>
+      </div>
+      <h1 id="login-title">{t('chat.signInTitle')}</h1>
+    </header>
     {policyApplied && <p role="status">{t('chat.signInPolicyApplied')}</p>}
     {!config && !error && <p role="status">{t('chat.loadingSignIn')}</p>}
     {config?.password_enabled && <form className="login-password" onSubmit={async event => {
@@ -500,26 +501,52 @@ function Login({ onLogin, policyApplied }: { onLogin: (me: Me) => void; policyAp
         onLogin((await getMe()).data)
       } catch (reason) { setError(reason); setFailedMethod("password") } finally { setBusy(null) }
     }}>
-      {config.mode === "standalone" && <label>{t('chat.username')}<Input name="username" autoComplete="username" required autoFocus disabled={busy !== null} /></label>}
-      <div className="login-password-field"><label htmlFor="login-password">{config.mode === "existing" ? t('chat.workspacePassword') : t('chat.password')}</label><span className="login-password-input"><Input id="login-password" name="password" type={showPassword ? "text" : "password"} autoComplete="current-password" required autoFocus={config.mode === "existing" && !config.oidc_enabled} disabled={busy !== null} /><Button type="button" variant="ghost" size="icon" aria-label={t(showPassword ? 'chat.hidePassword' : 'chat.showPassword')} aria-pressed={showPassword} disabled={busy !== null} onClick={() => setShowPassword(value => !value)}>{showPassword ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}</Button></span></div>
-      <Button type="submit" disabled={busy !== null}>{busy === "password" ? t('chat.signingIn') : t('chat.signIn')}</Button>
+      {config.mode === "standalone" && <TextField label={t('chat.username')} name="username"
+        autoComplete="username" required autoFocus disabled={busy !== null} />}
+      <Field id="login-password" label={t(config.mode === "existing" ? 'chat.workspacePassword' : 'chat.password')}
+        required error={error != null && failedMethod === "password" ? <span role="alert">{t('chat.passwordSignInFailed')}</span> : undefined}>
+        {control => <div className="login-password-input">
+          <Input {...control} name="password" type={showPassword ? "text" : "password"}
+            autoComplete="current-password" autoFocus={config.mode === "existing" && !config.oidc_enabled} disabled={busy !== null} />
+          <UtilityAction type="button" label={t(showPassword ? 'chat.hidePassword' : 'chat.showPassword')}
+            aria-controls={control.id} disabled={busy !== null} onClick={() => setShowPassword(value => !value)}>
+            {showPassword ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+          </UtilityAction>
+        </div>}
+      </Field>
+      <Button className="login-action" type="submit" disabled={busy !== null}>{busy === "password" ? t('chat.signingIn') : t('chat.signIn')}</Button>
     </form>}
     {config?.password_enabled && config.oidc_enabled && <div className="login-divider">{t('chat.signInAlternative')}</div>}
-    {config?.oidc_enabled && <Button variant={config.password_enabled ? "outline" : "default"} className="login-oidc" disabled={busy !== null} onClick={async () => {
+    {config?.oidc_enabled && <Button variant={config.password_enabled ? "outline" : "default"} className="login-action" disabled={busy !== null} onClick={async () => {
       if (busy) return
       setBusy("oidc"); setError(null); setFailedMethod(null); setCallbackFailed(false)
       try { const { data: result } = await startOidcSignIn({ body: { return_to: "/" } }); navigateAuth(result.url) }
       catch (reason) { setError(reason); setFailedMethod("oidc"); setBusy(null) }
     }}>{busy === "oidc" ? t('chat.signingIn') : t('chat.continueWith', { name: config.oidc_display_name })}</Button>}
-    {config?.access_enabled && <><p>{t('chat.accessSignIn')}</p><Button onClick={() => location.reload()}>{t('chat.continueWorkspace')}</Button></>}
+    {config?.access_enabled && <><p>{t('chat.accessSignIn')}</p><Button className="login-action" onClick={() => location.reload()}>{t('chat.continueWorkspace')}</Button></>}
     {config && !config.password_enabled && !config.oidc_enabled && !config.access_enabled && <p>{t('chat.noSignIn')}</p>}
     {callbackFailed && <p className="error" role="alert">{t('chat.ssoSignInFailed')}</p>}
-    {error != null && <p className="error" role="alert">{t(failedMethod === "password" ? 'chat.passwordSignInFailed' : failedMethod === "oidc" ? 'chat.ssoSignInFailed' : 'chat.signInOptionsFailed')}</p>}
-    {!config && error != null && <Button variant="outline" onClick={() => setRetry(value => value + 1)}>{t('chat.retrySignIn')}</Button>}
-  </section></div></main>
+    {error != null && failedMethod !== "password" && <p className="error" role="alert">{t(failedMethod === "oidc" ? 'chat.ssoSignInFailed' : 'chat.signInOptionsFailed')}</p>}
+    {!config && error != null && <Button className="login-action" variant="outline" onClick={() => setRetry(value => value + 1)}>{t('chat.retrySignIn')}</Button>}
+  </section></main>
 }
 
-function Conversation({ id, me, connections, connectionVersion, refreshList, workspaceRequest, pullRequests, onPRUpdated, sideMode = false, visible = true, onTitle, onSession, onOpenFile, onOpenAction, initial, resolved, originalSessionId, authorityKey }: { id: string; me: Me; connections: Connection[]; connectionVersion: string; refreshList: () => Promise<void>; workspaceRequest: WorkspaceRequest | null; pullRequests: PullRequestStatus[]; onPRUpdated: () => void; sideMode?: boolean; visible?: boolean; onTitle?: (title: string) => void; onSession?: (session: Session | null) => void; onOpenFile?: OpenFile; onOpenAction?: (action: ActionSelection) => void; initial?: NewConversation; resolved?: View; originalSessionId?: string; authorityKey?: string }) {
+function ConversationReadState({ error, sideMode, onRetry }: { error: unknown; sideMode?: boolean; onRetry: () => void }) {
+  const { t } = useI18n()
+  const unavailable = error instanceof ApiError && [401, 403, 404].includes(error.status)
+  const Heading = sideMode ? "h2" : "h1"
+  return <section className="conversation-read-state">
+    <Heading>{t(error ? "chat.conversationUnavailable" : "nav.openingConversation")}</Heading>
+    {error ? <p role="alert">{issueText(error)}</p> : <span className="visually-hidden" role="status">{t("nav.openingConversation")}</span>}
+    {Boolean(error) && (unavailable
+      ? !sideMode && <Button variant="outline" asChild><a href="#">{t("chat.returnToHome")}</a></Button>
+      : <Button type="button" variant="outline" onClick={onRetry}>{t("chat.retry")}</Button>)}
+  </section>
+}
+
+type RelatedTab = Extract<WorkspaceTab, { kind: "subagent" | "side-chat" }>
+
+function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest, pullRequests, onPRUpdated, sideMode = false, visible = true, onTitle, onSession, onOpenFile, onOpenAction, onOpenRelatedTab, initial, resolved, originalSessionId, authorityKey }: { id: string; me: Me; connectionVersion: string; refreshList: () => Promise<void>; workspaceRequest: WorkspaceRequest | null; pullRequests: PullRequestStatus[]; onPRUpdated: () => void; sideMode?: boolean; visible?: boolean; onTitle?: (title: string) => void; onSession?: (session: Session | null) => void; onOpenFile?: OpenFile; onOpenAction?: (action: ActionSelection) => void; onOpenRelatedTab?: (tab: RelatedTab) => void; initial?: NewConversation; resolved?: View; originalSessionId?: string; authorityKey?: string }) {
   const { t } = useI18n()
   const [view, setView] = useState<View | null>(() => initial ? { session: initial.session, turns: [initial.turn] } : resolved?.messages != null ? resolved : null)
   const [messages, setMessages] = useState<Message[]>(() => initial ? [firstMessage(initial)] : resolved?.messages ?? [])
@@ -540,12 +567,13 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   const [swarmSpace, setSwarmSpace] = useState<boolean | null>(null)
   const [goalMode, setGoalMode] = useState(false)
   const [goalEditorOpen, setGoalEditorOpen] = useState(false)
+  const goalDialogOpener = useRef<HTMLElement | null>(null)
   const [composerFocus, setComposerFocus] = useState(0)
-  const graph = useAgentGraphSelection(`${me.user.id}:${me.user.role}:${csrfToken()}:${connectionVersion}:${sensitiveVersion.current}`, id, Boolean(view))
-  const [selectedAccounts, setSelectedAccounts] = useState<string[]>(() => {
-    const latest = view?.turns[0]
-    return (latest?.is_self ?? latest?.actor_id === me.user.id) ? latest.connections ?? [] : []
-  })
+  const graphScope = `${me.user.id}:${me.user.role}:${csrfToken()}:${connectionVersion}:${sensitiveVersion.current}`
+  const stepLink = useLinkedGraphStep()
+  const graph = useAgentGraphSelection(graphScope, id, Boolean(view))
+  const parameters = useLaunchParameters(graph, `${graphScope}:${id}`)
+  const taskConnections = useTaskConnections(graphScope, graph.reference, view?.session.visibility === "private" ? "private" : "shared", id)
   const mode = me.preferences?.delivery_mode ?? "when_idle"
   const [error, setError] = useState<unknown>(null)
   const [loadError, setLoadError] = useState<unknown>(null)
@@ -601,7 +629,6 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   const lastRequest = useRef<{ payload: string; key: string } | null>(null)
   const lastGoalRequest = useRef<{ payload: string; key: string } | null>(null)
   const goalSending = useRef(false)
-  const composerInitialized = useRef(Boolean(view))
   const readThrough = useRef<number | null>(null)
   const loadVersion = useRef(0)
   const loadFlight = useRef<{ version: number; signal?: AbortSignal; promise: Promise<void> } | null>(null)
@@ -616,7 +643,6 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     historyRequest.current?.controller.abort(); historyRequest.current = null
     setGoalMode(false); setGoalEditorOpen(false); lastGoalRequest.current = null; setBusy(false)
     resolvedOnce.current = undefined
-    composerInitialized.current = false
     readThrough.current = null
     lastRequest.current = null
     submitting.current = false; setSending(false)
@@ -625,7 +651,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     setHistoryState({ complete: false, loading: false, error: "" })
     liveNow.current = emptyLiveTranscript()
     setLiveText(liveNow.current); setView(null); setMessages([]); setPlan([]); setActivity([]); setPanelError("")
-    setDraft(""); setAnsweredRequest(null); setEditing(null); setEditText(""); pictures.clear(); setSendingNow(new Set()); setSelectedAccounts([]); setWorkspaceOpen(false)
+    setDraft(""); setAnsweredRequest(null); setEditing(null); setEditText(""); pictures.clear(); setSendingNow(new Set()); setWorkspaceOpen(false)
     setError(""); setLoadError(message); setBusy(false)
     dispatchPanel({ type: "reset" })
     openedBrowserLogin.current = ""
@@ -716,13 +742,6 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
       const next: View = cached ?? (await getSession({ path: { session_id: id }, query: { include_activity: false, include_messages: true }, signal })).data
       if (!current()) return
       if (!cached) sessionUpdates.acceptRead(updateCheckpoint, [next.session], true)
-      // Authorized turn status can start live progress while older history pages load.
-      // Seed only once so polling and late receipts cannot overwrite user edits.
-      if (!composerInitialized.current) {
-        const latest = next.turns[0]
-        setSelectedAccounts((latest?.is_self ?? latest?.actor_id === me.user.id) ? latest.connections ?? [] : [])
-        composerInitialized.current = true
-      }
       viewNow.current = next
       setView(next)
       if (next.activity) setActivity(next.activity)
@@ -807,9 +826,6 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
       else { setPanelLoading(false); setPanelError(reason) }
     })
   }, [id, auxiliaryPanel, Boolean(view?.goal)])
-  const accountScope = view ? `${me.user.id}:${me.user.role}:${csrfToken()}:${sensitiveVersion.current}:${id}:${view.session.visibility}:${view.session.surface}` : ""
-  const taskConnections = useTaskConnections(accountScope, view?.session.visibility === "private", me.preferences?.connection_ids ?? selectedAccounts, connectionVersion, id, Boolean(view) && visible)
-  const sendAccounts = taskConnections.ids
   useEffect(() => {
     if (!workspaceRequest || sideMode) return
     setWorkspaceOpen(false)
@@ -867,7 +883,8 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     return () => cancelAnimationFrame(frame)
   }, [id, active?.id, browserLoginIds, canResolveInput, visible, requestAnswered, sideMode])
   const answeringQuestion = Boolean(view?.session.status === "waiting" && view.can_reply_with_text && active && !requestAnswered && pictures.files.length === 0)
-  const accountBlocked = !answeringQuestion && !taskConnections.ready
+  const pinned = graph.catalog.data?.instance ?? false
+  const accountBlocked = !answeringQuestion && !pinned && (!parameters.valid || !taskConnectionsReady(taskConnections))
   const activeId = visible && active && ["running", "saving"].includes(active.status) ? active.id : null
   useEffect(() => {
     if (!activeId) return
@@ -930,7 +947,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
       goal_generation: expected.generation, goal_status: expected.status,
       ...(goalCommandAction(command) === "edit" && (terms !== undefined ? terms : expected.contract?.terms) ? { engineering_contract: terms !== undefined ? terms : expected.contract?.terms } : {}),
     } : {}), ...(startingGoal ? {
-      ...graph.admission(), connections: [...sendAccounts].sort(), attachments: pictures.readyFiles.map(file => file.id),
+      ...messageLaunchFields(pinned ? null : graph.admission(), parameters.values, taskConnections.issue, pinned, false), attachments: pictures.readyFiles.map(file => file.id),
     } : {}) }
     const payload = JSON.stringify([id, auth, body])
     if (lastGoalRequest.current?.payload !== payload) lastGoalRequest.current = { payload, key: crypto.randomUUID() }
@@ -950,6 +967,8 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         }
       }
       if (startingGoal && "id" in result && viewNow.current) {
+        graph.consumeDraft()
+        graph.catalog.refresh()
         const message = firstMessage({ session: viewNow.current.session, turn: result, prompt: command, attachments: pictures.readyFiles })
         message.id = receiptMessageId.current--
         setMessages(previous => [...previous, message])
@@ -979,22 +998,22 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   async function send(promptOverride?: string) {
     if (submitting.current || goalSending.current) return
     const input = promptOverride ?? (editing ? editText : draft)
-    const prompt = !editing && goalMode && input.trim() ? `/goal --budget none ${input}` : input
+    const prompt = !editing && !answeringQuestion && goalMode && input.trim() ? `/goal --budget none ${input}` : input
     const version = sensitiveVersion.current, auth = csrfToken()
     const current = () => version === sensitiveVersion.current && auth === csrfToken()
-    if (!editing && prompt.trim() === "/goal") {
+    if (!editing && !answeringQuestion && prompt.trim() === "/goal") {
       setGoalMode(true); setDraft(""); setComposerFocus(value => value + 1); return
     }
-    if (!editing && prompt.trim() === "/goal edit") {
+    if (!editing && !answeringQuestion && prompt.trim() === "/goal edit") {
       if (view?.goal) { openGoal(); setDraft("") }
       else setError(new UiIssue('chat.noGoal'))
       return
     }
     if (!editing && goalMode && !input.trim()) return
-    const goalAction = editing ? null : goalCommandAction(prompt)
+    const goalAction = editing || answeringQuestion ? null : goalCommandAction(prompt)
     if (goalAction) {
       // A goal start is graph-admitted like a message; the shared readiness notice owns the reason.
-      if (goalAction === "set" && !graph.ready) return
+      if (goalAction === "set" && !pinned && !graph.ready) return
       try { await applyGoal(prompt); if (version === sensitiveVersion.current) setDraft("") }
       catch (reason) { if (version === sensitiveVersion.current) setError(reason) }
       return
@@ -1014,16 +1033,15 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
       return
     }
     if ((!prompt.trim() && !pictures.files.length) || busy || pictures.uploading || pictures.hasErrors || accountBlocked) return
-    if (!answeringQuestion && !graph.ready) return
+    if (!answeringQuestion && (!graph.catalog.data || (!pinned && !graph.ready))) return
     submitting.current = true
     setBusy(true); setSending(true); setError("")
     const attachments = pictures.readyFiles
     const body = {
       prompt, mode,
-      connections: answeringQuestion ? active?.connections ?? sendAccounts : sendAccounts,
       attachments: attachments.map(file => file.id),
       reply_to: answeringQuestion ? active?.id : undefined,
-      ...(!answeringQuestion ? graph.admission() : {}),
+      ...messageLaunchFields(answeringQuestion || pinned ? null : graph.admission(), parameters.values, taskConnections.issue, pinned, answeringQuestion),
     }
     const serialized = JSON.stringify([id, auth, body])
     if (lastRequest.current?.payload !== serialized) lastRequest.current = { payload: serialized, key: crypto.randomUUID() }
@@ -1034,6 +1052,8 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
       ++loadVersion.current
       if (body.reply_to) setAnsweredRequest(body.reply_to)
       else if ("id" in turn) {
+        graph.consumeDraft()
+        if (!pinned) graph.catalog.refresh()
         const message: Message = { id: receiptMessageId.current--, turn_id: turn.id, role: "user",
           author_id: turn.actor_id, is_self: true, content: prompt, attachments }
         setMessages(previous => previous.some(item => item.role === "user" && item.turn_id === turn.id)
@@ -1073,7 +1093,9 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
       if (version === sensitiveVersion.current) setBusy(false)
     }
   }
-  if (!view) return <div className="center" role={loadError || error ? "alert" : "status"}>{loadError || error ? issueText(loadError || error) : t('nav.openingConversation')}</div>
+  if (!view) return <ConversationReadState error={loadError || error} sideMode={sideMode} onRetry={() => {
+    setLoadError(""); setError(""); void reloadAfterAction()
+  }} />
   const session = sessionUpdates.apply(originalSessionId ? { ...view.session, url: `/#run=${originalSessionId}` } : view.session)
   const displayedActivity = activityItems(mergeActivity(activity, liveText.activity))
   const queued = messages.filter(message => (message.is_self ?? message.author_id === me.user.id) && view.turns.some(turn =>
@@ -1106,6 +1128,15 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     if (sideMode && onOpenAction) { onOpenAction(action); return }
     openTab({ id: "action", kind: "action", title: "action", action })
   }
+  function openAgentTab(agent: Pick<AgentProgress, "id" | "session_id" | "name" | "status" | "avatar">) {
+    const show = sideMode ? onOpenRelatedTab : openTab
+    show?.(agent.session_id ? {
+      id: `side-chat:${agent.session_id}`, kind: "side-chat", title: agent.name, sessionId: agent.session_id,
+    } : {
+      id: `subagent:${id}:${agent.id}`, kind: "subagent", title: agent.name, sessionId: id, runId: agent.id,
+      name: agent.name, status: agent.status, avatar: agent.avatar,
+    })
+  }
   const selectedTab = panelState.visible ? panelState.tabs.find(tab => tab.id === panelState.activeId) : undefined
   function openOutput(resource: OutputResource, sourceSessionId = id) {
     openTab({
@@ -1125,32 +1156,43 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   const space = Boolean(session.swarm_id && !sideMode && (swarmSpace ?? session.swarm_id === id)
     && !view.pending && !view.credential_requests?.length)
   const failure = failedTurn ? { sessionId: id, turn: failedTurn,
+    noSavedAnswer: historyState.complete && !visibleMessages.some(message =>
+      (message.turn_id === failedTurn.id || message.turn_id === failedRootId) && isSavedAnswer(message)),
     canInspect: failedTurn.is_self ?? failedTurn.actor_id === me.user.id,
     onDenied: () => clearSensitiveNow.current() } : undefined
   const ownsSessionFailure = session.status === "failed" && !space && Boolean(failure)
   const placedFailure = failedRootId && ([...segments.values()].some(segment => segment.turn.id === failedRootId && !segment.earlier)
     || [...unanchored.values()].some(group => group.some(segment => segment.turn.id === failedRootId)))
+  const activeRootId = rootTurn(active, view.turns)?.id
+  const latestRunId = activeRootId ?? view.turns.find(turn => !turn.parent_turn && turn.status !== "queued")?.id
+  const runNumbers = new Map(view.turns.filter(turn => !turn.parent_turn && turn.status !== "queued")
+    .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))
+    .map((turn, index) => [turn.id, index + 1]))
   function renderProgress(segment: WorkSegment) {
-    return <TurnProgress
-              key={`${authorityKey}:${connectionVersion}:${segment.id}`} segment={segment} visible={visible && !space}
-              runStatusInBar={!sideMode && segment.turn.id === active?.id}
-              entry={work.entries[segment.turn.id]} request={work.load}
-               live={activeId === segment.turn.id && liveText.turnId === activeId ? liveText : undefined}
-              onContentChange={followWork}
-              selectedAction={selectedTab?.kind === "action" ? selectedTab.action : undefined}
-              canOpenChildChat={segment.turn.is_self ?? segment.turn.actor_id === me.user.id}
-               failure={!segment.earlier && segment.turn.id === failedRootId ? failure : undefined}
-              onAction={(tool, agent) => openAction({ sessionId: id, turnId: segment.turn.id, toolId: tool.id, agentId: agent?.id, name: tool.name })}
-              onSubagent={agent => openTab(agent.session_id ? {
-                id: `side-chat:${agent.session_id}`, kind: "side-chat", title: agent.name, sessionId: agent.session_id,
-              } : {
-                id: `subagent:${agent.id}`, kind: "subagent", title: agent.name, runId: agent.id,
-                name: agent.name, status: agent.status, avatar: agent.avatar,
-              })}
-            />
+    const turnId = segment.turn.id
+    const linkedVisit = stepLink?.turnId === turnId ? stepLink.ordinal : null
+    const trace = !segment.earlier && visible && !space && <AgentGraphRun
+       turnId={turnId} sessionId={id} linkedVisit={linkedVisit} active={turnId === activeRootId} savedAnswer={segment.hasFinalAnswer} scope={graphScope}
+      models={graph.catalog.data?.models ?? []} publications={graph.catalog.data?.publications ?? []}
+       onProgress={turnId === activeRootId ? followWork : undefined}
+      onOpenArtifact={sideMode ? onOpenFile : openOutput} admin={me.user.role === "admin"} />
+    return <TurnProgress key={`${authorityKey}:${connectionVersion}:${segment.id}`}
+         segment={segment} runNumber={runNumbers.get(turnId)!} visible={visible && !space} trace={trace}
+        currentTrace={turnId === latestRunId} linkedVisit={linkedVisit}
+        runStatusInBar={!sideMode && turnId === active?.id}
+        entry={work.entries[turnId]} request={work.load}
+        live={activeId === turnId && liveText.turnId === activeId ? liveText : undefined}
+         onContentChange={turnId === activeRootId ? followWork : undefined} selectedAction={selectedTab?.kind === "action" ? selectedTab.action : undefined}
+        canOpenChildChat={segment.turn.is_self ?? segment.turn.actor_id === me.user.id}
+        failure={!segment.earlier && turnId === failedRootId ? failure : undefined}
+        onAction={(tool, agent) => openAction({ sessionId: id, turnId, toolId: tool.id, agentId: agent?.id, name: tool.name })}
+         onSubagent={!sideMode || onOpenRelatedTab ? openAgentTab : undefined} />
   }
   function openGoal() {
-    if (sideMode) setGoalEditorOpen(true)
+    if (sideMode) {
+      goalDialogOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      setGoalEditorOpen(true)
+    }
     else {
       panelReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
       openTab({ id: "goal", kind: "goal", title: "goal" })
@@ -1161,21 +1203,30 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     const version = sensitiveVersion.current
     void applyGoal(command, undefined, expected).catch(reason => { if (version === sensitiveVersion.current) setError(reason) })
   }
-  const resumeGoal = goal ? () => commandGoal("/goal resume", goal) : undefined
+  const controlsGoal = Boolean(goal && goal.owner_id === me.user.id)
+  const resumeGoal = goal && controlsGoal ? () => commandGoal("/goal resume", goal) : undefined
   const stopControl = session.active_turn || goal?.status === "active"
     ? <StopControl key={`${id}:${me.user.id}`} disabled={busy || (Boolean(goal) && goal?.owner_id !== me.user.id)}
         onStop={() => void runConversationAction(() => stopSession({ path: { session_id: id } }))} />
     : undefined
-  const focusRequests = view.can_answer && view.pending
-    ? () => { const node = transcript.current?.querySelector<HTMLElement>(".pending button, .question-form button, .question-form input"); node?.scrollIntoView({ block: "center" }); node?.focus() }
+  const focusRequests = canResolveInput && view.pending
+    ? () => {
+      const node = transcript.current?.querySelector<HTMLElement>(".browser-login-request, .pending button:not([disabled]), .question-form :is(button,input):not([disabled])")
+      if (node) { node.scrollIntoView({ block: "center" }); node.focus(); return }
+      composerInput.current?.focus()
+    }
     : undefined
   const chat = <SkillMarkdownProvider messages={visibleMessages}><section className={`chat file-drop-zone${space ? " swarm-space-mode" : ""}`} id={chatId} {...fileDrop.handlers}>
       <div className="chat-layout"><div className="chat-content">
         {!space && <SpaceBackdrop variant="chat" />}
         {fileDrop.dragging && <FileDropOverlay />}
-        {sideMode && view.goal && <Dialog open={goalEditorOpen} onOpenChange={setGoalEditorOpen}><DialogContent className="goal-side-dialog" closeLabel={t('common.close')}>
+        {sideMode && view.goal && <Dialog open={goalEditorOpen} onOpenChange={setGoalEditorOpen}><DialogContent className="goal-side-dialog" closeLabel={t('common.close')} onCloseAutoFocus={event => {
+          event.preventDefault()
+          const target = goalDialogOpener.current?.isConnected ? goalDialogOpener.current : composerInput.current
+          target?.focus({ preventScroll: true })
+        }}>
           <DialogHeader><DialogTitle>{t('chat.editGoal')}</DialogTitle><DialogDescription>{t('chat.editGoalDescription')}</DialogDescription></DialogHeader>
-          <GoalEditor goal={view.goal} sessionId={id} onDenied={() => clearSensitiveNow.current()} canControl={view.goal.owner_id === me.user.id} busy={busy} onSubmit={applyGoal} />
+          <GoalEditor goal={view.goal} sessionId={id} onDenied={() => clearSensitiveNow.current()} canControl={controlsGoal} busy={busy} onSubmit={applyGoal} onCommand={commandGoal} />
         </DialogContent></Dialog>}
         {session.swarm_id && <SwarmPanel key={id} sessionId={id} visible={visible} onChanged={load}
           space={space} onSpaceChange={sideMode ? undefined : setSwarmSpace} />}
@@ -1225,7 +1276,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           {!historyState.complete && <p className="muted" role="status">{historyState.loading ? t('chat.loadingHistory') : t('chat.incompleteHistory')}</p>}
           {view.pending && active && (view.can_answer ?? (active.is_self ?? active.actor_id === me.user.id)) && <>
             {view.question_deadline && <p className="notice">{t('chat.questionDeadline', { time: formatDate(view.question_deadline, { hour: "numeric", minute: "2-digit", second: "2-digit" }) })}</p>}
-            <PendingRequests key={active.id} pending={view.pending} turnId={active.id} sessionId={id} submitted={requestAnswered} onAccepted={() => setAnsweredRequest(active.id)} onDone={load} onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
+            <PendingRequests key={active.id} pending={view.pending} turnId={active.id} sessionId={id} submitted={requestAnswered} textReply={answeringQuestion || requestAnswered} onAccepted={() => setAnsweredRequest(active.id)} onDone={load} onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
           </>}
           {session.status === "waiting" && !view.can_answer && !view.pending && <p className="notice">{t('chat.waitRequester')}</p>}
           {view.credential_requests?.map(request => <div className="pending" key={request.request_id}><p>{t('chat.needsOrganizationAccess')}</p><ProductCredentialRequest requestId={request.request_id} onResolved={load} /></div>)}
@@ -1246,7 +1297,6 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           </div>)}
           {answeringQuestion && <p className="question-reply-hint">{t('chat.answerPendingHint')}</p>}
           {requestAnswered && <p className="question-reply-hint">{t('chat.answerSent')}</p>}
-          {session.status === "waiting" && view.can_answer && !answeringQuestion && !requestAnswered && <p className="notice">{t('chat.resolvePending')}</p>}
           {queued.length > 0 && <div className="queued-messages" aria-label={t('chat.queuedMessages')}>{queued.map(message => <div className="queued-message" key={message.id}>
             <span><small>{t('chat.queuedAfter')}</small><span>{message.content ? message.source === "slack" ? <SlackMessage content={message.content} mentions={message.slack_mentions} /> : <SkillMessage content={message.content} /> : t('chat.fileMessage')}</span></span>
             <Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>{t('chat.sendNow')}</Button>
@@ -1257,28 +1307,25 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
             )}><X size={14} /></Button>
           </div>)}</div>}
           {editing && <div className="editing-message" role="status"><span>{t('chat.editingQueued')}</span><Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(null)}>{t('chat.cancelEdit')}</Button></div>}
-          {goal ? <GoalPanel goal={goal} canControl={goal.owner_id === me.user.id} busy={busy}
-            lifecycle={<ConversationLifecycle view={view} plan={plan} onPending={focusRequests}
-              onActivity={sideMode ? undefined : openActivity} runDetail={runDetail} failureOwned={ownsSessionFailure}
-              onEditBudget={openGoal} onResume={resumeGoal} stopControl={stopControl} onChanged={() => void load()} />}
-           onCommand={commandGoal} onEdit={openGoal} /> : <ConversationLifecycle view={view} plan={plan}
+           {goal ? <GoalPanel goal={goal}
+             lifecycle={<ConversationLifecycle view={view} plan={plan} onPending={requestAnswered ? undefined : focusRequests}
                onActivity={sideMode ? undefined : openActivity} runDetail={runDetail} failureOwned={ownsSessionFailure}
-               onPending={focusRequests} onChanged={() => void load()} stopControl={stopControl} />}
+               requestsSubmitted={requestAnswered} onEditBudget={controlsGoal ? openGoal : undefined}
+               onResume={resumeGoal} stopControl={stopControl} busy={busy} onChanged={() => void load()} />}
+            onEdit={openGoal} /> : <ConversationLifecycle view={view} plan={plan}
+                onActivity={sideMode ? undefined : openActivity} runDetail={runDetail} failureOwned={ownsSessionFailure}
+                requestsSubmitted={requestAnswered} onPending={requestAnswered ? undefined : focusRequests} onChanged={() => void load()} stopControl={stopControl} busy={busy} />}
           </div>
           <Composer
             attachments={<AttachmentPreviews files={editing ? editing.attachments ?? [] : pictures.files} remove={editing || busy ? undefined : pictures.remove} retry={editing || busy ? undefined : pictures.retry} draft />}
             editor={<SkillComposer ref={composerInput} focusRequest={composerFocus} onGoalSelect={editing ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : setDraft} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy} placeholder={goalMode && !editing ? view.goal ? t('chat.replaceGoalPlaceholder') : t('chat.goalPlaceholder') : answeringQuestion ? t('chat.answerPlaceholder') : t('chat.workPlaceholder')} onPaste={editing ? undefined : pictures.paste} />}
              attach={<AttachButton add={pictures.add} disabled={Boolean(editing) || busy} compact />}
-             sources={!editing && !answeringQuestion ? <TaskConnectionsControl state={taskConnections} disabled={busy} /> : undefined}
             send={<ComposerSubmit mode={editing ? "save" : answeringQuestion ? "reply" : "send"}
-              disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || (!editing && (pictures.uploading || pictures.hasErrors || accountBlocked)) || (!graph.ready && graphAdmittedInput)} />}
-            options={!editing && !answeringQuestion ? {
-              leading: goalMode ? <GoalChip disabled={busy} replacing={Boolean(goal)} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} /> : undefined,
-              summary: <AgentGraphSelectionSummary state={graph} />,
-              controls: <AgentGraphSelectionControl state={graph} disabled={busy} hiddenGraphIds={me.preferences.hidden_graph_ids} />,
-            } : undefined}
-            notice={!editing && !answeringQuestion ? <><AgentGraphSelectionNotice state={graph} admin={me.user.role === "admin"} />
-              <TaskConnectionsNotice state={taskConnections} disabled={busy} /></> : undefined}
+              disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || (!editing && (pictures.uploading || pictures.hasErrors || accountBlocked)) || (graphAdmittedInput && (!graph.catalog.data || (!pinned && !graph.ready)))} />}
+             process={graphAdmittedInput ? <ProcessLaunchControl graph={graph} parameters={parameters} connections={taskConnections} disabled={busy} hiddenGraphIds={me.preferences.hidden_graph_ids} /> : undefined}
+              mode={graphAdmittedInput && goalMode ? <GoalChip disabled={busy} replacing={Boolean(goal)} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} /> : undefined}
+            notice={!editing && !answeringQuestion ? <>{!pinned && <AgentGraphSelectionNotice state={graph} admin={me.user.role === "admin"} hiddenGraphIds={me.preferences.hidden_graph_ids} />}{!pinned && !parameters.valid && <p role="status">{t("graphs.parametersRequired")}</p>}
+              {!pinned && <TaskConnectionsNotice state={taskConnections} />}</> : undefined}
           />
           {session.surface === "slack" && view.slack_delivery && <div className="composer-hint" role="status">
             {view.slack_delivery.rejected > 0 ? <><span>{view.slack_delivery.rejected_files > 0 && <>{t('chat.slackFiles', { count: view.slack_delivery.rejected_files, formattedCount: formatNumber(view.slack_delivery.rejected_files) })} {view.slack_delivery.file_error_codes.length > 0 && <>{t('chat.slackReason', { reason: view.slack_delivery.file_error_codes.join(", ") })} </>}</>}{view.slack_delivery.rejected > view.slack_delivery.rejected_files && <>{t('chat.slackMessages', { count: view.slack_delivery.rejected - view.slack_delivery.rejected_files, formattedCount: formatNumber(view.slack_delivery.rejected - view.slack_delivery.rejected_files) })} </>}{view.slack_delivery.file_error_codes.includes("missing_scope") && <>{t('chat.slackPermissions')} </>}</span>{session.can_manage && <Button variant="ghost" size="sm" onClick={async () => { try { await retrySlackDelivery({ path: { session_id: id } }); await load() } catch (reason) { setError(reason) } }}>{t('chat.retryDelivery')}</Button>}</>
@@ -1304,10 +1351,10 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           onPullRequest={(url, title) => openTab({ id: `pr:${url.toLowerCase()}`, kind: "pull-request", url, title })}
           onSubagent={agent => {
             if (agent.session_id) { window.location.hash = agent.session_id; return }
-            openTab({ id: `subagent:${agent.id}`, kind: "subagent", title: agent.name, runId: agent.id, name: agent.name, status: agent.status, avatar: agent.avatar })
+             openAgentTab(agent)
           }}
           onSubagentSideChat={agent => {
-            if (agent.session_id) openTab({ id: `side-chat:${agent.session_id}`, kind: "side-chat", sessionId: agent.session_id, title: agent.name })
+             if (agent.session_id) openAgentTab(agent)
           }}
           onOutput={openOutput} />
       </WorkspaceOverlayContent>}
@@ -1317,6 +1364,14 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
     <header className="side-chat-heading"><h2 ref={heading} tabIndex={-1} title={session.title}>{session.title}</h2><a href={`#${id}`} title={t('chat.openMainConversation')} aria-label={t('chat.openSideAsMain')}><ExternalLink size={15} /></a></header>
     {chat}
   </div>
+  const parentChatHref = session.parent_session_id ? `#${session.parent_session_id}` : undefined
+  function toggleSessionPanel(opener: HTMLButtonElement) {
+    if (!panelState.visible) {
+      panelOverlayOpener.current = null
+      panelReturnFocus.current = opener
+    }
+    dispatchPanel({ type: panelState.visible ? "hide" : "show" })
+  }
   return <div className="conversation">
     <WorkspaceResourceProvider id={id} visible={visible} expanded={workspaceOpen}>
     <WorkspaceOverlay open={workspaceOpen} onOpenChange={changeWorkspaceOpen} panelVisible={panelState.visible} panelExpanded={panelState.visible && panelState.expanded}>
@@ -1328,12 +1383,11 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
            <span className="privacy-icon" role="img" title={session.surface === "slack" ? t('chat.repliesSlack') : session.visibility === "private" ? t('chat.privateConversation') : t('chat.sharedConversation')} aria-label={session.surface === "slack" ? t('nav.slackConversation') : session.visibility === 'private' ? t('chat.privateConversation') : t('chat.sharedConversation')}>{session.visibility === "private" ? <LockKeyhole size={14} /> : <Users size={14} />}</span>
         </div>
         <div className="header-controls">
-          {session.parent_session_id && <Button asChild variant="ghost" size="sm"><a href={`#${session.parent_session_id}`}>{t('chat.parentChat')}</a></Button>}
-          <Button variant={panelState.visible ? "secondary" : "ghost"} size="icon-sm" aria-label={panelState.visible ? t('chat.hideSidePanel') : t('chat.openSidePanel')} title={panelState.visible ? t('chat.hidePanel') : t('chat.openPanel')} onClick={event => { if (!panelState.visible) { panelOverlayOpener.current = null; panelReturnFocus.current = event.currentTarget } dispatchPanel({ type: panelState.visible ? "hide" : "show" }) }}><PanelRight size={16} /></Button>
+           {parentChatHref && <Button asChild variant="ghost" size="sm" className="parent-chat-link"><a href={parentChatHref}>{t('chat.parentChat')}</a></Button>}
+           <Button className="session-panel-toggle" variant={panelState.visible ? "secondary" : "ghost"} size="icon-sm" aria-expanded={panelState.visible} aria-label={panelState.visible ? t('chat.hideSidePanel') : t('chat.openSidePanel')} title={panelState.visible ? t('chat.hidePanel') : t('chat.openPanel')} onClick={event => toggleSessionPanel(event.currentTarget)}><PanelRight size={16} aria-hidden="true" /></Button>
           <WorkspaceOverlayTrigger asChild><WorkspaceMenuKey open={workspaceOpen} sessionFailed={session.status === "failed"}
             aria-label={workspaceOpen ? t('chat.closeWorkspace') : t('chat.openWorkspace')} /></WorkspaceOverlayTrigger>
-          <Button className="header-new-session" type="button" variant="ghost" size="icon-sm" aria-label={t('nav.newSession')} title={t('nav.newSession')} onClick={sessionActions.newSession}><SquarePen size={16} /></Button>
-          <SessionMenu session={session} header />
+           <SessionMenu session={session} header onOpenPanel={toggleSessionPanel} parentChatHref={parentChatHref} />
         </div>
       </header>
       {chat}
@@ -1347,13 +1401,13 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
                 : tab.kind === 'pull-request' && tab.title === 'pull-request' ? t('chat.pullRequest') : tab.title,
       })) }} dispatch={dispatchPanel} onAdd={addTab} returnFocus={panelReturnFocus} onReturnFocus={restorePanelOverlayFocus}>{(tab, activeTab) => {
         if (tab.kind === "goal") return view.goal
-          ? <GoalEditor goal={view.goal} sessionId={id} active={activeTab} onDenied={() => clearSensitiveNow.current()} canControl={view.goal.owner_id === me.user.id} busy={busy} onSubmit={applyGoal} />
+           ? <GoalEditor goal={view.goal} sessionId={id} active={activeTab} onDenied={() => clearSensitiveNow.current()} canControl={controlsGoal} busy={busy} onSubmit={applyGoal} onCommand={commandGoal} />
           : <div className="panel-empty">{t('chat.goalCleared')}</div>
         if (tab.kind === "action") return <ActionPanel
           key={JSON.stringify([authorityKey, connectionVersion, me.user.id, me.csrf, tab.action])}
           action={{ ...tab.action, name: toolLabel(tab.action.name) }} active={activeTab} onDenied={() => clearSensitiveNow.current()} />
         if (tab.kind === "pull-request") return <PullRequestPanel key={`${connectionVersion}:${session.visibility}:${session.surface}`} sessionId={id} url={tab.url} onBack={() => dispatchPanel({ type: "hide" })} onUpdated={summary => { dispatchPanel({ type: "rename", id: tab.id, title: summary.title }); onPRUpdated() }} />
-        if (tab.kind === "subagent") return <SubagentPanel sessionId={id} agent={{ id: tab.runId, name: tab.name, status: tab.status, avatar: tab.avatar }} active={activeTab} onOpenFile={openOutput} />
+         if (tab.kind === "subagent") return <SubagentPanel sessionId={tab.sessionId} agent={{ id: tab.runId, name: tab.name, status: tab.status, avatar: tab.avatar }} active={activeTab} onOpenFile={openOutput} />
         if (tab.kind === "output") return <OutputPanel sessionId={tab.sessionId ?? id} resource={tab.resource} active={activeTab}
           onOpenFile={openOutput} onName={title => dispatchPanel({ type: "rename", id: tab.id, title })} />
         if (tab.kind === "files") return <FilesPanel sessionId={id} onOpen={openOutput} active={activeTab} />
@@ -1375,10 +1429,9 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
           {!displayedActivity.length && <div className="panel-empty"><MessageSquare /><p>{panelLoading ? t('chat.loadingActivity') : session.status === "running" ? t('chat.connectingActivity') : t('chat.activityEmpty')}</p></div>}
           {displayedActivity.map(item => <ActivityRow key={item.id} item={item}
             onOpen={item.kind === "call" && view.turns[0] ? () => openAction({ sessionId: id, turnId: liveText.turnId || view.turns[0].id, toolId: item.id, name: item.name }) : undefined} />)}
-          <details className="activity-diagnostics">
+           <details className="activity-diagnostics" onKeyDown={closeDetailsOnEscape}>
             <summary>{t('chat.activityDiagnostics')}</summary>
             {view.turns[0] && <ModelEvidence turn={view.turns[0]} />}
-            <AgentGraphRun turnId={session.active_turn ?? view.turns[0]?.id} sessionId={id} active={Boolean(session.active_turn)} scope={`${me.user.id}:${csrfToken()}`} models={graph.catalog.data?.models ?? []} publications={graph.catalog.data?.publications ?? []} onOpenArtifact={openOutput} admin={me.user.role === "admin"} />
             <div className="activity-toolbar">
               <Button type="button" variant="ghost" size="sm" disabled={traceBusy} aria-busy={traceBusy} onClick={exportTrace}><Download size={15} />{traceBusy ? t('nav.preparingTrace') : t('nav.getTrace')}</Button>
             </div>
@@ -1387,8 +1440,8 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
         </>
         if (tab.kind === "plan") return <>{Boolean(panelError) && <p className="error" role="alert">{issueText(panelError)}</p>}{!plan.length && <div className="panel-empty"><Check /><p>{panelLoading ? t('chat.loadingPlan') : t('chat.planEmpty')}</p></div>}{plan.map(task => <div className="plan-row" key={task.id}><span className={`plan-mark ${task.status}`}>{task.status === "completed" ? "✓" : "○"}</span><div>{task.content}<small>{task.status === 'pending' ? t('chat.planPending') : task.status === 'in_progress' ? t('chat.planInProgress') : task.status === 'completed' ? t('chat.planCompleted') : task.status === 'cancelled' ? t('chat.planCancelled') : t('chat.planBlocked')}</small></div></div>)}</>
         if (tab.kind === "side-chat") return tab.sessionId
-          ? <Conversation key={`${me.user.id}:${tab.sessionId}`} id={tab.sessionId} me={me} connections={connections} connectionVersion={connectionVersion} refreshList={refreshList} workspaceRequest={null} pullRequests={[]} onPRUpdated={onPRUpdated} sideMode visible={activeTab} onOpenFile={openOutput} onOpenAction={openAction} onTitle={title => dispatchPanel({ type: "rename", id: tab.id, title })} />
-          : <SideChatPicker parentId={id} defaultModel={me.default_model} individual={me.user.individual !== false} onCreated={refreshList} onSelect={selected => dispatchPanel({ type: "replace", id: tab.id, tab: { id: `side-chat:${selected.id}`, kind: "side-chat", sessionId: selected.id, title: selected.title } })} />
+           ? <Conversation key={`${me.user.id}:${tab.sessionId}`} id={tab.sessionId} me={me} connectionVersion={connectionVersion} refreshList={refreshList} workspaceRequest={null} pullRequests={[]} onPRUpdated={onPRUpdated} sideMode visible={activeTab} onOpenFile={openOutput} onOpenAction={openAction} onOpenRelatedTab={openTab} onTitle={title => dispatchPanel({ type: "rename", id: tab.id, title })} />
+          : <SideChatPicker parentId={id} individual={me.user.individual !== false} onCreated={refreshList} onSelect={selected => dispatchPanel({ type: "replace", id: tab.id, tab: { id: `side-chat:${selected.id}`, kind: "side-chat", sessionId: selected.id, title: selected.title } })} />
         return null
       }}</PanelTabs>
     </div>
@@ -1397,7 +1450,7 @@ function Conversation({ id, me, connections, connectionVersion, refreshList, wor
   </div>
 }
 
-function SideChatPicker({ parentId, defaultModel, individual, onCreated, onSelect }: { parentId: string; defaultModel: string; individual: boolean; onCreated: () => Promise<void>; onSelect: (session: Session) => void }) {
+function SideChatPicker({ parentId, individual, onCreated, onSelect }: { parentId: string; individual: boolean; onCreated: () => Promise<void>; onSelect: (session: Session) => void }) {
   const { t } = useI18n()
   const [sessions, setSessions] = useState<Session[]>([])
   const [query, setQuery] = useState("")
@@ -1420,7 +1473,8 @@ function SideChatPicker({ parentId, defaultModel, individual, onCreated, onSelec
     <Button className="side-chat-new" disabled={busy} onClick={async () => {
       setBusy(true); setError(null)
       try {
-        const { data: next } = await createSession({ body: { visibility: "shared", model: defaultModel } })
+        // The process and step choose the model; the shell never sends a global default.
+        const { data: next } = await createSession({ body: { visibility: "shared" } })
         if (alive.current) onSelect(next)
         // The session already exists; a sidebar refresh failure must not turn
         // a confirmed creation into an invitation to create it again.
@@ -1478,7 +1532,7 @@ function jsonText(value: unknown): string {
   return JSON.stringify(value, null, 2) ?? ""
 }
 
-function PendingRequests({ pending, turnId, sessionId, submitted, onAccepted, onDone, onOpenComputer }: { pending: Pending; turnId: string; sessionId: string; submitted: boolean; onAccepted: () => void; onDone: () => Promise<void>; onOpenComputer: () => void }) {
+function PendingRequests({ pending, turnId, sessionId, submitted, textReply, onAccepted, onDone, onOpenComputer }: { pending: Pending; turnId: string; sessionId: string; submitted: boolean; textReply: boolean; onAccepted: () => void; onDone: () => Promise<void>; onOpenComputer: () => void }) {
   const { t } = useI18n()
   const [values, setValues] = useState<Record<string, string[]>>({})
   const [custom, setCustom] = useState<Record<string, string>>({})
@@ -1559,6 +1613,7 @@ function PendingRequests({ pending, turnId, sessionId, submitted, onAccepted, on
     {questions.map(({ id, questions }) => questions.map(question => {
       const key = `${id}:${question.header}`
       return <QuestionChoices key={key} question={question} selected={values[key] ?? []} customAnswer={custom[key] ?? ""} disabled={disabled}
+        {...pendingQuestionVisibility(pending.metadata, id, textReply)}
         onSelect={selected => {
           if (submitting.current) return
           const nextValues = { ...values, [key]: selected }, nextCustom = { ...custom, [key]: "" }
@@ -1597,4 +1652,6 @@ function PendingRequests({ pending, turnId, sessionId, submitted, onAccepted, on
 
 initializeAppearance()
 initializeRum()
-createRoot(document.getElementById("root")!).render(<LanguageProvider><App /></LanguageProvider>)
+createRoot(document.getElementById("root")!).render(
+  <LanguageProvider><TooltipProvider delayDuration={350}><App /></TooltipProvider></LanguageProvider>,
+)

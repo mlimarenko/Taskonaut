@@ -21,8 +21,7 @@ regardless of whether compressed writing is enabled.
 
 Deploy compatible readers to all API, coordinator, broker, and worker processes
 before enabling compressed writes. For rollback, disable compressed writes but
-retain the decoder: existing compressed histories still require it. No
-production configuration change is performed by this PR.
+retain the decoder: existing compressed histories still require it.
 
 ## Fewer public-stream events
 
@@ -54,6 +53,6 @@ Compare identical workloads using:
 - Old-history replay, compressed/uncompressed decoding, child isolation, and
   checkpoint/Continue-As-New behavior.
 
-Controlled model tests isolate the transport changes. Real-app before/after
-acceptance uses the configured gateway and real sandbox separately; neither
-sample establishes universal compression ratios or production capacity.
+Use controlled model tests to isolate transport changes. A real-app comparison
+requires a configured gateway and prepared runner; neither sample establishes
+universal compression ratios or production capacity.

@@ -1,5 +1,5 @@
 import { Card } from "@/components/ui/card"
-import { TableCell, TableRow } from "@/components/ui/table"
+import { TableCell, TableRow } from "@piping-space/ui"
 import type { TimingCardKey, TimingInterval } from "./analytics-data"
 import { elapsed, finiteValue, spendCount } from "./analytics-format"
 import { ReportTable } from "./analytics-shared"
@@ -33,7 +33,7 @@ export function PerformanceTrend({ rows }: { rows?: TimingInterval[] }) {
   const maximum = Math.max(10, ...values)
   const x = (index: number) => 60 + (index + 0.5) * 764 / rows.length
   const y = (value: number) => 174 - value / maximum * 156
-  return <Card className="performance-trend" role="region" aria-labelledby="performance-trend-title">
+  return <Card className="performance-trend">
     <div className="performance-section-heading"><h2 id="performance-trend-title">{t("usage.averageLatency")}</h2><span>UTC</span></div>
     <div className="performance-legend">{timingSeries.map(item => <span key={item.key} className={`performance-series-${item.key}`}><i aria-hidden="true" />{item.title}</span>)}</div>
     {values.length ? <div className="performance-chart-scroll" role="region" aria-label={t("usage.latencyChart")} tabIndex={0}>

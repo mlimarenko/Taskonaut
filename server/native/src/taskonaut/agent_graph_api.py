@@ -1,10 +1,10 @@
 """Pydantic-owned graph administration, publication selection and run views."""
 
-from typing import get_args
+from typing import Literal, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.routing import APIRoute
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from .agent_graph_contracts import (
@@ -14,9 +14,16 @@ from .agent_graph_contracts import (
     BuiltinToolName,
     BuiltinToolRef,
     ConnectorToolRef,
+    GraphConnectionsPreview,
     GraphDefault,
     GraphDraft,
+    GraphId,
     GraphImport,
+    GraphPlan,
+    GraphPlanArtifact,
+    GraphPlanNode,
+    GraphPlanRequest,
+    GraphPlanWait,
     GraphPortable,
     GraphPublication,
     GraphPublish,
@@ -24,16 +31,28 @@ from .agent_graph_contracts import (
     GraphRunStatus,
     GraphSave,
     GraphSelectionRequest,
+    GraphSessionConfiguration,
     GraphSteps,
     GraphValidation,
     LaunchReceipt,
     ToolRef,
     parse_persisted_content,
 )
+from .agent_graph_delivery_return import (
+    DeliveryReturnOptions,
+    DeliveryReturnReceipt,
+    DeliveryReturnRequest,
+    return_origin,
+    start_return,
+)
+from .agent_graph_instance import chat_instance
 from .agent_graph_models import AgentGraphAdmission, AgentGraphDraft, AgentGraphRevision
+from .agent_graph_plan import build_plan
 from .agent_graph_predicates import validate_json_value
+from .contracts import ExecutionContext
+from .gateway_catalog import GatewayCatalogError
 from .model_catalog import ModelDescriptor, describe_model, validate_selection
-from .models import Turn, User
+from .models import Session, Turn, User
 from .settings_api import admin
 
 
@@ -79,8 +98,8 @@ def _validated_selection(service, definition, user, selection):
     entry = definition.node(definition.entry_node_id)
     if not isinstance(entry, AgentNode):
         raise HTTPException(422, "The entry node is deterministic and does not permit a model override.")
-    route = service.database.settings.route_for(selection.model)
     try:
+        route = service.database.settings.route_for(selection.model)
         route.authorize(user.role)
         validate_selection(route, selection)
     except (ValueError, PermissionError) as error:
@@ -95,15 +114,10 @@ def routes(runtime, actor) -> APIRouter:
 
     @router.get("/api/models", operation_id="listModelCatalog")
     async def catalog(user: User = Depends(actor)) -> list[ModelDescriptor]:
-        result = []
-        for alias in runtime.settings.models:
-            route = runtime.settings.route_for(alias)
-            try:
-                route.authorize(user.role)
-            except PermissionError:
-                continue  # Listing never grants account or route authority.
-            result.append(describe_model(route))
-        return result
+        try:
+            return [describe_model(route) for route in await runtime.visible_model_routes(user.role)]
+        except GatewayCatalogError:
+            raise HTTPException(503, "The model catalog is temporarily unavailable.") from None
 
     @router.get("/api/agent-graphs/tools", operation_id="listAgentGraphTools")
     async def tools(user: User = Depends(actor)) -> list[ToolRef]:
@@ -139,6 +153,43 @@ def routes(runtime, actor) -> APIRouter:
         admin(user)
         service.validate(body, user)
         return GraphValidation(installation_model_steps=runtime.settings.model_request_limit)
+
+    @router.post("/api/settings/agent-graphs/plan", operation_id="previewAgentGraphPlan")
+    async def plan(body: GraphPlanRequest, user: User = Depends(actor)) -> GraphPlan:
+        admin(user)
+        service.validate(body.definition, user)
+        try:
+            result = build_plan(body.definition, body.entry_node_id, body.outcomes)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        return GraphPlan(
+            entry_node_id=result.entry_node_id,
+            nodes=tuple(
+                GraphPlanNode(
+                    node_id=row.node_id,
+                    state=row.state,
+                    wave=row.wave,
+                    reason=row.reason,
+                    received=tuple(
+                        GraphPlanArtifact(
+                            node_id=item.node_id,
+                            artifact_id=item.id,
+                            name=item.name,
+                        )
+                        for item in row.received
+                    ),
+                    waits=tuple(
+                        GraphPlanWait(
+                            source_node_id=wait.source_node_id,
+                            artifact_ids=wait.artifact_ids,
+                        )
+                        for wait in row.waits
+                    ),
+                    tool_gaps=row.tool_gaps,
+                )
+                for row in result.nodes
+            ),
+        )
 
     import_router = APIRouter(route_class=GraphImportRoute)
 
@@ -192,8 +243,10 @@ def routes(runtime, actor) -> APIRouter:
     async def published(user: User = Depends(actor)) -> list[GraphPublication]:
         async with database.sessions() as db:
             result = []
-            for row in await db.scalars(
-                select(AgentGraphRevision).join(
+            current: dict[str, bool] = {}
+            await service.lock_selection(db)
+            for row, draft in await db.execute(
+                select(AgentGraphRevision, AgentGraphDraft).join(
                     AgentGraphDraft, AgentGraphDraft.id == AgentGraphRevision.graph_id
                 ).where(AgentGraphDraft.published_revision.is_not(None)).order_by(
                     AgentGraphRevision.graph_id,
@@ -202,6 +255,8 @@ def routes(runtime, actor) -> APIRouter:
             ):
                 value = service.publication(row)
                 try:
+                    if not await service.issue_scope_available(db, row, draft, current=current):
+                        continue
                     service.validate(value.definition, user)
                 except HTTPException as error:
                     if error.status_code not in {403, 422}:
@@ -215,6 +270,51 @@ def routes(runtime, actor) -> APIRouter:
         async with database.sessions() as db:
             return GraphDefault(graph=await service.selected(db))
 
+    @router.get("/api/agent-graphs/{graph_id}/revisions/{revision}/connections", operation_id="getAgentGraphConnections")
+    async def process_connections(
+        graph_id: GraphId, revision: int, user: User = Depends(actor),
+        session_id: str | None = Query(None, min_length=1, max_length=36), visibility: Literal["private", "shared"] | None = None,
+    ) -> GraphConnectionsPreview:
+        from .agent_graph_connections import preview_process_connections
+
+        if revision < 1 or revision > 2_147_483_647:
+            raise HTTPException(422, "Select a valid process revision.")
+        reference = GraphReference(id=graph_id, revision=revision)
+        if session_id is not None:
+            if visibility is not None:
+                raise HTTPException(422, "An existing conversation determines its own visibility.")
+            await database.prefetch_session_audiences(user, [session_id])
+        async with database.sessions.begin() as db:
+            instance = None
+            if session_id is None:
+                await database.authorize_new_session(db, user, visibility or "shared")
+                context = ExecutionContext(visibility or "shared", "web")
+            else:
+                session = await database.allowed_session(db, session_id, user)
+                context = await database.execution_context(db, session)
+                instance = await chat_instance(database, db, session_id)
+                if instance is not None and reference != instance.graph:
+                    raise HTTPException(409, "This conversation belongs to another process revision.")
+            # The session scopes accounts. Its unsubmitted model draft is not
+            # part of a connection preview; only a retained model is binding.
+            row, definition, _, _ = await service.effective_entry(
+                db, user, None, reference, instance.selection if instance else None, for_admission=instance is None,
+            )
+            if instance is not None and instance.mission_id is not None:
+                from .agent_graph_connections import preview_retained_connections
+                from .swarm_models import SwarmMission
+
+                mission = await db.get(SwarmMission, instance.mission_id)
+                if mission is None:
+                    raise HTTPException(409, "The original swarm mission is unavailable.")
+                await database.swarms.require_context(db, mission, user)
+                return await preview_retained_connections(database, db, user, reference, context, instance.connection_ids)
+            return await preview_process_connections(
+                database, db, user, row, definition, context,
+                initial_ids=instance.connection_ids if instance else None,
+                youtrack_issue=instance.inputs.youtrack_issue if instance else None,
+            )
+
     @router.put("/api/agent-graphs/default", operation_id="setDefaultAgentGraph")
     async def set_default(body: GraphReference, user: User = Depends(actor)) -> GraphDefault:
         admin(user)
@@ -225,11 +325,17 @@ def routes(runtime, actor) -> APIRouter:
         return GraphDefault(graph=body)
 
     @router.get("/api/sessions/{session_id}/agent-graph", operation_id="getSessionAgentGraph")
-    async def session_graph(session_id: str, user: User = Depends(actor)) -> GraphDefault:
+    async def session_graph(session_id: str, user: User = Depends(actor)) -> GraphSessionConfiguration:
         async with database.sessions() as db:
             await database.allowed_session(db, session_id, user)
+            instance = await chat_instance(database, db, session_id)
+            if instance is not None:
+                return GraphSessionConfiguration(
+                    graph=instance.graph, selection=instance.selection, instance=True,
+                    parameters=instance.inputs.parameters, youtrack_issue=instance.inputs.youtrack_issue,
+                )
             reference, selection = await service.selected_entry(db, user, session_id)
-            return GraphDefault(graph=reference, selection=selection)
+            return GraphSessionConfiguration(graph=reference, selection=selection, instance=False)
 
     @router.put("/api/sessions/{session_id}/agent-graph", operation_id="selectSessionAgentGraph")
     async def select_graph(
@@ -237,10 +343,14 @@ def routes(runtime, actor) -> APIRouter:
     ) -> GraphDefault:
         async with database.sessions.begin() as db:
             await database.allowed_session(db, session_id, user)
+            await db.execute(update(Session).where(Session.id == session_id).values(revision=Session.revision))
+            if await chat_instance(database, db, session_id) is not None:
+                raise HTTPException(409, "Start a new chat to use another process configuration.")
             publication = await service.published(db, body.graph)
             definition = service.publication(publication).definition
             service.validate(definition, user)
             selection = _validated_selection(service, definition, user, body.selection)
+            await service.confirm_models(definition, user, extra=selection)
             await service.select(db, body.graph, session_id, selection)
         return GraphDefault(graph=body.graph, selection=selection)
 
@@ -254,6 +364,27 @@ def routes(runtime, actor) -> APIRouter:
             if await db.get(AgentGraphAdmission, turn_id) is None:
                 raise HTTPException(404, "This historical turn has no agent graph run.")
             return await service.status(db, turn_id)
+
+    @router.get("/api/sessions/{session_id}/goal/acceptance-return", operation_id="getDeliveryReturnOptions")
+    async def delivery_return_options(
+        session_id: str, submission_id: str = Query(pattern=r"^[a-f0-9]{64}$"),
+        user: User = Depends(actor),
+    ) -> DeliveryReturnOptions:
+        try:
+            async with database.sessions.begin() as db:
+                context = await return_origin(db, database, user, session_id, submission_id)
+                return DeliveryReturnOptions(head=context.candidate.sha, steps=context.steps)
+        except PermissionError:
+            raise HTTPException(409, "The retained delivery can no longer be returned.") from None
+
+    @router.post("/api/sessions/{session_id}/goal/acceptance-return", operation_id="startDeliveryReturn")
+    async def return_delivery(
+        session_id: str, body: DeliveryReturnRequest, user: User = Depends(actor),
+    ) -> DeliveryReturnReceipt:
+        try:
+            return await start_return(database, user, session_id, body)
+        except PermissionError:
+            raise HTTPException(409, "The retained delivery can no longer be returned.") from None
 
     @router.get("/api/turns/{turn_id}/agent-graph/steps", operation_id="getAgentGraphSteps")
     async def steps(

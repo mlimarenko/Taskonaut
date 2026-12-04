@@ -138,9 +138,6 @@ async def serve_worker(config: ProductConfig, control_socket: Path | None = None
         for value in signals:
             loop.add_signal_handler(value, stop.set)
         await asyncio.to_thread(verify_product_schema, config)
-        runtime.settings.validate_worker(
-            brokered=bool(runtime.product_inference and runtime.product_inference.remote),
-        )
         await runtime.start()
         async with AsyncExitStack() as stack:
             if control_socket is not None:

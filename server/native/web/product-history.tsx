@@ -8,6 +8,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Label } from "@/components/ui/label"
 import { ApiError, csrfToken } from "./api"
 import { useI18n, t, formatDate, formatNumber, localizedError, InterfaceError } from "./i18n"
+import { closeDetailsOnEscape } from "./disclosure"
 import { appBrand, useDocumentTitle } from "./brand"
 import { AgentGraphSelectionControl, AgentGraphSelectionNotice, useAgentGraphSelection } from "./agent-graph-selection"
 import {
@@ -142,6 +143,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
   const [actionError, setActionError] = useState<unknown>(null), [copyState, setCopyState] = useState<"copied" | "failed" | "">("")
   const [starting, setStarting] = useState(false)
   const heading = useRef<HTMLHeadingElement>(null), focused = useRef(false), startPending = useRef(false)
+  const fileOpener = useRef<HTMLButtonElement>(null)
   const mounted = useRef(true)
   const enabled = active && visible && !securityError
   const interactive = useRef(enabled)
@@ -160,6 +162,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
     async signal => (await listProductContinuationFiles({ path, signal })).data)
   const fatal = securityError || [detail.error, messages.error, children.error, files.error, recovery.error].find(denied)
   const session = fatal ? undefined : detail.data?.session
+  const canContinue = Boolean(!historicalOnly && detail.data?.continuation_supported && session && !session.parent_session_id && onOpenSession)
   useDocumentTitle(historicalOnly || !active ? null : session?.title || t("workspace.historyExistingSession"))
   const openedContinuation = useRef("")
 
@@ -228,7 +231,10 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
   const resourceRows = (resources: Resource[]) => resources.map(resource => {
     const download = productFileUrl(resource.download_url ?? resource.url, sessionId)
     return <div className="ph-file" key={`${resource.kind}:${resource.id}`}>
-      <Button variant="ghost" className="ph-file-name" onClick={() => setSelectedFile(resource)} disabled={!enabled}>
+      <Button variant="ghost" className="ph-file-name" onClick={event => {
+        fileOpener.current = event.currentTarget
+        setSelectedFile(resource)
+      }} disabled={!enabled}>
         <FileText size={16} /><span><strong>{resource.name}</strong><small>{bytes(resource.size)} · {resource.media_type}</small></span>
       </Button>
       {download && <Button asChild variant="ghost" size="icon" aria-label={t("workspace.historyDownloadNamed", { name: resource.name })}>
@@ -252,7 +258,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
       <div className="ph-actions">
         <Button variant="ghost" size="sm" onClick={refresh} disabled={!visible || detail.loading}><RefreshCw size={15} />{t("workspace.refresh")}</Button>
         {session && <Button variant="ghost" size="sm" onClick={() => void copyLink()}><Copy size={15} />{t("workspace.historyCopyLink")}</Button>}
-        {onStartNewNative && session && <Button variant="outline" size="sm" onClick={() => void startNew()} disabled={starting || !enabled}>
+        {onStartNewNative && session && <Button variant={canContinue ? "ghost" : "outline"} size="sm" onClick={() => void startNew()} disabled={starting || !enabled}>
           <Plus size={15} />{starting ? t("workspace.historyOpening") : t("workspace.historyStartChat")}
         </Button>}
         <span className="ph-muted" role="status">{copyState === "copied" ? t("workspace.historyLinkCopied") : copyState === "failed" ? t("workspace.historyCopyFailed") : ""}</span>
@@ -267,19 +273,15 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
             {detail.data?.continuation_supported && !historicalOnly
               ? ` ${t("workspace.historyContinueExplanation")}`
               : onStartNewNative && ` ${t("workspace.historyNewExplanation")}`}</p>
-          {!historicalOnly && detail.data?.continuation_supported && !session.parent_session_id && onOpenSession &&
+           {canContinue && onOpenSession &&
             <ContinuationComposer sessionId={sessionId} active={enabled} revision={revision}
               onContinued={onOpenSession} onDenied={setSecurityError} />}
           {Boolean(actionError) && <Notice error>{localizedError(actionError)}</Notice>}
-          <div className="ph-details ph-muted">
-            <span>{session.owner?.name || session.owner?.id || t("workspace.historyEarlierAuthor")}</span><span>{session.model}</span>
-            <a href={`/#run=${sessionId}`}>{sessionId}</a>
-            {session.parent_session_id && <Button variant="link" size="sm" asChild>
-              <a href={`/#run=${session.parent_session_id}`} onClick={event => {
-                if (onOpenSession) { event.preventDefault(); openSession(session.parent_session_id!) }
-              }}>{t("workspace.historyParent")}</a>
-            </Button>}
-          </div>
+           {session.parent_session_id && <Button variant="link" size="sm" asChild>
+             <a href={`/#run=${session.parent_session_id}`} onClick={event => {
+               if (onOpenSession) { event.preventDefault(); openSession(session.parent_session_id!) }
+             }}>{t("workspace.historyParent")}</a>
+           </Button>}
           <section className="ph-section" aria-label={t("workspace.historyMessages")}>
             <h2>{t("workspace.historyConversation")}</h2>
             {messages.loading ? <p className="ph-muted" role="status">{t("workspace.historyLoadingMessages")}</p>
@@ -293,8 +295,14 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
                 {message.content_truncated && <Notice>{t("workspace.historyMessageTruncated")}</Notice>}
                 {!!message.attachments?.length && <div className="ph-files">{resourceRows(message.attachments)}</div>}
               </article>) : <p className="ph-muted">{t("workspace.historyNoMessages")}</p>}
-            <Pager offset={messageOffset} step={40} next={messages.data?.next_offset} loading={messages.loading} label={t("workspace.historyMessages")} change={setMessageOffset} />
-          </section>
+             <Pager offset={messageOffset} step={40} next={messages.data?.next_offset} loading={messages.loading} label={t("workspace.historyMessages")} change={setMessageOffset} />
+           </section>
+           <details className="ph-history-context" onKeyDown={closeDetailsOnEscape}>
+             <summary>{t("workspace.runContext")}</summary>
+             <dl><div><dt>{t("workspace.sessionId")}</dt><dd><a href={`/#run=${sessionId}`}><code>{sessionId}</code></a></dd></div>
+               <div><dt>{t("workspace.historyEarlierAuthor")}</dt><dd>{session.owner?.name || session.owner?.id || t("workspace.notRecorded")}</dd></div>
+               <div><dt>{t("workspace.model")}</dt><dd>{session.model || t("workspace.notRecorded")}</dd></div></dl>
+           </details>
           {historicalOnly && <section className="ph-section" aria-label={t("workspace.historyRecoveredFiles")}>
             <h2>{t("workspace.historyRecoveredFiles")}</h2>
             {recovery.loading ? <p className="ph-muted" role="status">{t("workspace.historyLoadingRecovered")}</p>
@@ -323,7 +331,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
                 {!!files.data.files.length && <div className="ph-files"><h3>{t("workspace.outputs")}</h3>{resourceRows(files.data.files)}</div>}
                 {!!files.data.sources.length && <div className="ph-files"><h3>{t("workspace.historyAttachments")}</h3>{resourceRows(files.data.sources)}</div>}
                 {files.data.capture_inventory_truncated && <Notice>{t("workspace.historyInventoryLimited")}</Notice>}
-                {!!files.data.limitations?.length && <details><summary>{t("workspace.historyFileCompatibility")}</summary><ul>{files.data.limitations.map(note => <li key={note}>{note}</li>)}</ul></details>}
+                 {!!files.data.limitations?.length && <details onKeyDown={closeDetailsOnEscape}><summary>{t("workspace.historyFileCompatibility")}</summary><ul>{files.data.limitations.map(note => <li key={note}>{note}</li>)}</ul></details>}
               </> : null}
             <Pager offset={fileOffset} step={20} next={files.data?.next_offset} loading={files.loading} label={t("workspace.files")} change={setFileOffset} />
           </section>
@@ -331,7 +339,9 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
     </div>
     <Dialog open={Boolean(selectedFile && !fatal)} onOpenChange={open => { if (!open) setSelectedFile(null) }}>
       {selectedFile && !fatal && <FilePreview key={`${sessionId}:${selectedFile.id}`} sessionId={sessionId} resource={selectedFile}
-        active={enabled} onDenied={setSecurityError} />}
+         active={enabled} onDenied={setSecurityError} onDismiss={() => {
+           (fileOpener.current?.isConnected ? fileOpener.current : heading.current)?.focus({ preventScroll: true })
+         }} />}
     </Dialog>
   </section>
 }
@@ -439,7 +449,7 @@ function ContinuationComposer({ sessionId, active, revision, onContinued, onDeni
 export function ProductHistoryPrefix(props: Omit<ProductHistoryProps, "historicalOnly">) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
-  return <details className="product-history-prefix" onToggle={event => setOpen(event.currentTarget.open)}>
+  return <details className="product-history-prefix" onKeyDown={closeDetailsOnEscape} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{t("workspace.historyEarlierAndFiles")}</summary>
     {open && <ProductHistory {...props} historicalOnly />}
   </details>
@@ -461,8 +471,8 @@ function Pager({ offset, step, next, loading, label, change }: {
   </nav>
 }
 
-function FilePreview({ sessionId, resource, active, onDenied }: {
-  sessionId: string; resource: Resource; active: boolean; onDenied: (error: Error) => void
+function FilePreview({ sessionId, resource, active, onDenied, onDismiss }: {
+  sessionId: string; resource: Resource; active: boolean; onDenied: (error: Error) => void; onDismiss: () => void
 }) {
   const { t } = useI18n()
   const [revision, setRevision] = useState(0)
@@ -473,7 +483,8 @@ function FilePreview({ sessionId, resource, active, onDenied }: {
   useEffect(() => {
     if (preview.error instanceof ApiError && [401, 403].includes(preview.error.status)) onDenied(preview.error)
   }, [preview.error, onDenied])
-  return <DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="product-history product-history-file-dialog">
+  return <DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="product-history product-history-file-dialog"
+    onCloseAutoFocus={event => { event.preventDefault(); onDismiss() }}>
     <DialogTitle>{resource.name}</DialogTitle>
     <DialogDescription>{bytes(resource.size)} · {resource.media_type}</DialogDescription>
     <div className="ph-actions">

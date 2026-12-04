@@ -1,10 +1,12 @@
 # Universal default workflow
 
 `native/src/taskonaut/default_workflow.py` is the authored default graph. An
-administrator publishes it through the ordinary graph API or installs the same
-definition with `python -m taskonaut.deployment configure-default-graph`. The
-published revision is selected as the workspace default; tasks admitted before a
-new publication keep their pinned revision.
+administrator can publish it through the ordinary graph API and then select the
+published revision as the workspace default. In a paused and drained existing
+installation, the operator command `configure-default-graph` can publish and
+select the revision in one transaction. It requires the manifest, its SHA-256
+and the current administrator's actor ID. Tasks already admitted keep their
+pinned revision.
 
 ## Branches
 
@@ -60,8 +62,6 @@ the missing artifact, approval or authority named in the summary.
 
 ## Changing the default
 
-Publishing a changed definition creates a new immutable graph revision and a new
-default selection. It never mutates an admitted manifest or an active run. Use
-Settings → Agent graphs to copy a published revision into a draft, edit, validate,
-publish and select it; the portable export/import path retains the authored
-object and digest.
+Open **Processes** to edit the graph. Validate the draft and publish it to
+create an immutable revision. Select that revision separately to change the
+workspace default. Neither action modifies an active run.

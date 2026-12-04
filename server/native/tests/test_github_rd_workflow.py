@@ -83,7 +83,7 @@ class GithubRdWorkflowTests(unittest.TestCase):
         self.definition = build_github_rd_workflow("test")
 
     def graphs(self, model_request_limit):
-        route = SimpleNamespace(alias="test", authority_identity="route", authorize=lambda role: None)
+        route = SimpleNamespace(alias="test", authority_identity="route", protocol="responses", decision_bound=None, authorize=lambda role: None)
         settings = SimpleNamespace(model_request_limit=model_request_limit, route_for=lambda alias: route)
         database = SimpleNamespace(settings=settings, sessions=lambda *args, **kwargs: None)
         return AgentGraphs(database)

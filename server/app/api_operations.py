@@ -81,6 +81,8 @@ class HTTPTransport:
     async def request(self, connection: APIConnection, method: str, path: str, *, body: bytes | None,
                       content_type: str | None, timeout: float, max_bytes: int) -> APIResult:
         headers = {"Authorization": f"Bearer {connection.token}", "Accept": "application/json"}
+        if method == "GET":
+            headers["Cache-Control"] = "no-cache"
         if content_type is not None:
             headers["Content-Type"] = content_type
         try:
@@ -239,24 +241,33 @@ class API:
             timeout=descriptor.timeout_seconds, max_bytes=descriptor.max_bytes,
         )
 
+    async def read(self, path: str, *, credentials: object) -> dict[str, Any]:
+        connection = api_connection(credentials)
+        if connection.token in jsonlib.dumps({"path": path}, ensure_ascii=False):
+            raise ConnectorError("Do not supply connection credential material.", dispatched=False)
+        path = self._path(connection, path)
+        narrowed = self._narrowed(connection, path)
+        result = await self.request("GET", path, connection=narrowed, action="api_read")
+        self._status(result, narrowed)
+        content_type = result.headers.get("content-type", "")
+        return {
+            "path": path, "status_code": result.status_code, "headers": _result_headers(result),
+            "body": _json_body(result.body, content_type),
+        }
+
     async def call(self, name: str, arguments: dict[str, Any], *, instance_id: str,
                    run: Any = None) -> Any:
         descriptor = self._descriptor(name)
         _, _, schema, _ = descriptor
         args = schema.model_validate(arguments).model_dump()
-        connection = api_connection(await self.connectors.credentials(instance_id))
+        credentials = await self.connectors.credentials(instance_id)
+        if name == "api_read":
+            return await self.read(args["path"], credentials=credentials)
+        connection = api_connection(credentials)
         if connection.token in jsonlib.dumps(args, ensure_ascii=False):
             raise ConnectorError("Do not supply connection credential material.", dispatched=False)
         path = self._path(connection, args["path"])
         narrowed = self._narrowed(connection, path)
-        if name == "api_read":
-            result = await self.request("GET", path, connection=narrowed, action=name)
-            self._status(result, narrowed)
-            content_type = result.headers.get("content-type", "")
-            return {
-                "path": path, "status_code": result.status_code, "headers": _result_headers(result),
-                "body": _json_body(result.body, content_type),
-            }
         if self.lifecycle is None:
             raise ConnectorError("API writes require a durable effect lifecycle.", dispatched=False)
         method = str(args["method"])

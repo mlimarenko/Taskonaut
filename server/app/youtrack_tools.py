@@ -113,6 +113,21 @@ class IssueComment(Args):
     text: str = Field(min_length=1, max_length=65536)
 
 
+class IssueFindOrCreate(Args):
+    """One issue by an exact locator or a bounded literal search, else one creation."""
+
+    summary: str = Field(min_length=1, max_length=1024)
+    description: str | None = Field(default=None, max_length=65536)
+    issue_id: ResourceID | None = None
+    query: str | None = Field(default=None, min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def requires_a_bounded_finder(self):
+        if self.issue_id is None and self.query is None:
+            raise ValueError("Supply an exact issue_id or a bounded query.")
+        return self
+
+
 TOOLS = {
     "youtrack_issue_search": CapabilityDescriptor(
         "youtrack", False, Search,
@@ -170,10 +185,24 @@ TOOLS = {
         "comment edit, delete or attachment. Never repeat an uncertain POST."),
         operation="youtrack_issue_comment", remote_inference=False,
     ),
+    "youtrack_issue_find_or_create": CapabilityDescriptor(
+        "youtrack", True, IssueFindOrCreate,
+        ("Resolve one issue in the single explicit internal project of this write grant, never a "
+        "project name, key, URL or model-chosen project. An explicit issue_id is read and its project "
+        "checked. Otherwise a bounded case-insensitive literal scan of that project's issues runs; "
+        "exactly one match is reused, several are refused as ambiguous without a write, and only a "
+        "complete scan proving no match creates one issue with exact readback. Never repeat an "
+        "uncertain POST."),
+        operation="youtrack_issue_find_or_create", remote_inference=False,
+    ),
 }
 ACCOUNT_WRITE_OPERATIONS = frozenset({
     "youtrack_issue_create", "youtrack_issue_update", "youtrack_issue_comment",
+    "youtrack_issue_find_or_create",
 })
+# The dedicated tracker path binds one explicit project; older issue writes keep
+# their existing account-wide consent.
+PROJECT_WRITE_OPERATIONS = frozenset({"youtrack_issue_find_or_create"})
 READS = frozenset(name for name, spec in TOOLS.items() if not spec[1])
 SOURCE_KINDS = {
     "youtrack_issue_search": "search", "youtrack_article_search": "search",
@@ -193,21 +222,26 @@ def source_capture(name, value):
     return value, {
         "observed_scope": {key: resource[key] for key in ("id", "idReadable", "project") if key in resource},
         "source_revision": str(resource["updated"]) if resource.get("updated") is not None else None,
+        # The adapter built this link from the verified enrollment endpoint and
+        # the provider's own readable ID; it is never model-supplied.
+        "source_coordinates": {"url": resource["url"]} if resource.get("url") else {},
         # Provider credential projection precedes this hook; original lengths are
         # unknown, not the potentially shorter redacted body length.
-        "source_coordinates": {},
         "readability": "readable" if isinstance(body, str) else "unknown",
         # Full body is not the issue's attachments, history or all comment pages.
         "source_completeness": "unknown",
     }
 RETRY_SAFE_READS = READS
 ARTICLE_FIELDS = "id,idReadable,project(id),summary,content,updated"
-ISSUE_FIELDS = "id,idReadable,project(id),summary,description,updated,commentsCount"
+ISSUE_FIELDS = "id,idReadable,project(id),summary,description,created,updated,commentsCount"
 COMMENT_FIELDS = "id,text,created,updated,deleted,author(id,name)"
 CUSTOM_ISSUE_FIELDS = ISSUE_FIELDS + ",customFields(id,name,value(id,name,text,login))"
 LINK_FIELDS = "id,direction,linkType(id,name)"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 REDACTED = "[REDACTED]"
+# A retry-safe tracker write proves absence or presence from a complete scan.
+SCAN_PAGES = 20
+SCAN_PAGE_SIZE = 100
 
 
 class ProjectedObject(dict):
@@ -245,6 +279,14 @@ def failure(message, *, code="invalid_response", dispatched=True):
     return ConnectorError(message, code=code, dispatched=dispatched)
 
 
+def resource_url(config, value, *, article):
+    """The canonical provider link of this exact enrollment, never model text."""
+    identity = value.get("idReadable")
+    if not isinstance(identity, str) or re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:-A)?-\d+", identity) is None:
+        return None
+    return f"{config.base_url}/{'articles' if article else 'issue'}/{identity}"
+
+
 def scoped_resource(value, config, *, article):
     body = "content" if article else "description"
     if (
@@ -266,9 +308,14 @@ def scoped_resource(value, config, *, article):
         raise failure("The resolved YouTrack resource belongs to a project outside this connection.",
                       code="project_out_of_scope")
     # Return only selected fields, never unexpected response data.
-    return {"id": value["id"], "idReadable": value.get("idReadable"),
-            "project": {"id": value["project"]["id"]}, "summary": value["summary"],
-            body: value[body], "updated": value["updated"]}
+    resource = {"id": value["id"], "idReadable": value.get("idReadable"),
+                "project": {"id": value["project"]["id"]}, "summary": value["summary"],
+                body: value[body], "updated": value["updated"],
+                "url": resource_url(config, value, article=article)}
+    created = value.get("created")
+    if not article and isinstance(created, int) and not isinstance(created, bool):
+        resource["created"] = created
+    return resource
 
 
 def fingerprint(article):
@@ -283,13 +330,37 @@ def collection(value):
     return value
 
 
+def comment_projection(value):
+    """Selected comment fields with plain bounded author scalars for the strict graph boundary."""
+    author = value.get("author")
+    if isinstance(author, dict):
+        # The provider wraps nested objects in the credential-safe projection.
+        author = {key: author[key] for key in ("id", "name")
+                  if isinstance(author.get(key), str) and len(author[key]) <= 256}
+    elif author is not None:
+        author = None
+    return {"id": value.get("id"), "text": value.get("text"), "created": value.get("created"),
+            "updated": value.get("updated"), "deleted": value.get("deleted"), "author": author}
+
+
 def scoped_comment(value):
     """Return only the selected comment fields, never unexpected response data."""
     if (not isinstance(value, dict) or not isinstance(value.get("id"), str)
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value["id"])
             or not isinstance(value.get("text"), str)):
         raise failure("YouTrack returned an incomplete comment; no complete read is available.")
-    return {key: value.get(key) for key in ("id", "text", "created", "updated", "deleted", "author")}
+    if value.get("author") is not None and not isinstance(value["author"], dict):
+        raise failure("YouTrack returned an incomplete comment; no complete read is available.")
+    return comment_projection(value)
+
+
+def comment_result(before, comment):
+    """The one comment result shape of the live path and retained recovery."""
+    return {"issue": {"id": before["id"], "idReadable": before["idReadable"],
+                      "project": before["project"]},
+            "comment": comment,
+            "evidence": "Exact comment text observed on readback; attribution is not proven.",
+            "atomic": False}
 
 
 class YouTrack:
@@ -529,10 +600,18 @@ class YouTrack:
             raise failure("YouTrack operation is disabled.", code="access_denied", dispatched=False)
         credentials = await self.connectors.credentials(instance_id)
         config = project_connection("youtrack", credentials)
-        if not config.write and (
+        if name in PROJECT_WRITE_OPERATIONS:
+            # Only the new tracker path is bound to one explicit internal
+            # project; ordinary issue writes keep their existing consent.
+            if not config.write or config.all_projects or len(config.project_ids) != 1:
+                raise failure(
+                    "YouTrack find-or-create requires one explicit internal project ID and "
+                    "explicit write consent; an account-wide or missing project is refused.",
+                    code="access_denied", dispatched=False)
+        elif not config.write and (
             name in ACCOUNT_WRITE_OPERATIONS or (config.all_projects and TOOLS[name][1])
         ):
-            raise failure("YouTrack writes require an account-wide enrollment with explicit write consent.",
+            raise failure("YouTrack writes require explicit write consent.",
                           code="access_denied", dispatched=False)
 
         async def send(method, path, **kwargs):
@@ -577,6 +656,8 @@ class YouTrack:
             return await self._update_issue(name, args, config, send)
         if name == "youtrack_issue_comment":
             return await self._comment_issue(name, args, config, send)
+        if name == "youtrack_issue_find_or_create":
+            return await self._find_or_create_issue(name, args, config, send, instance_id)
         if name == "youtrack_article_create":
             return await self._create_article(name, args, config, send, read_article)
         article = await read_article(args["article_id"])
@@ -689,6 +770,9 @@ class YouTrack:
             if path == f"issues/{before['id']}/comments":
                 identity = acknowledgement.get("id") if isinstance(acknowledgement, dict) else None
                 if not isinstance(identity, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identity) is None:
+                    # A lost response leaves no comment ID. Text alone cannot
+                    # prove that this effect wrote it: another author may have
+                    # posted the same text. The outcome stays unknown.
                     return "unknown", "insufficient_evidence", None
                 value = await self.request(
                     "GET", f"issues/{before['id']}/comments/{identity}", credentials=credentials,
@@ -726,14 +810,21 @@ class YouTrack:
                           dispatched=False)
 
     async def _create_issue(self, name, args, config, send):
-        await self._project_in_scope(args["project"], config, send)
-        desired = {"project": {"id": args["project"]}, "summary": args["summary"]}
-        if args["description"] is not None:
-            desired["description"] = args["description"]
+        return await self._create_issue_once(
+            name, args["project"], args["summary"], args["description"], config, send,
+        )
+
+    async def _create_issue_once(self, name, project, summary, description, config, send,
+                                 *, project_checked=False):
+        if not project_checked:
+            await self._project_in_scope(project, config, send)
+        desired = {"project": {"id": project}, "summary": summary}
+        if description is not None:
+            desired["description"] = description
         if any(config.token in value for value in (desired["summary"], desired.get("description") or "")):
             raise failure("Do not write connection credential material into an issue.",
                           code="unsafe_edit_projection", dispatched=False)
-        payload = {"project": {"id": args["project"]}, "summary": args["summary"]}
+        payload = {"project": {"id": project}, "summary": summary}
         if "description" in desired:
             payload["description"] = desired["description"]
         if self.lifecycle is not None:
@@ -741,7 +832,7 @@ class YouTrack:
         try:
             ack = await send("POST", "issues", json=payload, params={"fields": ISSUE_FIELDS})
             created = scoped_resource(ack, config, article=False)
-            if created["project"] != {"id": args["project"]}:
+            if created["project"] != {"id": project}:
                 raise failure("YouTrack acknowledged an issue in another project.")
             if self.lifecycle is not None:
                 await self.lifecycle.acknowledge(created)
@@ -770,11 +861,109 @@ class YouTrack:
                 await self.lifecycle.observe("conflict", "current_state", after)
             raise failure("Created issue readback conflicts with the request. Do not repeat the POST.",
                           code="outcome_conflict")
+        if not after.get("url"):
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("The created issue has no provider idReadable for a canonical source link; "
+                          "the tracker binding is unavailable. Do not repeat the POST.",
+                          code="outcome_unknown")
         if self.lifecycle is not None:
             await self.lifecycle.observe("confirmed", "current_state", after)
-        return {"issue": after, "created": True, "reconciled_after_response_loss": False,
+        return {"issue": after, "issue_id": after["id"], "source_ref": after["url"],
+                "created": True, "reconciled_after_response_loss": False,
                 "evidence": "Summary and description observed on readback; attribution is not proven.",
                 "atomic": False}
+
+    async def _scan_project_issues(self, project, query, config, send):
+        """Return literal matches only after a complete bounded project scan."""
+        matches = []
+        skip = 0
+        for _ in range(SCAN_PAGES):
+            rows = collection(await send(
+                "GET", f"admin/projects/{project}/issues",
+                params={"fields": ISSUE_FIELDS, "$skip": skip, "$top": SCAN_PAGE_SIZE},
+            ))
+            normalized = [scoped_resource(row, config, article=False) for row in rows]
+            if any(row["project"]["id"] != project for row in normalized):
+                raise failure("YouTrack returned a resource from a different project collection.",
+                              code="project_out_of_scope")
+            if not rows:
+                return matches, True
+            needle = query.casefold()
+            matches.extend(row for row in normalized
+                           if needle in ((row["summary"] or "") + "\n" + (row["description"] or "")).casefold())
+            # Advance by the returned count, never by the requested $top: a
+            # smaller provider cap must not skip rows between pages.
+            skip += len(rows)
+        return matches, False
+
+    async def _confirm_issue(self, issue):
+        if self.lifecycle is not None:
+            await self.lifecycle.observe("confirmed", "current_state", issue)
+
+    @staticmethod
+    def _tracker_result(issue, *, instance_id, project, created, matched, candidates, evidence):
+        """One host-checkable binding: string ID, provider link and exact origin."""
+        return {
+            "issue_id": issue["id"],
+            "id_readable": issue["idReadable"],
+            "source_ref": issue["url"],
+            "url": issue["url"],
+            "instance_id": instance_id,
+            "project": {"id": project},
+            "issue": issue,
+            "created": created,
+            "matched": matched,
+            "candidates": candidates,
+            "evidence": evidence,
+            "atomic": False,
+        }
+
+    async def _find_or_create_issue(self, name, args, config, send, instance_id):
+        project = config.project_ids[0]
+        if args["issue_id"] is not None:
+            issue, _ = await self._issue_resource(args["issue_id"], config, send)
+            if issue["project"] != {"id": project}:
+                raise failure("The located issue belongs to another project.",
+                              code="project_out_of_scope", dispatched=False)
+            if not issue.get("url"):
+                raise failure("The located issue has no provider idReadable for a canonical source link.",
+                              code="invalid_response", dispatched=False)
+            await self._confirm_issue(issue)
+            return self._tracker_result(
+                issue, instance_id=instance_id, project=project, created=False, matched="locator",
+                candidates=[], evidence="The exact located issue was read inside the single admitted project.",
+            )
+        matches, complete = await self._scan_project_issues(project, args["query"], config, send)
+        if not complete:
+            raise failure("The bounded project scan did not complete; absence is not proven and no "
+                          "issue was created.", code="search_incomplete", dispatched=False)
+        if len(matches) > 1:
+            candidates = [{"id": row["id"], "idReadable": row["idReadable"], "summary": row["summary"]}
+                          for row in matches[:10]]
+            listed = ", ".join(row["idReadable"] or row["id"] for row in candidates)
+            raise failure(f"Several issues match the bounded search ({listed}); no write was sent.",
+                          code="ambiguous_match", dispatched=False)
+        if matches:
+            issue, _ = await self._issue_resource(matches[0]["id"], config, send)
+            if issue["project"] != {"id": project}:
+                raise failure("The matched issue belongs to another project.",
+                              code="project_out_of_scope", dispatched=False)
+            if not issue.get("url"):
+                raise failure("The matched issue has no provider idReadable for a canonical source link.",
+                              code="invalid_response", dispatched=False)
+            await self._confirm_issue(issue)
+            return self._tracker_result(
+                issue, instance_id=instance_id, project=project, created=False, matched="search",
+                candidates=[], evidence="Exactly one issue matched the complete bounded project scan.",
+            )
+        created = await self._create_issue_once(
+            name, project, args["summary"], args["description"], config, send, project_checked=True,
+        )
+        return self._tracker_result(
+            created["issue"], instance_id=instance_id, project=project, created=True, matched=None,
+            candidates=[], evidence=created["evidence"],
+        )
 
     async def _update_issue(self, name, args, config, send):
         desired = {key: args[key] for key in ("summary", "description")
@@ -827,11 +1016,16 @@ class YouTrack:
                 "atomic": False}
 
     async def _comment_issue(self, name, args, config, send):
-        text = args["text"]
-        if config.token in text:
+        if config.token in args["text"]:
             raise failure("Do not write connection credential material into a comment.",
                           code="unsafe_edit_projection", dispatched=False)
         before, _ = await self._issue_resource(args["issue_id"], config, send)
+        return await self._post_comment_once(name, before, args["text"], config, send)
+
+    async def _post_comment_once(self, name, before, text, config, send):
+        if config.token in text:
+            raise failure("Do not write connection credential material into a comment.",
+                          code="unsafe_edit_projection", dispatched=False)
         desired = {"text": text}
         if self.lifecycle is not None:
             await self.lifecycle.prepare(before, desired)
@@ -870,11 +1064,7 @@ class YouTrack:
                           code="outcome_conflict")
         if self.lifecycle is not None:
             await self.lifecycle.observe("confirmed", "current_state", readback)
-        return {"issue": {"id": before["id"], "idReadable": before["idReadable"],
-                          "project": before["project"]},
-                "comment": readback,
-                "evidence": "Exact comment text observed on readback; attribution is not proven.",
-                "atomic": False}
+        return comment_result(before, readback)
 
     async def _create_article(self, name, args, config, send, read_article):
         await self._project_in_scope(args["project"], config, send)
@@ -942,34 +1132,63 @@ class YouTrack:
         else:
             project = config.project_ids[index]
         article = name == "youtrack_article_search"
-        kind = "articles" if article else "issues"
-        rows = collection(await send(
-            "GET", f"admin/projects/{project}/{kind}",
-            params={"fields": ARTICLE_FIELDS if article else ISSUE_FIELDS,
-                    "$skip": args["skip"], "$top": args["page_size"]},
-        ))
-        normalized = [scoped_resource(row, config, article=article) for row in rows]
-        if any(row["project"]["id"] != project for row in normalized):
-            raise failure("YouTrack returned a resource from a different project collection.",
-                          code="project_out_of_scope")
-        body = "content" if article else "description"
-        matches = [row for row in normalized if args["query"].casefold() in (
-            (row["summary"] or "") + "\n" + (row[body] or "")
-        ).casefold()]
+        matches, scanned = await self._project_page(
+            config, project, args["query"], args["skip"], args["page_size"], send, article=article,
+        )
         # A server cap can return fewer rows than $top; only an empty page is terminal.
-        if rows:
-            continuation = {**args, "skip": args["skip"] + len(rows)}
+        if scanned:
+            continuation = {**args, "skip": args["skip"] + scanned}
         elif config.all_projects or index + 1 < len(config.project_ids):
             # Account-wide scope advances to the next provider-authorized index.
             continuation = {**args, "skip": 0, "project_index": index + 1}
         else:
             continuation = None
-        return {"items": matches, "scanned": len(rows), "next_arguments": continuation,
+        return {"items": matches, "scanned": scanned, "next_arguments": continuation,
                 "complete": continuation is None, "coverage": "literal search; offset pages are not a snapshot"}
+
+    @staticmethod
+    async def _project_page(config, project, query, skip, page_size, send, *, article):
+        if not re.fullmatch(r"[0-9]+-[0-9]+", project) or not (config.all_projects or project in config.project_ids):
+            raise failure("The YouTrack project is outside this connection.", code="project_out_of_scope", dispatched=False)
+        kind = "articles" if article else "issues"
+        rows = collection(await send(
+            "GET", f"admin/projects/{project}/{kind}",
+            params={"fields": ARTICLE_FIELDS if article else ISSUE_FIELDS, "$skip": skip, "$top": page_size},
+        ))
+        if len(rows) > page_size:
+            raise failure("YouTrack returned more items than requested.")
+        resources = [scoped_resource(row, config, article=article) for row in rows]
+        if any(row["project"]["id"] != project for row in resources):
+            raise failure("YouTrack returned a resource from a different project collection.",
+                          code="project_out_of_scope")
+        body = "content" if article else "description"
+        literal = query.casefold()
+        return [row for row in resources if literal in (
+            (row["summary"] or "") + "\n" + (row[body] or "")
+        ).casefold()], len(rows)
+
+    async def issue_event_page(self, credentials, project, text_contains, skip, page_size):
+        """Read one authorized project for a subscription; never enumerate sibling projects."""
+        page = Page(skip=skip, page_size=page_size)
+        config = project_connection("youtrack", credentials)
+
+        async def send(method, path, *, params):
+            return await self.request(method, path, credentials=credentials, params=params)
+
+        matches, scanned = await self._project_page(
+            config, project, text_contains, page.skip, page.page_size, send, article=False,
+        )
+        if any("created" not in issue for issue in matches):
+            raise failure("YouTrack returned an issue without its creation time.")
+        return {"items": matches, "scanned": scanned, "base_url": config.base_url,
+                "next_arguments": {"skip": skip + scanned} if scanned else None, "complete": not scanned}
 
     async def _issue(self, args, config, send):
         fields = CUSTOM_ISSUE_FIELDS if args["custom_fields"] else ISSUE_FIELDS
         issue, value = await self._issue_resource(args["issue_id"], config, send, fields=fields)
+        if not issue.get("url"):
+            raise failure("YouTrack did not return the provider idReadable required for the canonical source link.",
+                          code="invalid_response", dispatched=False)
         missing_fields = []
         if args["custom_fields"]:
             custom = collection(value.get("customFields"))
@@ -1002,9 +1221,8 @@ class YouTrack:
             raise failure("Issue project changed while reading comments.", code="project_out_of_scope")
         continuation = {**args, "skip": args["skip"] + len(comments)} if comments else None
         changed = current["updated"] != issue["updated"]
-        return {"issue": issue, "comments": [
-            {key: row.get(key) for key in ("id", "text", "created", "updated", "deleted", "author")}
-            for row in comments
+        return {"issue": issue, "source_ref": issue["url"], "comments": [
+            comment_projection(row) for row in comments
         ], "links": links, "link_gap": link_gap, "missing_custom_fields": missing_fields,
             "next_arguments": continuation,
             "complete": continuation is None and not changed and link_gap is None and not missing_fields,

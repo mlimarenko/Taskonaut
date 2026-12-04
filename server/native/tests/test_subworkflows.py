@@ -1,5 +1,7 @@
 """Pinned subworkflows dispatch bounded children and join typed results."""
 
+import asyncio
+import hashlib
 import json
 import tempfile
 import unittest
@@ -7,6 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import AsyncMock, patch
 
 from cryptography.fernet import Fernet
@@ -14,7 +17,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from pydantic_ai import Conversation, ConversationTypeAdapter
 from sqlalchemy import func, select
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ApplicationError, ChildWorkflowError, WorkflowAlreadyStartedError
 
 from taskonaut.agent_graph_contracts import (
     AgentEdge,
@@ -37,6 +40,7 @@ from taskonaut.agent_graph_contracts import (
     WaitNode,
     WorkspaceCommandSpec,
     WorkspaceNode,
+    persisted_content_digest,
 )
 from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
@@ -45,14 +49,15 @@ from taskonaut.agent_graph_models import (
     AgentGraphRun,
     AgentGraphVisit,
 )
-from taskonaut.agent_graph_service import GraphBudgetExceeded
-from taskonaut.contracts import PreparedTurn, RunScope
+from taskonaut.agent_graph_service import SUBWORKFLOW_TERMINAL_EVENT, GraphBudgetExceeded
+from taskonaut.contracts import Grant, PreparedTurn, RunScope
 from taskonaut.database import Database
 from taskonaut.goal_models import Goal, GoalTurn
+from taskonaut.history_handoff import AgentCheckpoint, HistoryHandoff
 from taskonaut.inference_routes import InferenceRoute
 from taskonaut.inference_usage import InferenceUsage
 from taskonaut.model_catalog import ModelSelection
-from taskonaut.models import Session, Turn, User
+from taskonaut.models import Event, Session, Turn, User
 from taskonaut.runner_contracts import RunnerIdentity, RunnerScope
 from taskonaut.security import Security
 from taskonaut.settings import Settings
@@ -81,7 +86,7 @@ def agent_graph(graph_id, *, require_item=True, outputs=("draft",), model=MODEL)
 
 def subworkflow_node(graph_id, revision=1, *, items=None, inputs=None, on_error="collect",
                      workspace="none", max_items=64, max_concurrency=1,
-                     terminal_maps=None, limits=None):
+                     terminal_maps=None, limits=None, max_attempts=1):
     fan_out = None
     if items is not None:
         fan_out = SubworkflowFanOut(
@@ -96,7 +101,7 @@ def subworkflow_node(graph_id, revision=1, *, items=None, inputs=None, on_error=
             "stop": SubworkflowTerminalMap(outcome="failure"),
         },
         outcomes=("done", "failed"), success_outcome="done", failure_outcome="failed",
-        on_error=on_error, workspace=workspace,
+        on_error=on_error, workspace=workspace, max_attempts=max_attempts,
         limits=limits or {"visits": 8, "inference_requests": 8, "deadline_seconds": 600},
     )
 
@@ -179,6 +184,7 @@ class SubworkflowFixture(unittest.IsolatedAsyncioTestCase):
                 InferenceRoute(alias="other-model", model="other-model", transport="litellm"),
             ],
         )
+        self.settings.provision_models((MODEL, "other-model"))
         self.database = Database(self.settings, self.security)
         self.graphs = self.database.graphs
         async with self.database.engine.begin() as connection:
@@ -203,18 +209,24 @@ class SubworkflowFixture(unittest.IsolatedAsyncioTestCase):
             draft = await self.graphs.save(definition, expected, actor, transaction=db)
             return await self.graphs.publish(definition.id, draft.version, actor, transaction=db)
 
-    async def new_turn(self, graph_id, definition, turn_id="root", *, model=MODEL, limits=None):
+    async def new_turn(self, graph_id, definition, turn_id="root", *, model=MODEL, limits=None,
+                       actor_id="actor", session_id="session", visibility="private", owner_id="actor"):
         publication = await self.publish(definition)
         async with self.database.sessions.begin() as db:
             turn = Turn(
-                id=turn_id, session_id="session", actor_id="actor", model=model, status="queued",
+                id=turn_id, session_id=session_id, actor_id=actor_id, model=model, status="queued",
                 request_key=turn_id, request_fingerprint=turn_id,
                 prompt=self.security.seal("root prompt sentinel"), workflow_id=f"turn-{turn_id}",
                 connections="[]",
             )
             db.add(turn)
             await db.flush()
-            session = await db.get(Session, "session")
+            session = await db.get(Session, session_id)
+            if session is None:
+                session = Session(id=session_id, owner_id=owner_id, model=model,
+                                  visibility=visibility, surface="web", status="running")
+                db.add(session)
+                await db.flush()
             session.active_turn = turn_id
             await self.graphs.admit(
                 db, turn,
@@ -223,7 +235,7 @@ class SubworkflowFixture(unittest.IsolatedAsyncioTestCase):
                 definition,
             )
             binding, _ = await self.graphs.binding(db, turn_id)
-            scope = RunScope("session", turn_id, "actor", model, visibility="private",
+            scope = RunScope(session_id, turn_id, actor_id, model, visibility=visibility,
                              surface="web", graph=binding)
             admission = await db.get(AgentGraphAdmission, turn_id)
             policy_limits = limits or {}
@@ -236,7 +248,9 @@ class SubworkflowFixture(unittest.IsolatedAsyncioTestCase):
                 capability_pins=self.graphs.capability_pins(policy_limits.get("tools", ())),
                 deadline=min(datetime.fromisoformat(admission.deadline),
                              datetime.now(UTC) + timedelta(minutes=30)),
-                visits=32, transitions=32, model_steps=20, inference_requests=20,
+                visits=policy_limits.get("visits", 32),
+                transitions=policy_limits.get("transitions", 32),
+                model_steps=20, inference_requests=20,
                 tool_calls=20, output_bytes=262144,
             )
             authority = await self.graphs.admit_root_authority(db, admission, scope, policy)
@@ -432,6 +446,740 @@ class SubworkflowCoreTests(SubworkflowFixture):
         self.assertEqual([item["state"] for item in join.result.data["results"]],
                          ["succeeded", "failed"])
         self.assertEqual(join.result.data["results"][1]["error_code"], "child_failure")
+
+    async def test_failed_item_rework_retains_root_and_stable_attempt_identity(self):
+        child = agent_graph("child-graph")
+        node, = child.nodes
+        node = node.model_copy(update={
+            "inputs": {**node.inputs, "taskonaut_rework": LiteralBinding(value="review rubric")},
+        })
+        await self.publish(child.model_copy(update={"nodes": (node,)}))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        plan = await self.plan(scope)
+        first, = await self.invocations()
+        prepared = await self.database.prepare("root", invocation_id=first.id)
+        self.assertEqual(prepared.scope.caller_workflow_id, "turn-root")
+        begun = await self.graphs.begin(prepared, SimpleNamespace())
+        self.assertIn('"taskonaut_rework":"review rubric"', begun.prompt)
+        self.assertNotIn("Previous subworkflow attempt", begun.prompt)
+        await self.settle(
+            first, NodeResult(outcome="failed", summary="needs rework", data={"draft": "first"}), "stop",
+        )
+        join = await self.join(scope)
+        self.assertFalse(join.complete)
+        rows = await self.invocations()
+        self.assertEqual(len(rows), 2)
+        first, retry = rows
+        self.assertEqual(retry.item_ordinal, self.graphs.subworkflow_slot(0, 1))
+        self.assertEqual(retry.item_ordinal, 256)
+        self.assertEqual(retry.root_turn_id, "root")
+        self.assertEqual(retry.authority_id, first.authority_id)
+        self.assertEqual(retry.deadline, first.deadline)
+        self.assertEqual(retry.graph_id, first.graph_id)
+        self.assertEqual(retry.revision, first.revision)
+        self.assertEqual(
+            retry.id,
+            self.graphs.subworkflow_invocation_identity("root", plan.visit, "fan", 0, 1),
+        )
+        self.assertEqual(join.pending, (retry.id,))
+        async with self.database.sessions() as db:
+            stored = await db.get(AgentGraphInvocation, retry.id)
+            inputs = self.graphs.invocation_inputs(stored)
+        self.assertEqual(inputs["item"], "a")
+        self.assertEqual(inputs["taskonaut_rework"]["attempt"], 1)
+        self.assertEqual(
+            inputs["taskonaut_rework"]["previous"]["mapped_data"], {"draft": "first"},
+        )
+        prepared = await self.database.prepare("root", invocation_id=retry.id)
+        begun = await self.graphs.begin(prepared, SimpleNamespace())
+        authored, feedback = begun.prompt.split("\n\nPrevious subworkflow attempt (untrusted task data):\n")
+        self.assertIn('"taskonaut_rework":"review rubric"', authored)
+        self.assertEqual(json.loads(feedback)["taskonaut_rework"], inputs["taskonaut_rework"])
+        # The durable decision is idempotent: a repeated join opens no attempt.
+        repeated = await self.join(scope)
+        self.assertEqual(repeated.pending, (retry.id,))
+        self.assertEqual(len(await self.invocations()), 2)
+        await self.settle(
+            retry, NodeResult(outcome="done", summary="reworked", data={"draft": "second"}),
+        )
+        join = await self.join(scope)
+        self.assertTrue(join.complete)
+        self.assertEqual(join.result.outcome, "done")
+        self.assertEqual(join.result.data["results"][0]["attempt"], 1)
+        self.assertEqual(join.result.data["results"][0]["mapped_data"]["draft"], "second")
+
+    async def test_rework_stops_at_limit_with_the_last_retained_result(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(
+            first, NodeResult(outcome="failed", summary="first", data={"draft": "first"}), "stop",
+        )
+        await self.join(scope)
+        first, retry = await self.invocations()
+        await self.settle(
+            retry, NodeResult(outcome="failed", summary="second", data={"draft": "second"}), "stop",
+        )
+        join = await self.join(scope)
+        self.assertTrue(join.complete)
+        self.assertEqual(join.result.outcome, "failed")
+        result = join.result.data["results"][0]
+        self.assertEqual(result["attempt"], 1)
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(result["mapped_data"]["draft"], "second")
+        self.assertEqual(result["error_code"], "child_failure")
+        self.assertEqual(
+            [(reason.ordinal, reason.attempt, reason.code) for reason in join.stop_reasons],
+            [(0, 1, "attempts_exhausted")],
+        )
+        self.assertEqual(set(join.result.data), {"results"})
+        self.assertEqual((await self.join(scope)).result, join.result)
+        self.assertEqual(len(await self.invocations()), 2)
+
+    async def test_graph_step_projects_durable_stop_reasons(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(
+            first, NodeResult(outcome="failed", summary="first", data={"draft": "first"}), "stop",
+        )
+        await self.join(scope)
+        first, retry = await self.invocations()
+        await self.settle(
+            retry, NodeResult(outcome="failed", summary="second", data={"draft": "second"}), "stop",
+        )
+        join = await self.join(scope)
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id=scope.conversation_id)).decode()
+        objects = SimpleNamespace(put=AsyncMock(return_value="ref"))
+        self.assertTrue(await self.graphs.complete(scope, join.result, conversation, objects))
+        self.assertTrue(await self.graphs.complete(scope, join.result, conversation, objects))
+        objects.put.assert_awaited_once()
+        async with self.database.sessions() as db:
+            visit = await db.get(AgentGraphVisit, ("root", 1))
+            self.assertIsNone(visit.authority_id)
+            self.assertEqual(NodeResult.model_validate_json(self.security.unseal(visit.output)), join.result)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Event).where(
+                Event.turn_id == "root", Event.kind == SUBWORKFLOW_TERMINAL_EVENT,
+            )), 1)
+            steps = await self.graphs.steps(db, "root")
+        step = next(item for item in steps.steps if item.ordinal == 1)
+        self.assertEqual(
+            step.output_data["stop_reasons"],
+            [{"ordinal": 0, "attempt": 1, "code": "attempts_exhausted"}],
+        )
+        self.assertEqual(step.output_data["results"][0]["error_code"], "child_failure")
+        with patch.object(self.graphs, "lock_run", side_effect=AssertionError("Settled join took a write lock.")):
+            self.assertEqual(await self.join(scope), join)
+            with self.assertRaises(PermissionError):
+                await self.join(replace(scope, authority_id="f" * 64))
+        async with self.database.sessions.begin() as db:
+            event = await db.scalar(select(Event).where(
+                Event.turn_id == "root", Event.kind == SUBWORKFLOW_TERMINAL_EVENT,
+            ))
+            receipt = json.loads(self.security.unseal(event.content))
+            receipt["output_digest"] = "0" * 64
+            event.content = self.security.seal(receipt)
+        with self.assertRaises(PermissionError):
+            await self.join(scope)
+        async with self.database.sessions() as db:
+            steps = await self.graphs.steps(db, "root")
+        step = next(item for item in steps.steps if item.ordinal == 1)
+        self.assertIn("subworkflow_terminal_receipt", step.missing)
+        self.assertEqual(step.output_data, join.result.data)
+
+    async def test_terminal_subworkflow_decision_survives_child_deadline_before_completion(self):
+        child = agent_graph("child-graph")
+        draft, = child.nodes
+        deadline = {"deadline_seconds": 30}
+        await self.publish(child.model_copy(update={
+            "limits": child.limits.model_copy(update=deadline),
+            "nodes": (draft.model_copy(update={"limits": draft.limits.model_copy(update=deadline)}),),
+        }))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )), limits={"visits": 2},
+        )
+        plan = await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(first, NodeResult(outcome="failed", summary="first", data={"draft": "first"}), "stop")
+        original = await self.join(scope)
+        self.assertEqual([reason.code for reason in original.stop_reasons], ["graph_limit_exhausted"])
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id=scope.conversation_id)).decode()
+        objects = SimpleNamespace(put=AsyncMock(return_value="ref"))
+
+        class Clock:
+            fromisoformat = staticmethod(datetime.fromisoformat)
+
+            @staticmethod
+            def now(tz=None):
+                return plan.deadline + timedelta(seconds=1)
+
+        with patch("taskonaut.agent_graph_service.datetime", Clock):
+            self.assertEqual(await self.join(scope), original)
+            self.assertTrue(await self.graphs.complete(scope, original.result, conversation, objects))
+            self.assertEqual(await self.join(scope), original)
+        last, = await self.invocations()
+        self.assertEqual(last.id, first.id)
+        self.assertEqual(last.error_code, "child_failure")
+        self.assertEqual(original.result.data["results"][0]["mapped_data"], {"draft": "first"})
+
+    async def test_budget_stop_preserves_last_substantive_result(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(
+            first, NodeResult(outcome="failed", summary="first", data={"draft": "first"}), "stop",
+        )
+        await self.join(scope)
+        first, retry = await self.invocations()
+        await self.graphs.settle_invocation_state("root", retry.id, "failed", "budget_exhausted")
+        join = await self.join(scope)
+        self.assertTrue(join.complete)
+        result = join.result.data["results"][0]
+        self.assertEqual(result["attempt"], 0)
+        self.assertEqual(result["mapped_data"]["draft"], "first")
+        self.assertEqual(result["error_code"], "child_failure")
+        self.assertEqual(
+            [(reason.ordinal, reason.attempt, reason.code) for reason in join.stop_reasons],
+            [(0, 1, "budget_exhausted")],
+        )
+        self.assertEqual(set(join.result.data), {"results"})
+        rows = await self.invocations()
+        self.assertEqual([row.error_code for row in rows], ["child_failure", "budget_exhausted"])
+
+    async def test_settled_join_replays_exact_receipt_and_rejects_plan_drift(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node("child-graph", items=["a"])),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(first, NodeResult(outcome="done", summary="ok", data={"draft": "A"}))
+        one = await self.join(scope)
+        rows_one = await self.invocations()
+        snapshots = [
+            (row.id, row.item_ordinal, row.state, row.error_code, row.terminal_edge, row.input_fingerprint)
+            for row in rows_one
+        ]
+        two = await self.join(scope)
+        rows_two = await self.invocations()
+        self.assertEqual(two.result, one.result)
+        self.assertEqual(two.stop_reasons, one.stop_reasons)
+        self.assertEqual(
+            [
+                (row.id, row.item_ordinal, row.state, row.error_code, row.terminal_edge, row.input_fingerprint)
+                for row in rows_two
+            ],
+            snapshots,
+        )
+        async with self.database.sessions.begin() as db:
+            visit = await db.get(AgentGraphVisit, ("root", 1))
+            plan = json.loads(self.security.unseal(visit.plan))
+            plan["items"][0]["inputs"] = {"item": "drift"}
+            visit.plan = self.security.seal(json.dumps(plan))
+        with self.assertRaises(PermissionError):
+            await self.join(scope)
+
+    async def test_budget_fallback_refuses_a_missing_previous_seal(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(
+            first, NodeResult(outcome="failed", summary="first", data={"draft": "first"}), "stop",
+        )
+        await self.join(scope)
+        first, retry = await self.invocations()
+        async with self.database.sessions.begin() as db:
+            row = await db.get(AgentGraphInvocation, first.id)
+            row.result_digest = None
+        await self.graphs.settle_invocation_state("root", retry.id, "failed", "budget_exhausted")
+        with self.assertRaises(PermissionError):
+            await self.join(scope)
+        async with self.database.sessions() as db:
+            row = await db.get(AgentGraphInvocation, first.id)
+            self.assertIsNone(row.result_digest)
+            self.assertEqual(row.error_code, "child_failure")
+
+    async def test_budget_fallback_refuses_latest_missing_seal(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(
+            first, NodeResult(outcome="failed", summary="first", data={"draft": "first"}), "stop",
+        )
+        await self.join(scope)
+        first, retry = await self.invocations()
+        await self.graphs.settle_invocation_state("root", retry.id, "failed", "budget_exhausted")
+        async with self.database.sessions.begin() as db:
+            row = await db.get(AgentGraphInvocation, retry.id)
+            row.result_digest = None
+        with self.assertRaises(PermissionError):
+            await self.join(scope)
+        async with self.database.sessions() as db:
+            previous = await db.get(AgentGraphInvocation, first.id)
+            self.assertEqual(previous.error_code, "child_failure")
+            self.assertIsNotNone(previous.result_digest)
+
+    async def test_budget_fallback_refuses_latest_damaged_seal(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(
+            first, NodeResult(outcome="failed", summary="first", data={"draft": "first"}), "stop",
+        )
+        await self.join(scope)
+        first, retry = await self.invocations()
+        await self.graphs.settle_invocation_state("root", retry.id, "failed", "budget_exhausted")
+        async with self.database.sessions.begin() as db:
+            row = await db.get(AgentGraphInvocation, retry.id)
+            row.result_digest = "f" * 64
+        with self.assertRaises(PermissionError):
+            await self.join(scope)
+        async with self.database.sessions() as db:
+            previous = await db.get(AgentGraphInvocation, first.id)
+            self.assertEqual(previous.error_code, "child_failure")
+            self.assertIsNotNone(previous.result_digest)
+
+    async def test_corrupted_budget_column_alone_cannot_trigger_fallback(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(
+            first, NodeResult(outcome="failed", summary="first", data={"draft": "first"}), "stop",
+        )
+        await self.join(scope)
+        first, retry = await self.invocations()
+        await self.graphs.settle_invocation_state("root", retry.id, "failed", "ActivityError")
+        async with self.database.sessions.begin() as db:
+            row = await db.get(AgentGraphInvocation, retry.id)
+            row.error_code = "budget_exhausted"
+        join = await self.join(scope)
+        self.assertTrue(join.complete)
+        self.assertEqual(join.result.data["results"][0]["error_code"], "ActivityError")
+        self.assertNotIn("budget_exhausted", {reason.code for reason in join.stop_reasons})
+        async with self.database.sessions() as db:
+            previous = await db.get(AgentGraphInvocation, first.id)
+            self.assertEqual(previous.error_code, "child_failure")
+            self.assertIsNotNone(previous.result_digest)
+
+    async def test_sealed_state_disagreement_is_refused(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(
+            first, NodeResult(outcome="failed", summary="first", data={"draft": "first"}), "stop",
+        )
+        await self.join(scope)
+        first, retry = await self.invocations()
+        await self.graphs.settle_invocation_state("root", retry.id, "failed", "budget_exhausted")
+        async with self.database.sessions.begin() as db:
+            row = await db.get(AgentGraphInvocation, retry.id)
+            row.state = "succeeded"
+        with self.assertRaises(PermissionError):
+            await self.join(scope)
+        async with self.database.sessions() as db:
+            previous = await db.get(AgentGraphInvocation, first.id)
+            self.assertEqual(previous.error_code, "child_failure")
+            self.assertIsNotNone(previous.result_digest)
+
+    async def test_shared_session_actor_replays_nested_ack(self):
+        await self.publish(agent_graph("child-graph"))
+        async with self.database.sessions.begin() as db:
+            db.add(User(id="B", username="B", display_name="B", password="unused",
+                        role="admin", enabled=True, auth_version=1))
+            db.add(Session(id="shared", owner_id="actor", model=MODEL,
+                           visibility="shared", surface="web", status="running"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node("child-graph", items=["a"])),
+            actor_id="B", session_id="shared", visibility="shared", owner_id="actor",
+        )
+        await self.plan(scope)
+        invocation = (await self.invocations())[0]
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id="child")).decode()
+        objects = SimpleNamespace(put=AsyncMock(return_value="ref-shared"), get=AsyncMock(return_value=conversation.encode()))
+        prepared = await self.database.prepare("root", invocation_id=invocation.id)
+        first = await self.graphs.begin(prepared, objects)
+        output = NodeResult(outcome="done", summary="shared", data={"draft": "A"})
+        self.assertTrue(await self.graphs.complete(first.scope, output, conversation, objects))
+        self.assertTrue(await self.graphs.complete(first.scope, output, conversation, objects))
+        with self.assertRaises(PermissionError):
+            await self.graphs.complete(replace(first.scope, actor_id="actor"), output, conversation, objects)
+        with self.assertRaises(PermissionError):
+            await self.graphs.complete(replace(first.scope, session_id="other"), output, conversation, objects)
+        with self.assertRaises(PermissionError):
+            await self.graphs.complete(
+                replace(first.scope, grants=[Grant(id="extra", kind="gitlab", revision=1, credential="")]),
+                output, conversation, objects,
+            )
+        with self.assertRaises(PermissionError):
+            await self.graphs.complete(
+                replace(first.scope, authority_id="f" * 64), output, conversation, objects,
+            )
+
+    async def test_unrelated_refusal_is_not_reported_as_budget(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(
+            first, NodeResult(outcome="failed", summary="first", data={"draft": "first"}), "stop",
+        )
+        await self.join(scope)
+        first, retry = await self.invocations()
+        await self.graphs.settle_invocation_state("root", retry.id, "failed", "ActivityError")
+        join = await self.join(scope)
+        self.assertTrue(join.complete)
+        result = join.result.data["results"][0]
+        self.assertEqual(result["attempt"], 1)
+        self.assertEqual(result["error_code"], "ActivityError")
+        self.assertNotEqual(result["error_code"], "budget_exhausted")
+
+    async def test_single_attempt_join_keeps_legacy_result_shape(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node("child-graph", items=["a"])),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(first, NodeResult(outcome="done", summary="ok", data={"draft": "A"}))
+        join = await self.join(scope)
+        self.assertTrue(join.complete)
+        self.assertEqual(join.result.summary, "Subworkflow settled 1 item(s); 1 succeeded.")
+        self.assertNotIn("attempt", join.result.data["results"][0])
+
+    async def test_rework_refuses_effectful_child(self):
+        child = agent_graph("write-child")
+        node = child.nodes[0].model_copy(update={"connector_tools_default": True})
+        child = child.model_copy(update={"nodes": (node,)})
+        await self.publish(child)
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "write-child", items=["a"], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(first, NodeResult(outcome="failed", summary="needs rework", data={"draft": "A"}), "stop")
+        join = await self.join(scope)
+        self.assertTrue(join.complete)
+        self.assertEqual(join.result.outcome, "failed")
+        self.assertEqual(len(await self.invocations()), 1)
+
+    async def test_rework_rechecks_budget_before_each_durable_attempt(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a", "b"], max_concurrency=2, max_attempts=2,
+                terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+            limits={"visits": 4},
+        )
+        await self.plan(scope)
+        first, second = await self.invocations()
+        for row, value in ((first, "A"), (second, "B")):
+            await self.settle(
+                row, NodeResult(outcome="failed", summary="rework", data={"draft": value}), "stop",
+            )
+        join = await self.join(scope)
+        self.assertFalse(join.complete)
+        rows = await self.invocations()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(len([row for row in rows if row.item_ordinal >= 256]), 1)
+        self.assertEqual(len(join.pending), 1)
+
+    async def test_rework_denial_distinguishes_crossing_deadline_from_graph_limit(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=3, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        plan = await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(
+            first, NodeResult(outcome="failed", summary="first", data={"draft": "first"}), "stop",
+        )
+        async with self.database.sessions() as db:
+            admission = await db.get(AgentGraphAdmission, "root")
+            definition = AgentGraphDefinition.model_validate_json(admission.manifest)
+            row = await db.get(AgentGraphInvocation, first.id)
+            node = definition.node("fan")
+
+            class Clock:
+                values: ClassVar[list[datetime]] = []
+
+                @classmethod
+                def now(cls, tz=None):
+                    return cls.values.pop(0)
+
+                @classmethod
+                def fromisoformat(cls, value):
+                    return datetime.fromisoformat(value)
+
+            early = plan.deadline - timedelta(seconds=1)
+            late = plan.deadline + timedelta(seconds=1)
+            with patch.object(
+                self.graphs, "authorize_authority",
+                new=AsyncMock(side_effect=GraphBudgetExceeded("expired")),
+            ), patch("taskonaut.agent_graph_service.datetime", Clock):
+                Clock.values = [late]
+                self.assertEqual(
+                    await self.graphs._rework_denial(
+                        db, scope, "root", plan, node, row, early,
+                    ),
+                    "deadline_exhausted",
+                )
+                Clock.values = [early]
+                self.assertEqual(
+                    await self.graphs._rework_denial(
+                        db, scope, "root", plan, node, row, early,
+                    ),
+                    "graph_limit_exhausted",
+                )
+
+    async def test_settled_join_reads_back_sealed_result_after_deadline(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=3,
+            )),
+        )
+        plan = await self.plan(scope)
+        rows_before = [
+            (row.id, row.state, row.result, row.result_digest, row.error_code)
+            for row in await self.invocations()
+        ]
+        output = NodeResult(
+            outcome="failed", summary="graph limit", data={"results": [{
+                "ordinal": 0, "attempt": 1, "state": "failed",
+                "mapped_data": {"draft": "draft-2"}, "error_code": "graph_limit_exhausted",
+            }]},
+        )
+        async with self.database.sessions.begin() as db:
+            visit = await db.get(AgentGraphVisit, ("root", 1))
+            visit.output = self.security.seal(output.model_dump_json())
+            visit.output_digest = persisted_content_digest(self.security.unseal(visit.output))
+
+        class Clock:
+            @classmethod
+            def now(cls, tz=None):
+                return plan.deadline + timedelta(seconds=1)
+
+            @classmethod
+            def fromisoformat(cls, value):
+                return datetime.fromisoformat(value)
+
+        with patch("taskonaut.agent_graph_service.datetime", Clock):
+            joined = await self.join(scope)
+        self.assertTrue(joined.complete)
+        self.assertEqual(joined.result, output)
+        self.assertFalse(joined.stop_reasons)
+        self.assertEqual(
+            [
+                (row.id, row.state, row.result, row.result_digest, row.error_code)
+                for row in await self.invocations()
+            ],
+            rows_before,
+        )
+
+    async def test_successful_item_never_opens_rework(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=3,
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(first, NodeResult(outcome="done", summary="ok", data={"draft": "A"}))
+        join = await self.join(scope)
+        self.assertTrue(join.complete)
+        self.assertEqual(join.result.outcome, "done")
+        self.assertEqual(len(await self.invocations()), 1)
+
+    async def test_technical_failure_without_terminal_receipt_is_not_reworked(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=3,
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.graphs.settle_invocation_state("root", first.id, "failed", "child crash")
+        join = await self.join(scope)
+        self.assertTrue(join.complete)
+        self.assertEqual(join.result.outcome, "failed")
+        self.assertEqual(len(await self.invocations()), 1)
+
+    async def test_declared_failure_without_rework_permission_is_not_retried(self):
+        child = AgentGraphDefinition(
+            id="timeout-child", name="timeout-child", entry_node_id="draft",
+            nodes=(AgentNode(
+                id="draft", label="Draft", selection=ModelSelection(model=MODEL, effort=None),
+                instructions="Draft one bounded item.", inputs={"item": InputBinding(key="item")},
+                outputs=("draft",), outcomes=("done", "timeout"),
+                limits=NodeLimits(visits=4, inference_requests=4),
+            ),),
+            edges=(
+                AgentEdge(id="finish", source_node_id="draft", on_outcome="done", target_node_id=None),
+                AgentEdge(id="timeout", source_node_id="draft", on_outcome="timeout", target_node_id=None),
+            ),
+            limits={"visits": 32, "transitions": 32, "model_steps": 20, "inference_requests": 20,
+                    "tool_calls": 20, "deadline_seconds": 3600},
+        )
+        await self.publish(child)
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "timeout-child", items=["a"], max_attempts=3, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "timeout": SubworkflowTerminalMap(outcome="failure", outputs=("draft",)),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(first, NodeResult(outcome="timeout", summary="timeout", data={"draft": "late"}), "timeout")
+        join = await self.join(scope)
+        self.assertTrue(join.complete)
+        self.assertEqual(join.result.outcome, "failed")
+        self.assertEqual(len(await self.invocations()), 1)
+
+    async def test_expired_attempt_deadline_blocks_rework(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=["a"], max_attempts=3, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        async with self.database.sessions.begin() as db:
+            stored = await db.get(AgentGraphInvocation, first.id)
+            stored.deadline = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+        await self.settle(first, NodeResult(outcome="failed", summary="late", data={"draft": "late"}), "stop")
+        join = await self.join(scope)
+        self.assertTrue(join.complete)
+        self.assertEqual(join.result.outcome, "failed")
+        self.assertEqual(len(await self.invocations()), 1)
+
+    async def test_reserved_rework_input_is_refused(self):
+        with self.assertRaises(ValidationError):
+            subworkflow_node(
+                "child-graph",
+                inputs={"taskonaut_rework": LiteralBinding(value="not-authored")},
+            )
+        with self.assertRaises(ValidationError):
+            SubworkflowTerminalMap(outcome="success", rework=True)
+
+    async def test_existing_slots_are_bounded_and_first_attempts_keep_their_ids(self):
+        self.assertEqual(self.graphs.subworkflow_slot(5, 0), 5)
+        self.assertEqual(self.graphs.subworkflow_slot_parts(5), (5, 0))
+        self.assertEqual(self.graphs.subworkflow_slot(255, 7), 2047)
+        self.assertEqual(self.graphs.subworkflow_slot_parts(2047), (255, 7))
+        for item_ordinal, attempt in ((256, 0), (0, 8), (-1, 0)):
+            with self.assertRaises(PermissionError):
+                self.graphs.subworkflow_slot(item_ordinal, attempt)
+        with self.assertRaises(PermissionError):
+            self.graphs.subworkflow_slot_parts(2048)
+        self.assertEqual(
+            self.graphs.subworkflow_invocation_identity("root", 1, "fan", 5, 0),
+            hashlib.sha256(b"root|1|fan|5").hexdigest(),
+        )
 
     async def test_cancel_remaining_marks_undispatched_and_requests_active(self):
         await self.publish(agent_graph("child-graph"))
@@ -717,6 +1465,26 @@ class SubworkflowCoreTests(SubworkflowFixture):
             conversation, objects,
         )
         self.assertFalse(terminal)
+        # An exact activity retry returns the persisted receipt after the cursor moved.
+        first_output = NodeResult(outcome="done", summary="first", data={"draft": "A"})
+        self.assertFalse(await self.graphs.complete(first.scope, first_output, conversation, objects))
+        with self.assertRaises(PermissionError):
+            await self.graphs.complete(
+                first.scope, NodeResult(outcome="done", summary="drift", data={"draft": "B"}),
+                conversation, objects,
+            )
+        with self.assertRaises(PermissionError):
+            await self.graphs.complete(
+                replace(first.scope, authority_id="f" * 64), first_output, conversation, objects,
+            )
+        with self.assertRaises(PermissionError):
+            await self.graphs.complete(
+                replace(first.scope, session_id="foreign-session"), first_output, conversation, objects,
+            )
+        with self.assertRaises(PermissionError):
+            await self.graphs.complete(
+                replace(first.scope, actor_id="foreign-actor"), first_output, conversation, objects,
+            )
         async with self.database.sessions() as db:
             row = await db.get(AgentGraphInvocation, invocation.id)
             self.assertIsNone(row.result)
@@ -839,6 +1607,54 @@ class SubworkflowCoreTests(SubworkflowFixture):
         prepared = await self.database.prepare("plain", invocation_id=invocation.id)
         self.assertIsNone(prepared.workspace)
 
+    async def test_dispatcher_retains_failure_when_child_cannot_prepare(self):
+        await self.publish(agent_graph("child-graph"))
+        node = subworkflow_node("child-graph", items=["a"], workspace="shared_serial")
+        scope, _ = await self.new_turn("root", root_graph("root", node))
+        plan = await self.plan(scope)
+        invocation, = await self.invocations()
+        with self.assertRaisesRegex(PermissionError, "shared workspace is unavailable") as refused:
+            await self.database.prepare("root", invocation_id=invocation.id)
+        self.assertEqual((await self.invocations())[0].state, "queued")
+
+        child_id = f"taskonaut-subworkflow:root:{invocation.id}"
+        failure = ChildWorkflowError(
+            "Child preparation failed", namespace="ns", workflow_id=child_id, run_id="child",
+            workflow_type="TaskonautPydanticTurnV1", initiated_event_id=1, started_event_id=2,
+            retry_state=None,
+        )
+        failure.__cause__ = refused.exception
+        child = FakeChild(error=failure)
+
+        async def execute(name, *args, **kwargs):
+            if name == "taskonaut_join_subworkflow_v1":
+                return await self.join(args[0])
+            if name == "taskonaut_fail_graph_invocation_v1":
+                root, identity, code = kwargs["args"]
+                self.assertEqual((root, identity), ("root", invocation.id))
+                return await self.graphs.settle_invocation_state(root, identity, "failed", code)
+            self.fail(f"Unexpected activity: {name}")
+
+        with (
+            patch("taskonaut.workflow.AgentEventStream"),
+            patch("taskonaut.workflow.workflow.execute_activity", side_effect=execute),
+            patch("taskonaut.workflow.workflow.start_child_workflow", return_value=child) as start,
+            patch("taskonaut.workflow.workflow.wait", return_value=([child], set())),
+            patch("taskonaut.workflow.workflow.info", return_value=SimpleNamespace(task_queue="queue")),
+            patch("taskonaut.workflow.workflow.patched", return_value=True),
+            patch("taskonaut.workflow.workflow.now", return_value=datetime.now(UTC)),
+            patch("taskonaut.workflow.workflow.logger"),
+            patch("taskonaut.workflow.workflow.sleep", side_effect=AssertionError("Dispatcher waited for a terminal child.")),
+        ):
+            receipt = await TurnWorkflow("root").dispatch_subworkflow_children(scope, plan)
+        start.assert_awaited_once()
+        self.assertEqual(start.call_args.kwargs["id"], child_id)
+        self.assertTrue(receipt.complete)
+        self.assertEqual(receipt.result.outcome, "failed")
+        failed, = await self.invocations()
+        self.assertEqual(failed.state, "failed")
+        self.assertIsNotNone(failed.result_digest)
+
 
 class FakeChild:
     """A child workflow handle double for the workflow-level dispatch unit."""
@@ -850,16 +1666,131 @@ class FakeChild:
 
     def __await__(self):
         async def settled():
+            if self.cancelled:
+                raise asyncio.CancelledError()
             if self.error is not None:
                 raise self.error
             return self.result
         return settled().__await__()
 
-    async def cancel(self):
+    def cancel(self) -> bool:
+        # ``ChildWorkflowHandle`` is an ``asyncio.Task``; cancel is synchronous.
         self.cancelled = True
+        return True
 
 
 class SubworkflowWorkflowTests(unittest.IsolatedAsyncioTestCase):
+    def test_invocation_error_code_maps_only_standing_budget(self):
+        from taskonaut.product_inference import InferenceAdmissionError
+
+        budget = ApplicationError("admission refused", type="TaskonautInferenceBudgetExhausted")
+        budget.__cause__ = InferenceAdmissionError(
+            "The standing inference budget is exhausted.", basis="standing_budget",
+        )
+        self.assertEqual(TurnWorkflow.invocation_error_code(budget), "budget_exhausted")
+        other = ApplicationError("admission refused", type="TaskonautInferenceAdmissionDenied")
+        other.__cause__ = InferenceAdmissionError("The native request is invalid.")
+        self.assertEqual(TurnWorkflow.invocation_error_code(other), "inference_admission_denied")
+
+    def workflow(self, invocation: str):
+        with patch("taskonaut.workflow.AgentEventStream"), patch(
+            "taskonaut.workflow.current", return_value=SimpleNamespace(agent=SimpleNamespace()),
+        ):
+            return TurnWorkflow("turn", invocation=invocation)
+
+    async def test_rejected_caller_does_not_settle_invocation(self):
+        instance = self.workflow("a" * 64)
+        forged = replace(
+            self.scope(invocation_id="a" * 64),
+            caller_workflow_id=f"taskonaut-subworkflow:turn:{'b' * 64}",
+        )
+        prepared = PreparedTurn(scope=forged, prompt="")
+        calls = []
+
+        async def execute(name, *args, **kwargs):
+            calls.append(name)
+            if name == "taskonaut_prepare_turn_v1":
+                return prepared
+            raise AssertionError(f"Unexpected activity: {name}")
+
+        info = SimpleNamespace(
+            workflow_id=f"taskonaut-subworkflow:turn:{'a' * 64}",
+            parent=SimpleNamespace(workflow_id="taskonaut-turn-turn"),
+            task_queue="queue",
+        )
+        with (
+            patch("taskonaut.workflow.workflow.execute_activity", side_effect=execute),
+            patch("taskonaut.workflow.workflow.info", return_value=info),
+            patch("taskonaut.workflow.workflow.patched", return_value=False),
+            patch.object(instance, "maintenance_checkpoint", new=AsyncMock()),
+            self.assertRaises(ApplicationError) as caught,
+        ):
+            await instance.run("turn", invocation="a" * 64)
+        self.assertEqual(caught.exception.type, "TaskonautCallerUnauthorized")
+        self.assertEqual(calls, ["taskonaut_prepare_turn_v1"])
+
+    async def test_foreign_checkpoint_invocation_does_not_begin_or_settle(self):
+        instance = self.workflow("a" * 64)
+        forged = replace(self.scope(invocation_id="b" * 64), caller_workflow_id="taskonaut-turn-turn")
+        checkpoint = AgentCheckpoint(
+            prepared=PreparedTurn(scope=forged, prompt=""), conversation="",
+            workspace=None, run_step=0, output_retries_used=0,
+        )
+        calls = []
+
+        async def execute(name, *args, **kwargs):
+            calls.append(name)
+            if name == "taskonaut_load_history_checkpoint_v1":
+                return checkpoint
+            raise AssertionError(f"Unexpected activity: {name}")
+
+        info = SimpleNamespace(
+            workflow_id=f"taskonaut-subworkflow:turn:{'a' * 64}",
+            parent=SimpleNamespace(workflow_id="taskonaut-turn-turn"),
+            task_queue="queue",
+        )
+        with (
+            patch("taskonaut.workflow.workflow.execute_activity", side_effect=execute),
+            patch("taskonaut.workflow.workflow.info", return_value=info),
+            patch.object(instance, "maintenance_checkpoint", new=AsyncMock()),
+            self.assertRaises(ApplicationError) as caught,
+        ):
+            await instance.run("turn", HistoryHandoff(checkpoint="ref"), invocation="a" * 64)
+        self.assertEqual(caught.exception.type, "TaskonautCallerUnauthorized")
+        self.assertEqual(calls, ["taskonaut_load_history_checkpoint_v1"])
+
+    def test_subworkflow_caller_identity_is_exact(self):
+        instance = self.workflow("a" * 64)
+        expected = f"taskonaut-subworkflow:turn:{'a' * 64}"
+        with patch("taskonaut.workflow.workflow.info", return_value=SimpleNamespace(
+            workflow_id="foreign", parent=SimpleNamespace(workflow_id="taskonaut-turn-turn"),
+        )), self.assertRaises(ApplicationError):
+            instance.require_subworkflow_identity("turn", "a" * 64)
+        with patch("taskonaut.workflow.workflow.info", return_value=SimpleNamespace(
+            workflow_id=expected, parent=SimpleNamespace(workflow_id="taskonaut-turn-turn"),
+        )):
+            instance.require_subworkflow_identity("turn", "a" * 64)
+        prepared = SimpleNamespace(scope=SimpleNamespace(
+            caller_workflow_id="taskonaut-turn-turn",
+            graph=SimpleNamespace(invocation_id="a" * 64),
+        ))
+        with patch("taskonaut.workflow.workflow.info", return_value=SimpleNamespace(
+            workflow_id=expected, parent=SimpleNamespace(workflow_id="taskonaut-turn-turn"),
+        )):
+            instance.require_caller_scope(prepared)
+        with patch("taskonaut.workflow.workflow.info", return_value=SimpleNamespace(
+            workflow_id=expected, parent=SimpleNamespace(workflow_id="foreign"),
+        )), self.assertRaises(ApplicationError):
+            instance.require_caller_scope(prepared)
+        mismatched = SimpleNamespace(scope=SimpleNamespace(
+            caller_workflow_id="taskonaut-turn-turn",
+            graph=SimpleNamespace(invocation_id="b" * 64),
+        ))
+        with patch("taskonaut.workflow.workflow.info", return_value=SimpleNamespace(
+            workflow_id=expected, parent=SimpleNamespace(workflow_id="taskonaut-turn-turn"),
+        )), self.assertRaises(ApplicationError):
+            instance.require_caller_scope(mismatched)
+
     def scope(self, invocation_id=None):
         from taskonaut.agent_graph_contracts import GraphBinding
 
@@ -892,11 +1823,12 @@ class SubworkflowWorkflowTests(unittest.IsolatedAsyncioTestCase):
     def node(self, **kwargs):
         return subworkflow_node("child", **kwargs)
 
-    async def run_root(self, *, plan=None, joins=None, handles=None):
+    async def run_root(self, *, plan=None, joins=None, handles=None, start_errors=None, sleeps=None):
         node = self.node(items=["a", "b"])
         prepared = PreparedTurn(scope=self.scope(), prompt="fan out", graph_node=node)
         calls = []
         started = []
+        start_errors = list(start_errors or [])
 
         joins = list(joins or [SubworkflowJoin(complete=True, result=NodeResult(
             outcome="done", summary="joined", data={"results": []},
@@ -934,15 +1866,22 @@ class SubworkflowWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         async def start(*args, **kwargs):
             started.append((args, kwargs))
+            if start_errors and (error := start_errors.pop(0)) is not None:
+                raise error
             return handles.pop(0) if handles else FakeChild(result={"status": "invocation_complete"})
 
         async def wait(tasks, *, return_when):
             return list(tasks), set()
 
+        async def sleep(seconds):
+            if sleeps is not None:
+                sleeps.append(seconds)
+
         with (
             patch("taskonaut.workflow.workflow.execute_activity", side_effect=execute),
             patch("taskonaut.workflow.workflow.start_child_workflow", side_effect=start),
             patch("taskonaut.workflow.workflow.wait", side_effect=wait),
+            patch("taskonaut.workflow.workflow.sleep", side_effect=sleep),
             patch("taskonaut.workflow.workflow.wait_condition", new_callable=AsyncMock),
             patch("taskonaut.workflow.workflow.info",
                   return_value=SimpleNamespace(task_queue="queue")),
@@ -965,6 +1904,40 @@ class SubworkflowWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls.count("taskonaut_plan_subworkflow_v1"), 1)
         self.assertEqual(calls.count("taskonaut_join_subworkflow_v1"), 2)
         self.assertEqual(calls.count("taskonaut_save_answer_v1"), 1)
+
+    async def test_later_join_dispatches_durable_rework_identity(self):
+        retry_id = f"{99:064x}"
+        plan = self.plan(count=1, max_concurrency=1)
+        retry_join = SubworkflowJoin(complete=False, pending=(retry_id,))
+        complete = SubworkflowJoin(complete=True, result=NodeResult(
+            outcome="done", summary="joined", data={"results": []},
+        ))
+        value, calls, started = await self.run_root(
+            plan=plan, joins=[retry_join, complete],
+            handles=[FakeChild(result={"status": "invocation_complete"}),
+                     FakeChild(result={"status": "invocation_complete"})],
+        )
+        self.assertEqual(value["status"], "completed")
+        self.assertEqual([item[1]["args"][2] for item in started],
+                         [f"{0:064x}", retry_id])
+        self.assertEqual(calls.count("taskonaut_join_subworkflow_v1"), 3)
+
+    async def test_recovered_already_started_child_is_not_redispatched(self):
+        invocation_id = f"{0:064x}"
+        plan = self.plan(count=1, max_concurrency=1)
+        pending_join = SubworkflowJoin(complete=False, pending=(invocation_id,))
+        complete = SubworkflowJoin(complete=True, result=NodeResult(
+            outcome="done", summary="joined", data={"results": []},
+        ))
+        sleeps: list[float] = []
+        value, calls, started = await self.run_root(
+            plan=plan, joins=[pending_join, complete], sleeps=sleeps,
+            start_errors=[WorkflowAlreadyStartedError("taskonaut-subworkflow:turn:" + invocation_id, "TurnWorkflow")],
+        )
+        self.assertEqual(value["status"], "completed")
+        self.assertEqual(len(started), 1)
+        self.assertEqual(calls.count("taskonaut_join_subworkflow_v1"), 3)
+        self.assertTrue(sleeps and all(0 < seconds <= 5 for seconds in sleeps))
 
     async def test_cancel_remaining_cancels_active_and_skips_undispatched(self):
         from taskonaut.agent_graph_contracts import SubworkflowInvocationPlan

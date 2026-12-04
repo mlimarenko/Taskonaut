@@ -1,0 +1,259 @@
+.agent-graph-plan[data-slot="dialog-content"] {
+  width: min(880px, calc(100vw - 2rem));
+  max-width: min(880px, calc(100vw - 2rem));
+  max-height: min(88vh, 920px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.agent-graph-plan .agent-graph-plan-layout {
+  display: grid;
+  grid-template-columns: minmax(220px, 0.8fr) minmax(0, 1.4fr);
+  align-items: start;
+  gap: 20px;
+  min-width: 0;
+}
+
+.agent-graph-plan .agent-graph-plan-controls,
+.agent-graph-plan .agent-graph-plan-result {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.agent-graph-plan [data-slot="label"] {
+  line-height: 1.35;
+}
+
+.agent-graph-plan .agent-graph-plan-field-label {
+  font-size: var(--ui-text-control);
+  font-weight: 500;
+}
+
+.agent-graph-plan .agent-graph-plan-entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-row);
+  background: var(--ui-subtle);
+  overflow-wrap: anywhere;
+}
+
+.agent-graph-plan .agent-graph-plan-entry code {
+  color: var(--ui-muted);
+}
+
+.agent-graph-plan .agent-graph-plan-dry-run {
+  padding-block-start: 8px;
+  border-top: 1px solid var(--ui-border);
+}
+
+.agent-graph-plan .agent-graph-plan-dry-run > .ns-field {
+  margin-block-start: 8px;
+}
+
+.agent-graph-plan .agent-graph-plan-dry-run-note {
+  padding: 8px 10px;
+  border: 1px solid var(--ui-warning-border);
+  border-radius: var(--ui-radius-surface);
+  background: var(--ui-warning-bg);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.agent-graph-plan .agent-graph-plan-outcomes {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.agent-graph-plan .agent-graph-plan-outcomes > legend {
+  padding: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.agent-graph-plan .agent-graph-plan-hint {
+  color: var(--ui-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.agent-graph-plan .agent-graph-plan-result > h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.agent-graph-plan .agent-graph-plan-waves,
+.agent-graph-plan .agent-graph-plan-nodes,
+.agent-graph-plan .agent-graph-plan-blocked ul {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-graph-plan .agent-graph-plan-wave {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  min-width: 0;
+  padding-block: 12px;
+  border-top: 1px solid var(--ui-border);
+}
+
+.agent-graph-plan .agent-graph-plan-wave:first-child {
+  padding-block-start: 0;
+  border-top: 0;
+}
+
+.agent-graph-plan .agent-graph-plan-wave-number {
+  display: grid;
+  place-items: center;
+  inline-size: 26px;
+  block-size: 26px;
+  border: 1px solid var(--ui-border);
+  border-radius: 50%;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-graph-plan .agent-graph-plan-wave-body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-graph-plan .agent-graph-plan-parallel {
+  color: var(--ui-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.agent-graph-plan .agent-graph-plan-node {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-surface);
+  background: var(--ui-background);
+}
+
+.agent-graph-plan .agent-graph-plan-node-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-graph-plan .agent-graph-plan-node-name {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.agent-graph-plan .agent-graph-plan-node-head code,
+.agent-graph-plan .agent-graph-plan-received code {
+  color: var(--ui-muted);
+  overflow-wrap: anywhere;
+}
+
+.agent-graph-plan .agent-graph-plan-received {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  color: var(--ui-muted);
+  font-size: 12px;
+}
+
+.agent-graph-plan .agent-graph-plan-wait {
+  color: var(--ui-foreground);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.agent-graph-plan .agent-graph-plan-wait + .agent-graph-plan-wait {
+  margin-block-start: 4px;
+}
+
+.agent-graph-plan .agent-graph-plan-blocked {
+  display: grid;
+  gap: 8px;
+  padding-block-start: 12px;
+  border-top: 1px solid var(--ui-border);
+}
+
+.agent-graph-plan .agent-graph-plan-blocked h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.agent-graph-plan .agent-graph-plan-skipped {
+  padding-block-start: 8px;
+  border-top: 1px solid var(--ui-border);
+}
+
+.agent-graph-plan .agent-graph-plan-skipped ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0 0 0 18px;
+  overflow-wrap: anywhere;
+}
+
+.agent-graph-plan .agent-graph-plan-summary {
+  color: var(--ui-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.agent-graph-plan .agent-graph-plan-error {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-inline-start: 2px solid var(--ui-danger);
+  border-radius: 0 var(--ui-radius-surface) var(--ui-radius-surface) 0;
+  background: var(--ui-subtle);
+}
+
+.agent-graph-plan .agent-graph-plan-error p {
+  overflow-wrap: anywhere;
+}
+
+.agent-graph-plan .agent-graph-plan-error [data-slot="button"] {
+  justify-self: start;
+}
+
+.agent-graph-plan .agent-graph-plan-empty,
+.agent-graph-plan .agent-graph-plan-loading {
+  color: var(--ui-muted);
+  font-size: 13px;
+}
+
+@media (max-width: 720px) {
+  .agent-graph-plan[data-slot="dialog-content"] {
+    width: calc(100vw - 2rem);
+    max-width: calc(100vw - 2rem);
+    max-height: calc(100dvh - 2rem);
+  }
+
+  .agent-graph-plan .agent-graph-plan-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

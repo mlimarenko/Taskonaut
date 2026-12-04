@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from .inference_routes import DECISION_OUTPUT_CEILING
+
 TEXT_PART_TYPES = frozenset({
     "message", "input_text", "output_text", "text", "function_call",
     "function_call_output", "reasoning", "summary_text", "refusal",
@@ -70,3 +72,85 @@ def validate_wire(body: dict[str, Any], *, output_limit: int) -> None:
     ):
         raise ValueError("Only native function tools are permitted.")
     validate_text_input(body.get("input"))
+
+
+MAX_DECISION_QUESTIONS = 8
+MAX_DECISION_REQUEST_BYTES = 131_072
+MAX_DECISION_CHOICES = 64
+MAX_DECISION_INSTRUCTIONS_BYTES = 8192
+MAX_DECISION_CHOICE_BYTES = 200
+MAX_DECISION_DESCRIPTION_BYTES = 500
+_DECISION_BODY_FIELDS = frozenset({
+    "model", "input", "questions", "num_retries", "disable_fallbacks", "safety_identifier",
+})
+_DECISION_QUESTION_FIELDS = frozenset({"type", "name", "instructions", "choices"})
+_DECISION_CHOICE_FIELDS = frozenset({"value", "description"})
+
+
+def _bounded_text(value: object, *, name: str, max_bytes: int) -> str:
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ValueError(f"{name} must be nonempty text without NUL.")
+    if len(value.encode("utf-8")) > max_bytes:
+        raise ValueError(f"{name} exceeds its byte bound.")
+    return value
+
+
+def validate_decision_wire(body: dict[str, Any], *, output_tokens: int) -> None:
+    """Refuse a Decisions request outside the typed-choice contract or its bound.
+
+    The protocol has no wire token ceiling, so the caller must supply the
+    gateway-key bound it reserves and the request must fit that bound. Only
+    typed choice questions are admitted: a graph branch needs one discrete
+    answer, never prose.
+    """
+    if type(output_tokens) is not int or not 1 <= output_tokens <= DECISION_OUTPUT_CEILING:
+        raise ValueError("The Decisions output bound must be a positive admitted token count.")
+    if not isinstance(body, dict) or set(body) - _DECISION_BODY_FIELDS:
+        raise ValueError("The Decisions request selects an unadmitted field.")
+    _bounded_text(body.get("model"), name="The Decisions model", max_bytes=200)
+    _bounded_text(body.get("input"), name="The Decisions input", max_bytes=MAX_DECISION_REQUEST_BYTES)
+    if (
+        type(body.get("num_retries")) is not int
+        or body["num_retries"] != 0
+        or body.get("disable_fallbacks") is not True
+    ):
+        raise ValueError("Decisions retries and fallbacks are not admitted.")
+    if "safety_identifier" in body:
+        _bounded_text(body["safety_identifier"], name="The Decisions safety identifier", max_bytes=200)
+    questions = body.get("questions")
+    if not isinstance(questions, list) or not 1 <= len(questions) <= MAX_DECISION_QUESTIONS:
+        raise ValueError("The Decisions request needs one bounded question list.")
+    names: set[str] = set()
+    for question in questions:
+        if not isinstance(question, dict) or set(question) - _DECISION_QUESTION_FIELDS:
+            raise ValueError("The Decisions question has an unadmitted field.")
+        if question.get("type") != "choice":
+            raise ValueError("Only typed choice questions are admitted.")
+        name = _bounded_text(question.get("name"), name="A Decisions question name", max_bytes=64)
+        if not name.isascii() or not name.isprintable() or name in names:
+            raise ValueError("Decisions question names must be unique printable ASCII.")
+        names.add(name)
+        # The pinned SDK always serializes `instructions`, but its choice
+        # question default is None and becomes an empty string. Absence and an
+        # empty value are the standard spelling of "no extra instructions".
+        instructions = question.get("instructions", "")
+        if not isinstance(instructions, str) or "\x00" in instructions:
+            raise ValueError("Decisions question instructions must be text without NUL.")
+        if len(instructions.encode("utf-8")) > MAX_DECISION_INSTRUCTIONS_BYTES:
+            raise ValueError("Decisions question instructions exceed their byte bound.")
+        choices = question.get("choices")
+        if not isinstance(choices, list) or not 2 <= len(choices) <= MAX_DECISION_CHOICES:
+            raise ValueError("A Decisions choice question needs two to 64 choices.")
+        values: set[str] = set()
+        for choice in choices:
+            if not isinstance(choice, dict) or set(choice) - _DECISION_CHOICE_FIELDS:
+                raise ValueError("The Decisions choice has an unadmitted field.")
+            value = _bounded_text(choice.get("value"), name="A Decisions choice", max_bytes=MAX_DECISION_CHOICE_BYTES)
+            if value in values:
+                raise ValueError("Decisions choice values must be unique.")
+            values.add(value)
+            if "description" in choice:
+                _bounded_text(
+                    choice["description"], name="A Decisions choice description",
+                    max_bytes=MAX_DECISION_DESCRIPTION_BYTES,
+                )

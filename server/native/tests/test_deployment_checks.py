@@ -7,6 +7,8 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
 from taskonaut import deployment_checks
 from taskonaut.deployment_config import InstallationError
 from taskonaut.runner_contracts import PreparedRunnerSlot, RunnerBinding, RunnerScope
@@ -72,6 +74,10 @@ def prepared_capacity():
     return json.dumps([slot().model_dump(mode="json")])
 
 
+# Runner checks exercise the runner source; the gateway GET has its own tests below.
+SYNTHETIC_CATALOG = ("terra-model",)
+
+
 @contextmanager
 def boundaries(get):
     with (
@@ -98,8 +104,10 @@ class RunnerCheckTests(unittest.IsolatedAsyncioTestCase):
             "TASKONAUT_DATABASE_URL": "postgresql://taskonaut@127.0.0.1/taskonaut",
             "TASKONAUT_MODEL": "terra",
             "TASKONAUT_MODEL_ROUTES": json.dumps([
-                {"alias": "terra", "model": "terra-model", "transport": "openai_subscription", "account": "fixture"},
+                {"alias": "terra", "model": "terra-model", "transport": "litellm"},
             ]),
+            "LITELLM_API_BASE": "https://gateway.test/v1",
+            "LITELLM_API_KEY": "sk-virtual",
             **runner,
         }
 
@@ -109,7 +117,7 @@ class RunnerCheckTests(unittest.IsolatedAsyncioTestCase):
             report = await deployment_checks.check(self.values(
                 TASKONAUT_RUNNER_BINDINGS=saved_bindings(),
                 TASKONAUT_RUNNER_CAPACITY=prepared_capacity(),
-            ))
+            ), catalog=SYNTHETIC_CATALOG)
         self.assertEqual(report["runner"], "capacity_configured")
         get.assert_not_awaited()
 
@@ -118,7 +126,7 @@ class RunnerCheckTests(unittest.IsolatedAsyncioTestCase):
         with boundaries(get):
             report = await deployment_checks.check(self.values(
                 TASKONAUT_RUNNER_BINDINGS=saved_bindings(),
-            ))
+            ), catalog=SYNTHETIC_CATALOG)
         self.assertEqual(report["runner"], "verified")
         self.assertEqual(
             [(call.args, call.kwargs["mode"]) for call in get.await_args_list],
@@ -128,7 +136,9 @@ class RunnerCheckTests(unittest.IsolatedAsyncioTestCase):
     async def test_unavailable_saved_binding_still_fails_the_check(self):
         get = AsyncMock(side_effect=OSError("connection refused"))
         with boundaries(get), self.assertRaises(InstallationError) as raised:
-            await deployment_checks.check(self.values(TASKONAUT_RUNNER_BINDINGS=saved_bindings()))
+            await deployment_checks.check(
+                self.values(TASKONAUT_RUNNER_BINDINGS=saved_bindings()), catalog=SYNTHETIC_CATALOG,
+            )
         self.assertIn("runner", str(raised.exception))
 
     async def test_capacity_without_saved_bindings_stays_configured(self):
@@ -136,13 +146,45 @@ class RunnerCheckTests(unittest.IsolatedAsyncioTestCase):
         with boundaries(get):
             report = await deployment_checks.check(self.values(
                 TASKONAUT_RUNNER_CAPACITY=prepared_capacity(),
-            ))
+            ), catalog=SYNTHETIC_CATALOG)
         self.assertEqual(report["runner"], "capacity_configured")
         get.assert_not_awaited()
 
     async def test_no_runner_source_stays_unassigned(self):
         get = AsyncMock()
         with boundaries(get):
-            report = await deployment_checks.check(self.values())
+            report = await deployment_checks.check(self.values(), catalog=SYNTHETIC_CATALOG)
         self.assertEqual(report["runner"], "unassigned")
         get.assert_not_awaited()
+
+    def gateway_values(self):
+        return self.values()
+
+    def gateway_catalog(self, payload):
+        calls = []
+
+        def respond(request):
+            calls.append((request.method, str(request.url), request.headers["authorization"]))
+            return httpx.Response(200, json=payload)
+
+        client = httpx.AsyncClient
+        return (
+            calls,
+            patch("taskonaut.gateway_catalog.httpx.AsyncClient",
+                  side_effect=lambda **kw: client(transport=httpx.MockTransport(respond), **kw)),
+        )
+
+    async def test_gateway_transport_reads_the_public_catalog(self):
+        calls, catalog = self.gateway_catalog({"data": [{"id": "terra-model"}]})
+        with boundaries(AsyncMock()), catalog:
+            report = await deployment_checks.check(self.gateway_values())
+        self.assertEqual(report["gateway"], "model_listed")
+        self.assertEqual(calls, [("GET", "https://gateway.test/v1/models", "Bearer sk-virtual")])
+
+    async def test_missing_gateway_model_fails_the_check(self):
+        calls, catalog = self.gateway_catalog({"data": [{"id": "another-model"}]})
+        with boundaries(AsyncMock()), catalog, self.assertRaises(InstallationError) as raised:
+            await deployment_checks.check(self.gateway_values())
+        self.assertIn("not available", str(raised.exception))
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("sk-virtual", str(raised.exception))

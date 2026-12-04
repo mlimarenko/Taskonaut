@@ -31,7 +31,6 @@ type Actions = {
   edit: (row: SidebarSession, body: SessionEdit, message: Notice) => Promise<boolean>
   copy: (row: SidebarSession) => void
   openComputer: (id: string) => void
-  newSession: () => void
   rememberMenuTrigger: (element: HTMLElement | null) => void
 }
 const ActionsContext = createContext<Actions | null>(null)
@@ -41,7 +40,10 @@ export function useSessionActions() {
   return value
 }
 
-export function ActionMenu({ label, children, header = false }: { label: string; children: (close: () => void) => React.ReactNode; header?: boolean }) {
+export function ActionMenu({ label, caption, children, header = false }: {
+  label: string; caption?: string; header?: boolean
+  children: (close: () => void, getOpener: () => HTMLButtonElement | null) => React.ReactNode
+}) {
   const [open, setOpen] = useState(false)
   const actions = useContext(ActionsContext)
   const trigger = useRef<HTMLButtonElement>(null)
@@ -54,19 +56,21 @@ export function ActionMenu({ label, children, header = false }: { label: string;
       onKeyDown={event => {
         if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return
         event.preventDefault()
-        const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')]
+        const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)')]
+          .filter(item => item.getClientRects().length > 0)
         const index = items.indexOf(document.activeElement as HTMLButtonElement)
         items[event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
           : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus()
-      }}>{children(() => setOpen(false))}</PopoverContent>
+    }}>{caption && <p className="session-menu-caption" role="presentation">{caption}</p>}{children(() => setOpen(false), () => trigger.current)}</PopoverContent>
   </Popover>
 }
-export function ActionItem({ children, onClick, disabled }: { children: React.ReactNode; onClick: () => void; disabled?: boolean }) {
-  return <Button type="button" role="menuitem" variant="ghost" disabled={disabled} onClick={onClick}>{children}</Button>
+export function ActionItem({ children, onClick, disabled, className }: { children: React.ReactNode; onClick: () => void; disabled?: boolean; className?: string }) {
+  return <Button type="button" role="menuitem" variant="ghost" className={className} disabled={disabled} onClick={onClick}>{children}</Button>
 }
 
-export function SessionMenu({ session, header = false, onOpenSideChat }: {
+export function SessionMenu({ session, header = false, onOpenSideChat, onOpenPanel, parentChatHref }: {
   session: SidebarSession; header?: boolean; onOpenSideChat?: () => void
+  onOpenPanel?: (opener: HTMLButtonElement) => void; parentChatHref?: string
 }) {
   const { t } = useI18n()
   const actions = useSessionActions()
@@ -86,13 +90,22 @@ export function SessionMenu({ session, header = false, onOpenSideChat }: {
       setTraceBusy(false)
     }
   }
-  return <ActionMenu header={header} label={header ? t('nav.sessionActions') : t('nav.sessionActionsFor', { name: row.title })}>{close => {
+  return <ActionMenu header={header} caption={row.title} label={t('nav.sessionActionsFor', { name: row.title })}>{(close, getOpener) => {
     if (sessionIsReadOnly(row)) return <>
       <ActionItem disabled={row.deleted || row.deleting} onClick={() => { close(); location.hash = sessionHash(row) }}><History />{t('nav.openHistory')}</ActionItem>
       <ActionItem onClick={() => { close(); actions.copy(row) }}><Copy />{t('nav.copySessionLink')}</ActionItem>
     </>
     const editor = (action: Action) => { close(); actions.openEditor({ action, session: row }) }
     return <>
+      {onOpenPanel && <ActionItem className="session-menu-mobile-only" onClick={() => {
+        const opener = getOpener()
+        if (opener) { close(); onOpenPanel(opener) }
+      }}>
+        <PanelRightOpen aria-hidden="true" />{t('chat.openSidePanel')}
+      </ActionItem>}
+      {parentChatHref && <Button asChild role="menuitem" variant="ghost" className="session-menu-mobile-only">
+        <a href={parentChatHref} onClick={close}>{t('chat.parentChat')}</a>
+      </Button>}
       <ActionItem disabled={traceBusy} onClick={() => void exportTrace(close)}><Download />{traceBusy ? t('nav.preparingTrace') : t('nav.getTrace')}</ActionItem>
       {traceError != null && <p className="error" role="alert">{localizedError(traceError)}</p>}
       {row.deleted ? <ActionItem disabled={!owner || actions.busy} onClick={() => editor("restore")}><RotateCcw />{t('nav.restoreSession')}</ActionItem> : <>
@@ -111,10 +124,10 @@ export function SessionMenu({ session, header = false, onOpenSideChat }: {
   }}</ActionMenu>
 }
 
-export function SessionActionsProvider({ userId, folders, refresh, updates, optimisticSession, onOpenComputer, onNewSession, onDeleted, children }: {
+export function SessionActionsProvider({ userId, folders, refresh, updates, optimisticSession, onOpenComputer, onDeleted, children }: {
   userId: string; folders: SessionFolder[]; refresh: () => Promise<void>
   updates: SessionUpdates; optimisticSession: <T extends SidebarSession>(row: T) => T
-  onOpenComputer: (id: string) => void; onNewSession: () => void; onDeleted: (id: string) => void
+  onOpenComputer: (id: string) => void; onDeleted: (id: string) => void
   children: React.ReactNode
 }) {
   const { t } = useI18n()
@@ -185,7 +198,7 @@ export function SessionActionsProvider({ userId, folders, refresh, updates, opti
   const named = editor && ["rename", "folder-create", "folder-rename"].includes(editor.action)
   const errorText = error ? error.copy ? t('nav.copyFailed') : error.name !== undefined ? t('nav.renameFailed', { name: error.name, details: localizedError(error.reason) }) : localizedError(error.reason) : ""
   return <ActionsContext.Provider value={{
-    userId, busy, updates, optimisticSession, openEditor, edit, openComputer: onOpenComputer, newSession: onNewSession,
+    userId, busy, updates, optimisticSession, openEditor, edit, openComputer: onOpenComputer,
     rememberMenuTrigger: element => { menuTrigger.current = element },
     copy: row => { void navigator.clipboard.writeText(`${location.origin}/#${sessionHash(row)}`).then(
       () => setNotice(() => () => translate('nav.linkCopied')),

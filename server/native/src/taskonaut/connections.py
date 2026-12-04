@@ -36,6 +36,20 @@ SERVICES: dict[
 }
 PRODUCT_ONLY_SERVICES = frozenset(SCOPED_ADAPTERS)
 
+# ``piping`` owns one MCP conversation and stays directly callable. Every other
+# selected connection reveals its operations only through ``search_tools``.
+DIRECT_CONNECTION_KIND = "piping"
+
+
+def connection_is_deferred(kind: str) -> bool:
+    """One owner for whether a selected connection's tools need discovery."""
+    return kind != DIRECT_CONNECTION_KIND
+
+
+def mount_connection_toolset(toolset: AbstractToolset[RunScope], kind: str) -> AbstractToolset[RunScope]:
+    """Mount one selected connection where its runtime actually exposes it."""
+    return toolset.defer_loading() if connection_is_deferred(kind) else toolset
+
 
 @dataclass(frozen=True, slots=True)
 class SelectedConnection:
@@ -100,7 +114,9 @@ def admitted_catalog_operation(
     """Return the descriptor when this selected account may expose the operation."""
     from app.capabilities import descriptor_for
 
-    if operation in CONTEXT_OPERATIONS:
+    from .remediation_admission import requires_host_only
+
+    if operation in CONTEXT_OPERATIONS or requires_host_only(operation):
         # Host-only operations do not belong to an agent node's executable catalog.
         return None
     descriptor = descriptor_for(operation)
@@ -238,7 +254,7 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
         )
         # The MCP tool owns a multi-request JSON-RPC conversation; the deferred
         # search wrapper is unnecessary and obscures its single logical call.
-        return toolset if connection.grant.kind == "piping" else toolset.defer_loading()
+        return mount_connection_toolset(toolset, connection.grant.kind)
 
     def github(
         ctx: RunContext[RunScope], connections: tuple[SelectedConnection, ...], operation: str | None,
@@ -254,12 +270,12 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
         if operation == "checkout":
             if not checkout_grants:
                 return CombinedToolset([])
-            return checkout_toolset(product, ctx.deps, checkout_grants).defer_loading()
-        routed = RoutedGitHubToolset(product, ctx.deps, grants, operation).defer_loading()
+            return mount_connection_toolset(checkout_toolset(product, ctx.deps, checkout_grants), "github")
+        routed = mount_connection_toolset(RoutedGitHubToolset(product, ctx.deps, grants, operation), "github")
         if operation is not None or not checkout_grants:
             return routed
         return CombinedToolset([
-            routed, checkout_toolset(product, ctx.deps, checkout_grants).defer_loading(),
+            routed, mount_connection_toolset(checkout_toolset(product, ctx.deps, checkout_grants), "github"),
         ])
 
     def build(ctx: RunContext[RunScope], tool_name: str | None = None) -> AbstractToolset[RunScope]:
@@ -298,7 +314,7 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
             return None
         from .product_github_routing import RoutedGitHubToolset
         grants = tuple(item.grant for item in selected_connections(ctx.deps) if item.shared_github)
-        return RoutedGitHubToolset(product_service(), ctx.deps, grants, tool).defer_loading()
+        return mount_connection_toolset(RoutedGitHubToolset(product_service(), ctx.deps, grants, tool), "github")
 
     # Per-run factories execute in workflow code in the durable SDK. Resolve
     # selected accounts inside its get-tools/call-tool activities instead:

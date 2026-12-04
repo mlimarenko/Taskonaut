@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -72,12 +73,14 @@ def utc_timestamp() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _release() -> str:
-    return os.environ.get("TASKONAUT_BUILD_SHA") or "dev"
+def deployment_release(environment: Mapping[str, str] | None = None) -> str:
+    values = os.environ if environment is None else environment
+    return values.get("TASKONAUT_BUILD_SHA") or "dev"
 
 
-def _service_name() -> str:
-    return os.environ.get("OTEL_SERVICE_NAME") or os.environ.get("TASKONAUT_SERVICE_NAME") or "taskonaut"
+def deployment_service(environment: Mapping[str, str] | None = None) -> str:
+    values = os.environ if environment is None else environment
+    return values.get("OTEL_SERVICE_NAME") or values.get("TASKONAUT_SERVICE_NAME") or "taskonaut"
 
 
 def _span_ids() -> tuple[str, str]:
@@ -174,8 +177,8 @@ class JsonFormatter(logging.Formatter):
         payload = {
             "timestamp": utc_timestamp(),
             "level": LEVEL_NAMES.get(record.levelno, "info"),
-            "service.name": _service_name(),
-            "release": _release(),
+            "service.name": deployment_service(),
+            "release": deployment_release(),
             "event": _bound(event),
             "message": message[:MAX_FIELD_CHARS],
             "trace_id": trace_id,
@@ -186,8 +189,8 @@ class JsonFormatter(logging.Formatter):
             return json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
         except Exception:  # noqa: BLE001 - a log record must still produce one line
             return json.dumps({
-                "timestamp": utc_timestamp(), "level": "error", "service.name": _service_name(),
-                "release": _release(), "event": "log", "message": "log serialization failed",
+                "timestamp": utc_timestamp(), "level": "error", "service.name": deployment_service(),
+                "release": deployment_release(), "event": "log", "message": "log serialization failed",
                 "trace_id": "", "span_id": "",
             }, separators=(",", ":"))
 

@@ -4,9 +4,8 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
-
 from app.piping_mcp import MCP_OPERATION, is_catalog_request
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .acceptance_contracts import (
     DeliverableKind,
@@ -18,6 +17,7 @@ from .acceptance_contracts import (
 )
 
 AcceptancePhase = Literal["source", "runtime", "runnable", "operation", "research"]
+OPERATOR_VERIFICATION_PHASES = frozenset({"runtime", "runnable", "operation"})
 GoalEffect = Literal["read", "write", "publish", "deploy", "delete"]
 Target = Annotated[str, Field(min_length=1, max_length=550, pattern=r"^(?:grant|workspace):[^\s]+$")]
 
@@ -42,9 +42,9 @@ PHASE_DELIVERABLES: dict[str, tuple[DeliverableKind, ...]] = {
 }
 PHASE_DELIVERABLE_KINDS: dict[str, frozenset[DeliverableKind]] = {
     "research": frozenset({"report"}),
-    "source": frozenset({"source_commit", "report"}),
-    "runtime": frozenset({"source_commit", "report", "artifact", "target_observation"}),
-    "runnable": frozenset({"source_commit", "report", "artifact", "target_observation", "runnable"}),
+    "source": frozenset({"source_commit", "report", "merge_request"}),
+    "runtime": frozenset({"source_commit", "report", "artifact", "target_observation", "merge_request"}),
+    "runnable": frozenset({"source_commit", "report", "artifact", "target_observation", "runnable", "merge_request"}),
     "operation": frozenset({"report", "target_observation"}),
 }
 
@@ -70,6 +70,7 @@ WORKSPACE_TOOL_EFFECTS: dict[str, GoalEffect] = {
 }
 # Unlisted mutations are refused even if a connector later adds them to its catalog.
 CONNECTOR_WRITE_EFFECTS: dict[str, GoalEffect] = {
+    "gitlab_play_review_job": "deploy",
     "gitlab_create_commit": "write",
     "gitlab_api_write": "write",
     "gitlab_create_merge_request": "publish", "gitlab_update_merge_request": "write",
@@ -77,6 +78,7 @@ CONNECTOR_WRITE_EFFECTS: dict[str, GoalEffect] = {
     "youtrack_article_update": "write",
     "youtrack_issue_create": "write", "youtrack_issue_update": "write",
     "youtrack_issue_comment": "publish",
+    "youtrack_issue_find_or_create": "write",
     "gitlab_merge_merge_request": "publish", "gitlab_create_release": "publish",
     "sonarqube_quality_gate_select": "write", "sonarqube_project_exclusions_set": "write",
     "slack_send": "publish", "slack_reply": "publish", "slack_edit_message": "write",

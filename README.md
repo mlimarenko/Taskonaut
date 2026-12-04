@@ -6,11 +6,11 @@ conversation history. Pydantic AI Harness provides agent execution, Temporal
 provides durable workflows, and explicitly configured runners provide computers.
 
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset="server/docs/assets/native/home-light.png">
-  <img src="server/docs/assets/native/home.png" width="1280" alt="Taskonaut composer and recent sessions">
+  <source media="(prefers-reduced-motion: reduce)" srcset="server/docs/assets/native/home.png">
+  <img src="server/docs/assets/native/home.gif" width="1280" alt="New chat and Settings share one sidebar. A release check shows its parameters and assigned connection, followed by the saved reply and its recorded steps.">
 </picture>
 
-The screenshots use synthetic account, model and session data.
+Both themes show the same sample release check. The conversation and run data are synthetic; the demo makes no model or external service calls.
 
 Public releases contain the source and [release notes](CHANGELOG.md). Build
 images from the selected release using the Docker installation guide.
@@ -35,13 +35,18 @@ and the [documentation index](server/docs/README.md).
 
 ## Develop
 
-Use Python 3.13 and the product uv workspace from the repository root:
+Use Python 3.13, uv, Node.js and npm from the repository root. For local chat,
+configure `LITELLM_API_BASE`, `LITELLM_API_KEY` and `TASKONAUT_MODEL` with an
+alias available to that key. Set `WORKSPACE_PASSWORD` privately to create the
+local administrator on first startup.
 
 ```sh
 uv sync --frozen --group server-dev
 uv run --no-sync --directory server taskonaut dev --port 8787
 ```
 
-Configure the required services before starting. See [contributing](CONTRIBUTING.md),
+Open `http://127.0.0.1:8787`. The dev command starts its own local Temporal
+server. Use the [standalone API and worker instructions](server/docs/usage.md#separate-api-and-workers-standalone-installations)
+to run those processes separately. See [contributing](CONTRIBUTING.md),
 [security](SECURITY.md), [provenance](PROVENANCE.md), [license](LICENSE) and
 [notices](NOTICE).

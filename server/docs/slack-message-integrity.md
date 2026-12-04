@@ -95,18 +95,13 @@ Token-renewal regressions use disposable PostgreSQL to hold the same admission l
 
 The browser regression runs the real stream authorization wrapper for 80 events, followed by repeated inventory and transcript reads, and requires just one channel-info call and one membership-page call. Additional regressions cover concurrent readers, cancellation, installation/workspace isolation, expiry, membership revocation and rate-limit cooldown across channels. Local tests establish request bounds and access behavior; a live Slack task watched in the browser remains the production acceptance check.
 
-Run from the repository root:
+Run the [native source and frontend checks](verification.md) from the repository root.
 
-```sh
-npm run typecheck
-npm run build
-uv run --frozen --directory native ruff check src
-uv run --no-sync ruff check --isolated --target-version py313 --select F821 server/app
-uv run --frozen --directory native pyright
-```
-
-The native Slack modules are no longer in the repository, so message integrity
-needs the live acceptance checks below against the actual installation.
+The native Slack modules and their regressions remain in the repository under
+`server/native/src/taskonaut/` and `server/native/tests/` (for example
+`test_slack_instance_delivery.py`, `test_source_slack_instance_history.py` and
+`test_slack_instance_audience.py`). Message integrity still needs the live
+acceptance checks below against the actual installation.
 
 Live acceptance checks require the actual Slack installation:
 

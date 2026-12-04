@@ -76,8 +76,8 @@ Each installation needs its own ID and Compose project.
 | `OBJECT_STORAGE_ENDPOINT` | Empty for AWS S3; set for another compatible service. |
 | `OBJECT_STORAGE_ACCESS_KEY_ID`, `OBJECT_STORAGE_SECRET_ACCESS_KEY` | Credentials, or leave empty to use the AWS workload credential chain. |
 | `TASKONAUT_PUBLIC_URL` | The HTTPS origin your browser and workers can reach. |
-| `TASKONAUT_MODEL` / `AGENT_MODEL`, `TASKONAUT_MODEL_ROUTES` | Default model alias using the runtime's canonical aliases, and optional explicit route table using its `InferenceRoute` schema. |
-| `LITELLM_API_BASE`, `LITELLM_API_KEY` | Required when any enabled route selects LiteLLM; not required for subscription-only routes. |
+| `TASKONAUT_MODEL` / `AGENT_MODEL`, `TASKONAUT_MODEL_ROUTES` | Default model alias using the runtime's canonical aliases, and an optional allowlist that narrows the gateway's `GET /models` catalog using its `InferenceRoute` schema. Without it, discovered IDs are offered to administrators only. |
+| `LITELLM_API_BASE`, `LITELLM_API_KEY` | Required: the gateway is the installation's only model and provider transport. |
 | `TASKONAUT_RUNNER_BINDINGS` | Explicit configured runner bindings, or empty to leave computers unassigned. |
 | `TASKONAUT_RUNNER_CAPACITY` | Bounded, explicitly prepared shell slots for new sessions; empty means no fresh capacity. |
 | `TASKONAUT_RUNNER_IDENTITY_TOKEN_FILE` | Worker-only renewable assertion file. The Compose shell installer sets this for the worker. |
@@ -86,7 +86,10 @@ Each installation needs its own ID and Compose project.
 The LiteLLM URL must include a hostname and use HTTPS, except for explicit
 loopback HTTP test endpoints. Credentials belong in `LITELLM_API_KEY`, not the
 URL. Invalid ports, whitespace, query parameters and fragments are rejected
-before worker execution.
+before worker execution. The key's `GET /models` response is the only source of
+model suggestions; `TASKONAUT_MODEL_ROUTES` can only narrow it. Provider
+credentials and any upstream subscription are gateway configuration, and a model
+missing from the catalog is reported unavailable rather than replaced.
 
 The app's `.env` uses Compose's raw env-file format. Enter values without adding
 shell quotes. The helper reads only the image/project/port settings needed for
@@ -107,8 +110,8 @@ as graph nodes. Author both members explicitly, for example
 Here `null` selects provider default, which may reason; it is not `"none"`.
 The current gateway catalog permits no explicit efforts. Missing effort,
 unsupported selections and the former `model_alias` policy format are rejected,
-not converted. Subscription qualification is rejected because the pinned Codex
-profile drops the required output ceiling; ordinary subscription use is unchanged.
+not converted. Qualification requires a gateway route with an enforceable output
+ceiling; the product configures no subscription route.
 
 The policy also fixes an aware UTC admission interval, request count, output-token
 and serialized-request bounds. `output_limit` is between 1 and 1024 tokens; choose the smallest
@@ -162,7 +165,9 @@ installation has drained; removing it restores ordinary request-limit behavior.
 Ordinary existing-product operation requires at least one finite policy on every
 role. `TASKONAUT_INFERENCE_BUDGET` is the standing JSON `InferenceBudget`. When it and
 `TASKONAUT_INFERENCE_ACCEPTANCE` are both unset, the broker refuses model dispatch
-instead of running unbounded. All roles must receive the same JSON.
+instead of running unbounded. All roles must receive the same JSON. In the
+template below, supply the approved ceilings and current tariffs for your
+installation. Do not copy example limits over an existing grant.
 
 ```json
 {"output_limit": 1024, "max_input_tokens": 2097152, "request_bytes": 524288,
@@ -186,11 +191,12 @@ and keeps that reservation until a recorded receipt replaces it. Failed and
 unknown attempts are never refunded; only a proven pre-dispatch `not_dispatched`
 attempt releases the reservation.
 
-Only routes with a tariff are admitted. The pinned Codex subscription profile
-drops `max_tokens`, so subscription routes cannot prove the output ceiling and are
-refused; use a gateway route with a declared tariff. Set the two prices from the
-provider's current tariff for that alias; the budget does not discover vendor
-prices, so a wrong quote either blocks work or admits more spend than intended.
+Only routes with a tariff are admitted. A `litellm` route with a declared tariff
+is the only admissible shape; the product configures no subscription route, and
+runtime startup refuses one rather than admitting it without an output ceiling.
+Set the two prices from the provider's current tariff for that alias; the budget
+does not discover vendor prices, so a wrong quote either blocks work or admits
+more spend than intended.
 The worker and broker sign and compare the complete budget digest, so a partial
 rollout fails closed rather than using two different ceilings. A different digest
 identifies different configuration, not permission to replenish an allowance.
@@ -201,12 +207,14 @@ reservations, consumed requests and any earlier qualification remain unchanged.
 
 Both `configure --from-env` and automatic first `up` retain the selected model,
 compute and identity policies. An explicit route's `alias` is the UI/default
-selection; its `model` is the upstream model checked against the selected
-transport. LiteLLM preflight checks the upstream models in the gateway catalog.
-Subscription routes retain their explicit account and report
-`authorization_required`: authorize the account after sign-in and verify a real
-task separately. Subscription-only configuration does not contact a LiteLLM
-gateway. Compute preflight still runs for every selected provider.
+selection; its `model` is the upstream model checked against the gateway catalog
+read with the configured virtual key. The allowlist never adds a model that key
+cannot see, and a vanished model is reported unavailable, not swapped for another
+one. Subscription transport has no enrollment path: configuration rejects a route
+whose transport is not `litellm`, and the product never contacts a provider
+directly. An omitted route table offers the discovered gateway IDs to
+administrators only; declaring a route with roles is the only way to widen access.
+Compute preflight still runs for the selected provider.
 
 Computers use configured prepared runners, not a Docker daemon or cloud guest.
 Existing references use `TASKONAUT_RUNNER_BINDINGS`. Fresh sessions use prepared
@@ -424,9 +432,10 @@ PostgreSQL service for Temporal persistence/visibility, applies the pinned
 Temporal schemas, and registers the namespace. Its database volume survives
 container restarts. Temporal remains internal to the Compose network.
 
-If you prepare `.env` manually instead of using automatic configuration, select
-the topology's Compose file in `COMPOSE_FILE`, append `:compose.temporal.yaml`
-for bundled Temporal, and supply its database password yourself.
+If you prepare `.env` manually instead of using automatic configuration, set
+`TASKONAUT_INSTALL_TOPOLOGY` to `standalone` or `split`, select the matching
+Compose file in `COMPOSE_FILE`, append `:compose.temporal.yaml` for bundled
+Temporal, and supply its database password yourself.
 
 ### Start
 
@@ -510,54 +519,21 @@ data.
 
 ## Maintenance upgrades
 
-### Stopped Docker runtime-source capture
+### Retained runtime source capture is unavailable
 
-Administrative runtime repair captures the current stopped computer, not an older
-answer checkpoint's filesystem. In the trusted initialized installation context,
-use the reviewed `RuntimeSourceCapture` manifest and its exact file SHA-256:
+Retained computers are historical and terminal. The
+`capture-workspace-runtime-source`, `finalize-workspace-runtime-source` and
+`publish-workspace-runtime-repair` deployment commands are intentionally
+disabled and refuse with `Retained computers are read-only; runtime capture and
+repair are disabled.` Older Docker commit/finalize procedures are not a supported
+path and must not be followed.
 
-```sh
-python -m taskonaut.deployment capture-workspace-runtime-source \
-  --manifest /protected/source-manifest.json --evidence-sha256 REVIEWED_SHA256
-```
-
-The owner fences the source principal, actor, idle revision/checkpoint binding and
-native paused generation/request/source policy with zero unsettled work. Actual
-guest receipts must be terminal. It commits a dispatch intent before the sole
-Docker commit, then persists the returned immutable image ID in a separate ACK
-Event before inspecting the image or re-exporting the source. Config/state hashes
-and the same-original export hash bind that ACK without storing environment
-values in the receipt. Original containers, images, conversations and effects
-are not rewritten or deleted.
-
-For Docker API v1.47, expected image-inspect Config explicitly sets container
-provenance fields `Hostname` and `Image` to empty strings and supplies
-`OnBuild: null` only when the source omits hooks; actual hooks remain exact. Functional Config
-fields remain exact; unsupported nondefault container-only settings refuse.
-The original container's Config is separately required to remain exactly intact.
-Expected image shape is derived from that source-bound Config, not a redundant
-stored output-projection hash. Existing ACK Events are not rewritten.
-Source-image to candidate-image Config comparisons remain exact, without this
-container-to-image projection.
-
-If post-commit validation failed but the native ACK exists, finalize that exact
-image with no Docker mutation:
-
-```sh
-python -m taskonaut.deployment finalize-workspace-runtime-source \
-  --manifest /protected/source-manifest.json --evidence-sha256 REVIEWED_SHA256
-```
-
-Finalization rechecks current authority, unchanged before-image, pause, source
-Config/state/export, image ownership, functional Config and parent layer ancestry
-before recording the final capture receipt. Exact completed retries return the
-receipt; an ACK-present capture retry uses the same finalizer, never another
-commit. A begin without an ACK remains unknown and blocked, including attempts
-from earlier versions. Neither command reconstructs missing ACKs from labels,
-adopts an old begin, clears a barrier or replays a guest/model action. A separately
-authorized new capture must use a new operation ID and preserve the earlier
-attempt's evidence. Capture/finalization do not publish a repaired workspace or
-reopen admission.
+New work receives capacity from explicitly prepared runner slots; follow
+[bounded capacity for new sessions](../../../images/runner/README.md#bounded-capacity-for-new-sessions)
+and the [Compose shell slot procedure](#one-shell-slot-on-compose). Keep the
+original conversations, images and effect receipts. They do not authorize
+rebinding a historical computer to a new slot or repeating its actions. See
+[retained computer references](#retained-computer-references).
 
 ### Preactivation carried-request recovery repair
 
@@ -613,17 +589,31 @@ The evidence object contains `format: 1`, `source: litellm_database_readonly`,
 `gateway_scope`, `gateway_pod_uid`, `collected_at`, and `record`. The record contains
 only `request_id`, hashed `api_key`, optional `litellm_call_id`, `metadata`, `status`,
 and UTC `endTime`; metadata retains request correlation and structured error
-classification, never prompts, raw errors or credentials. No cost field is accepted.
+classification, never prompts, raw errors or credentials. A successful terminal
+receipt for an interrupted stream also contains `spend`.
 
-Run the command in the installation's deployment context. It verifies the file
-hash and existing schemas without migrations or runtime startup. Reconciliation
-requires a failed turn, matching response identity and completion timestamps,
-no partial-model-response or coverage-error evidence, and a scoped gateway
-`failure` with `BadRequestError`/`400` and a completion timestamp. Local capture
-finalization or zero spend alone is insufficient. The command records the evidence
-hash in an audit event and changes only delivery status to `failed`. Missing cost
-stays missing, and replay protection remains. An ineligible request is unchanged;
-inspect `failure_reconciled` before proceeding.
+Run the command in the installation's deployment context. It checks the file
+hash, existing schemas, original gateway and key, and request identities and
+timestamps without starting serving roles or running migrations. It accepts:
+
+- A failed turn with a matching gateway `BadRequestError`/`400` and no saved
+  response or coverage error. Missing cost stays missing.
+- A completed turn with an interrupted stream and the same positive charge in
+  both records and the terminal successful gateway receipt.
+- A failed turn with a retained `IncompleteToolCall` diagnosis and no saved
+  answer. The interrupted stream must have no coverage error and an existing
+  `response_usage` charge, within its original reservation, that matches both
+  native records and the terminal successful gateway receipt. The charge and
+  reservation are not changed.
+- A stopped turn with an `invalid_usage_frame`, no saved response or charge,
+  and a terminal successful gateway receipt for a positive charge within the
+  admission reservation. The receipt supplies the charge; the reservation and
+  local coverage error stay recorded.
+
+The command records the evidence hash in an audit event and marks the undelivered
+response as failed. It does not replay inference or change the turn's outcome.
+An ineligible or already settled request is unchanged; inspect
+`failure_reconciled` before proceeding.
 
 ### Approve one operating API allowance
 
@@ -750,6 +740,26 @@ never mounts the private installation state. Existing queued/parked native work 
 The helper updates `TASKONAUT_IMAGE` in `.env` after successful schema preparation.
 It does not switch execution cores, automatically roll back, or bypass unknown
 external effects.
+
+For a parallel graph, pause closes admission to new turns and stops the
+coordinator before it dispatches the next group of visits. Children already
+dispatched finish on the current worker. Only their parent can park the turn,
+after its child handles have settled. A pending effect or inference receipt
+still prevents `drained`; keep the current roles running until that status is
+confirmed. On resume the coordinator uses the saved visit results rather than
+running completed branches again.
+
+### Verify-only apply
+
+`apply-upgrade` accepts `--verify-only` for a package that must not migrate, reset
+or reinitialize. After the real locked comparison it requires the source schema
+version and native manifest to match the target exactly. On any mismatch it exits
+before writing the `migrating` upgrade phase and before any provision or schema
+change. On a match it keeps the protected schemas and budget unchanged, records
+the upgrade phase as `awaiting_resume` for the target revision, and refreshes the
+public gateway-model snapshot. The protected installation file then shows that
+phase, revision and snapshot. The ordinary paused `resume`, health and ingress
+checks follow; this switch adds no migrator and no second catalog request.
 
 If the controller fails, its last native operation may already have committed.
 In particular, a lost resume acknowledgement can leave execution running while

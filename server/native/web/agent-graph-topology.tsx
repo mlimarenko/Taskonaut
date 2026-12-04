@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react"
-import { Bot, Clock, FolderCode, Layers, Shapes, Split, Terminal, type LucideIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
+import { Bot, Clock, FolderCode, Layers, Shapes, ShieldCheck, Split, Terminal, Waypoints, type LucideIcon } from "lucide-react"
+import { Button } from "@piping-space/ui"
 import { useI18n } from "./i18n"
 import { nodeKindLabelKeys } from "./agent-graph-fields-model"
 import { planGraphTopology, captionTouchTarget } from "./agent-graph-topology-layout"
@@ -17,7 +17,7 @@ export type TopologyTransition = { source: string; outcomes: readonly string[]; 
 
 /** One glyph per block kind, shared by the canvas, the palette and the inspector. */
 export const graphNodeGlyphs: Record<TopologyKind, LucideIcon> = {
-  agent: Bot, deterministic: Terminal, condition: Split, workspace: FolderCode, wait: Clock, subworkflow: Layers,
+  agent: Bot, deterministic: Terminal, condition: Split, workspace: FolderCode, wait: Clock, subworkflow: Layers, decision: Waypoints, evidence_gate: ShieldCheck,
 }
 
 export function AgentGraphTopology({

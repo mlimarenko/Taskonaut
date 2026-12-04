@@ -36,7 +36,7 @@ def runtime_defaults() -> dict[str, str]:
         if name.startswith(("oidc_", "organization_", "cloudflare_access_"))
         or name == "workspace_member_password"
     }
-    for name in ("model_routes", "model_catalog", "inference_acceptance", "inference_budget",
+    for name in ("model_routes", "inference_acceptance", "inference_budget",
                  "runner_bindings", "runner_capacity", "runner_identity_token_file"):
         field = Settings.model_fields[name]
         fields[str(field.validation_alias)] = field

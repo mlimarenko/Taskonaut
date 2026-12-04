@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import replace
 from typing import Any, cast
 
@@ -14,20 +15,31 @@ from pydantic_ai.capabilities import (
     ToolSearch,
     durable_operation,
 )
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import AgentRunError, ModelRetry, UserError
 from pydantic_ai.messages import ModelMessage, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models.decision import ChoiceAnswer, ChoiceQuestion, DecisionModelSettings, DecisionRequest
 from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness import SummarizingCompaction
 from temporalio import activity
 
-from .agent_graph_contracts import AgentNode, GraphAuthorityPolicy, GraphNode, NodeResult, WaitDecision
+from .agent_graph_contracts import (
+    AgentNode,
+    DecisionNode,
+    GraphAuthorityPolicy,
+    GraphNode,
+    NodeResult,
+    WaitDecision,
+)
+from .agent_graph_evidence import EVIDENCE_TOOL
 from .connections import admitted_catalog_operation, canonical_connection_operation, resolve_scoped_name
 from .contracts import PreparedTurn, RunScope
 from .database import Database
 from .goal_contracts import connector_goal_effect
+from .graph_frontier import GraphFrontier, GraphTerminalReceipt
+from .inference_usage import INFERENCE_ACTIVITY
 from .model_catalog import SDKReasoningEffort
 from .telemetry import scope_attributes
 
@@ -61,6 +73,10 @@ def connector_ref_grants(node: AgentNode, scope: RunScope, operation: str) -> se
 def permits(node: GraphNode, scope: RunScope, definition: ToolDefinition) -> bool:
     if not isinstance(node, AgentNode):
         return False
+    if definition.name == EVIDENCE_TOOL:
+        # Host-owned evidence decision names no gate or version from the model;
+        # the tool resolves the declared decider and the retained version itself.
+        return True
     from pydantic_ai.exceptions import ToolFailed
 
     try:
@@ -86,13 +102,15 @@ def permits(node: GraphNode, scope: RunScope, definition: ToolDefinition) -> boo
 
 
 def permits_wire_tool(
-    node: GraphNode, scope: RunScope, policy: GraphAuthorityPolicy | None, name: object,
+    node: GraphNode, scope: RunScope, policy: GraphAuthorityPolicy | None, name: object, *, evidence_decider: bool = False,
 ) -> bool:
     """Check the tools on the model request, including the SDK output tool."""
     if not isinstance(node, AgentNode) or not isinstance(name, str):
         return False
     if name == "final_result":
         return True
+    if name == EVIDENCE_TOOL:
+        return evidence_decider and policy is not None and EVIDENCE_TOOL in policy.tools
     if any(ref.kind == "builtin" and ref.name == name for ref in node.tools):
         return policy is None or name in policy.tools
     return permits_scoped_connector(node, scope, policy, name)
@@ -147,6 +165,8 @@ class NodePolicy(AbstractCapability[RunScope]):
                 return False
             binding = canonical_connection_operation(scope, definition.name, definition)
             if scope.authority_id is None:
+                if definition.name == EVIDENCE_TOOL:
+                    return False
                 # A default-all connector op has no explicit ref; without the
                 # retained authority there is no admitted operation set to
                 # check, so fail closed. Builtins and explicit subsets keep
@@ -317,6 +337,23 @@ async def _begin_graph_visit(runtime: Any, prepared: PreparedTurn) -> PreparedTu
         # Child preparation is invocation-owned: no root images, attachments or
         # shared turn checkpoint may enter or be overwritten by a sibling.
         return prepared
+    if prepared.scope.graph is not None and prepared.scope.graph.run_id != prepared.scope.turn_id:
+        async with runtime.database.sessions() as db:
+            _, definition, _ = await runtime.database.graphs.definition_for(db, prepared.scope.turn_id)
+        if definition.uses_dag:
+            return prepared
+    async with runtime.database.sessions() as db:
+        _admission, definition, _routes = await runtime.database.graphs.definition_for(
+            db, prepared.scope.turn_id,
+        )
+        parallel_root = definition.uses_dag
+    if parallel_root:
+        # Concurrent root visits share one turn and session row. The stored
+        # preparation, saved conversation, computer and deferred answer belong
+        # to no single visit, so dispatch this visit from its own binding alone.
+        prepared = replace(
+            prepared, conversation=None, workspace=None, deferred_results=None,
+        )
     if prepared.scope.graph is not None and isinstance(prepared.graph_node, AgentNode) and not prepared.deferred_results:
         from .images import hydrate
 
@@ -325,14 +362,15 @@ async def _begin_graph_visit(runtime: Any, prepared: PreparedTurn) -> PreparedTu
             session_id=prepared.scope.session_id,
         )
         await hydrate(runtime, prepared)
-    async with runtime.database.sessions.begin() as db:
-        from pydantic import TypeAdapter
+    if not parallel_root:
+        async with runtime.database.sessions.begin() as db:
+            from pydantic import TypeAdapter
 
-        from .models import Turn
+            from .models import Turn
 
-        turn = await db.get(Turn, prepared.scope.turn_id)
-        assert turn is not None
-        turn.preparation = runtime.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
+            turn = await db.get(Turn, prepared.scope.turn_id)
+            assert turn is not None
+            turn.preparation = runtime.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
     return prepared
 
 
@@ -360,12 +398,47 @@ async def complete_graph_visit(scope: RunScope, output: NodeResult, conversation
     return await runtime.database.graphs.complete(scope, output, conversation, runtime.objects)
 
 
+@activity.defn(name="taskonaut_graph_frontier_v1")
+async def graph_frontier(turn_id: str) -> GraphFrontier:
+    from .runtime import current
+
+    runtime = current()
+    return await runtime.database.graphs.frontier(turn_id, runtime.objects)
+
+
+@activity.defn(name="taskonaut_graph_terminal_v1")
+async def graph_terminal_receipts(turn_id: str) -> tuple[GraphTerminalReceipt, ...]:
+    """Read the canonical settled terminal visits; never advance the graph."""
+    from .runtime import current
+
+    runtime = current()
+    return await runtime.database.graphs.terminal_receipts(turn_id, runtime.objects)
+
+
 @activity.defn(name="taskonaut_graph_usage_v1")
 async def graph_usage(scope: RunScope, conversation: str) -> dict:
     from .runtime import current
 
     runtime = current()
     return await runtime.database.graphs.usage(scope, conversation, runtime.objects)
+
+
+@activity.defn(name="taskonaut_terminal_delivery_v1")
+async def terminal_delivery(turn_id: str) -> str | None:
+    """Allocate only after the root answer was accepted; retries reuse its receipt."""
+    from .agent_graph_contracts import AgentGraphDefinition, EvidenceGateNode
+    from .agent_graph_models import AgentGraphAdmission
+    from .runtime import current
+
+    database = current().database
+    async with database.sessions() as db:
+        admission = await db.get(AgentGraphAdmission, turn_id)
+        if admission is None or admission.root_turn_id != turn_id:
+            raise PermissionError("The root graph admission is unavailable.")
+        definition = AgentGraphDefinition.model_validate_json(admission.manifest)
+        if not any(isinstance(node, EvidenceGateNode) and node.delivery is not None for node in definition.nodes):
+            return None
+    return await database.graphs.allocate_terminal_delivery(turn_id)
 
 
 @activity.defn(name="taskonaut_execute_deterministic_node_v1")
@@ -389,6 +462,81 @@ async def execute_condition_node(scope: RunScope, input_id: str | None = None) -
 
     runtime = current()
     return await runtime.database.graphs.execute_condition(scope, input_id)
+
+
+@activity.defn(name="taskonaut_execute_decision_node_v1")
+async def execute_decision_node(scope: RunScope, input_id: str, prompt: str) -> NodeResult:
+    """One typed Decisions call for the pinned node; no branch is chosen on refusal."""
+    from .agent import decision_model
+    from .product_continuation_errors import decision_blocked
+    from .product_inference import InferenceAdmissionError
+    from .runtime import current
+
+    if not isinstance(input_id, str) or not input_id or not isinstance(prompt, str) or not prompt.strip():
+        raise decision_blocked()
+    runtime = current()
+    service = runtime.database.product_inference
+    usage = INFERENCE_ACTIVITY.get()
+    if service is None or usage is None or usage.database is not runtime.database or usage.scope != scope or usage.requests:
+        raise decision_blocked()
+    async with runtime.database.sessions() as db:
+        await runtime.database.authorize_scope(scope, input_id=input_id, db=db)
+        node = await runtime.database.graphs.authorize(db, scope)
+    if (
+        not isinstance(node, DecisionNode)
+        or scope.graph is None
+        or node.selection.model != scope.model
+    ):
+        raise decision_blocked()
+    try:
+        route = runtime.database.settings.route_for(node.selection.model)
+        if route.alias != scope.model:
+            raise ValueError("The decision route does not match the admitted node.")
+        # Budget, tariff, gateway scope and the output ceiling are rechecked
+        # against the live service before the SDK can build a request.
+        bound = service.decision_bound(route)
+    except (InferenceAdmissionError, PermissionError, ValueError):
+        raise decision_blocked() from None
+    request = DecisionRequest(
+        state=prompt,
+        questions={
+            "route": ChoiceQuestion(
+                instructions=node.instructions,
+                criteria=dict(sorted(node.choices.items())),
+            ),
+        },
+    )
+    decision_settings = DecisionModelSettings(
+        extra_body={"num_retries": 0, "disable_fallbacks": True},
+    )
+    model = decision_model(runtime.database.settings, route)
+    try:
+        response = await model.decide(request, decision_settings)
+    except (AgentRunError, UserError):
+        raise decision_blocked() from None
+    finally:
+        with suppress(Exception):
+            await model.client.close()
+    answer = response.answers.get("route") if set(response.answers) == {"route"} else None
+    if (
+        response.model_name != route.model
+        or not isinstance(answer, ChoiceAnswer)
+        or answer.choice not in node.choices
+        or response.usage.output_tokens > bound.max_output_tokens
+    ):
+        raise decision_blocked()
+    return NodeResult(
+        outcome=answer.choice,
+        summary=f"Selected route {answer.choice}.",
+    )
+
+
+@activity.defn(name="taskonaut_execute_evidence_gate_v1")
+async def execute_evidence_gate(scope: RunScope, input_id: str | None = None) -> NodeResult:
+    from .runtime import current
+
+    runtime = current()
+    return await runtime.database.graphs.execute_evidence_gate(scope, input_id)
 
 
 @activity.defn(name="taskonaut_plan_subworkflow_v1")
@@ -478,9 +626,14 @@ GRAPH_ACTIVITIES = [
     begin_graph_visit,
     resume_graph_context,
     complete_graph_visit,
+    graph_frontier,
+    graph_terminal_receipts,
     graph_usage,
+    terminal_delivery,
     execute_deterministic_node,
     execute_condition_node,
+    execute_decision_node,
+    execute_evidence_gate,
     plan_subworkflow,
     join_subworkflow,
     cancel_undispatched_subworkflow,

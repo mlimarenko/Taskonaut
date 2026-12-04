@@ -8,8 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from app.capabilities import descriptor_for
 from app.connector_errors import ConnectorError
-from app.gitlab import GitLab
+from app.gitlab import GitLab, TrivyIntake
 from app.security_intake import finding_identity, normalize_trivy_report
 from pydantic import ValidationError
 
@@ -364,9 +365,191 @@ class GitLabTrivyIntakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('findings', compact)
         self.assertIsNone(compact['summary']['unique_cves'])
 
+    async def test_packet_shape_stays_the_published_contract(self):
+        packet = await self.intake()
+        self.assertEqual(set(packet), {'provider', 'project_id', 'pipeline', 'source_revision', 'job',
+                                       'target', 'scanner', 'database', 'outcome', 'reason', 'summary',
+                                       'findings'})
+        self.assertEqual(set(packet['target']), {'name', 'digest', 'deployed_digest', 'applicability',
+                                                 'applicability_reason', 'artifact_path', 'artifact_sha256',
+                                                 'artifact_url'})
+
     async def test_unparsable_artifact_is_unavailable_and_never_zero_cves(self):
         self.artifact = b'not json'
         packet = await self.intake()
         self.assertEqual((packet['outcome'], packet['reason']), ('unavailable', 'unparsed_artifact'))
         self.assertIsNone(packet['summary']['unique_cves'])
         self.assertEqual(packet['target']['artifact_sha256'], hashlib.sha256(b'not json').hexdigest())
+
+
+OLD_AUTHORITY_DIGEST = 'e5b6a4030ba5926f4d016a175a625e78d79f0a5d2f3488e62f34de262174f0a8'
+BRANCH = 'develop'
+ARTIFACT = '.ci/reports/trivy/images/taskonaut-server/image.json'
+JOB_NAME = 'trivy:image'
+
+
+class TrivyIntakeAuthorityPinTests(unittest.TestCase):
+    def test_old_trivy_intake_keeps_its_pinned_authority_digest(self):
+        # Active graph authority pins store this digest; a historical report read must
+        # stay admissible without a migration, so the descriptor and schema stay frozen.
+        self.assertEqual(descriptor_for('gitlab_trivy_intake').authority_digest(), OLD_AUTHORITY_DIGEST)
+
+    def test_old_trivy_intake_does_not_accept_the_qualification_field(self):
+        with self.assertRaises(ValidationError):
+            TrivyIntake(project_id='12', pipeline_id=71, job_id=88, artifact_path=ARTIFACT,
+                        expected_job_name=JOB_NAME)
+        self.assertEqual(set(TrivyIntake.model_json_schema()['properties']),
+                         {'project_id', 'pipeline_id', 'job_id', 'artifact_path', 'deployed_digest',
+                          'max_db_age_hours', 'include_findings'})
+
+def job_row(job_id, name, status='success', *, tag=False, ref=BRANCH, commit=REVISION):
+    """The live job shape: tag/ref/commit here, no attempt/retried, and no tag on the pipeline."""
+    return {'id': job_id, 'name': name, 'status': status, 'allow_failure': True, 'tag': tag,
+            'ref': ref, 'commit': {'id': commit},
+            'pipeline': {'id': 71, 'project_id': 12, 'sha': REVISION, 'ref': ref}}
+
+
+class GitLabTrivyCurrentDefaultIntakeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        credentials = {'base_url': 'https://git.example.test', 'token': 'placeholder-token',
+                       'account_scope': 'full'}
+        self.adapter = GitLab(SimpleNamespace(credentials=AsyncMock(return_value=credentials)))
+        self.requests = []
+        self.artifact = None
+        self.branch_reads = 0
+        self.job_reads = 0
+        self.heads = [REVISION, REVISION]
+        self.project = {'id': 12, 'path_with_namespace': 'piping-space/products/taskonaut',
+                        'default_branch': BRANCH}
+        self.pipeline = {'id': 71, 'project_id': 12, 'sha': REVISION, 'ref': BRANCH, 'status': 'success'}
+        self.jobs = [job_row(88, JOB_NAME)]
+        self.latest = [job_row(88, JOB_NAME)]
+        self.report = fresh_report((datetime.now(UTC) - timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ'))
+        original = httpx.AsyncClient
+
+        def respond(request):
+            self.requests.append(request.url.raw_path.decode())
+            path = request.url.path.removeprefix('/api/v4')
+            if path == '/projects/12':
+                return httpx.Response(200, json=self.project)
+            if path == '/projects/12/repository/branches/' + BRANCH:
+                sha = self.heads[min(self.branch_reads, len(self.heads) - 1)]
+                self.branch_reads += 1
+                return httpx.Response(200, json={'name': BRANCH, 'protected': True, 'commit': {'id': sha}})
+            if path == '/projects/12/pipelines/71':
+                return httpx.Response(200, json=self.pipeline)
+            if path == '/projects/12/pipelines/71/jobs':
+                rows = self.jobs if self.job_reads == 0 else self.latest
+                self.job_reads += 1
+                return httpx.Response(200, json=rows, headers={'x-next-page': ''})
+            if path == '/projects/12/jobs/88':
+                # A retried job stays readable by its old id; only the latest list proves selection.
+                return httpx.Response(200, json=job_row(88, JOB_NAME))
+            if path == '/projects/12/jobs/88/artifacts/' + ARTIFACT:
+                content = self.artifact if self.artifact is not None else json.dumps(self.report).encode()
+                return httpx.Response(200, content=content)
+            raise AssertionError(f'Unexpected synthetic GitLab path: {path}')
+
+        transport = httpx.MockTransport(respond)
+        patcher = patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def qualify(self, **overrides):
+        arguments = {'project_id': '12', 'pipeline_id': 71, 'job_id': 88, 'expected_job_name': JOB_NAME,
+                     'artifact_path': ARTIFACT, 'deployed_digest': DIGEST, **overrides}
+        return await adapter_call(self.adapter, 'gitlab_trivy_current_default_intake', arguments)
+
+    def artifact_reads(self):
+        return [path for path in self.requests if '/artifacts/' in path]
+
+    async def test_current_default_head_report_is_qualified_before_and_after_the_read(self):
+        packet = await self.qualify()
+        self.assertEqual(packet['qualification'], 'current_default')
+        self.assertEqual(packet['project'], {'id': 12,
+                                             'path_with_namespace': 'piping-space/products/taskonaut'})
+        self.assertEqual(packet['default_branch'],
+                         {'name': BRANCH, 'sha_before': REVISION, 'sha_after': REVISION})
+        # The pipeline object carries no tag field; the branch proof is the job's own tag/ref/commit.
+        self.assertEqual(packet['pipeline'],
+                         {'id': 71, 'sha': REVISION, 'ref': BRANCH, 'status': 'success'})
+        self.assertEqual(packet['job'], {'id': 88, 'name': JOB_NAME, 'status': 'success', 'allow_failure': True,
+                                         'failure_reason': None, 'tag': False, 'ref': BRANCH})
+        self.assertEqual(packet['outcome'], 'findings')
+        identity_reads = [index for index, path in enumerate(self.requests)
+                          if path in ('/api/v4/projects/12', '/api/v4/projects/12/repository/branches/' + BRANCH)]
+        artifact = next(index for index, path in enumerate(self.requests) if '/artifacts/' in path)
+        latest = [index for index, path in enumerate(self.requests)
+                  if '/pipelines/71/jobs' in path]
+        self.assertEqual(len(identity_reads), 4)
+        self.assertEqual(len(latest), 2)
+        self.assertTrue(identity_reads[0] < identity_reads[1] < artifact < latest[1]
+                        < identity_reads[2] < identity_reads[3])
+        self.assertNotIn('/api/v4/projects/12/jobs/88', self.requests)
+
+    async def test_retry_that_replaces_the_latest_job_is_refused(self):
+        self.latest = [job_row(89, JOB_NAME)]
+        with self.assertRaises(ConnectorError):
+            await self.qualify()
+        self.assertEqual(len(self.artifact_reads()), 1)
+        self.assertEqual(len([path for path in self.requests if '/pipelines/71/jobs' in path]), 2)
+        self.assertNotIn('/api/v4/projects/12/jobs/88', self.requests)
+
+    async def test_same_named_tag_job_is_refused_even_with_a_branch_of_that_name(self):
+        self.jobs = [job_row(88, JOB_NAME, tag=True)]
+        self.latest = [job_row(88, JOB_NAME, tag=True)]
+        with self.assertRaises(ConnectorError):
+            await self.qualify()
+
+    async def test_running_created_and_canceled_jobs_never_qualify(self):
+        for status in ('created', 'running', 'canceled'):
+            with self.subTest(status=status):
+                self.branch_reads = self.job_reads = 0
+                self.jobs = [job_row(88, JOB_NAME, status=status)]
+                self.latest = [job_row(88, JOB_NAME, status=status)]
+                with self.assertRaises(ConnectorError):
+                    await self.qualify()
+
+    async def test_terminal_failed_gate_is_judged_by_the_fresh_complete_report(self):
+        self.pipeline = {**self.pipeline, 'status': 'failed'}
+        self.jobs = [job_row(88, JOB_NAME, status='failed')]
+        self.latest = [job_row(88, JOB_NAME, status='failed')]
+        packet = await self.qualify()
+        self.assertEqual((packet['pipeline']['status'], packet['outcome']), ('failed', 'findings'))
+        self.assertEqual(packet['job']['status'], 'failed')
+
+    async def test_stale_and_partial_reports_fail_closed(self):
+        self.report = fresh_report('2020-01-01T00:00:00Z')
+        stale = await self.qualify()
+        self.assertEqual(stale['outcome'], 'stale')
+        self.artifact = json.dumps({'SchemaVersion': 2, 'ArtifactName': 'registry.test/app@' + DIGEST,
+                                    'Metadata': {'RepoDigests': ['registry.test/app@' + DIGEST]}}).encode()
+        partial = await self.qualify()
+        self.assertEqual((partial['outcome'], partial['reason']), ('invalid', 'unsupported_results'))
+        for packet in (stale, partial):
+            self.assertNotEqual(packet['outcome'], 'clean')
+
+    async def test_other_job_name_is_refused(self):
+        self.jobs = [job_row(88, 'trivy:source')]
+        self.latest = [job_row(88, 'trivy:source')]
+        with self.assertRaises(ConnectorError):
+            await self.qualify()
+
+    async def test_pipeline_for_another_ref_is_refused(self):
+        self.pipeline = {**self.pipeline, 'ref': 'release'}
+        with self.assertRaises(ConnectorError):
+            await self.qualify()
+
+    async def test_moved_default_head_is_refused_after_the_artifact_read(self):
+        self.heads = [REVISION, 'b' * 40]
+        with self.assertRaises(ConnectorError):
+            await self.qualify()
+        self.assertEqual(len(self.artifact_reads()), 1)
+
+    async def test_expected_job_name_is_required_and_control_free(self):
+        with self.assertRaises(ValidationError):
+            await adapter_call(self.adapter, 'gitlab_trivy_current_default_intake', {
+                'project_id': '12', 'pipeline_id': 71, 'job_id': 88, 'artifact_path': ARTIFACT})
+        with self.assertRaises(ValidationError):
+            await self.qualify(expected_job_name='trivy\nimage')
+        self.assertEqual(self.requests, [])

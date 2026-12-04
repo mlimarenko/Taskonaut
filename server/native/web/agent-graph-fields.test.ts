@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { compoundLiteralError, createGraphNode, parseGraphNumber, renameGraphInput, supportedGraphNodeKinds, updatePendingFields } from "./agent-graph-fields-model.ts"
+import type { GraphPublication } from "./generated/api"
+import { compoundLiteralError, createGraphNode, deliveryDraftValue, eligibleDeliveryRevision, parseGraphNumber, renameGraphInput, supportedGraphNodeKinds, updatePendingFields } from "./agent-graph-fields-model.ts"
 
 test("new nodes retain their discriminant and independent state after serialization", () => {
   for (const kind of supportedGraphNodeKinds) {
@@ -60,4 +61,50 @@ test("pending fields remain blocked until every draft is resolved or removed, an
   assert.deepEqual([...fields.values()], ["input-name"])
   fields = updatePendingFields(fields, "rename", "input-name", false)
   assert.equal(fields.size, 0)
+})
+
+test("delivery revision chooser requires a terminal agent with both writes and candidate submission on one grant", () => {
+  const node = createGraphNode("agent", "delivery", "model")
+  if (node.kind !== "agent") throw new Error("expected agent")
+  node.tools = [
+    { kind: "connector", operation: "gitlab_create_commit", grant_id: "grant", required: true },
+    { kind: "connector", operation: "gitlab_create_merge_request", grant_id: "grant", required: true },
+    { kind: "builtin", name: "submit_acceptance_candidate", required: true },
+  ]
+  const publication: GraphPublication = {
+    author_id: "owner", created_at: "2030-01-01T00:00:00Z", digest: "a".repeat(64),
+    graph: { id: "delivery", revision: 1 },
+    definition: {
+      id: "delivery", name: "Delivery", entry_node_id: node.id, nodes: [node],
+      edges: node.outcomes.map((on_outcome, index) => ({ id: `end-${index}`, source_node_id: node.id, on_outcome, target_node_id: null })),
+      limits: { visits: 32, transitions: 32, model_steps: 100, inference_requests: 100, tool_calls: 256, deadline_seconds: 3600 },
+      allow_entry_override: false, require_youtrack_issue: false, result_contract: null, system_policy: "native-v1",
+      artifact_outputs: [], needs: [], entries: [], parameters: [],
+    },
+  }
+  assert.equal(eligibleDeliveryRevision(publication, "grant"), true)
+  assert.equal(eligibleDeliveryRevision(publication, "foreign"), false)
+  const draft = {
+    enabled: true, artifact: "plan", process: "delivery:1", grant: "grant", project: "123", ref: "main",
+    deadline: "2099-01-01T00:00:00Z", externalMarker: "taskonaut-decision", externalApprovers: "7 reviewer",
+  }
+  const build = (next = draft, terminal = true) => deliveryDraftValue(next, terminal, ["plan"], ["grant"], [publication], 0)
+  assert.deepEqual(build(), {
+    artifact_id: "plan", process_id: "delivery", process_revision: 1, grant_id: "grant",
+    project_id: "123", target_ref: "main", deadline: draft.deadline,
+    external_decision: { kind: "gitlab_review", marker: "taskonaut-decision", approvers: [{ user_id: 7, username: "reviewer" }] },
+  })
+  assert.equal(build(draft, false), null)
+  assert.equal(build({ ...draft, externalApprovers: "7 reviewer\n7 other" }), null)
+  assert.equal(build({ ...draft, project: "group/project" }), null)
+  assert.equal(build({ ...draft, process: "delivery:2" }), null)
+  assert.equal(deliveryDraftValue({ ...draft, deadline: "2000-01-01T00:00:00Z" }, true, ["plan"], ["grant"], [publication], Date.parse("2026-01-01T00:00:00Z")), null)
+  const altered = structuredClone(publication)
+  const agent = altered.definition.nodes[0]
+  if (agent.kind !== "agent") throw new Error("expected agent")
+  agent.tools.push({ kind: "connector", operation: "gitlab_api_write", grant_id: "grant", required: true })
+  assert.equal(eligibleDeliveryRevision(altered, "grant"), false)
+  agent.tools.pop()
+  agent.tools = agent.tools.filter(tool => tool.kind !== "builtin")
+  assert.equal(eligibleDeliveryRevision(altered, "grant"), false)
 })

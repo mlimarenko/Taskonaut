@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 from app.connection_authority import authority
 from app.connector_errors import ConnectorError
@@ -71,7 +71,7 @@ async def snapshot(db, schema: str | None, security, settings, instance_id: str)
     return await db.run_sync(read)
 
 
-def _identifier(value, prefix: str) -> bool:
+def _identifier(value: object, prefix: str) -> TypeGuard[str]:
     return isinstance(value, str) and value.startswith(prefix) and ID.fullmatch(value) is not None
 
 
@@ -115,7 +115,7 @@ def resolved_instance(identities: list[dict | None], selector: tuple[str, str, s
         relation = selector_relation(identity, selector) if identity else "unknown"
         if relation == "unrelated":
             continue
-        if relation == "unknown":
+        if relation == "unknown" or identity is None:
             # A readable-but-incomplete or enterprise row is not proof of a
             # different installation, so it must block a sibling win.
             unknown = True

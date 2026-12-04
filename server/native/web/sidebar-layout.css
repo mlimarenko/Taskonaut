@@ -4,29 +4,27 @@
   padding: 8px 10px 8px;
 }
 
-/* The rail's one primary action: a filled row whose weight and accent plus
-   separate it from the plain destinations below it. Font size, weight and the
-   14px control text come from the shared Button owner. */
-.sidebar > .new-chat {
-  border: 0;
-  border-radius: 8px;
-  background: var(--ui-secondary);
-  color: var(--ui-foreground);
+.sidebar .rail-palette-trigger { justify-content: center; flex: none; border: 0; width: 28px; height: 28px; min-height: 28px; padding: 0; color: var(--ui-foreground); }
+.sidebar .session-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  max-height: 40px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-overflow: clip;
+  font-size: 14px;
+  line-height: 20px;
 }
-.sidebar > .new-chat:hover { background: var(--ui-selection); }
-.sidebar > .new-chat svg { color: var(--ui-primary); }
-.sidebar .rail-palette-trigger { justify-content: center; flex: none; border: 0; border-radius: 6px; width: 28px; height: 28px; min-height: 28px; padding: 0; color: var(--ui-foreground); }
-/* Only the local weight and tighter rail radius differ from the shared Button. */
-.sidebar .rail-button { font-weight: 400; border-radius: 6px; }
-.sidebar .session-title { font-size: 14px; }
-
-.sidebar > .new-chat,
-.sidebar > .rail-button {
-  gap: 9px;
-  padding: 0 10px;
+.sidebar .session-title-distinct { display: grid; }
+.sidebar .session-title-distinct > span {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.sidebar > .new-chat { height: 34px; min-height: 34px; }
-.sidebar > .rail-button { height: 32px; min-height: 32px; }
+.session-menu-caption { padding: 6px 10px 8px; overflow-wrap: anywhere; font-size: var(--ui-text-meta); color: var(--ui-muted); }
 
 /* Session list header: the divisions inside the rail, not another toolbar.
    The top rule separates the workspace tools from the conversation list. */
@@ -95,11 +93,9 @@
   font-weight: 500;
   color: var(--ui-foreground);
 }
-.sidebar > .account > :is(button, .language-selector) { width: 32px; height: 32px; min-height: 32px; }
-.sidebar > .account > button { padding: 0; color: var(--ui-muted); }
-.sidebar > .account .language-trigger { color: var(--ui-muted); }
-.sidebar > .account > button:is(:hover, :focus-visible) { color: var(--ui-foreground); }
-.sidebar > .account .language-selector:is(:hover, :focus-within) .language-trigger { color: var(--ui-foreground); }
+.sidebar > .account .utility-action:not([data-error="true"]) { color: var(--ui-muted); }
+.sidebar > .account .utility-action:not([data-error="true"]):is(:hover, :focus-visible) { color: var(--ui-foreground); }
+.sidebar > .account > a[aria-current] { background: var(--ui-secondary); color: var(--ui-primary); }
 .sidebar :is(a, button, input):focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
 
 /* Extend only the scrolling list through the sidebar's 12px inline padding.
@@ -114,14 +110,6 @@
   scrollbar-color: var(--ui-control-border) transparent;
 }
 
-.sidebar .session-list::-webkit-scrollbar { width: 8px; }
-.sidebar .session-list::-webkit-scrollbar-thumb {
-  background: var(--ui-control-border);
-  background-clip: padding-box;
-  border: 2px solid transparent;
-  border-radius: 8px;
-}
-
 .sidebar .session-row {
   position: relative;
   display: grid;
@@ -129,10 +117,9 @@
   align-items: center;
   gap: 0 4px;
   min-width: 0;
-  min-height: 48px;
+  min-height: 54px;
   padding: 2px 4px;
   margin-block: 2px;
-  border-radius: 6px;
 }
 
 /* Titles start at the row edge. The rail has no leading icon slot, so a long
@@ -141,7 +128,7 @@
   grid-column: 1;
   grid-row: 1;
   align-items: center;
-  padding: 0 6px;
+  padding: 3px 6px;
   min-height: 26px;
   line-height: 20px;
 }
@@ -175,7 +162,7 @@
   content: "";
   position: absolute;
   inset: 0;
-  border-radius: 8px;
+  border-radius: inherit;
 }
 
 .sidebar .session-row > a[href]:focus-visible {
@@ -209,7 +196,7 @@
 .sidebar .session-list.session-drop-target {
   outline: 2px solid var(--ui-primary);
   outline-offset: -2px;
-  border-radius: 8px;
+  border-radius: var(--ui-radius-row);
   background: var(--ui-secondary);
 }
 .sidebar .sidebar-drop-notice {
@@ -239,24 +226,25 @@
   pointer-events: auto;
 }
 
-/* On precise pointers the revealed controls overlay the row end instead of
-   taking grid width from the title, so hovering a row never reflows the list.
-   Touch layouts keep the controls in their own row and always visible. */
+/* On precise pointers the revealed menu fits beside the metadata without
+   moving the title. Touch layouts reserve a trailing target within the row. */
 @media (hover: hover) and (pointer: fine) and (min-width: 601px) {
   .sidebar .session-row-actions {
     position: absolute;
     z-index: 2;
     grid-column: auto;
     grid-row: auto;
-    inset-inline-end: 20px;
-    top: 2px;
+    inset-inline-end: 2px;
+    inset-block-end: 0;
+    top: auto;
     width: auto;
     overflow: visible;
-    padding-inline: 4px;
-    border-radius: 6px;
-    background: var(--ui-secondary);
+    padding: 0;
+    border-radius: var(--ui-radius-row);
+    background: transparent;
   }
-  .sidebar .session-row.selected .session-row-actions { background: var(--ui-selection); }
+  .sidebar .session-row.selected .session-row-actions { background: transparent; }
+  .sidebar .session-row .session-row-meta { min-height: 26px; padding-inline-end: 32px; }
 }
 
 .sidebar .session-row-actions > button {
@@ -281,7 +269,7 @@
   top: 10px;
   bottom: 10px;
   width: 2px;
-  border-radius: 2px;
+  border-radius: var(--ui-radius-action);
   background: var(--ui-primary);
 }
 .sidebar .session-row.selected .session-title { font-weight: 550; }
@@ -335,7 +323,6 @@
   font-weight: 400;
   white-space: normal;
   text-align: start;
-  border-radius: 6px;
 }
 
 .sidebar .session-pr-indicator svg { width: 13px; height: 13px; }
@@ -365,21 +352,24 @@
 .native-session-menu.sidebar-pr-menu button:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
 
 @media (hover: none), (pointer: coarse), (max-width: 600px) {
-  .sidebar .session-children-toggle { width: 44px; height: 44px; min-height: 44px; top: 2px; inset-inline-start: 10px; }
-  .sidebar .session-children { padding-inline-start: 52px; }
-  .sidebar .session-row.session-parent > a { padding-inline-start: 56px; }
-  .sidebar > .new-chat,
-  .sidebar > .rail-button { height: 44px; min-height: 44px; }
-  .sidebar > .account > :is(button, .language-selector),
+  .sidebar .session-children-toggle { width: 44px; height: 44px; min-height: 44px; top: 2px; inset-inline-start: 4px; }
+  .sidebar .session-children { padding-inline-start: 44px; }
+  .sidebar .session-row.session-parent > a { padding-inline-start: 46px; }
   .sidebar .rail-caption button,
   .sidebar > .rail-caption > div button,
   .sidebar .session-group-heading > button:not(.session-group-toggle) { width: 44px; height: 44px; min-height: 44px; }
-  .sidebar .session-row > a { grid-column: 1 / 3; min-height: 44px; align-items: center; }
-  .sidebar .session-row .session-indicator { margin-top: 0; }
+  .sidebar .session-row { grid-template-columns: minmax(0, 1fr) auto 44px; }
+  .sidebar .session-row > a { grid-column: 1; min-height: 44px; align-items: center; }
+  .sidebar .session-row .session-indicator { grid-column: 2; margin-block: 0; }
+  .sidebar .session-row-meta { grid-column: 1 / 3; }
+  .sidebar .session-parent > .session-row-meta { padding-inline-start: 46px; }
   .sidebar .session-row-actions {
-    grid-column: 1 / -1;
-    grid-row: 3;
-    justify-self: end;
+    grid-column: 3;
+    grid-row: 1 / 3;
+    width: 44px;
+    overflow: visible;
+    opacity: 1;
+    pointer-events: auto;
   }
   .sidebar .session-row-actions > button { width: 44px; height: 44px; min-height: 44px; }
   .sidebar button.session-pr-indicator { min-height: 44px; }
@@ -389,19 +379,6 @@
   .native-session-menu.sidebar-pr-menu > button { min-height: 44px; }
 }
 
-@media (hover: none), (pointer: coarse) {
-  .sidebar .session-row-actions { width: auto; overflow: visible; opacity: 1; pointer-events: auto; }
-}
-
-.sidebar .rail-destinations { gap: 2px; margin-bottom: 6px; }
-.sidebar .rail-destinations .rail-button { min-height: 32px; height: 32px; padding-inline: 10px; gap: 9px; color: var(--ui-foreground); }
-.sidebar .rail-destinations .rail-button svg, .sidebar > .new-chat svg { width: 15px; height: 15px; }
-/* Destination icons are navigation cues, not decoration: muted until the row
-   is used, so the labels and the primary new-session row read first. */
-.sidebar .rail-destinations .rail-button svg { color: var(--ui-muted); }
-.sidebar .rail-destinations .rail-button:is(:hover, :focus-visible) svg { color: var(--ui-foreground); }
-.sidebar .rail-destinations .rail-button:hover { color: var(--ui-foreground); }
 @media (max-width: 600px), (pointer: coarse) {
-  .sidebar .rail-destinations .rail-button { min-height: 44px; height: 44px; }
   .sidebar .rail-palette-trigger { min-width: 44px; min-height: 44px; }
 }

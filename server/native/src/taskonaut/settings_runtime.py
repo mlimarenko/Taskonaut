@@ -41,7 +41,7 @@ with workflow.unsafe.imports_passed_through():
 
     from .contracts import NewMessage, RunScope
     from .database import Database
-    from .models import Turn, now
+    from .models import now
     from .settings_models import SettingAutomation, SettingAutomationRun, SettingSkill
 
 SETTINGS_WORKER_PREFIX = "taskonaut-settings-v1-"
@@ -256,34 +256,26 @@ async def admit_automation(runtime: Any, automation_id: str, occurrence_id: str)
             return {"status": "admitted", "turn_id": receipt.turn_id}
         if receipt.status == "denied":
             return {"status": "denied"}
-    # If submit committed but its acknowledgment/receipt was lost, its unique
-    # request identity resolves the retry to the same native turn.
-    async with runtime.database.sessions() as db:
-        existing = await db.scalar(select(Turn).where(
-            Turn.session_id == snapshot["session_id"], Turn.actor_id == snapshot["owner_id"],
-            Turn.request_key == f"automation:{identity}",
-        ))
-    turn = existing
-    if turn is None:
-        try:
-            owner = await runtime.database.user(snapshot["owner_id"])
-            if owner.auth_version != snapshot["auth_version"]:
-                raise HTTPException(403, "Automation owner's access changed.")
-            if not snapshot.get("graph_configuration"):
-                raise HTTPException(409, "The historical occurrence has no graph pin; configure a new schedule revision explicitly.")
-            from .agent_graph_contracts import GraphConfiguration
+    # On a lost acknowledgement only submit can match the turn to its source and payload.
+    try:
+        owner = await runtime.database.user(snapshot["owner_id"])
+        if owner.auth_version != snapshot["auth_version"]:
+            raise HTTPException(403, "Automation owner's access changed.")
+        if not snapshot.get("graph_configuration"):
+            raise HTTPException(409, "The historical occurrence has no graph pin; configure a new schedule revision explicitly.")
+        from .agent_graph_contracts import GraphConfiguration
 
-            config = GraphConfiguration.model_validate(snapshot["graph_configuration"])
-            turn = await runtime.database.submit(owner, snapshot["session_id"], NewMessage(
-                prompt=snapshot["prompt"], graph=config.graph, selection=config.selection, connections=snapshot["connections"],
-                request_key=f"automation:{identity}",
-            ))
-        except HTTPException:
-            async with runtime.database.sessions.begin() as db:
-                await db.execute(update(SettingAutomationRun).where(
-                    SettingAutomationRun.id == identity,
-                ).values(status="denied"))
-            return {"status": "denied"}
+        config = GraphConfiguration.model_validate(snapshot["graph_configuration"])
+        turn = await runtime.database.submit(owner, snapshot["session_id"], NewMessage(
+            prompt=snapshot["prompt"], graph=config.graph, selection=config.selection, connections=snapshot["connections"],
+            request_key=f"automation:{identity}",
+        ), entry_source="schedule")
+    except HTTPException:
+        async with runtime.database.sessions.begin() as db:
+            await db.execute(update(SettingAutomationRun).where(
+                SettingAutomationRun.id == identity,
+            ).values(status="denied"))
+        return {"status": "denied"}
     async with runtime.database.sessions.begin() as db:
         await db.execute(update(SettingAutomationRun).where(
             SettingAutomationRun.id == identity,

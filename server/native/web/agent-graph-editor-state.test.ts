@@ -1,14 +1,15 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { rebaseGraph, templateDraft, parsePortableDocument, portableImportBody, uneditableNumberPaths, externalEventWaitDraft, externalEventWaitIssues, incomingTransitions, outcomeHintKey } from "./agent-graph-editor-state.ts"
+import { nodeRemovalBlock, rebaseGraph, removeGraphNode, templateDraft, parsePortableDocument, portableImportBody, uneditableNumberPaths, externalEventWaitDraft, externalEventWaitIssues, incomingTransitions, outcomeHintKey } from "./agent-graph-editor-state.ts"
 import { createGraphNode } from "./agent-graph-fields-model.ts"
 import { ApiError, send, validationIssues } from "./api.ts"
 import type { AgentGraphDefinitionOutput } from "./generated/api"
 
 function graph(): AgentGraphDefinitionOutput {
   return { id: "example", name: "Example", entry_node_id: "agent", nodes: [createGraphNode("agent", "agent", "test")],
+    entries: [], artifact_outputs: [], needs: [], parameters: [],
     limits: { visits: 32, transitions: 32, model_steps: 100, inference_requests: 100, tool_calls: 256, deadline_seconds: 3600 },
-    edges: [{ id: "end", source_node_id: "agent", on_outcome: "done", target_node_id: null }], system_policy: "native-v1", allow_entry_override: false, result_contract: null }
+    edges: [{ id: "end", source_node_id: "agent", on_outcome: "done", target_node_id: null }], system_policy: "native-v1", allow_entry_override: false, require_youtrack_issue: false, result_contract: null }
 }
 
 test("parsed unsafe integers are located before any draft can be saved or templated", () => {
@@ -78,8 +79,136 @@ test("HTTP error retains all typed locations but does not project echoed inputs 
     await assert.rejects(send("http://test/validate"), (error: unknown) => {
       assert.ok(error instanceof ApiError)
       assert.deepEqual(error.rawDetail, detail)
-      assert.deepEqual(validationIssues(error), detail.map(({ loc, msg }) => ({ loc, msg })))
+      assert.deepEqual(validationIssues(error), detail.map(({ type, loc, msg }) => ({ type, loc, msg })))
       return true
     })
   } finally { globalThis.fetch = original }
+})
+
+/** The server contract for a saveable definition, checked without a mutation. */
+function assertSaves(definition: AgentGraphDefinitionOutput) {
+  const nodeIds = new Set(definition.nodes.map(node => node.id))
+  assert.ok(definition.nodes.length > 0)
+  assert.ok(nodeIds.has(definition.entry_node_id))
+  const groups = new Map<string, { ends: number; targets: string[] }>()
+  for (const edge of definition.edges) {
+    assert.ok(nodeIds.has(edge.source_node_id))
+    if (edge.target_node_id !== null) assert.ok(nodeIds.has(edge.target_node_id))
+    const key = `${edge.source_node_id}\u0000${edge.on_outcome}`
+    const group = groups.get(key) ?? { ends: 0, targets: [] }
+    if (edge.target_node_id === null) group.ends += 1
+    else group.targets.push(edge.target_node_id)
+    groups.set(key, group)
+  }
+  for (const node of definition.nodes) for (const outcome of node.outcomes) assert.ok(groups.has(`${node.id}\u0000${outcome}`), `${node.id}.${outcome}`)
+  for (const [key, group] of groups) {
+    assert.ok(group.targets.length + group.ends > 0, key)
+    assert.ok(group.ends <= 1, key)
+    assert.ok(!(group.ends && group.targets.length), `mixed end and targets: ${key}`)
+    assert.equal(new Set(group.targets).size, group.targets.length, key)
+  }
+  assert.ok([...groups.values()].some(group => group.ends > 0), "an explicit end must remain")
+  for (const entry of definition.entries) assert.ok(nodeIds.has(entry.target_node_id))
+  for (const output of definition.artifact_outputs) assert.ok(nodeIds.has(output.node_id))
+  for (const need of definition.needs) {
+    assert.ok(nodeIds.has(need.node_id)); assert.ok(nodeIds.has(need.source_node_id)); assert.notEqual(need.node_id, need.source_node_id)
+  }
+  for (const node of definition.nodes) for (const binding of Object.values(node.inputs)) {
+    if (binding.kind !== "reference") continue
+    assert.ok(nodeIds.has(binding.node_id)); assert.notEqual(binding.node_id, node.id)
+  }
+  for (const id of definition.result_contract?.terminal_edges ?? []) {
+    const edge = definition.edges.find(item => item.id === id)
+    assert.ok(edge && edge.target_node_id === null)
+  }
+}
+
+function fanOut(): AgentGraphDefinitionOutput {
+  return {
+    ...graph(), entry_node_id: "start",
+    nodes: [createGraphNode("agent", "start", "test"), createGraphNode("agent", "a", "test"), createGraphNode("agent", "b", "test")],
+    edges: [
+      { id: "start-a", source_node_id: "start", on_outcome: "done", target_node_id: "a" },
+      { id: "start-b", source_node_id: "start", on_outcome: "done", target_node_id: "b" },
+      { id: "a-end", source_node_id: "a", on_outcome: "done", target_node_id: null },
+      { id: "b-end", source_node_id: "b", on_outcome: "done", target_node_id: null },
+    ],
+  }
+}
+
+test("deleting one target of a fan-out drops its edge and keeps the sibling branch", () => {
+  const next = removeGraphNode(fanOut(), "a")
+  assert.deepEqual(next.nodes.map(node => node.id), ["start", "b"])
+  assert.deepEqual(next.edges.map(edge => edge.id), ["start-b", "b-end"])
+  const branch = next.edges.filter(edge => edge.source_node_id === "start" && edge.on_outcome === "done")
+  assert.deepEqual(branch.map(edge => edge.target_node_id), ["b"])
+  assert.equal(next.entry_node_id, "start")
+  assertSaves(next)
+})
+
+test("deleting the last target of an outcome keeps one explicit end", () => {
+  const single = { ...graph(), entry_node_id: "start",
+    nodes: [createGraphNode("agent", "start", "test"), createGraphNode("agent", "b", "test")],
+    edges: [
+      { id: "start-b", source_node_id: "start", on_outcome: "done", target_node_id: "b" },
+      { id: "b-end", source_node_id: "b", on_outcome: "done", target_node_id: null },
+    ] }
+  const next = removeGraphNode(single, "b")
+  assert.deepEqual(next.nodes.map(node => node.id), ["start"])
+  assert.deepEqual(next.edges, [{ id: "start-b", source_node_id: "start", on_outcome: "done", target_node_id: null }])
+  assertSaves(next)
+})
+
+test("deleting a step also removes every declaration that named it or its outputs", () => {
+  const base = {
+    ...fanOut(),
+    entries: [
+      { id: "to-a", kind: "api", target_node_id: "a", enabled: true, connection_id: "", schedule: null, event: null },
+      { id: "to-start", kind: "api", target_node_id: "start", enabled: true, connection_id: "", schedule: null, event: null },
+    ] as AgentGraphDefinitionOutput["entries"],
+    artifact_outputs: [
+      { id: "a-file", node_id: "a", name: "file", type: "file" },
+      { id: "b-file", node_id: "b", name: "file", type: "file" },
+    ] as AgentGraphDefinitionOutput["artifact_outputs"],
+    needs: [
+      { node_id: "b", source_node_id: "a", artifact_ids: ["a-file"] },
+      { node_id: "a", source_node_id: "b", artifact_ids: ["b-file"] },
+    ] as AgentGraphDefinitionOutput["needs"],
+    result_contract: { version: 1, terminal_edges: ["a-end"], inputs: [], outputs: [], predicate: null, required_artifacts: [], evidence: [] } as AgentGraphDefinitionOutput["result_contract"],
+  } as AgentGraphDefinitionOutput
+  base.entry_node_id = "a"
+  base.nodes = base.nodes.map(node => node.id === "b"
+    ? { ...node, inputs: { brief: { kind: "reference", node_id: "a", field: "file" } } } as AgentGraphDefinitionOutput["nodes"][number]
+    : node)
+  const next = removeGraphNode(base, "a")
+  assert.deepEqual(next.nodes.map(node => node.id), ["start", "b"])
+  assert.equal(next.entry_node_id, "start")
+  assert.deepEqual(next.entries.map(entry => entry.id), ["to-start"])
+  assert.deepEqual(next.artifact_outputs.map(output => output.id), ["b-file"])
+  assert.deepEqual(next.needs, [])
+  assert.deepEqual(next.nodes[1].inputs, {})
+  assert.equal(next.result_contract, null)
+  assert.deepEqual(next.edges.map(edge => edge.id), ["start-b", "b-end"])
+  assertSaves(next)
+  assert.equal(removeGraphNode(base, "missing"), base)
+})
+
+test("a step is not deleted while it carries the last external declaration", () => {
+  const base = { ...fanOut(), entries: [
+    { id: "support-event", kind: "event", target_node_id: "a", enabled: true, connection_id: "0b3f1c52-6f1d-4f0a-9d4e-2a1a7c5e8d90",
+      schedule: null, event: { provider: "slack", event: "message.posted", channel_id: "C0123456789" } },
+  ] as AgentGraphDefinitionOutput["entries"] }
+  assert.equal(nodeRemovalBlock(base, "a"), "entries")
+  assert.equal(removeGraphNode(base, "a"), base)
+  assert.equal(nodeRemovalBlock(base, "b"), null)
+  assert.equal(nodeRemovalBlock({ ...base, entries: [] }, "a"), null)
+
+  // A second declaration keeps the list explicit and unblocks the removal.
+  const other = { id: "api", kind: "api", target_node_id: "start", enabled: true, connection_id: "", schedule: null, event: null } as AgentGraphDefinitionOutput["entries"][number]
+  const both = { ...base, entries: [...base.entries, other] }
+  assert.equal(nodeRemovalBlock(both, "a"), null)
+  const next = removeGraphNode(both, "a")
+  assert.deepEqual(next.entries.map(entry => entry.id), ["api"])
+  assert.deepEqual(next.nodes.map(node => node.id), ["start", "b"])
+  assertSaves(next)
 })

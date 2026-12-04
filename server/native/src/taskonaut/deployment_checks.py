@@ -17,10 +17,12 @@ from temporalio.api.workflowservice.v1 import DescribeNamespaceRequest
 from temporalio.client import Client
 from temporalio.service import RPCError
 
+from .catalog_provisioning import needs_gateway, require_listed
 from .deployment_config import InstallationError
+from .gateway_catalog import GatewayCatalogError, fetch_gateway_models
 from .product_config import ProductConfigurationError, load_product_config
 from .security import Security
-from .settings import Settings
+from .settings import RETIRED_SUBSCRIPTION_ROUTE, Settings
 from .storage import ObjectStore
 
 
@@ -46,6 +48,12 @@ def settings(values: Mapping[str, str]) -> Settings:
     except ProductConfigurationError as error:
         raise InstallationError(str(error)) from None
     except (ValueError, TypeError) as error:
+        if isinstance(error, ValidationError) and any(
+            RETIRED_SUBSCRIPTION_ROUTE in item["msg"]
+            for item in error.errors(include_input=False, include_context=False, include_url=False)
+        ):
+            # Explain the supported fix without promising an in-product login.
+            raise InstallationError(RETIRED_SUBSCRIPTION_ROUTE) from None
         if isinstance(error, ValidationError) and any(
             item["loc"][:1] == ("TASKONAUT_BRANDING",)
             for item in error.errors(include_input=False, include_context=False, include_url=False)
@@ -77,7 +85,9 @@ def validate(values: Mapping[str, str]) -> Settings:
     return configured
 
 
-async def check(values: Mapping[str, str], *, providers: bool = True) -> dict[str, str]:
+async def check(
+    values: Mapping[str, str], *, providers: bool = True, catalog: tuple[str, ...] | None = None,
+) -> dict[str, str]:
     report = {}
     configured = validate(values)
     component = "postgres"
@@ -99,26 +109,21 @@ async def check(values: Mapping[str, str], *, providers: bool = True) -> dict[st
             await temporal(values)
             report[component] = "namespace_verified"
             if providers:
-                routes = [configured.route_for(alias) for alias in configured.models]
-                gateway_models = {route.model for route in routes if route.transport == "litellm"}
-                if gateway_models:
+                if needs_gateway(configured):
                     component = "gateway"
-                    async with httpx.AsyncClient(timeout=15) as client:
-                        response = await client.get(
-                            configured.gateway_url.rstrip("/") + "/models",
-                            headers={"Authorization": "Bearer " + configured.gateway_key.get_secret_value()},
+                    try:
+                        listed = catalog if catalog is not None else await fetch_gateway_models(
+                            configured.gateway_url, configured.gateway_key,
                         )
-                        response.raise_for_status()
-                        catalog = response.json()
-                        if not isinstance(catalog, dict) or not isinstance(catalog.get("data"), list):
-                            raise InstallationError("The gateway did not return an OpenAI-compatible model catalog.")
-                        listed = {item.get("id") for item in catalog["data"] if isinstance(item, dict) and isinstance(item.get("id"), str)}
-                        if not gateway_models <= listed:
-                            raise InstallationError("A selected gateway model is not available to the supplied key.")
+                        # Bind the fetched list before reading the route table: an
+                        # unprovisioned Settings has no models and must not skip the check.
+                        configured.provision_models(listed)
+                        require_listed(configured, listed)
+                    except GatewayCatalogError as error:
+                        raise InstallationError(str(error)) from None
+                    except ValueError as error:
+                        raise InstallationError(str(error)) from None
                     report[component] = "model_listed"
-                if any(route.transport == "openai_subscription" for route in routes):
-                    # Account authorization happens after sign-in; no gateway catalog can prove it.
-                    report["openai_subscription"] = "authorization_required"
                 from .runner_control import RunnerControl
                 component = "runner"
                 if configured.runner_capacity:

@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from typing import Awaitable, Callable, Literal, get_args
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from pydantic import Field
@@ -44,14 +44,21 @@ from .github_coding import READS as GITHUB_CODING_READS
 from .gitlab import READS as GITLAB_READS
 from .gitlab import TOOLS as GITLAB_TOOLS
 from .gitlab import GitLab
+from .glitchtip import READS as GLITCHTIP_READS
+from .glitchtip import SCOPE as GLITCHTIP_SCOPE
+from .glitchtip import TOOLS as GLITCHTIP_TOOLS
+from .glitchtip import GlitchTip, glitchtip_connection, pkce_challenge, pkce_verifier
 from .ironrag import READS as IRONRAG_READS
 from .ironrag import TOOLS as IRONRAG_TOOLS
 from .ironrag import IronRAG
 from .kubernetes_operations import TOOLS as KUBERNETES_TOOLS
 from .kubernetes_operations import Kubernetes
 from .personal_slack import PersonalSlack
-from .piping_mcp import PipingMCP, piping_mcp_connection
 from .piping_mcp import TOOLS as PIPING_TOOLS
+from .piping_mcp import PipingMCP, piping_mcp_connection
+from .planfix import READS as PLANFIX_READS
+from .planfix import TOOLS as PLANFIX_TOOLS
+from .planfix import Planfix, planfix_connection
 from .project_connections import project_connection, sonarqube_connection
 from .slack_origin import metadata as slack_metadata
 from .slack_origin import verify_organization_installation
@@ -65,13 +72,14 @@ from .youtrack_tools import READS as YOUTRACK_READS
 from .youtrack_tools import TOOLS as YOUTRACK_TOOLS
 from .youtrack_tools import YouTrack
 
-Provider = Literal["github", "linear", "notion", "slack", "gitlab", "youtrack", "ironrag",
-                   "ssh", "kubernetes", "api", "piping", "sonarqube"]
+Provider = Literal["github", "linear", "notion", "slack", "gitlab", "youtrack", "ironrag", "glitchtip",
+                   "ssh", "kubernetes", "api", "piping", "sonarqube", "planfix"]
 PROVIDERS = get_args(Provider)
-OAUTH_PROVIDERS = frozenset({"linear", "notion", "slack"})
+OAUTH_PROVIDERS = frozenset({"linear", "notion", "slack", "glitchtip"})
 SCOPED_ADAPTERS = {"gitlab": GitLab, "youtrack": YouTrack, "ironrag": IronRAG,
                     "ssh": SSH, "kubernetes": Kubernetes, "api": API,
-                    "piping": PipingMCP, "sonarqube": SonarQube}
+                    "piping": PipingMCP, "sonarqube": SonarQube, "glitchtip": GlitchTip,
+                    "planfix": Planfix}
 ACCOUNT_SCOPED_ADAPTERS = {"sonarqube": sonarqube_connection}
 INFRASTRUCTURE_PROVIDERS = ("ssh", "kubernetes", "api")
 
@@ -80,6 +88,14 @@ def connection_settings(provider: str, credentials: dict[str, object]) -> dict[s
     """Non-secret provider settings for the connection editor. Never the credential."""
     if provider == "ironrag":
         return {"base_url": credentials.get("base_url"), "library_refs": list(credentials.get("library_refs") or ())}
+    if provider == "glitchtip":
+        return {"base_url": credentials.get("base_url"),
+                "project_refs": list(credentials.get("project_refs") or ())}
+    if provider == "planfix":
+        projects = credentials.get("project_numbers")
+        return {"base_url": credentials.get("base_url"),
+                "project_numbers": list(projects) if isinstance(projects, list) else None,
+                **({"write": True} if credentials.get("write") is True else {})}
     if provider == "youtrack":
         projects = credentials.get("project_ids")
         return {
@@ -196,7 +212,9 @@ TOOLS = {
     **GITLAB_TOOLS,
     **YOUTRACK_TOOLS,
     **IRONRAG_TOOLS,
+    **GLITCHTIP_TOOLS,
     **PIPING_TOOLS,
+    **PLANFIX_TOOLS,
     **SONARQUBE_TOOLS,
     **SSH_TOOLS,
     **KUBERNETES_TOOLS,
@@ -234,7 +252,7 @@ TOOLS = {name: build_descriptor(name, spec) for name, spec in TOOLS.items()}
 # github_checkout here only resolves metadata, before the sandbox changes files.
 RETRY_SAFE_READS = frozenset({
     *GITLAB_READS, *YOUTRACK_READS,
-    *IRONRAG_READS, *SONARQUBE_READS,
+    *IRONRAG_READS, *GLITCHTIP_READS, *SONARQUBE_READS, *PLANFIX_READS,
     *notion_tools.READS, *slack_tools.READS, 'linear_options',
     *GITHUB_CODING_READS,
     'github_rulesets', 'github_ruleset', 'github_repositories', 'github_repository',
@@ -377,6 +395,11 @@ class Connectors:
                                  code='access_changed', dispatched=False)
 
     def configured_oauth(self, provider):
+        if provider == "glitchtip":
+            # Public native client: an OAuth client ID and the exact MCP resource,
+            # never a client secret, DCR or a guessed endpoint.
+            return bool(getattr(self.settings, "glitchtip_client_id", "")
+                        and getattr(self.settings, "glitchtip_mcp_url", ""))
         if provider not in PROVIDERS or provider in SCOPED_ADAPTERS:
             return False
         if provider == 'github':
@@ -391,6 +414,7 @@ class Connectors:
                 continue
             connected = row["encrypted"] is not None
             credentials = self._decrypt(row) if connected else {}
+            policy = self._policy_for(row)
             identity = ("Shared user OAuth" if provider == "slack" else "OAuth connection") if credentials.get("kind") == "oauth" else ("Personal API key" if provider == "linear" else "Integration token")
             if provider == 'slack':
                 identity = 'Taskonaut bot sends · shared user reads' if credentials.get('bot', {}).get('access_token') else 'Shared user reads · bot required to send'
@@ -407,6 +431,21 @@ class Connectors:
                 except ConnectorError:
                     reconnect_required = True
                     identity = 'Reconnect to delegate the Piping token permissions'
+            elif provider == 'glitchtip' and connected:
+                try:
+                    glitchtip_connection(credentials)
+                    identity = 'GlitchTip MCP · read-only error groups'
+                except ConnectorError:
+                    reconnect_required = True
+                    identity = 'Reconnect GlitchTip with the read-only OAuth grant'
+            elif provider == 'planfix' and connected:
+                try:
+                    planfix_connection(credentials)
+                    identity = ('Planfix REST · read-only project scope' if policy['read_only']
+                                else 'Planfix REST · read and post comments in one project')
+                except ConnectorError:
+                    reconnect_required = True
+                    identity = 'Reconnect Planfix with an explicit project scope'
             elif provider == 'gitlab' and connected:
                 from .project_connections import gitlab_connection
 
@@ -426,7 +465,6 @@ class Connectors:
                 except ConnectorError:
                     reconnect_required = True
                     identity = 'Reconnect with a dedicated account token'
-            policy = self._policy_for(row)
             if provider == "youtrack" and connected:
                 # Scope text follows the stored credential, not the policy row:
                 # an account-wide enrollment is one grant whether or not its
@@ -476,6 +514,13 @@ class Connectors:
 
     def _read_only_enforced(self, row):
         provider = row["provider"]
+        if provider == "planfix":
+            if row["encrypted"] is None:
+                return True
+            try:
+                return not planfix_connection(self._decrypt(row)).write
+            except ConnectorError:
+                return True
         if row["encrypted"] is None:
             return False
         if provider == "sonarqube":
@@ -489,7 +534,7 @@ class Connectors:
             except ConnectorError:
                 return True
             return config.all_projects and not config.write
-        return False
+        return provider == "glitchtip"
 
     def allowed(self, name, run=None, *, instance_id, as_bot=False):
         if run is not None and 'plugins' in run and instance_id not in run['plugins']:
@@ -552,7 +597,8 @@ class Connectors:
             provider = current["provider"]
             if not credentials.get("refresh_token"):
                 raise ConnectorError(f"The {provider.title()} connection expired. Reconnect it.", dispatched=False)
-            fresh = await self.exchange(provider, refresh_token=credentials["refresh_token"])
+            fresh = await self.exchange(provider, refresh_token=credentials["refresh_token"],
+                                        base_url=credentials.get("base_url") if provider == "glitchtip" else None)
             return await database(refresh_connection, self.store, self.security, instance_id, current, fresh)
 
     def slack_installation(self, instance_id, *, connection=None):
@@ -1006,6 +1052,18 @@ class Connectors:
             raise ConnectorError("Use this provider's own enrollment flow.", dispatched=False)
         client_id = getattr(self.settings, f"{provider}_client_id")
         params = {"client_id": client_id, "redirect_uri": self.redirect_uri(provider), "state": state, "response_type": "code"}
+        if provider == "glitchtip":
+            resource = str(getattr(self.settings, "glitchtip_mcp_url", "")).rstrip("/")
+            parsed = urlsplit(resource)
+            if (not resource.endswith("/mcp") or parsed.scheme != "https" or not parsed.hostname
+                    or parsed.username is not None or parsed.password is not None
+                    or parsed.query or parsed.fragment):
+                raise ConnectorError("Configure the exact GlitchTip HTTPS MCP resource.", code="invalid_configuration",
+                                     dispatched=False)
+            params.update(scope=GLITCHTIP_SCOPE, code_challenge=pkce_challenge(
+                pkce_verifier(self.security.secret, state)), code_challenge_method="S256", resource=resource)
+            base = resource.removesuffix("/mcp") + "/mcp/authorize"
+            return base + "?" + urlencode(params)
         if provider == "linear":
             params.update(scope="read,write", actor="user")
             base = "https://linear.app/oauth/authorize"
@@ -1026,9 +1084,13 @@ class Connectors:
     def redirect_uri(self, provider):
         return f"{self.settings.public_url.rstrip('/')}/oauth/{provider}/callback"
 
-    async def exchange(self, provider, *, code=None, refresh_token=None):
+    async def exchange(self, provider, *, code=None, refresh_token=None, state=None, base_url=None):
         if provider not in OAUTH_PROVIDERS:
             raise ConnectorError("Use this provider's own enrollment flow.", dispatched=False)
+        if provider == "glitchtip":
+            return await self._exchange_glitchtip(
+                code=code, refresh_token=refresh_token, state=state, base_url=base_url,
+            )
         client_id = getattr(self.settings, f"{provider}_client_id")
         client_secret = getattr(self.settings, f"{provider}_client_secret")
         payload = {"grant_type": "refresh_token" if refresh_token else "authorization_code"}
@@ -1064,3 +1126,32 @@ class Connectors:
         if result.get("expires_in"):
             result["expires_at"] = time.time() + result["expires_in"]
         return result
+
+    async def _exchange_glitchtip(self, *, code=None, refresh_token=None, state=None, base_url=None):
+        """Public native-client token exchange; PKCE only, no client secret or DCR."""
+        resource = str(base_url or getattr(self.settings, "glitchtip_mcp_url", "")).rstrip("/")
+        parsed = urlsplit(resource)
+        if (not resource.endswith("/mcp") or parsed.scheme != "https" or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.query or parsed.fragment):
+            raise ConnectorError("Configure the exact GlitchTip HTTPS MCP resource.", code="invalid_configuration",
+                                 dispatched=False)
+        payload = {"client_id": self.settings.glitchtip_client_id, "resource": resource}
+        if refresh_token:
+            payload.update(grant_type="refresh_token", refresh_token=refresh_token)
+        else:
+            if not code or not state:
+                raise ConnectorError("Start the GlitchTip authorization again.", code="invalid_configuration",
+                                     dispatched=False)
+            payload.update(grant_type="authorization_code", code=code,
+                           code_verifier=pkce_verifier(self.security.secret, state),
+                           redirect_uri=self.redirect_uri("glitchtip"))
+        result = await self.request("POST", resource.removesuffix("/mcp") + "/mcp/token", data=payload)
+        if (result.get("token_type") != "Bearer" or not result.get("access_token")
+                or (result.get("scope") not in (None, GLITCHTIP_SCOPE))
+                or type(result.get("expires_in")) is not int or result["expires_in"] <= 0):
+            raise ConnectorError("GlitchTip did not return the read-only OAuth grant.", code="provider_rejected",
+                                 dispatched=True)
+        return {"base_url": resource, "token": result["access_token"],
+                "refresh_token": result.get("refresh_token"), "expires_at": time.time() + result["expires_in"],
+                "kind": "oauth"}

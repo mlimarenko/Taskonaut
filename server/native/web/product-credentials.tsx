@@ -1,7 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, Input } from "@piping-space/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { csrfToken } from "./api"
 import { getCredentialRequest, resolveCredentialRequest, type CredentialAccessRequestDetail, type ResolveWritable } from "./generated/api"
@@ -80,7 +78,7 @@ export function ProductCredentialRequest({ requestId, onResolved }: { requestId:
 
   return <Dialog open={open} onOpenChange={next => { if (!pending.current) { if (!next) clearValues(); setOpen(next) } }}>
     <DialogTrigger asChild><Button type="button" variant="outline">{t('chat.reviewAccess')}</Button></DialogTrigger>
-    <DialogContent className="native-settings-dialog" onEscapeKeyDown={event => { if (pending.current) event.preventDefault() }}>
+    <DialogContent data-slot="dialog-content" closeLabel={t('common.close')} className="native-settings-dialog" onEscapeKeyDown={event => { if (pending.current) event.preventDefault() }}>
       <DialogHeader><DialogTitle>{t('chat.provideAccessTitle')}</DialogTitle><DialogDescription>{t('chat.credentialDescription')}</DialogDescription></DialogHeader>
       {loading && <p role="status">{t('chat.loadingRequest')}</p>}
       {error && <p className="ns-error" role="alert">{'key' in error ? t(error.key) : localizedError(error.reason)}<Button type="button" variant="outline" disabled={busy} onClick={() => setVersion(previous => previous + 1)}>{t('chat.reloadRequest')}</Button></p>}

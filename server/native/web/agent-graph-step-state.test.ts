@@ -2,7 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { GraphStep } from "./generated/api"
 import {
-  mergeVisits, parseStepSelection, readVisitCursor, resolveVisitSelection, withStepSelection, writeVisitCursor,
+  mergeVisits, needsFinalRefresh, parseStepSelection, readVisitCursor, resolveVisitSelection, traceVisits, visitRecoveryDelay,
+  visitState, withStepSelection, writeVisitCursor,
 } from "./agent-graph-step-state.ts"
 
 function step(ordinal: number, nodeId = "agent"): GraphStep {
@@ -20,6 +21,28 @@ function step(ordinal: number, nodeId = "agent"): GraphStep {
     retried_attempts: 0, delegated: false, updated_at: null,
   }
 }
+
+test("trace keeps earlier unresolved concurrent visits and recent repeated visits", () => {
+  const steps = [step(1), { ...step(2), outcome: "done" }, { ...step(3), outcome: "done" },
+    { ...step(4), error: "failed" }, { ...step(5), outcome: "done" }]
+  assert.deepEqual(traceVisits(steps).map(item => item.ordinal), [1, 3, 4, 5])
+  assert.equal(visitState(steps[0]), "unfinished")
+  assert.equal(visitState(steps[3]), "error")
+  assert.equal(visitState(steps[4]), "finished")
+  assert.equal(visitState({ ...step(6), wait: { state: "waiting" } as GraphStep["wait"] }), "waiting")
+  const settled = mergeVisits(steps, [{ ...step(1), outcome: "done" }])
+  assert.deepEqual(traceVisits(settled).map(item => item.ordinal), [3, 4, 5])
+})
+
+test("the active-to-inactive transition refreshes even during the first fetch", () => {
+  const active = { turnId: "turn", sessionId: "session", scope: "actor", active: true }
+  const stopped = { ...active, active: false }
+  assert.equal(needsFinalRefresh(active, stopped, undefined), true)
+  assert.equal(needsFinalRefresh(active, stopped, "active"), true)
+  assert.equal(needsFinalRefresh(active, stopped, "completed"), false)
+  assert.equal(needsFinalRefresh(active, { ...stopped, sessionId: "other" }, undefined), false)
+  assert.equal(needsFinalRefresh(active, { ...stopped, turnId: "other" }, undefined), false)
+})
 
 test("replayed durable pages never duplicate a visit", () => {
   const first = mergeVisits([], [step(1), step(2)])
@@ -75,4 +98,16 @@ test("stored paging cursors survive a reload and denied storage is harmless", ()
   assert.equal(readVisitCursor(denied, "turn"), 0)
   assert.doesNotThrow(() => writeVisitCursor(denied, "turn", 2))
   assert.equal(readVisitCursor(null, "turn"), 0)
+})
+
+test("a failed active visit read retries on a bounded schedule", () => {
+  assert.equal(visitRecoveryDelay(0, true, false, true, true), 2000)
+  assert.equal(visitRecoveryDelay(1, true, false, true, true), 4000)
+  assert.equal(visitRecoveryDelay(2, true, false, true, true), 8000)
+  assert.equal(visitRecoveryDelay(3, true, false, true, true), null)
+  assert.equal(visitRecoveryDelay(0, false, false, true, true), null)
+  assert.equal(visitRecoveryDelay(0, true, true, true, true), null)
+  assert.equal(visitRecoveryDelay(0, true, false, false, true), null)
+  // Authorization and missing-admission errors stay manual.
+  assert.equal(visitRecoveryDelay(0, true, false, true, false), null)
 })

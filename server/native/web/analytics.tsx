@@ -1,9 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ArrowDown, ArrowUp, ArrowUpDown, Download, RefreshCw, Search } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+import { ActionGroup, Button, Input, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow, Tabs, TabsContent, TabsList, TabsTrigger } from "@piping-space/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { ApiError } from "./api"
 import { getBillingReport, getSettingsPerformance, getSettingsUsage } from "./generated/api"
 import type { BillingReport } from "./generated/api"
@@ -202,7 +200,7 @@ export function UsersReport({ data, search, onSearch, sort, onSort }: {
       </div>
       {!data.by_user ? <p className="analytics-status">{t("usage.usersUnavailable")}</p>
         : !rows.length ? <p className="analytics-status" role="status">{t(search ? "usage.noMatchingUsers" : "usage.noUserActivity")}</p>
-          : <div className="analytics-table-frame analytics-users-table" role="region" aria-label={t("usage.byUser")} tabIndex={0}>
+          : <TableRegion className="analytics-table-frame analytics-users-table" aria-label={t("usage.byUser")}>
             <Table><TableHeader><TableRow>{userColumns().map(column => <TableHead key={column.key ?? "pr-statuses"} scope="col"
               aria-sort={column.key ? sort.key === column.key ? sort.direction === "asc" ? "ascending" : "descending" : "none" : undefined}>
               {column.key ? <Button variant="ghost" size="sm" className="analytics-user-sort" aria-label={t("usage.sortBy", { name: column.label })}
@@ -227,7 +225,7 @@ export function UsersReport({ data, search, onSearch, sort, onSort }: {
                 </TableCell>
               </TableRow>)}
             </TableBody></Table>
-          </div>}
+          </TableRegion>}
       {data.by_user && <p className="analytics-users-note analytics-muted">{t("usage.userCount", { shown: rows.length, total: allRows.length })}</p>}
       <details className="analytics-methodology analytics-users-methodology"><summary>{t("usage.coverageCalculations")}</summary>
         <CostCoverage data={data} />{prAvailable && <PRNotice data={data} />}
@@ -331,24 +329,7 @@ export function AnalyticsPage({ kind, productMode, headingRef }: { kind: ReportK
   const aggregateExports = resource.data?.capabilities?.reported_costs === true
   const exportKind = kind === "performance" || !aggregateExports ? "turns" : view === "users" ? "users" : "daily"
   const exportUrl = (format: string) => `/api${endpoint}?${params}&format=csv&export=${encodeURIComponent(format)}`
-  return <div className="native-analytics">
-    <header className="ns-page-heading analytics-report-heading"><h1 ref={headingRef} tabIndex={-1}>{t(kind === "performance" ? "usage.performance" : "usage.spendUsage")}</h1>
-      <div className="analytics-actions"><AnalyticsDatePicker value={range} onChange={value => { setRange(value); setOffset(0) }} /><Button className="analytics-refresh" variant="outline" disabled={resource.loading} onClick={refresh} aria-label={t("usage.refresh")} title={t("usage.refresh")}><RefreshCw size={16} /><span>{t("usage.refresh")}</span></Button></div>
-    </header>
-    <div className="analytics-toolbar">{kind === "usage" ? <div className="analytics-tabs" role="tablist" aria-label={t("usage.view")}>{views.map((item, index) => <Button key={item.id} id={`analytics-tab-${item.id}`} type="button" variant="ghost" role="tab" aria-selected={view === item.id} aria-controls="analytics-report-panel" tabIndex={view === item.id ? 0 : -1} onClick={() => setView(item.id)} onKeyDown={event => {
-      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return
-      event.preventDefault()
-      const next = event.key === "Home" ? 0 : event.key === "End" ? views.length - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + views.length) % views.length
-      setView(views[next].id); event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
-    }}>{item.label}</Button>)}</div> : null}
-      {resource.data && !resource.loading && !resource.error ? <Button asChild className="analytics-export"><a href={exportUrl(exportKind)} download><Download size={16} />{t(aggregateExports || kind === "performance" ? "usage.exportCsv" : "usage.exportTurnsCsv")}</a></Button> : <Button className="analytics-export" disabled><Download size={16} />{t("usage.exportCsv")}</Button>}
-    </div>
-    <div className="analytics-filters"><ReportSelect label={t("usage.model")} value={filters.model} onChange={value => updateFilter("model", value)} options={[{ value: "all", label: t("usage.allModels") }, ...modelOptions.map(value => ({ value, label: value }))]} />
-      <ReportSelect label={t("usage.user")} value={filters.user_id} onChange={value => updateFilter("user_id", value)} options={[{ value: "all", label: t("usage.allUsers") }, ...userOptions.filter(row => row.filterable !== false).map(row => ({ value: row.id, label: row.display_name || row.username }))]} />
-      <ReportSelect label={t("usage.status")} value={filters.status} onChange={value => updateFilter("status", value)} options={[{ value: "all", label: t("usage.allStatuses") }, ...statuses.map(value => ({ value, label: stateLabel(value) }))]} />
-      {Object.values(filters).some(value => value !== "all") && <Button variant="ghost" onClick={() => { setFilters(allFilters); setOffset(0) }}>{t("usage.clearFilters")}</Button>}
-    </div>
-    <div id="analytics-report-panel" role={kind === "usage" ? "tabpanel" : undefined} aria-labelledby={kind === "usage" ? `analytics-tab-${view}` : undefined} aria-busy={resource.loading}>
+  const report = <>
       {resource.error ? <div className="ns-empty" role="alert"><h2>{t("usage.loadFailed")}</h2><p>{localizedError(resource.error)}</p><Button variant="outline" onClick={refresh}>{t("usage.retry")}</Button></div>
         : !resource.data ? <p className="analytics-status" role="status">{t("usage.loading")}</p> : <>
           {resource.billing?.scope === "organization" && resource.billing.standing_budget && <StandingBudget budget={resource.billing.standing_budget} />}
@@ -362,6 +343,36 @@ export function AnalyticsPage({ kind, productMode, headingRef }: { kind: ReportK
               : <p>{t("usage.startupMethod")}</p>}
           </details>}
         </>}
+  </>
+  const content = <>
+    <header className="ns-page-heading analytics-report-heading">
+      <h1 ref={headingRef} tabIndex={-1}>{t(kind === "performance" ? "usage.performance" : "usage.spendUsage")}</h1>
+      <ActionGroup className="analytics-actions" align="end">
+        <AnalyticsDatePicker value={range} onChange={value => { setRange(value); setOffset(0) }} />
+        <Button className="analytics-refresh" variant="outline" disabled={resource.loading} onClick={refresh} aria-label={t("usage.refresh")} title={t("usage.refresh")}><RefreshCw size={16} /><span>{t("usage.refresh")}</span></Button>
+        {resource.data && !resource.loading && !resource.error
+          ? <Button asChild><a href={exportUrl(exportKind)} download><Download size={16} />{t(aggregateExports || kind === "performance" ? "usage.exportCsv" : "usage.exportTurnsCsv")}</a></Button>
+          : <Button disabled><Download size={16} />{t("usage.exportCsv")}</Button>}
+      </ActionGroup>
+    </header>
+    <div className="analytics-filters">
+      <ReportSelect label={t("usage.model")} value={filters.model} onChange={value => updateFilter("model", value)} options={[{ value: "all", label: t("usage.allModels") }, ...modelOptions.map(value => ({ value, label: value }))]} />
+      <ReportSelect label={t("usage.user")} value={filters.user_id} onChange={value => updateFilter("user_id", value)} options={[{ value: "all", label: t("usage.allUsers") }, ...userOptions.filter(row => row.filterable !== false).map(row => ({ value: row.id, label: row.display_name || row.username }))]} />
+      <ReportSelect label={t("usage.status")} value={filters.status} onChange={value => updateFilter("status", value)} options={[{ value: "all", label: t("usage.allStatuses") }, ...statuses.map(value => ({ value, label: stateLabel(value) }))]} />
+      {Object.values(filters).some(value => value !== "all") && <Button variant="ghost" onClick={() => { setFilters(allFilters); setOffset(0) }}>{t("usage.clearFilters")}</Button>}
     </div>
-  </div>
+    {kind === "usage" ? <>
+      <TabsList aria-label={t("usage.view")}>
+        {views.map(item => <TabsTrigger key={item.id} value={item.id}>{item.label}</TabsTrigger>)}
+      </TabsList>
+      {views.map(item => <TabsContent key={item.id} value={item.id} aria-busy={view === item.id && resource.loading}>
+        {view === item.id ? report : null}
+      </TabsContent>)}
+    </> : <div aria-busy={resource.loading}>{report}</div>}
+  </>
+  if (kind === "performance") return <div className="native-analytics">{content}</div>
+  return <Tabs className="native-analytics" value={view} onValueChange={value => {
+    const selected = views.find(item => item.id === value)
+    if (selected) setView(selected.id)
+  }}>{content}</Tabs>
 }

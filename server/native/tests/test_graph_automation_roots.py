@@ -75,6 +75,10 @@ class AutomationRootTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions.begin() as db:
             db.add_all([self.actor, self.session])
         self.resolve = AsyncMock()
+
+        async def available(_db, _reference):
+            return SimpleNamespace(definition=self.resolve.return_value[1].model_dump_json())
+
         self.database = SimpleNamespace(
             sessions=self.sessions,
             user=AsyncMock(return_value=self.actor),
@@ -82,7 +86,7 @@ class AutomationRootTests(unittest.IsolatedAsyncioTestCase):
             allowed_session=AsyncMock(return_value=self.session),
             execution_context=AsyncMock(return_value=SimpleNamespace(visibility="private", surface="web")),
             resolve_grants=AsyncMock(return_value=[]),
-            graphs=SimpleNamespace(resolve=self.resolve),
+            graphs=SimpleNamespace(resolve=self.resolve, available=available),
             settings=SimpleNamespace(default_model="record-only", temporal_queue="test"),
             engine=SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
         )
@@ -188,7 +192,8 @@ class AutomationRootTests(unittest.IsolatedAsyncioTestCase):
         ):
             for node in roots():
                 with self.subTest(kind=node.kind):
-                    self.resolve.return_value = (None, graph(node))
+                    resolved = graph(node)
+                    self.resolve.return_value = (None, resolved, resolved.entry_node_id)
                     configuration = {"graph": {"id": "schedule", "revision": 1}, "selection": None}
                     created = await self.client.post("/api/settings/automations", json={
                         "name": "Scheduled check", "prompt": "Run", "session_id": "session",
@@ -215,7 +220,8 @@ class AutomationRootTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             for node in roots():
                 with self.subTest(kind=node.kind):
-                    self.resolve.return_value = (None, graph(node))
+                    resolved = graph(node)
+                    self.resolve.return_value = (None, resolved, resolved.entry_node_id)
                     await self.service.graph_configuration(db, self.actor.id, definition)
 
     async def test_disabled_product_owner_is_rejected_before_graph_resolution(self):

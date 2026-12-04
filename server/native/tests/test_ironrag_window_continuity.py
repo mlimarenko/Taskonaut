@@ -1,4 +1,4 @@
-"""IronRAG source-window validation at the structured MCP response boundary."""
+"""Validate IronRAG source windows and their retained capture metadata."""
 
 import unittest
 from types import SimpleNamespace
@@ -6,7 +6,14 @@ from unittest.mock import AsyncMock, patch
 
 import httpx2
 from app.connector_errors import ConnectorError
-from app.ironrag import IronRAG, ironrag_connection, source_capture, source_projection
+from app.ironrag import (
+    MAX_RESPONSE_BYTES,
+    READ_TEXT_REVISION,
+    IronRAG,
+    ironrag_connection,
+    source_capture,
+    source_projection,
+)
 from pydantic import ValidationError
 
 LIBRARY = '11111111-1111-1111-1111-111111111111'
@@ -29,12 +36,14 @@ class IronRAGWindowContinuityTests(unittest.IsolatedAsyncioTestCase):
         self.windows = []
         self.search = None
         self.calls = []
+        self.library = {'ref': 'team/docs', 'libraryId': LIBRARY, 'workspaceId': WORKSPACE,
+                        'supportsRead': True, 'supportsSearch': True}
+        self.library_listings = []
 
         async def call_tool(name, arguments):
             self.calls.append((name, arguments))
             if name == 'list_libraries':
-                payload = {'libraries': [{'ref': 'team/docs', 'libraryId': LIBRARY, 'workspaceId': WORKSPACE,
-                                           'supportsRead': True, 'supportsSearch': True}]}
+                payload = {'libraries': self.library_listings.pop(0) if self.library_listings else [self.library]}
             elif name == 'read_document':
                 payload = self.windows.pop(0)
             elif name == 'search_documents':
@@ -51,10 +60,114 @@ class IronRAGWindowContinuityTests(unittest.IsolatedAsyncioTestCase):
         self.operation_patch = patch.object(self.adapter, '_operation', side_effect=operation)
         self.operation_patch.start()
         self.addCleanup(self.operation_patch.stop)
-        membership = {'items': [{'id': DOCUMENT, 'libraryId': LIBRARY, 'workspaceId': WORKSPACE}]}
-        self.request_patch = patch.object(self.adapter, 'request', new=AsyncMock(return_value=httpx2.Response(200, json=membership)))
-        self.request_patch.start()
-        self.addCleanup(self.request_patch.stop)
+        self.member = {'id': DOCUMENT, 'libraryId': LIBRARY, 'workspaceId': WORKSPACE, 'readableRevisionId': REVISION}
+        self.members = []
+        self.stored_text = None
+        self.http_calls = []
+        original_client = httpx2.AsyncClient
+
+        def respond(request):
+            self.http_calls.append(request)
+            self.assertEqual(request.method, 'GET')
+            self.assertEqual(request.url.host, 'ironrag.example.test')
+            self.assertEqual(request.headers['authorization'], 'Bearer ' + self.credentials['api_key'])
+            if request.url.path == f'/v1/content/libraries/{LIBRARY}/documents':
+                self.assertEqual(dict(request.url.params), {'ids': DOCUMENT, 'limit': '1'})
+                return httpx2.Response(200, json={'items': [self.members.pop(0) if self.members else self.member]})
+            self.assertEqual(request.url.path, f'/v1/content/documents/{DOCUMENT}/source')
+            self.assertEqual(dict(request.url.params), {'revisionId': REVISION, 'representation': 'editor_markdown'})
+            self.assertEqual(request.headers['accept'], 'text/markdown')
+            return self.stored_text
+
+        http = patch.object(httpx2, 'AsyncClient', side_effect=lambda **kwargs: original_client(
+            transport=httpx2.MockTransport(respond), **kwargs))
+        http.start()
+        self.addCleanup(http.stop)
+
+    async def read_text_revision(self, length=256, **overrides):
+        return await adapter_call(self.adapter, READ_TEXT_REVISION, {
+            'library': 'team/docs', 'document_id': DOCUMENT, 'revision_id': REVISION, 'length': length, **overrides,
+        })
+
+    async def test_stored_markdown_retains_exact_pin_and_partial_character_window(self):
+        self.stored_text = httpx2.Response(200, headers={'content-type': 'text/markdown; charset=utf-8'}, text='日本語ab')
+        result = await self.read_text_revision(length=3)
+        self.assertEqual(result['data']['content'], '日本語')
+        self.assertIsNone(result['next_arguments'])
+        self.assertEqual(self.calls, [('list_libraries', {})] * 2)
+        self.assertEqual([call.url.path for call in self.http_calls], [
+            f'/v1/content/libraries/{LIBRARY}/documents',
+            f'/v1/content/documents/{DOCUMENT}/source',
+            f'/v1/content/libraries/{LIBRARY}/documents',
+        ])
+        _, capture = source_capture(READ_TEXT_REVISION, result)
+        self.assertEqual(capture['observed_scope'], {'documentId': DOCUMENT, 'libraryId': LIBRARY,
+                                                    'workspaceId': WORKSPACE, 'representation': 'editor_markdown'})
+        self.assertEqual(capture['source_revision'], REVISION)
+        self.assertEqual(capture['source_completeness'], 'partial')
+        self.assertEqual(capture['source_coordinates'],
+                         {'unit': 'chars', 'start': 0, 'end': 3, 'total': 5, 'has_more': True})
+
+    async def test_stored_read_rechecks_membership_and_revision(self):
+        for field, value, code in (('libraryId', WORKSPACE, 'scope_denied'),
+                                   ('readableRevisionId', DOCUMENT, 'source_changed')):
+            wrong = {**self.member, field: value}
+            for members, requests in (([wrong], 1), ([self.member, wrong], 3)):
+                with self.subTest(field=field, requests=requests):
+                    self.http_calls.clear()
+                    self.members = members.copy()
+                    self.stored_text = httpx2.Response(200, headers={'content-type': 'text/markdown'}, text='Text')
+                    with self.assertRaises(ConnectorError) as error:
+                        await self.read_text_revision()
+                    self.assertEqual(error.exception.code, code)
+                    self.assertEqual(len(self.http_calls), requests)
+
+    async def test_stored_read_refuses_a_renamed_or_rebound_library(self):
+        for field, value in (('ref', 'team/renamed'), ('libraryId', DOCUMENT), ('workspaceId', DOCUMENT)):
+            with self.subTest(field=field):
+                self.http_calls.clear()
+                self.library_listings = [[self.library], [{**self.library, field: value}]]
+                self.stored_text = httpx2.Response(200, headers={'content-type': 'text/markdown'}, text='Text')
+                with self.assertRaises(ConnectorError) as error:
+                    await self.read_text_revision()
+                self.assertEqual(error.exception.code, 'scope_denied')
+                self.assertEqual(len(self.http_calls), 2)
+
+    async def test_stored_read_refuses_unpinned_or_invalid_responses(self):
+        with self.assertRaises(ValidationError):
+            await self.read_text_revision(revision_id=None)
+        with self.assertRaises(ConnectorError) as denied:
+            await self.read_text_revision(library='other/docs')
+        self.assertEqual(denied.exception.code, 'scope_denied')
+        self.assertEqual(self.http_calls, [])
+        for status, media, content, error_code in (
+            (302, 'text/markdown', b'text', 'provider_rejected'),
+            (206, 'text/markdown', b'text', 'invalid_response'),
+            (200, 'text/html', b'text', 'invalid_response'),
+            (200, 'text/markdown', b'\xff', 'invalid_response'),
+            (200, 'text/markdown', b' ', 'source_unavailable'),
+            (200, 'text/markdown', b't' * (MAX_RESPONSE_BYTES + 1), 'response_too_large'),
+        ):
+            with self.subTest(status=status, media=media, code=error_code):
+                self.stored_text = httpx2.Response(status, headers={
+                    'content-type': media, 'location': 'https://other.example.test/source',
+                }, content=content)
+                with self.assertRaises(ConnectorError) as error:
+                    await self.read_text_revision()
+                self.assertEqual(error.exception.code, error_code)
+
+    async def test_stored_read_redacts_credentials_without_rewriting_coordinates(self):
+        text = 'A ' + self.credentials['api_key'] + ' B'
+        self.stored_text = httpx2.Response(200, headers={'content-type': 'text/markdown'}, text=text)
+        result = await self.read_text_revision()
+        self.assertEqual(result['data']['content'], 'A [redacted] B')
+        _, capture = source_capture(READ_TEXT_REVISION, result)
+        self.assertEqual(capture['source_completeness'], 'complete')
+        self.assertEqual(capture['source_coordinates']['end'], len(text))
+        self.stored_text = httpx2.Response(200, headers={'content-type': 'text/markdown'}, text=text)
+        with self.assertRaises(ConnectorError) as error:
+            await self.read_text_revision(length=4)
+        self.assertEqual(error.exception.code, 'source_unavailable')
 
     @staticmethod
     def window(content, start, total, *, revision=REVISION, more=False, token=None):

@@ -32,7 +32,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from temporalio import activity
 
-from .contracts import NewMessage, PreparedTurn
+from .contracts import MessageWithoutIssueScope, NewMessage, PreparedTurn
 from .database import grant_fingerprint
 from .models import Session, SessionFolder, SessionPreference, Turn, User, new_id, now
 from .product_continuation_models import ProductContinuation
@@ -80,7 +80,8 @@ async def prepare_product_turn(
                 await heartbeats
 
 
-class ContinuationRequest(NewMessage):
+class ContinuationRequest(MessageWithoutIssueScope):
+    # Importing existing session history is not a new, issue-scoped chat.
     model_config = ConfigDict(extra="forbid")
     expected_source_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     accept_recent_history: bool = False
@@ -471,7 +472,7 @@ class ProductContinuationService:
             )
             return self.result(binding, turn.id)
         await self.runtime.database.graphs.lock_selection(db)
-        _, manifest = await self.runtime.database.graphs.resolve(db, actor, "", body.graph, body.selection)
+        _, manifest, _entry = await self.runtime.database.graphs.resolve(db, actor, "", body.graph, body.selection)
         inspected = await self._inspect(db, source_id, current, lock=True)
         if inspected["blockers"]:
             raise HTTPException(409, {"code": "source_not_idle", "blockers": inspected["blockers"],

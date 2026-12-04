@@ -24,6 +24,7 @@ from taskonaut.agent_graph_contracts import (
 )
 from taskonaut.agent_graph_models import AgentGraphRevision
 from taskonaut.database import Database
+from taskonaut.inference_routes import InferenceRoute
 from taskonaut.models import Delivery, Session, SlackThread, Turn, User
 from taskonaut.product_slack import ProductSlack
 from taskonaut.product_slack_conversations import SlackConversation
@@ -54,10 +55,12 @@ class SlackStatusFlowTests(unittest.IsolatedAsyncioTestCase):
         from taskonaut.models import Base
 
         self.security = Security(Fernet.generate_key())
-        self.database = Database(
-            Settings.model_construct(database_url="sqlite+aiosqlite:///:memory:", default_model="test"),
-            self.security,
+        settings = Settings.model_construct(
+            database_url="sqlite+aiosqlite:///:memory:", default_model="test",
+            model_routes=[InferenceRoute(alias="test", model="test", transport="litellm", roles=("admin", "member"))],
         )
+        settings.provision_models(("test",))
+        self.database = Database(settings, self.security)
         self.engine, self.sessions = self.database.engine, self.database.sessions
         async with self.engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
@@ -108,7 +111,7 @@ class SlackStatusFlowTests(unittest.IsolatedAsyncioTestCase):
             graph_id="graph", revision=1, definition=definition.model_dump_json(),
             digest="d" * 64, author_id="alice",
         )
-        return revision, definition
+        return revision, definition, node.id
 
     async def actor(self, _installed, user_id):
         identity = {ALICE: "alice", BOB: "bob"}[user_id]

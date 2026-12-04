@@ -1,10 +1,7 @@
 import React, { useId } from "react"
-import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
-import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Textarea } from "@/components/ui/textarea"
+import { Button, Checkbox, Input, Textarea } from "@piping-space/ui"
 import type {
   AgentGraphDefinitionOutput, ResultArtifactRequirementOutput, ResultContractOutput,
   ResultEvidenceRequirement, ResultInput, ResultOutput,
@@ -99,14 +96,14 @@ export function ResultContractFields({ contract, nodes, terminalEdges, onChange 
   return <fieldset className="agent-graph-fields"><legend>{t("resultContract.title")}</legend>
     <p>{t("resultContract.help")}</p>
     <label className="agent-graph-check"><Checkbox checked={enabled}
-      onCheckedChange={value => onChange(value === true ? defaultResultContract(terminalEdges.map(edge => edge.id)) : null)} />
+      onChange={event => onChange(event.target.checked ? defaultResultContract(terminalEdges.map(edge => edge.id)) : null)} />
       <span>{t("resultContract.enable")}</span></label>
     {contract && <>
       <section className="agent-graph-node-fields"><h3>{t("resultContract.terminalEdges")}</h3>
         <p className="ns-muted">{t("resultContract.terminalEdgesHelp")}</p>
         {terminalEdges.map(edge => <label key={edge.id} className="agent-graph-check"><Checkbox
           checked={contract.terminal_edges.includes(edge.id)}
-          onCheckedChange={value => update({ terminal_edges: value === true
+          onChange={event => update({ terminal_edges: event.target.checked
             ? [...contract.terminal_edges, edge.id]
             : contract.terminal_edges.filter(item => item !== edge.id) })} />
           <span>{edge.label}</span></label>)}
@@ -130,7 +127,7 @@ export function ResultContractFields({ contract, nodes, terminalEdges, onChange 
         <p className="ns-muted">{t("resultContract.evidenceHelp")}</p>
         {evidenceKinds.map(kind => <label key={kind} className="agent-graph-check"><Checkbox
           checked={contract.evidence.some(item => item.kind === kind)}
-          onCheckedChange={value => update({ evidence: value === true
+          onChange={event => update({ evidence: event.target.checked
             ? [...contract.evidence, { kind }]
             : contract.evidence.filter(item => item.kind !== kind) })} />
           <span>{t(`resultContract.evidenceKind.${kind}`)}</span></label>)}

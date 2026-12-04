@@ -20,7 +20,7 @@ from pydantic import TypeAdapter
 from sqlalchemy import exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .agent_graph_contracts import GraphReference
+from .agent_graph_contracts import GraphReference, LaunchParameters
 from .contracts import Grant, NewMessage, PreparedTurn, RunScope
 from .delegation_models import DelegatedSession
 from .goal_contracts import (
@@ -107,6 +107,7 @@ class Goals:
             raise HTTPException(422, "Engineering targets must reference selected grant IDs or this session workspace.")
         from .acceptance_contracts import (
             BrowserAcceptancePolicy,
+            DeliveryAcceptancePolicy,
             GitAcceptancePolicy,
             ResearchAcceptancePolicy,
         )
@@ -118,6 +119,24 @@ class Goals:
             return
         if policy is None:
             return  # Historical/absent policy remains blocked, never inferred.
+        if isinstance(policy, DeliveryAcceptancePolicy):
+            if terms.acceptance_phase != "source":
+                raise HTTPException(422, "Reviewed delivery is the source phase of one merge request.")
+            selected = [grant for grant in grants if grant.id == policy.grant_id and grant.kind == "gitlab"]
+            if (len(selected) != 1 or selected[0].policy.get("product", {}).get("account_scope") != "full"
+                    or not re.fullmatch(r"[1-9][0-9]*", policy.project_id)):
+                raise HTTPException(422, "Select an admitted GitLab account and an explicit numeric delivery project ID.")
+            if (f"grant:{policy.grant_id}" not in terms.allowed_targets
+                    or "read" not in terms.allowed_effects):
+                raise HTTPException(422, "Reviewed delivery requires read authority over the selected GitLab grant.")
+            if policy.stand is not None:
+                from .delivery_stand import selected
+
+                try:
+                    selected(terms, grants)
+                except PermissionError as error:
+                    raise HTTPException(422, str(error)) from None
+            return
         if isinstance(policy, BrowserAcceptancePolicy):
             if terms.acceptance_phase != "research":
                 raise HTTPException(422, "Browser acceptance is a research-phase verification.")
@@ -148,11 +167,22 @@ class Goals:
     @staticmethod
     def authorize_tool(
         scope: RunScope, name: str, args: dict[str, Any], grants: list[Grant], *, grant_id: str | None = None,
+        continuation: bool = False,
     ) -> GoalToolAdmission | None:
         contract = scope.goal_contract
         if contract is None:
             return None
         terms = contract.terms
+        if name == "gitlab_merge_merge_request":
+            from .acceptance_contracts import DeliveryAcceptancePolicy
+
+            # A reviewed delivery is merged by the host continuation after the
+            # assigned review. It is never a model-chosen operation. Other
+            # engineering and explicit non-engineering paths are unchanged.
+            if isinstance(terms.acceptance_policy, DeliveryAcceptancePolicy) and not continuation:
+                raise PermissionError(
+                    "A reviewed delivery merge requires the verified host continuation, not a generic host write.",
+                )
         if name in GOAL_CONTROL_TOOLS and grant_id is None:
             return
         effect: GoalEffect | None
@@ -187,7 +217,9 @@ class Goals:
             effect = connector_goal_effect(name, args, desc.effect)
             if effect != "read" and grant.read_only:
                 raise PermissionError("The admitted grant is read-only.")
-            if (name == "gitlab_create_commit" and "delete" not in terms.allowed_effects
+            from app.remediation import COMMIT_OPERATION
+
+            if (name in {"gitlab_create_commit", COMMIT_OPERATION} and "delete" not in terms.allowed_effects
                     and any(action.get("action") == "delete" for action in args.get("actions", []))):
                 raise PermissionError("Deleting repository files also requires the engineering delete allowance.")
             if name == "gitlab_api_write" and not {"write", "publish", "deploy", "delete"} <= set(terms.allowed_effects):
@@ -260,7 +292,13 @@ class Goals:
     async def block_acceptance(self, submission_id: str, reason: str) -> None:
         from .acceptance import Candidate
         from .acceptance_models import AcceptanceDispatch, AcceptanceRecord, AcceptanceSubmission
-        from .acceptance_service import pending_decision, retained_report, settlement_summary
+        from .acceptance_service import (
+            pending_decision,
+            retained_checks,
+            retained_judgments,
+            retained_report,
+            settlement_summary,
+        )
 
         async with self.database.sessions.begin() as db:
             row = await db.get(AcceptanceSubmission, submission_id)
@@ -297,6 +335,8 @@ class Goals:
                 decision=pending_decision("acceptance_infrastructure_failed"), pending=False, recorded=True,
                 research_report=retained_report(retained), report_artifact_id=retained.get("report_artifact_id"),
                 report_download_url=retained.get("report_download_url"),
+                review_judgments=retained_judgments(retained),
+                required_checks=retained_checks(retained),
             )
             dispatch.summary = summary.model_dump_json()
             goal.acceptance_summary = self.database.security.seal(summary.model_dump_json())
@@ -305,7 +345,8 @@ class Goals:
                 self.change(goal, "blocked", f"{summary.gaps[0].code}: {reason}")
                 goal.blocked_count += 1
 
-    async def settle_acceptance(self, submission_id, review, review_fingerprint, opinion, observation) -> bool:
+    async def settle_acceptance(self, submission_id, review, review_fingerprint, opinion, observation, *,
+                                external_receipt=None, external_status=None) -> bool:
         from .acceptance_models import AcceptanceDispatch
         from .acceptance_service import retained_report, settlement_summary
 
@@ -322,7 +363,10 @@ class Goals:
             if (reviewer is None or reviewer.status != "completed" or not reviewer.result_accepted
                 or reviewer.result_fingerprint != review_fingerprint or reviewer.session_id != review.reviewer.session_id):
                 raise PermissionError("The assigned review answer changed before final settlement.")
-            decision, pending = await self.database.acceptance.decision(db, row, value, review, review_fingerprint, opinion, observation)
+            decision, pending = await self.database.acceptance.decision(
+                db, row, value, review, review_fingerprint, opinion, observation,
+                external_receipt=external_receipt, external_status=external_status,
+            )
             review_tokens = self.turn_tokens(reviewer)
             previous_tokens = goal.tokens_used
             if goal.token_budget is not None and goal.tokens_used + review_tokens >= goal.token_budget:
@@ -335,6 +379,8 @@ class Goals:
                 research_report=retained_report(retained),
                 report_artifact_id=retained.get("report_artifact_id"),
                 report_download_url=retained.get("report_download_url"),
+                review_judgments=opinion.judgments,
+                required_checks=decision.required_checks,
             )
             if not pending:
                 await self.database.acceptance.record(db, row.id, "decision", "final", summary.model_dump(mode="json"))
@@ -357,7 +403,10 @@ class Goals:
             dispatch.summary = summary.model_dump_json()
             goal.acceptance_summary = self.database.security.seal(summary.model_dump_json())
             if pending:
-                dispatch.state = "waiting_ci"
+                dispatch.state = (
+                    "waiting_target" if any(gap.code == "delivery_stand_pending" for gap in decision.gaps)
+                    else "waiting_ci"
+                )
                 return False
             goal.tokens_used += review_tokens
             dispatch.state = "accepted" if decision.accepted else "blocked"
@@ -445,7 +494,11 @@ class Goals:
                 GoalTurn.turn_id.in_(cancelled),
             ).values(settled=True))
 
-    async def command(self, actor: User, session_id: str, body: NewMessage) -> dict[str, Any]:
+    async def command(
+        self, actor: User, session_id: str, body: NewMessage, *, chat_launch: bool = False,
+    ) -> dict[str, Any]:
+        if body.youtrack_issue is not None:
+            raise HTTPException(422, "YouTrack issue scope is not supported for goal commands.")
         principal = getattr(actor, "product_principal", None)
         if principal is not None and getattr(principal, "machine", False):
             # A goal is a durable continuation outside the typed execution
@@ -454,7 +507,7 @@ class Goals:
         action, objective, budget = parse_command(body.prompt)
         if body.model is not None:
             raise HTTPException(422, "Use selection (model and optional effort), not a model-only goal command.")
-        if action != "set" and (body.graph is not None or body.selection is not None):
+        if action != "set" and (body.graph is not None or body.selection is not None or body.parameters is not None):
             raise HTTPException(422, "A goal's graph and model selection are pinned by its initial root; start a new goal to replace them.")
         if body.engineering_contract is not None:
             if action not in {"set", "edit"}:
@@ -494,36 +547,38 @@ class Goals:
                     # Preserve the label on goals created before provenance was recorded.
                     if goal.source_turn_id:
                         await self.mark_source(db, goal.source_turn_id)
-                grants = await self.database.resolve_grants(
-                    db, actor.id, body.connections, shared_session=session.visibility == "shared",
-                    surface=session.surface,
+                from .agent_graph_instance import chat_instance
+
+                instance = await chat_instance(self.database, db, session_id) if chat_launch else None
+                if instance is not None:
+                    instance.check_request(body)
+                    if instance.inputs.youtrack_issue:
+                        raise HTTPException(422, "YouTrack issue scope is not supported for goal commands.")
+                revision, manifest, _entry = await self.database.graphs.resolve(
+                    db, actor, session_id, instance.graph if instance else body.graph,
+                    instance.selection if instance else body.selection,
                 )
-                revision, manifest = await self.database.graphs.resolve(db, actor, session_id, body.graph, body.selection)
-                model = manifest.record_model(self.database.settings.default_model)
-                if body.engineering_contract is not None:
-                    self.bind_targets(body.engineering_contract, session.id, grants)
-                if goal is None:
-                    goal = Goal(session_id=session_id, generation=1)
-                    db.add(goal)
+                if chat_launch:
+                    from .agent_graph_connections import resolve_process_connections
+
+                    context = await self.database.execution_context(db, session)
+                    grants = await resolve_process_connections(
+                        self.database, db, actor, revision, manifest, context,
+                        initial_ids=instance.connection_ids if instance else None, youtrack_issue=None,
+                    )
+                    if body.connections and set(body.connections) != {g.id for g in grants}:
+                        raise HTTPException(422, "Chat connections are determined by the selected process.")
                 else:
-                    goal.generation += 1
-                goal.owner_id, goal.auth_version = actor.id, actor.auth_version
-                goal.objective, goal.model = self.database.security.seal(objective), model
-                goal.contract_terms = self.database.security.seal(body.engineering_contract.model_dump_json()) if body.engineering_contract else None
-                goal.connections = json.dumps([grant.id for grant in grants])
-                goal.grants_key = RunScope(session_id, "", actor.id, model, grants).grants_key
-                goal.token_budget, goal.tokens_used, goal.turns = budget, 0, 0
-                goal.blocked_count, goal.blocker, goal.source_turn_id = 0, "", None
-                goal.created_at = now()
-                self.change(goal, "active")
-                await db.flush()
-                turn = await self.enqueue(
-                    db, actor, goal, body.request_key, objective, generated=False, attachments=body.attachments,
-                    graph=GraphReference(id=revision.graph_id, revision=revision.revision), selection=body.selection,
+                    grants = await self.database.resolve_grants(
+                        db, actor.id, body.connections, shared_session=session.visibility == "shared", surface=session.surface,
+                    )
+                model = manifest.record_model(self.database.settings.default_model)
+                goal, turn = await self.start(
+                    db, actor, session, goal, objective=objective, model=model, grants=grants,
+                    terms=body.engineering_contract, budget=budget, request_key=body.request_key,
+                    attachments=body.attachments, graph=GraphReference(id=revision.graph_id, revision=revision.revision),
+                    selection=body.selection, parameters=body.parameters, chat_launch=chat_launch,
                 )
-                goal.source_turn_id = turn.id
-                # Keep the original goal message identifiable after replacement/clear.
-                await self.mark_source(db, turn.id)
             else:
                 if goal is None or goal.status == "cleared":
                     raise HTTPException(409, "There is no goal in this conversation. " + HELP)
@@ -588,6 +643,39 @@ class Goals:
                 result=self.database.security.seal(json.dumps(result)),
             ))
             return result
+
+    async def start(
+        self, db: AsyncSession, actor: User, session: Session, goal: Goal | None, *,
+        objective: str, model: str, grants: list[Grant], terms: EngineeringGoalTerms | None,
+        budget: int | None, request_key: str, graph: GraphReference,
+        attachments: list[str] | None = None, selection: ModelSelection | None = None,
+        parameters: LaunchParameters | None = None, chat_launch: bool = False,
+    ) -> tuple[Goal, Turn]:
+        """Start a goal and its native turn in the caller's admission transaction."""
+        if terms is not None:
+            self.bind_targets(terms, session.id, grants)
+        if goal is None:
+            goal = Goal(session_id=session.id, generation=1)
+            db.add(goal)
+        else:
+            goal.generation += 1
+        goal.owner_id, goal.auth_version = actor.id, actor.auth_version
+        goal.objective, goal.model = self.database.security.seal(objective), model
+        goal.contract_terms = self.database.security.seal(terms.model_dump_json()) if terms else None
+        goal.connections = json.dumps([grant.id for grant in grants])
+        goal.grants_key = RunScope(session.id, "", actor.id, model, grants).grants_key
+        goal.token_budget, goal.tokens_used, goal.turns = budget, 0, 0
+        goal.blocked_count, goal.blocker, goal.source_turn_id = 0, "", None
+        goal.created_at = now()
+        self.change(goal, "active")
+        await db.flush()
+        turn = await self.enqueue(
+            db, actor, goal, request_key, objective, generated=False, attachments=attachments,
+            graph=graph, selection=selection, parameters=parameters, chat_launch=chat_launch,
+        )
+        goal.source_turn_id = turn.id
+        await self.mark_source(db, turn.id)
+        return goal, turn
 
     async def saved_actor(self, db: AsyncSession, goal: Goal) -> User:
         actor = await db.get(User, goal.owner_id, populate_existing=True)
@@ -760,15 +848,16 @@ class Goals:
         self, db: AsyncSession, actor: User, goal: Goal, key: str, prompt: str, *, generated: bool,
         attachments: list[str] | None = None,
         graph: GraphReference | None = None, selection: ModelSelection | None = None,
+        parameters: LaunchParameters | None = None, chat_launch: bool = False,
     ) -> Turn:
         if generated and attachments is None:
             attachments = await self.initial_attachments(db, goal)
         if goal.source_turn_id:
-            graph, selection = await self.database.graphs.inherited(db, goal.source_turn_id)
+            graph, selection, parameters = await self.database.graphs.inherited(db, goal.source_turn_id)
         turn = await self.database.submit(actor, goal.session_id, NewMessage(
             prompt=prompt, request_key=key, graph=graph, selection=selection, connections=json.loads(goal.connections),
-            attachments=attachments or [],
-        ), db=db)
+            attachments=attachments or [], parameters=parameters or None,
+        ), db=db, chat_launch=chat_launch)
         await db.flush()
         binding = await db.get(GoalTurn, turn.id)
         assert binding is not None

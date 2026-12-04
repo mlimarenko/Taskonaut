@@ -157,7 +157,7 @@ class PostgresRepairTests(unittest.IsolatedAsyncioTestCase):
             sessions = async_sessionmaker(native_engine, expire_on_commit=False)
             recovery = ProductInferenceRecovery(SimpleNamespace(
                 database=SimpleNamespace(sessions=sessions, settings=SimpleNamespace(
-                    route_for=lambda _: SimpleNamespace(transport="litellm"))),
+                    route_for=lambda _: SimpleNamespace(transport="litellm", protocol="responses", decision_bound=None))),
                 settings=SimpleNamespace(litellm_spend_recovery_enabled=True), scope=lambda: ("gateway", "k" * 64),
             ))
             native = {**manifest.requests[1], "id": "native", "request_key": "native-key", "receipt_key": "native-receipt"}

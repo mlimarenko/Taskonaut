@@ -289,6 +289,9 @@ class Definition(BaseModel):
     def distinct_triggers(self):
         if len({t.id for t in self.triggers}) != len(self.triggers):
             raise ValueError('Each trigger needs a unique identifier.')
+        webhooks = [t.event for t in self.triggers if t.event and t.event.provider == 'webhook']
+        if len(webhooks) > 1 and any(t.webhook_mapping is not None for t in webhooks):
+            raise ValueError('A mapped webhook must be the only generic webhook on its receiver.')
         return self
 
     @field_validator('repo_url')

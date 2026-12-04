@@ -15,7 +15,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 # ``goals.authorize_tool`` checks before this service is reached.
 WRITE_TTL_SECONDS = 60
 CLAIM_TTL_SECONDS = 120
+REMEDIATION_HOLD_EXPIRES_AT = 2_147_483_647
 MUTATING_EFFECTS = frozenset({"write", "publish", "deploy", "delete"})
 TARGET = re.compile(r"^(?:grant|workspace):[^\s]+$")
 
@@ -49,6 +50,13 @@ class TargetClaimGrant:
     policy_generation: int
     policy_key: str
     expires_at: int
+
+
+@dataclass(frozen=True)
+class FindingReservation:
+    target: str
+    epoch: int
+    status: Literal["reserved", "already_reserved"]
 
 
 def inputs_digest(name: str, args: dict[str, Any], *, grant_id: str | None = None) -> str:
@@ -143,6 +151,8 @@ class TargetClaims:
         pair = {"effect": effect, "digest": digest}
         async with self._session(None) as db:
             row = await db.get(TargetClaim, target, populate_existing=True)
+            if row is not None and row.state == "remediation_held":
+                raise TargetClaimRefused("This project finding already has a remediation reservation.")
             if row is None:
                 db.add(TargetClaim(
                     target=target, epoch=1, actor_id=scope.actor_id, session_id=scope.session_id,
@@ -211,6 +221,47 @@ class TargetClaims:
             if epoch is None:
                 raise TargetClaimRefused("The target claim changed during takeover.")
             return TargetClaimGrant(target, epoch, digest, generation, key, expires_at)
+
+    async def reserve_once(
+        self, scope: RunScope, *, target: str, effect: str, intent: str, digest: str,
+        db: AsyncSession | None = None,
+    ) -> FindingReservation:
+        """Insert one permanent finding reservation; never renew or expire it."""
+        _validate(target, effect)
+        if len(intent) > 200:
+            raise TargetClaimRefused("The target claim intent is too long.")
+        generation, key = _policy(scope)
+        pair = {"effect": effect, "digest": digest}
+        async with self._session(db) as db:
+            row = await db.get(TargetClaim, target, populate_existing=True)
+            if row is not None:
+                if row.state != "remediation_held":
+                    raise TargetClaimRefused("The target is not available for a remediation reservation.")
+                return FindingReservation(target, row.epoch, "already_reserved")
+            expires_at = REMEDIATION_HOLD_EXPIRES_AT
+            db.add(TargetClaim(
+                target=target, epoch=1, actor_id=scope.actor_id, session_id=scope.session_id,
+                turn_id=scope.turn_id, intent=intent, effect=effect, digests=_admitted_json([pair]),
+                policy_generation=generation, policy_key=key, state="remediation_held",
+                expires_at=expires_at,
+            ))
+            try:
+                await db.flush()
+            except IntegrityError as error:
+                raise TargetClaimRefused("Another worker reserved this finding.") from error
+            return FindingReservation(target, 1, "reserved")
+
+    async def verify_finding_reservation(
+        self, scope: RunScope, *, target: str, intent: str, digest: str,
+    ) -> None:
+        generation, key = _policy(scope)
+        async with self._session(None) as db:
+            row = await db.get(TargetClaim, target)
+            if (row is None or row.state != "remediation_held" or row.intent != intent
+                    or (row.actor_id, row.session_id, row.turn_id) != (scope.actor_id, scope.session_id, scope.turn_id)
+                    or (row.policy_generation, row.policy_key) != (generation, key)
+                    or _admitted(row.digests) != [{"effect": "write", "digest": digest}]):
+                raise TargetClaimRefused("This run does not own the retained finding reservation.")
 
     async def verify(
         self, scope: RunScope, *, target: str, epoch: int, digest: str, effect: str,

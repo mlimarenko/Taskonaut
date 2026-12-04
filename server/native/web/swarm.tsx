@@ -2,9 +2,7 @@ import React, { useEffect, useId, useRef, useState } from "react"
 import { ExternalLink, MessageSquare, Orbit, Pause, Play, Square, Users } from "lucide-react"
 import Markdown from "react-markdown"
 import remarkGfm from "remark-gfm"
-import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
-import { Input } from "@/components/ui/input"
+import { Button, Checkbox, Input } from "@piping-space/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ApiError, csrfToken } from "./api"
 import { controlSwarm, getSwarm, type SwarmBoard } from "./generated/api"
@@ -52,8 +50,8 @@ export function SwarmSetup({ value, onChange, models, disabled }: {
     <p className="muted">{t("swarm.teamDescription")}</p>
     {models.length > 1 && <details><summary>{t("swarm.workerModels")} · {value.worker_models.length ? formatNumber(value.worker_models.length) : t("swarm.inheritCoordinator")}</summary>
       <div className="swarm-models">{models.map(model => <label key={model}>
-        <Checkbox disabled={disabled} checked={value.worker_models.includes(model)} onCheckedChange={checked => onChange({
-          ...value, worker_models: checked ? [...value.worker_models, model] : value.worker_models.filter(item => item !== model),
+        <Checkbox disabled={disabled} checked={value.worker_models.includes(model)} onChange={event => onChange({
+          ...value, worker_models: event.target.checked ? [...value.worker_models, model] : value.worker_models.filter(item => item !== model),
         })} />{model}
       </label>)}</div>
     </details>}

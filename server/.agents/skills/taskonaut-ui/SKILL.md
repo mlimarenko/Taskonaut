@@ -11,10 +11,10 @@ application has one design system, not a theme per screen.
 ## Shared owners
 
 - `frontend/theme.css` owns semantic light/dark colors, typography and sizing.
-- `frontend/components/ui` owns the remaining shadcn/Radix primitives (menus,
-  selects, checkboxes, alerts and similar). Buttons, dialogs, popovers, inputs,
-  textareas, tables and the action group come from the pinned `@piping-space/ui`
-  release; do not add a second implementation of those.
+- `frontend/components/ui` owns the remaining shadcn/Radix primitives (selects,
+  alerts and similar). Buttons, dialogs, popovers, dropdown menus, inputs,
+  checkboxes, textareas, tables and the action group come from the pinned
+  `@piping-space/ui` release.
 - `native/web` owns the workspace, Settings, panels and route-specific content.
 
 Use the compact blue/neutral semantic palette with the Medeo family that Piping
@@ -26,8 +26,9 @@ permission-aware navigation and accessible primitive patterns. A font-family
 name is not proof that a custom font binary loads: verify the emitted local font
 asset and preserve its license. Do not introduce external font requests.
 
-The workspace and Settings share a 224px navigation rail, 48px toolbar, solid
-reading surfaces, control geometry and 10px control radius. Use semantic tokens:
+Chat, Processes and Settings share one resizable desktop sidebar and one
+mobile drawer. Keep the 48px toolbar, solid reading surfaces and the Botron
+corner scale from the [component contract](../../../docs/shadcn-ui.md). Use semantic tokens:
 16px body and answer text, 14px controls, 12px minimum metadata, one 920px chat
 column with a responsive gutter, and 16px mobile inputs. Mobile navigation is a
 bounded overlay.

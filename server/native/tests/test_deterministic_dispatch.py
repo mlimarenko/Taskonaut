@@ -30,7 +30,7 @@ from taskonaut.agent_graph_models import (
     AgentGraphRun,
     AgentGraphVisit,
 )
-from taskonaut.agent_graph_predicates import evaluate_predicate
+from taskonaut.agent_graph_predicates import PredicateMissing, evaluate_predicate
 from taskonaut.agent_graph_service import AgentGraphs
 from taskonaut.contracts import Grant, RunScope
 from taskonaut.models import Base, Turn, User
@@ -236,7 +236,7 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "Undeclared"):
             self.graphs.resolve_inputs(bad, {"fetch": {"secret": 1}}, "prompt", manifest)
         bad = node.model_copy(update={"inputs": {"x": InputBinding(key="unknown")}})
-        with self.assertRaisesRegex(ValueError, "Unknown authored"):
+        with self.assertRaises(PredicateMissing):
             self.graphs.resolve_inputs(bad, {}, "prompt", manifest)
 
     async def test_input_resolution_combines_literals_and_prompt(self):

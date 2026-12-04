@@ -2,9 +2,8 @@ import type { catalogs } from "./i18n"
 
 /**
  * Settings sections: one owner of route ids, label keys, group order and entry
- * visibility. The workspace rail, the command palette, the overview and the
- * Settings navigation read this catalog instead of restating it. Icons and
- * markup stay with the surfaces that render them.
+ * visibility. The workspace rail, command palette and Settings overview read
+ * this catalog. Icons and markup stay with the surfaces that render them.
  *
  * Visibility is not authorization: a hidden entry only keeps a link out of the
  * navigation. The page itself still decides what a viewer may read or change.
@@ -24,7 +23,7 @@ export type SettingsPageId =
   | "usage"
 
 /** Heading a section is listed under. */
-export type SettingsGroupId = "Workflows" | "Integrations" | "Preferences" | "Administration"
+export type SettingsGroupId = "Workspace" | "Access" | "Knowledge" | "Reports"
 
 /** Catalog key of a label or description, resolved while rendering. */
 type TranslationKey = keyof typeof catalogs.en
@@ -41,6 +40,11 @@ export interface SettingsSection {
   adminOnly?: boolean
   /** Leads the overview landing screen. */
   primary?: boolean
+  /**
+   * Reached from a main section instead of the Settings list. The route still
+   * resolves and the page still mounts; only the Settings navigation omits it.
+   */
+  entry?: "processes"
 }
 
 /**
@@ -48,16 +52,16 @@ export interface SettingsSection {
  * them with {@link SETTINGS_GROUPS}; `#settings/<id>` addresses one directly.
  */
 export const SETTINGS_SECTIONS = [
-  { id: "general", labelKey: "settings.navGeneral", descriptionKey: "settings.navGeneralDescription", group: "Preferences", layout: "form" },
-  { id: "authentication", labelKey: "settings.navAuthentication", descriptionKey: "settings.navAuthenticationDescription", group: "Administration", layout: "form", adminOnly: true },
-  { id: "agent-graphs", labelKey: "settings.navGraphs", descriptionKey: "settings.navGraphsDescription", group: "Workflows", layout: "list", adminOnly: true, primary: true },
-  { id: "skills", labelKey: "settings.navSkills", descriptionKey: "settings.navSkillsDescription", group: "Workflows", layout: "list" },
-  { id: "automations", labelKey: "settings.navAutomations", descriptionKey: "settings.navAutomationsDescription", group: "Workflows", layout: "list" },
-  { id: "connections", labelKey: "settings.connections", descriptionKey: "settings.navConnectionsDescription", group: "Integrations", layout: "list", primary: true },
-  { id: "secrets", labelKey: "settings.navSecrets", descriptionKey: "settings.navSecretsDescription", group: "Integrations", layout: "list" },
-  { id: "users", labelKey: "settings.navUsers", descriptionKey: "settings.navUsersDescription", group: "Administration", layout: "list", adminOnly: true },
-  { id: "performance", labelKey: "settings.navPerformance", descriptionKey: "settings.navPerformanceDescription", group: "Administration", layout: "list", adminOnly: true },
-  { id: "usage", labelKey: "settings.navUsage", descriptionKey: "settings.navUsageDescription", group: "Administration", layout: "list", adminOnly: true },
+  { id: "general", labelKey: "settings.navGeneral", descriptionKey: "settings.navGeneralDescription", group: "Workspace", layout: "form" },
+  { id: "connections", labelKey: "settings.connections", descriptionKey: "settings.navConnectionsDescription", group: "Workspace", layout: "list", primary: true },
+  { id: "secrets", labelKey: "settings.navSecrets", descriptionKey: "settings.navSecretsDescription", group: "Workspace", layout: "list" },
+  { id: "users", labelKey: "settings.navUsers", descriptionKey: "settings.navUsersDescription", group: "Access", layout: "list", adminOnly: true },
+  { id: "authentication", labelKey: "settings.navAuthentication", descriptionKey: "settings.navAuthenticationDescription", group: "Access", layout: "form", adminOnly: true },
+  { id: "skills", labelKey: "settings.navSkills", descriptionKey: "settings.navSkillsDescription", group: "Knowledge", layout: "list" },
+  { id: "automations", labelKey: "settings.navAutomations", descriptionKey: "settings.navAutomationsDescription", group: "Knowledge", layout: "list" },
+  { id: "performance", labelKey: "settings.navPerformance", descriptionKey: "settings.navPerformanceDescription", group: "Reports", layout: "list", adminOnly: true },
+  { id: "usage", labelKey: "settings.navUsage", descriptionKey: "settings.navUsageDescription", group: "Reports", layout: "list", adminOnly: true },
+  { id: "agent-graphs", labelKey: "shell.processes", descriptionKey: "settings.navGraphsDescription", group: "Workspace", layout: "list", adminOnly: true, entry: "processes" },
 ] as const satisfies readonly SettingsSection[]
 
 export interface SettingsGroup {
@@ -67,10 +71,10 @@ export interface SettingsGroup {
 
 /** Groups in render order; a section is listed under the group it names. */
 export const SETTINGS_GROUPS = [
-  { id: "Workflows", labelKey: "settings.groupWorkflows" },
-  { id: "Integrations", labelKey: "settings.groupIntegrations" },
-  { id: "Preferences", labelKey: "settings.groupPreferences" },
-  { id: "Administration", labelKey: "settings.groupAdministration" },
+  { id: "Workspace", labelKey: "settings.groupWorkspace" },
+  { id: "Access", labelKey: "settings.groupAccess" },
+  { id: "Knowledge", labelKey: "settings.groupKnowledge" },
+  { id: "Reports", labelKey: "settings.groupReports" },
 ] as const satisfies readonly SettingsGroup[]
 
 /** Stored section names that resolve to another id, so existing bookmarks open their section. */
@@ -135,7 +139,7 @@ export function visibleSettingsSections(role: string): SettingsSection[] {
 export function settingsNavigation(role: string): { group: SettingsGroup; sections: SettingsSection[] }[] {
   const visible = visibleSettingsSections(role)
   return SETTINGS_GROUPS.flatMap(group => {
-    const sections = visible.filter(section => section.group === group.id)
+    const sections = visible.filter(section => section.group === group.id && !section.entry)
     return sections.length ? [{ group, sections }] : []
   })
 }

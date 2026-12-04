@@ -29,6 +29,8 @@ class _Route:
     account = None
     label = None
     provider = None
+    protocol = "responses"
+    decision_bound = None
 
     def authorize(self, role: str) -> None:
         if role not in {"admin", "member"}:

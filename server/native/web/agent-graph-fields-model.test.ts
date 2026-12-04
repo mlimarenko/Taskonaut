@@ -1,9 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { AgentGraphDefinitionOutput } from "./generated/api"
-import { graphIdentifierPattern, graphToolRows, setConnectorToolsDefault, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model.ts"
+import { declaredTerminalMap, graphIdentifierPattern, graphToolRows, setConnectorToolsDefault, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model.ts"
 
 type Node = Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "agent" }>
+type Subflow = Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "subworkflow" }>
 type Tool = Node["tools"][number]
 
 const builtin: Tool = { kind: "builtin", name: "read_file", required: false }
@@ -16,6 +17,20 @@ function node(overrides: Partial<Node> = {}): Node {
     limits: { visits: 1, inference_requests: 1, deadline_seconds: 60 },
     selection: { model: "deepseek", effort: null }, instructions: "", tools: [builtin],
     context: null, connector_tools_default: false, connector_reads_only: false, ...overrides,
+  }
+}
+
+function subflow(overrides: Partial<Subflow> = {}): Subflow {
+  return {
+    id: "fan", kind: "subworkflow", label: "Fan", inputs: {}, outputs: ["results"],
+    outcomes: ["done", "failed"], limits: { visits: 8, inference_requests: 8, deadline_seconds: 600 },
+    graph_id: "child", revision: 1, fan_out: null, on_error: "collect", workspace: "none",
+    success_outcome: "done", failure_outcome: "failed", max_attempts: 2,
+    terminal_maps: {
+      finish: { outcome: "success", outputs: ["draft"], rework: false },
+      stop: { outcome: "failure", outputs: ["draft"], rework: false },
+    },
+    ...overrides,
   }
 }
 
@@ -99,4 +114,32 @@ test("the graph identifier pattern compiles under the browser v flag", () => {
   const pattern = new RegExp(`^(?:${graphIdentifierPattern})$`, "v")
   for (const value of ["foo", "foo-bar", "foo_bar1"]) assert.equal(pattern.test(value), true, value)
   for (const value of ["Foo", "1foo", "foo bar", "a".repeat(65)]) assert.equal(pattern.test(value), false, value)
+})
+
+test("subworkflow attempts stay inside the declared bound", () => {
+  assert.equal(setSubworkflowMaxAttempts(subflow(), 3).max_attempts, 3)
+  assert.equal(setSubworkflowMaxAttempts(subflow(), 0).max_attempts, 1)
+  assert.equal(setSubworkflowMaxAttempts(subflow(), 99).max_attempts, 8)
+  assert.equal(setSubworkflowMaxAttempts(subflow(), 2.9).max_attempts, 2)
+})
+
+test("a single attempt clears authored rework only on failure terminals", () => {
+  const next = setSubworkflowMaxAttempts(subflow({
+    terminal_maps: {
+      finish: { outcome: "success", outputs: [], rework: false },
+      stop: { outcome: "failure", outputs: [], rework: true },
+    },
+  }), 1)
+  assert.equal(next.max_attempts, 1)
+  assert.equal(declaredTerminalMap(next.terminal_maps.stop)?.rework, false)
+  assert.equal(declaredTerminalMap(next.terminal_maps.finish)?.outcome, "success")
+})
+
+test("rework is only selectable on a failure terminal with a second attempt", () => {
+  const enabled = setSubworkflowTerminalRework(subflow(), "stop", true)
+  assert.equal(declaredTerminalMap(enabled.terminal_maps.stop)?.rework, true)
+  assert.equal(declaredTerminalMap(setSubworkflowTerminalRework(subflow(), "finish", true).terminal_maps.finish)?.rework, false, "a success terminal never gains rework")
+  assert.equal(setSubworkflowTerminalRework(subflow({ max_attempts: 1 }), "stop", true).max_attempts, 1)
+  assert.equal(declaredTerminalMap(setSubworkflowTerminalRework(subflow({ max_attempts: 1 }), "stop", true).terminal_maps.stop)?.rework, false)
+  assert.equal(declaredTerminalMap({ outcome: "opaque" }), null)
 })

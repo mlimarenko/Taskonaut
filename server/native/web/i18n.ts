@@ -5,12 +5,15 @@ import { en as commonEn, ru as commonRu } from "./locales/common.ts"
 import { en as chatEn, ru as chatRu } from "./locales/chat.ts"
 import { en as settingsEn, ru as settingsRu } from "./locales/settings.ts"
 import { en as workspaceEn, ru as workspaceRu } from "./locales/workspace.ts"
+import { en as parametersEn, ru as parametersRu } from "./locales/graph-parameters.ts"
+import { en as graphRunEn, ru as graphRunRu } from "./locales/graph-run.ts"
 import { en as usageEn, ru as usageRu } from "./locales/usage.ts"
+import { en as shellEn, ru as shellRu } from "./locales/shell.ts"
 import { isLocale, preferredLanguages, publicStorage, readPublicLocale, resolveLocale, type Locale } from "./locale-preference.ts"
 
 export const catalogs = {
-  en: { ...commonEn, ...chatEn, ...settingsEn, ...workspaceEn, ...usageEn },
-  ru: { ...commonRu, ...chatRu, ...settingsRu, ...workspaceRu, ...usageRu },
+  en: { ...commonEn, ...chatEn, ...settingsEn, ...workspaceEn, ...parametersEn, ...graphRunEn, ...usageEn, ...shellEn },
+  ru: { ...commonRu, ...chatRu, ...settingsRu, ...workspaceRu, ...parametersRu, ...graphRunRu, ...usageRu, ...shellRu },
 } as const
 
 declare module "i18next" {
@@ -84,14 +87,26 @@ export class InterfaceError extends Error {
 }
 
 // Exact application-owned turn messages only; unknown diagnostics stay verbatim.
+export const inferenceRateLimitMessage = "Check Activity to see what already ran before another request. The model gateway reported a rate limit for this step, so it may have stopped before or during the model response." as const
+export const inferenceOverloadMessage = "Check Activity to see what already ran before another request. The model gateway reported an overload for this step, so it may have stopped before or during the model response." as const
+
 const turnFailureKeys = {
   "The agent could not complete this turn. Inspect the saved activity before repeating a possibly completed action.": "workspace.turnFailureGeneric",
+  [inferenceRateLimitMessage]: "workspace.turnFailureRateLimit",
+  [inferenceOverloadMessage]: "workspace.turnFailureOverload",
 } as const
 
 /** Localize a known application-owned turn failure without rewriting other diagnostics. */
 export function localizedTurnError(message: string | null | undefined): string {
   if (!message) return ""
   return Object.hasOwn(turnFailureKeys, message) ? t(turnFailureKeys[message as keyof typeof turnFailureKeys]) : message
+}
+
+/** The exact notices own a distinct safe next step from unknown outcomes. */
+export function turnFailureNotice(message: string | null | undefined): "rate-limit" | "overload" | null {
+  if (message === inferenceRateLimitMessage) return "rate-limit"
+  if (message === inferenceOverloadMessage) return "overload"
+  return null
 }
 
 /** Localize the explanation, never modify provider text or infer meaning from it. */

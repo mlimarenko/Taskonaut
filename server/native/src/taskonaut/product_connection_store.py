@@ -18,6 +18,7 @@ QUERIES = {
     "SELECT * FROM personal_slack_grants WHERE owner_id=? AND instance_id=?": "personal_slack_grants",
     "SELECT * FROM personal_slack_grants WHERE owner_id=? ORDER BY instance_id": "personal_slack_grants",
     "SELECT encrypted FROM github_app WHERE instance_id=?": "github_app",
+    "SELECT * FROM github_repositories WHERE instance_id=? AND installation_id=?": "github_repositories",
     "SELECT login_policy,revision FROM authentication_policy WHERE id=1": "authentication_policy",
 }
 

@@ -70,14 +70,10 @@ repeat the same pre-wait check.
 
 ## Qualification
 
-```sh
-uv sync --frozen
-uv run --frozen --directory native ruff check src
-uv run --frozen --directory native pyright
-```
+Run the [native source checks](verification.md#source-validation) from the repository root.
 
-The budget, contention, dispatch-capacity and replay modules referenced by
-earlier revisions are no longer in the repository. Observe those properties
+The repository has capacity tests, including `test_runner_capacity.py`, but they
+do not establish the database contention and replay properties below. Observe them
 against a disposable PostgreSQL destination and a real local Temporal server
 through the actual self-hosted application: hold a writer or pool connection and
 confirm the other request waits on the database instead of blocking the event

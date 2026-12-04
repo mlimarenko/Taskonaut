@@ -1,12 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react"
 import { CalendarClock, ChevronLeft, History, Plus, RefreshCw, Search, Trash2 } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Textarea } from "@/components/ui/textarea"
-import { Checkbox } from "@/components/ui/checkbox"
+import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow, Textarea } from "@piping-space/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { automationDefaultSchedule, automationEventFields, automationFieldLabel, automationFieldPlaceholder, automationSetupNote, automationSourceLabel, automationTriggers } from "./automation-helpers.js"
 import { automationHistoryMerge, automationRunStatus, automationTiming } from "./automation-helpers.js"
 import { ApiError, csrfToken } from "./api"
@@ -20,7 +15,7 @@ import {
   testProductAutomationEvent, updateProductAutomation, listSessions, type SessionListItem,
 } from "./generated/api"
 import {
-  AutomationRequestKeys, automationActions, automationBlocker, automationEditRevision, automationEditorKey, automationReadFailureData, automationMetadata, automationSamplePayload, automationStatus, calendarFrequencies, changeAutomationEvent, changeAutomationEventField, changeAutomationRepository, eventFieldVisible, historySessionHash, isAutomationProvider,
+  AutomationRequestKeys, automationActions, automationBlocker, automationEditRevision, automationEditorKey, automationReadFailureData, automationMetadata, automationSamplePayload, automationStatus, calendarFrequencies, changeAutomationEvent, changeAutomationEventField, changeAutomationRepository, eventFieldVisible, historySessionHash, initialWebhookMapping, isAutomationProvider,
   onceUtcInput, onceUtcInstant, validateAutomation,
   type AutomationDefinition, type AutomationHistoryPage, type AutomationInventory, type AutomationPreview,
   type AutomationSchedule, type AutomationTiming, type AutomationTrigger, type AutomationEvent, type ProductAutomation, type AutomationRunResult,
@@ -134,8 +129,8 @@ export function ProductAutomationsPage({ userId }: { userId: string }) {
     {state.data && <><ProductListCount shown={rows.length} note={state.data.next_offset !== null ? t("automation.moreAvailable") : undefined} />
       {rows.length ? <ProductAutomationList rows={rows} onReview={id => open("review", id)} /> : <ProductListEmpty kind={search || filter !== "all" ? "filter" : "records"}
         title={search || filter !== "all" ? t("automation.noMatches") : t("automation.noSaved")}
-        description={search || filter !== "all" ? t("automation.tryAnotherSearch") : t("automation.createHelp")}
-        action={search || filter !== "all" ? <Button variant="outline" onClick={() => { setSearch(""); setFilter("all") }}>{t("automation.clearFilters")}</Button> : undefined} />}
+        description={search || filter !== "all" ? t("automation.tryAnotherSearch") : state.data?.capabilities?.create === true ? t("automation.createHelp") : t("automation.createUnavailableHelp")}
+        action={search || filter !== "all" ? <Button variant="outline" onClick={() => { setSearch(""); setFilter("all") }}>{t("automation.clearFilters")}</Button> : state.data?.capabilities?.create === true ? <Button onClick={() => open("new")}><Plus size={16} />{t("automation.create")}</Button> : undefined} />}
       {state.data.next_offset !== null && <Button className="pa-load-more" variant="outline" disabled={state.loading} onClick={() => setPages(value => value + 1)}>{t("automation.loadMore")}</Button>}
     </>}
       {dialog && <AutomationDialog key={dialog.id ?? "new"} mode={dialog.mode} id={dialog.id} canCreate={state.data?.capabilities?.create === true} eventChoices={state.data?.event_choices ?? {}}
@@ -212,7 +207,7 @@ function AutomationSchedulePanel({ preview, onClose }: { preview: AutomationPrev
       })}</dd>
     </dl>
     <h4>{t("automation.occurrencesTitle")}</h4>
-    {schedule.occurrences.length ? <div className="ns-table" role="region" aria-label={t("automation.occurrencesTitle")} tabIndex={0}>
+    {schedule.occurrences.length ? <TableRegion className="ns-table" aria-label={t("automation.occurrencesTitle")}>
       <Table><TableHeader><TableRow>{manyTriggers && <TableHead>{t("automation.triggerColumn")}</TableHead>}<TableHead>{t("automation.localTime")}</TableHead><TableHead>{t("automation.utcTime")}</TableHead><TableHead>{t("automation.dstColumn")}</TableHead></TableRow></TableHeader>
         <TableBody>{schedule.occurrences.map((item, index) => <TableRow key={`${item.trigger_id}:${item.utc}:${index}`}>
           {manyTriggers && <TableCell>{t("automation.triggerNumber", { number: formatNumber(triggerNumber.get(item.trigger_id) ?? 0) })}</TableCell>}
@@ -220,7 +215,7 @@ function AutomationSchedulePanel({ preview, onClose }: { preview: AutomationPrev
           <TableCell>{utcClock(item.utc)}</TableCell>
           <TableCell>{dst[item.dst]}</TableCell>
         </TableRow>)}</TableBody></Table>
-    </div> : <p className="ns-muted">{t("automation.noOccurrences")}</p>}
+    </TableRegion> : <p className="ns-muted">{t("automation.noOccurrences")}</p>}
     {schedule.gaps.length > 0 && <ul className="pa-gaps">{schedule.gaps.map((gap, index) => <li key={`${gap.trigger_id}:${gap.local}:${index}`}>{t("automation.dstGap", { time: wallClock(gap.local) })}</li>)}</ul>}
     <h4>{t("automation.lastOutcome")}</h4>
     {last ? <dl>
@@ -343,9 +338,9 @@ function EventTools({ preview, busy, version, onSetup }: {
         <WorkflowErrors error={testError} />
       </form>
     </details>}
-    {Boolean(resource.data?.deliveries.length) && <details><summary>{t("automation.recentDeliveries")}</summary><div className="ns-table" role="region" aria-label={t("automation.recentDeliveries")} tabIndex={0}><Table><TableHeader><TableRow><TableHead>{t("automation.received")}</TableHead><TableHead>{t("settings.status")}</TableHead><TableHead>{t("automation.detail")}</TableHead></TableRow></TableHeader><TableBody>
+    {Boolean(resource.data?.deliveries.length) && <details><summary>{t("automation.recentDeliveries")}</summary><TableRegion className="ns-table" aria-label={t("automation.recentDeliveries")}><Table><TableHeader><TableRow><TableHead>{t("automation.received")}</TableHead><TableHead>{t("settings.status")}</TableHead><TableHead>{t("automation.detail")}</TableHead></TableRow></TableHeader><TableBody>
       {resource.data!.deliveries.map((row, index) => <TableRow key={`${row.received_at}:${index}`}><TableCell>{timeLabel(row.received_at)}</TableCell><TableCell>{automationRunStatus({ status: row.status, outcome: row.status })}</TableCell><TableCell>{row.detail || "—"}</TableCell></TableRow>)}
-    </TableBody></Table></div></details>}
+    </TableBody></Table></TableRegion></details>}
   </section>
 }
 
@@ -410,7 +405,7 @@ function AutomationDialog({ id, mode, canCreate, eventChoices, onMode, onSaved, 
   }
   const ready = preview.data, actions = ready ? automationActions(ready) : null
   const caps = ready?.capabilities
-  return <Dialog open onOpenChange={open => { if (!open && !pending.current) onClose() }}><DialogContent className="native-settings-dialog pa-dialog"
+  return <Dialog open onOpenChange={open => { if (!open && !pending.current) onClose() }}><DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="native-settings-dialog pa-dialog"
     onEscapeKeyDown={event => { if (pending.current) event.preventDefault() }}
     onCloseAutoFocus={event => { event.preventDefault(); if (opener.current?.isConnected) opener.current.focus({ preventScroll: true }) }}>
     <DialogHeader><DialogTitle ref={title} tabIndex={-1}>{mode === "new" ? t("automation.create") : mode === "edit" ? t("automation.editAutomation") : ready?.definition.name || t("automation.reviewAutomation")}</DialogTitle>
@@ -510,16 +505,82 @@ export function TimingFields({ timing, onChange, disabled, label }: { timing: Au
 
 function CheckField({ label, checked, disabled, onChange }: { label: string; checked: boolean; disabled: boolean; onChange: (value: boolean) => void }) {
   const id = useId()
-  return <div className="pa-check"><Checkbox id={id} checked={checked} disabled={disabled} onCheckedChange={value => onChange(value === true)} /><label htmlFor={id}>{label}</label></div>
+  return <div className="pa-check"><Checkbox id={id} checked={checked} disabled={disabled} onChange={event => onChange(event.target.checked)} /><label htmlFor={id}>{label}</label></div>
 }
 
 const eventFieldLimits: Record<string, number> = {
   session_id: 36, repository: 200, team_id: 36, assignee_id: 128, label_id: 36, label: 100, channel_id: 32,
-  text_contains: 200, text_starts_with: 200, reaction: 100, action: 80, status: 100, conclusion: 60,
-  branch: 200, project: 100, epic: 100, service_id: 100, urgency: 30, payload_pattern: 500,
+  text_contains: 200, text_starts_with: 200, mention: 255, reaction: 100, action: 80, status: 100, conclusion: 60,
+  branch: 200, project: 100, epic: 100, service_id: 100, urgency: 30, payload_pattern: 500, account: 2048,
 }
-export function EventFields({ event, choices, disabled, onChange }: {
+type WebhookMapping = NonNullable<AutomationEvent["webhook_mapping"]>
+const webhookTypes = ["string", "integer", "boolean"] as const
+
+function WebhookMappingFields({ mapping, disabled, onChange }: {
+  mapping: WebhookMapping; disabled: boolean; onChange: (mapping: WebhookMapping) => void
+}) {
+  const { t } = useI18n()
+  const id = useId()
+  const showPath = (path: readonly string[]) => path.map(part => part.replaceAll("~", "~0").replaceAll("/", "~1")).join("/")
+  const readPath = (value: string) => value.split("/").map(part => part.replaceAll("~1", "/").replaceAll("~0", "~"))
+  const typeChoices = webhookTypes.map(value => ({
+    value,
+    label: t(value === "string" ? "automation.webhookString" : value === "integer" ? "automation.webhookInteger" : "automation.webhookBoolean"),
+  }))
+  const changeInput = (index: number, patch: Partial<WebhookMapping["inputs"][number]>) =>
+    onChange({ ...mapping, inputs: mapping.inputs.map((input, i) => i === index ? { ...input, ...patch } : input) })
+  return <div className="pa-event-fields">
+    <p id={`${id}-help`} className="ns-field-hint">{t("automation.webhookPathHelp")}</p>
+    <div className="pa-timing">{([
+      ["event_path", "automation.webhookEventPath"], ["resource_path", "automation.webhookResourcePath"],
+      ["version_path", "automation.webhookVersionPath"],
+    ] as const).map(([field, label]) => <div className="ns-field" key={field}>
+      <label htmlFor={`${id}-${field}`}>{t(label)}</label>
+      <Input id={`${id}-${field}`} required disabled={disabled} aria-describedby={`${id}-help`}
+        value={showPath(mapping[field] ?? [])} onChange={event => onChange({ ...mapping, [field]: readPath(event.target.value) })} />
+    </div>)}
+      <div className="ns-field">
+        <label htmlFor={`${id}-response`}>{t("automation.webhookResponseCode")}</label>
+        <Choice id={`${id}-response`} label={t("automation.webhookResponseCode")} value={String(mapping.success_status ?? 202)}
+          disabled={disabled} options={[{ value: "202", label: "202" }, { value: "200", label: "200" }]}
+          onChange={value => onChange({ ...mapping, success_status: value === "200" ? 200 : 202 })} />
+      </div>
+    </div>
+    {mapping.inputs.map((item, index) => <fieldset className="pa-timing" key={index} disabled={disabled}>
+      <legend>{t("automation.webhookInput", { number: index + 1 })}</legend>
+      <div className="ns-field">
+        <label htmlFor={`${id}-${index}-name`}>{t("automation.webhookInputName")}</label>
+        <Input id={`${id}-${index}-name`} required pattern="[A-Za-z][A-Za-z0-9_]{0,63}" maxLength={64}
+          value={item.name} onChange={event => changeInput(index, { name: event.target.value })} />
+      </div>
+      <div className="ns-field">
+        <label htmlFor={`${id}-${index}-path`}>{t("automation.webhookInputPath")}</label>
+        <Input id={`${id}-${index}-path`} required value={showPath(item.path)}
+          onChange={event => changeInput(index, { path: readPath(event.target.value) })} />
+      </div>
+      <div className="ns-field">
+        <label htmlFor={`${id}-${index}-type`}>{t("automation.webhookInputType")}</label>
+        <Choice id={`${id}-${index}-type`} label={t("automation.webhookInputType")} value={item.type}
+          disabled={disabled} options={typeChoices} onChange={value => {
+            const type = webhookTypes.find(type => type === value)
+            if (type) changeInput(index, { type })
+          }} />
+      </div>
+      <Button type="button" variant="ghost" size="sm" disabled={disabled || mapping.inputs.length === 1}
+        onClick={() => onChange({ ...mapping, inputs: mapping.inputs.filter((_, i) => i !== index) })}>
+        {t("automation.webhookRemoveInput", { number: index + 1 })}
+      </Button>
+    </fieldset>)}
+    <div><Button type="button" variant="outline" size="sm" disabled={disabled || mapping.inputs.length >= 32}
+      onClick={() => onChange({ ...mapping, inputs: [...mapping.inputs, { name: "", path: [], type: "string" }] })}>
+      {t("automation.webhookAddInput")}
+    </Button></div>
+  </div>
+}
+
+export function EventFields({ event, choices, disabled, requireWebhookMapping = false, onChange }: {
   event: AutomationEvent; choices: [string, string][]; disabled: boolean; onChange: (event: AutomationEvent) => void
+  requireWebhookMapping?: boolean
 }) {
   const { t } = useI18n()
   const id = useId()
@@ -529,12 +590,22 @@ export function EventFields({ event, choices, disabled, onChange }: {
     <div className="ns-field"><label htmlFor={`${id}-event`}>{t("automation.event")}</label>{event.provider === "webhook"
       ? <Input id={`${id}-event`} required maxLength={80} value={event.event} disabled={disabled} placeholder={t("automation.anyEventPlaceholder")} onChange={input => onChange(changeAutomationEvent(event, input.target.value))} />
       : <Choice id={`${id}-event`} label={t("automation.eventType")} value={event.event} options={options} disabled={disabled} onChange={value => onChange(changeAutomationEvent(event, value))} />}</div>
-    <div className="pa-timing">{(Object.hasOwn(automationEventFields, event.provider) ? automationEventFields[event.provider] : []).filter(([field]) => eventFieldVisible(event, field)).map(([field, label, placeholder, required]) => <div className="ns-field" key={field}>
-      <label htmlFor={`${id}-${field}`}>{automationFieldLabel(label)}</label><Input id={`${id}-${field}`} type={field === "priority" ? "number" : "text"} min={field === "priority" ? 0 : undefined} max={field === "priority" ? 4 : undefined} step={field === "priority" ? 1 : undefined}
+    {event.provider === "webhook" && !requireWebhookMapping && <CheckField label={t("automation.webhookMapInputs")} checked={Boolean(event.webhook_mapping)}
+      disabled={disabled} onChange={checked => onChange({
+        ...event, event: checked && event.event === "*" ? "" : event.event,
+        payload_pattern: "", webhook_mapping: checked ? initialWebhookMapping() : null,
+      })} />}
+    {event.webhook_mapping && event.provider === "webhook" && <WebhookMappingFields mapping={event.webhook_mapping} disabled={disabled}
+      onChange={webhook_mapping => onChange({ ...event, webhook_mapping })} />}
+    <div className="pa-timing">{(Object.hasOwn(automationEventFields, event.provider) ? automationEventFields[event.provider] : []).filter(([field]) => (event.provider === "planfix" || !event.webhook_mapping) && eventFieldVisible(event, field)).map(([field, label, placeholder, required]) => {
+      const numeric = field === "priority" || field === "repository_id"
+      return <div className="ns-field" key={field}>
+      <label htmlFor={`${id}-${field}`}>{automationFieldLabel(label)}</label><Input id={`${id}-${field}`} type={numeric ? "number" : "text"} min={field === "priority" ? 0 : numeric ? 1 : undefined} max={field === "priority" ? 4 : numeric ? Number.MAX_SAFE_INTEGER : undefined} step={numeric ? 1 : undefined}
         required={field === "reaction" ? event.event === "reaction.added" : field === "repository" && event.provider === "github" && typeof event.repository_id === "number" ? false : required}
         maxLength={eventFieldLimits[field]} placeholder={automationFieldPlaceholder(placeholder)} disabled={disabled} value={typeof event[field] === "string" || typeof event[field] === "number" ? String(event[field]) : ""}
-        onChange={input => onChange(changeAutomationEventField(event, field, field === "priority" ? input.target.value === "" ? null : Number(input.target.value) : input.target.value))} />
-    </div>)}</div>
+        onChange={input => onChange(changeAutomationEventField(event, field, numeric ? Number.isSafeInteger(input.target.valueAsNumber) ? input.target.valueAsNumber : null : input.target.value))} />
+      </div>
+    })}</div>
     {["slack", "github", "gitlab"].includes(event.provider) && eventFieldVisible(event, "sender_type") && <div className="ns-field"><label htmlFor={`${id}-sender`}>{t("automation.sender")}</label><Choice id={`${id}-sender`} label={t("automation.eventSender")} value={typeof event.sender_type === "string" ? event.sender_type : "any"} disabled={disabled} options={[{ value: "any", label: t("automation.anyone") }, { value: "human", label: t("automation.peopleOnly") }, { value: "bot", label: t("automation.botsOnly") }]} onChange={value => onChange(changeAutomationEventField(event, "sender_type", value))} /></div>}
     {event.provider === "slack" && eventFieldVisible(event, "include_thread_replies") && <CheckField label={t("automation.includeThreadReplies")} checked={event.include_thread_replies === true} disabled={disabled} onChange={value => onChange({ ...event, include_thread_replies: value })} />}
     {event.provider === "session" && <p className="ns-field-hint">{t("automation.sessionEventHelp")}</p>}

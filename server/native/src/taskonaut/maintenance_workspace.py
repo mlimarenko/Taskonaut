@@ -20,11 +20,11 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from .answer_settlement import transient_checkpoint_error
-from .contracts import PreparedTurn
+from .contracts import PreparedTurn, RunScope
 from .history_handoff import AgentCheckpoint, CheckpointSave, save_history_checkpoint
 from .models import Event, Session, Turn, now
 from .product_continuation_errors import preparation_blocked
-from .product_drain import DrainDecision
+from .product_drain import DrainDecision, checkpoint_owner
 from .product_drain_models import ProductDrainReceipt, ProductDrainState
 from .workspace_providers import COMPUTER_PROVIDERS
 from .workspace_recovery import (
@@ -180,7 +180,9 @@ async def record_capture(runtime: Runtime, identity: str, image_id: str) -> None
 
 
 @activity.defn(name="taskonaut_maintenance_boundary_v1")
-async def maintenance_boundary(turn_id: str, boundary: str) -> DrainDecision:
+async def maintenance_boundary(
+    turn_id: str, boundary: str, scope: RunScope | None = None,
+) -> DrainDecision:
     """Observe intent; a graph without its filesystem is never a safe park."""
     from .runtime import current
 
@@ -191,17 +193,32 @@ async def maintenance_boundary(turn_id: str, boundary: str) -> DrainDecision:
     info = activity.info()
     if not info.workflow_id or not info.workflow_run_id:
         raise PermissionError("Maintenance requires a workflow execution.")
-    async with runtime.database.sessions() as db:
-        turn = await db.get(Turn, turn_id)
-        if turn is None or not turn.preparation:
-            raise PermissionError("Maintenance requires the original preparation.")
-        prepared = TypeAdapter(PreparedTurn).validate_json(runtime.security.unseal(turn.preparation))
-    await runtime.database.authorize_scope(prepared.scope)
     async with runtime.database.sessions.begin() as db:
         state = await db.get(ProductDrainState, 1, with_for_update={"read": True})
         turn = await db.get(Turn, turn_id)
-        if state is None or turn is None or turn.workflow_id != info.workflow_id:
+        if state is None or turn is None:
             raise preparation_blocked("workspace_checkpoint_missing")
+        owner = await checkpoint_owner(db, turn, info.workflow_id, runtime.database.graphs, state)
+        if owner is None:
+            raise preparation_blocked("workspace_checkpoint_missing")
+        if owner != "parent":
+            if owner.invocation_id is not None:
+                # A durable SDK subworkflow child cannot park the root and does
+                # not read the root preparation.
+                return DrainDecision(state.generation, state.paused)
+            if scope is None or scope.graph != owner:
+                raise PermissionError("Maintenance requires the current root visit binding.")
+            if scope.turn_id == turn_id:
+                await runtime.database.authorize_scope(scope, db=db)
+            else:
+                from .agent_graph_evidence_session import authorize_evidence_workflow
+
+                await authorize_evidence_workflow(db, runtime.database, scope, turn_id, info.workflow_id)
+            return DrainDecision(state.generation, state.paused)
+        if scope is not None or not turn.preparation:
+            raise PermissionError("Maintenance requires the original preparation.")
+        prepared = TypeAdapter(PreparedTurn).validate_json(runtime.security.unseal(turn.preparation))
+        await runtime.database.authorize_scope(prepared.scope, db=db)
         if state.paused:
             await service._park(
                 db, turn.id, state.generation, workflow_id=info.workflow_id,

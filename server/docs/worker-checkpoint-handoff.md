@@ -105,14 +105,9 @@ persisted workflow state before changing routing or retrying an operation.
 
 ## Verification
 
-```sh
-uv run --frozen --directory native ruff check src
-uv run --frozen --directory native pyright
-```
+Run the [native source checks](verification.md#source-validation) from the repository root.
 
-The handoff regression modules are no longer in the repository. The two-release
-qualification now uses a real local Temporal server and two deployments; observe
-that:
+For the handoff itself, use a local Temporal server and two deployments. Verify that:
 
 - Routing new work to green leaves an active blue model call pinned.
 - A source-scoped request crosses exactly one settled checkpoint.

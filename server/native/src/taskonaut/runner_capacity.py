@@ -109,9 +109,12 @@ class RunnerCapacity:
         settings = self.database.settings
         if settings.runner_public_readiness_file is None:
             return
+        token_file = settings.runner_identity_token_file
+        if token_file is None:
+            raise WorkspaceUnavailableError("The managed runner control credential is unavailable")
         try:
             read_installation_readiness(settings.runner_public_readiness_file, settings.installation_id)
-            read_control_token(settings.runner_identity_token_file)
+            read_control_token(token_file)
         except (OSError, TypeError, ValueError) as exc:
             raise WorkspaceUnavailableError(
                 "The managed runner control credential is unavailable"

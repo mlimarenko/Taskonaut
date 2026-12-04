@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Archive, ArchiveRestore, ChevronDown, FolderPlus, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, PanelRightOpen, Pencil, Pin, PinOff, Trash2 } from "lucide-react"
+import { Archive, ChevronDown, FolderPlus, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, Pencil, Pin, Trash2 } from "lucide-react"
 import { Button, Popover, PopoverContent, PopoverTrigger } from "@piping-space/ui"
 import { ActionItem, ActionMenu, SessionMenu, sessionHash, sessionIsReadOnly, sessionKey, useSessionActions } from "./session-actions"
 import type { SessionFolder, SidebarSession } from "./session-actions"
@@ -36,6 +36,26 @@ const pullRequestStates = {
   merged: { label: "nav.prMerged", plural: "nav.mergedPullRequests", Icon: GitMerge },
   closed: { label: "nav.prClosed", plural: "nav.closedPullRequests", Icon: GitPullRequestClosed },
 } as const
+
+function sharedTitlePrefixes(sessions: readonly SidebarSession[]) {
+  const titles = [...new Set(sessions.map(session => session.title))].sort()
+  const offsets = new Map<string, number>()
+  for (let index = 1; index < titles.length; index += 1) {
+    const previous = titles[index - 1], title = titles[index]
+    let shared = 0
+    while (shared < previous.length && previous[shared] === title[shared]) shared += 1
+    if (shared < 32) continue
+    // Keep the first distinguishing word, rather than a fixed suffix which
+    // might be identical too. The full title remains the link's name.
+    for (const value of [previous, title]) {
+      if (shared >= value.length) continue
+      const start = value.lastIndexOf(" ", shared) + 1
+      const offset = start > shared - 16 ? start : shared
+      offsets.set(value, Math.max(offsets.get(value) ?? 0, offset))
+    }
+  }
+  return offsets
+}
 
 function pullRequestState(pr: PullRequestSummary) {
   if (!pr.accessible || !pr.url || pr.state === "unknown") return null
@@ -102,6 +122,7 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
 }) {
   const { t } = useI18n()
   const { openEditor, edit, busy, userId: actionsUserId } = useSessionActions()
+  const titleOffsets = useMemo(() => sharedTitlePrefixes(sessions), [sessions])
   const activeDrag = useRef<SessionDrag | null>(null)
   const current = useRef<SidebarDragContext>({ userId, actionsUserId, view, busy, sessions, folders })
   current.current = { userId, actionsUserId, view, busy, sessions, folders }
@@ -251,6 +272,7 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
       if (row.surface === "slack") metaItems.push(<img className="session-slack-logo" src={slackLogo} width={14} height={14} alt={t('nav.slackConversation')} title={t('nav.slackConversation')} />)
       const openAside = !readOnly && !row.deleted && row.parent_session_id && onOpenSideChat
         ? () => onOpenSideChat(row) : undefined
+      const offset = titleOffsets.get(row.title)
       return <div key={key} className="session-branch">
       <div data-session-key={key} draggable={!busy && view !== "deleted" && userId === actionsUserId && movableSession(row)}
         onDragStart={event => startDrag(event, row)} onDragEnd={clearDrag}
@@ -262,16 +284,13 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
         <ChevronDown className={expanded ? "" : "closed"} size={12} />
       </Button>}
       <a draggable={false} href={row.deleted || row.deleting ? undefined : `#${sessionHash(row)}`} title={row.title} aria-label={`${row.title} — ${statusLabel}`} aria-current={active && !row.deleted && !row.deleting ? "page" : undefined}>
-        <span className="session-title">{row.title}</span>
+         {offset === undefined ? <span className="session-title">{row.title}</span> :
+           <span className="session-title session-title-distinct" aria-hidden="true">
+             <span>{row.title.slice(0, offset).trimEnd()}…</span>
+             <span>… {row.title.slice(offset).trimStart()}</span>
+           </span>}
       </a>
       <div className="session-row-actions">
-        {openAside && <Button type="button" variant="ghost" size="icon-xs" aria-label={t('nav.openSideChatFor', { name: row.title })} title={t('nav.openSideChat')} onClick={openAside}><PanelRightOpen /></Button>}
-        {!readOnly && !row.deleted && depth === 0 && <>
-          <Button type="button" variant="ghost" size="icon-xs" disabled={busy} aria-label={t(row.pinned ? 'nav.unpinNamed' : 'nav.pinNamed', { name: row.title })} aria-pressed={Boolean(row.pinned)} title={row.pinned ? t('nav.unpinSession') : t('nav.pinSession')}
-            onClick={() => void edit(row, { pinned: !row.pinned }, () => translate(row.pinned ? 'nav.sessionUnpinned' : 'nav.sessionPinned'))}>{row.pinned ? <PinOff /> : <Pin />}</Button>
-          <Button type="button" variant="ghost" size="icon-xs" disabled={busy || !(row.can_manage ?? row.owner_id === userId)} aria-label={t(row.archived ? 'nav.restoreNamed' : 'nav.archiveNamed', { name: row.title })}
-            title={!(row.can_manage ?? row.owner_id === userId) ? t('nav.ownerArchive') : row.archived ? t('nav.restoreArchive') : t('nav.archiveSession')} onClick={() => openEditor({ action: "archive", session: row })}>{row.archived ? <ArchiveRestore /> : <Archive />}</Button>
-        </>}
         <SessionMenu session={row} onOpenSideChat={openAside} />
       </div>
       <span className={`session-indicator ${indicatorState} ${!row.unread && !indicatorState ? "quiet" : ""}`} aria-label={statusLabel} />

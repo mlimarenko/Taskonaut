@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 from pydantic_ai.messages import ModelRequest, ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
 from sqlalchemy import select
 from temporalio.exceptions import ActivityError, ApplicationError
 
+from .agent_graph_contracts import MissingNodeOutputs
 from .history_handoff import is_turn_run, latest_turn_snapshot
 from .models import Event, Turn
 from .presentation import private_tool, redact
@@ -45,11 +47,29 @@ def safe_failure_metadata(value: dict[str, Any] | None) -> dict[str, Any] | None
     return {"exception_chain": chain} if chain else None
 
 
-def capture_failure(error: BaseException) -> dict[str, Any] | None:
-    chain, seen = [], set()
+def _failure_chain(error: BaseException) -> Iterator[BaseException]:
+    seen: set[int] = set()
     current: BaseException | None = error
-    while current is not None and id(current) not in seen and len(chain) < 8:
+    while current is not None and id(current) not in seen and len(seen) < 8:
         seen.add(id(current))
+        yield current
+        cause = getattr(current, "cause", None) or current.__cause__
+        if cause is None and not current.__suppress_context__:
+            cause = current.__context__
+        current = cause if isinstance(cause, BaseException) else None
+
+
+def missing_output_notice(error: BaseException) -> str | None:
+    for cause in _failure_chain(error):
+        if not isinstance(cause, ApplicationError) or cause.type != MissingNodeOutputs.__name__ or len(cause.details) != 2:
+            continue
+        return MissingNodeOutputs.notice(*cause.details)
+    return None
+
+
+def capture_failure(error: BaseException) -> dict[str, Any] | None:
+    chain = []
+    for current in _failure_chain(error):
         item = {"type": type(current).__name__}
         if isinstance(current, ApplicationError) and current.type:
             item["application_type"] = current.type
@@ -57,10 +77,6 @@ def capture_failure(error: BaseException) -> dict[str, Any] | None:
             item["activity_type"] = current.activity_type
             item["activity_id"] = current.activity_id
         chain.append(item)
-        cause = getattr(current, "cause", None) or current.__cause__
-        if cause is None and not current.__suppress_context__:
-            cause = current.__context__
-        current = cause if isinstance(cause, BaseException) else None
     return safe_failure_metadata({"exception_chain": chain})
 
 

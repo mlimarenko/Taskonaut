@@ -3,7 +3,7 @@
   margin: 16px auto;
   padding: 12px 14px;
   border: 1px solid var(--ui-border);
-  border-radius: 8px;
+  border-radius: var(--ui-radius-surface);
   background: transparent;
   font: inherit;
 }
@@ -25,7 +25,7 @@
   gap: 8px;
   padding: 4px 6px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: var(--ui-radius-row);
   text-align: left;
   white-space: normal;
   font-weight: 400;
@@ -48,7 +48,7 @@
   width: 20px;
   height: 20px;
   border: 1px solid var(--ui-border);
-  border-radius: 4px;
+  border-radius: var(--ui-radius-detail);
   color: var(--ui-foreground);
   font-size: 12px;
 }
@@ -74,7 +74,7 @@
 }
 .question-custom-input:focus-visible { outline: 1px solid var(--ui-control-border); outline-offset: 2px; box-shadow: none; border-color: transparent; }
 .question-form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
-.question-form .question-approval { padding: 16px; border: 1px solid var(--ui-warning-border); border-radius: 10px; background: var(--ui-warning-bg); }
+.question-form .question-approval { padding: 16px; border: 1px solid var(--ui-warning-border); border-radius: var(--ui-radius-surface); background: var(--ui-warning-bg); }
 .question-form .question-approval legend { padding: 0 4px; }
 @media (max-width: 600px) {
   .question-form { padding: 10px 12px; }

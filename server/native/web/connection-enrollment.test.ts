@@ -2,7 +2,9 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { InterfaceError } from "./i18n.ts"
 import {
-  accountSettingsBody, apiConnectionBody, isScopedProvider, kubernetesConnectionBody, kubernetesKinds, sshConnectionBody, type KubernetesEnrollment,
+  accountSettingsBody, apiConnectionBody, isScopedProvider, kubernetesConnectionBody, kubernetesKinds,
+  planfixConnectionBody, planfixProjectNumbers, planfixSettingsBody, sshConnectionBody,
+  type KubernetesEnrollment,
 } from "./connection-enrollment.ts"
 
 const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk=\n-----END OPENSSH PRIVATE KEY-----\n"
@@ -23,6 +25,32 @@ test("GitLab and SonarQube settings use accepted account bodies", () => {
 test("three infrastructure providers are enrollable and other providers are not", () => {
   for (const provider of ["ssh", "kubernetes", "api"]) assert.equal(isScopedProvider(provider), true, provider)
   for (const provider of ["gitlab", "youtrack", "ironrag", "github"]) assert.equal(isScopedProvider(provider), false, provider)
+})
+
+test("Planfix enrolls read-only by default and scopes comment consent to one project", () => {
+  assert.deepEqual(planfixProjectNumbers("7, 5\n7"), [7, 5])
+  assert.deepEqual(planfixProjectNumbers(" 42 "), [42])
+  assert.deepEqual(planfixConnectionBody("https://acme.planfix.com/rest", " token ", [7, 5]), {
+    base_url: "https://acme.planfix.com/rest", token: "token", project_numbers: [7, 5],
+  })
+  assert.deepEqual(planfixConnectionBody("https://acme.planfix.com/rest", " token ", [7], true), {
+    base_url: "https://acme.planfix.com/rest", token: "token", project_numbers: [7], write: true,
+  })
+  assert.deepEqual(planfixConnectionBody("https://acme.planfix.com/rest", "token", [7], false), {
+    base_url: "https://acme.planfix.com/rest", token: "token", project_numbers: [7],
+  })
+  assert.throws(() => planfixConnectionBody("https://acme.planfix.com/rest", "token", [7, 5], true), InterfaceError)
+  assert.deepEqual(planfixSettingsBody("https://acme.planfix.com/rest", [7]), {
+    base_url: "https://acme.planfix.com/rest", project_numbers: [7],
+  })
+  assert.deepEqual(planfixSettingsBody("https://acme.planfix.com/rest", [7], " replacement "), {
+    base_url: "https://acme.planfix.com/rest", project_numbers: [7], token: "replacement",
+  })
+  for (const invalid of ["", "0", "-1", "1.5", "1e3", "abc", "9007199254740992", "1".repeat(101)]) {
+    assert.throws(() => planfixProjectNumbers(invalid), InterfaceError, invalid)
+  }
+  assert.throws(() => planfixConnectionBody("https://acme.planfix.com/rest", " ", [7]), InterfaceError)
+  assert.throws(() => planfixConnectionBody("https://acme.planfix.com/rest", "token", []), InterfaceError)
 })
 
 test("an SSH enrollment carries one exact host and no writable scope", () => {

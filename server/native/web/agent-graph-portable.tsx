@@ -1,8 +1,6 @@
 import React, { useId, useState } from "react"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger, Input } from "@piping-space/ui"
 import { getAgentGraphDraft, importAgentGraph, type GraphDraft } from "./generated/api"
 import { ApiError } from "./api"
 import { InterfaceError, useI18n } from "./i18n"
@@ -21,8 +19,8 @@ export function GraphImportDialog({ drafts, onImported }: { drafts: GraphDraft[]
   const busy = mutation.busy || reading
   return <Dialog open={open} onOpenChange={next => { if (!busy) setOpen(next) }}>
     <DialogTrigger asChild><Button variant="outline">{t("editor.import")}</Button></DialogTrigger>
-    <DialogContent className="native-settings-dialog agent-graph-import">
-      <DialogHeader><DialogTitle>{t("editor.import")}</DialogTitle><DialogDescription>{t("editor.importHelp")}</DialogDescription></DialogHeader>
+    <DialogContent className="native-settings-dialog agent-graph-import" data-slot="dialog-content" closeLabel={t("common.close")}>
+      <DialogHeader data-slot="dialog-header"><DialogTitle>{t("editor.import")}</DialogTitle><DialogDescription data-slot="dialog-description">{t("editor.importHelp")}</DialogDescription></DialogHeader>
       <div className="ns-field"><Label htmlFor={id}>{t("editor.portableFile")}</Label><Input id={id} type="file" accept=".json,application/json" disabled={busy} onChange={event => {
         const selected = event.target.files?.[0]
         setFile(null); setError(null)

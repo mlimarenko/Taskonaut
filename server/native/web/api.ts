@@ -32,14 +32,15 @@ export class ApiError extends Error {
   }
 }
 
-/** Retain field locations, without rendering echoed request inputs or private context. */
-export function validationIssues(error: unknown): Pick<ValidationError, "loc" | "msg">[] {
+/** Retain the stable diagnostic type with field locations, without echoed inputs or private context. */
+export function validationIssues(error: unknown): Pick<ValidationError, "type" | "loc" | "msg">[] {
   if (!(error instanceof ApiError) || !Array.isArray(error.rawDetail)) return []
   return error.rawDetail.flatMap((item: unknown) => {
     if (!item || typeof item !== "object" || !("loc" in item) || !("msg" in item)
       || !Array.isArray(item.loc) || typeof item.msg !== "string") return []
+    const type = "type" in item && typeof item.type === "string" ? item.type : ""
     const loc = item.loc.filter((part: unknown): part is string | number => typeof part === "string" || typeof part === "number")
-    return [{ loc, msg: item.msg }]
+    return [{ type, loc, msg: item.msg }]
   })
 }
 

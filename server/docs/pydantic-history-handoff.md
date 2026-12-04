@@ -66,12 +66,9 @@ the early budget leaves headroom but is not a replacement for bounding
 individual activity payloads and streaming volume. A workspace that expires
 during the handoff must still satisfy the normal workspace availability checks.
 
-Real Temporal regression tests cover repeated history rollover, one execution
-of each file-appending action, cumulative usage, loaded capabilities, persistent
-delegation, stream offsets, replay, no-computer turns, refused/failed checkpoint
-saves, and Stop/guidance during checkpoint commit.
-Scripted models in those tests supplement the baseline/final real-app acceptance
-run with the configured gateway and Modal.
+The checkpoint carries a workspace reference, not a filesystem backup.
+For current runner availability and retained historical computers, see
+[prepared runner workspace continuity](pydantic-workspace-recovery.md).
 
 References:
 

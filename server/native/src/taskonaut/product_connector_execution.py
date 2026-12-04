@@ -24,17 +24,19 @@ from app.db import database as source_database
 from app.infrastructure_connections import INFRASTRUCTURE_WRITE_OPERATIONS, redacted_input
 from app.personal_slack import Selection
 from app.piping_mcp import MCP_OPERATION
+from app.planfix import COMMENT_OPERATION
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ToolFailed
 
 from .connection_policy import ConnectionPolicy
 from .connections import scoped_operation_name
-from .connector_effects import OPERATIONS, ConnectorBinding, ConnectorEffect
+from .connector_effects import OPERATIONS, ConnectorBinding, ConnectorEffect, ConnectorEvidence
 from .contracts import Grant, RunScope, native_receipt_payload
 from .input_identity import input_identity
 
 if TYPE_CHECKING:
     from .product_connections import ProductConnections
+    from .remediation_admission import RemediationPublication, SonarRead
 
 
 @dataclass(frozen=True)
@@ -44,17 +46,66 @@ class HostInvocation:
     input_id: str
     tool_name: str
     arguments: dict[str, Any]
+    # Set only by the server-side acceptance continuation. Ordinary graph hosts
+    # leave these empty, so saved receipts and their identity are unchanged.
+    input_turn_id: str = ""
+    continuation_id: str = ""
+
+
+def recover_comment_result(evidence: ConnectorEvidence, arguments: dict[str, Any],
+                           confirmed_issue: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Rebuild the one comment result from a proven dispatch, acknowledgement and exact readback."""
+    from app.youtrack_tools import comment_result, scoped_comment
+
+    dispatch = evidence.dispatch
+    issue_id, text = arguments.get("issue_id"), arguments.get("text")
+    if (evidence.phase != "dispatch_claimed" or dispatch is None or dispatch.method != "POST"
+            or not isinstance(issue_id, str) or not isinstance(text, str)):
+        return None
+    desired = {"text": text}
+    if (dispatch.path != f"issues/{issue_id}/comments"
+            or dispatch.payload != desired or dispatch.desired != desired):
+        return None
+    before = dispatch.before
+    if (not isinstance(before, dict) or before.get("id") != issue_id
+            or not isinstance(before.get("idReadable"), str)
+            or not isinstance(before.get("project"), dict)
+            or not isinstance(before["project"].get("id"), str)):
+        return None
+    if confirmed_issue is not None and (
+        confirmed_issue.get("issue_id") != issue_id
+        or confirmed_issue.get("id_readable") != before["idReadable"]
+        or (confirmed_issue.get("project") or {}).get("id") != before["project"]["id"]
+    ):
+        return None
+    if len(evidence.observations) != len(evidence.readbacks):
+        return None
+    confirmed = [readback for observation, readback in zip(evidence.observations, evidence.readbacks)
+                 if observation.outcome == "confirmed"]
+    if len(confirmed) != 1:
+        return None
+    try:
+        comment = scoped_comment(confirmed[0])
+        acknowledgement = scoped_comment(evidence.acknowledgement)
+    except ConnectorError:
+        return None
+    if (comment["text"] != text or acknowledgement["text"] != text
+            or acknowledgement["id"] != comment["id"]):
+        return None
+    issue = {"id": issue_id, "idReadable": before["idReadable"],
+             "project": {"id": before["project"]["id"]}}
+    return comment_result(issue, comment)
 
 
 class _Invocation:
     def __init__(
         self, connectors: Any, authorize: Callable[[], Awaitable[None]] | None, *, recheck: bool,
-        github_instance: str | None = None,
+        github_instance: str | None = None, effect: ConnectorEffect | None = None,
     ):
         self.connectors, self.authorize, self.recheck = connectors, authorize, recheck
         self.github_instance = github_instance
         self.loop = asyncio.get_running_loop()
-        self.effect: ConnectorEffect | None = None
+        self.effect: ConnectorEffect | None = effect
 
     async def check(self) -> None:
         authorize = self.authorize
@@ -129,6 +180,258 @@ class CanonicalConnectorExecution:
     def __init__(self, connections: ProductConnections):
         self.connections = connections
 
+    async def terminal_delivery_fence(
+        self, scope: RunScope, grant: Grant, name: str, args: dict[str, Any],
+    ) -> tuple[tuple[str, str, str, str] | None, dict[str, Any] | None]:
+        """Check a typed delivery mutation and derive its permanent reservation."""
+        import re
+
+        from app.gitlab import Create, CreateCommit
+        from cryptography.fernet import InvalidToken
+        from pydantic import MISSING
+        from sqlalchemy import select
+
+        from .acceptance_contracts import DeliveryAcceptancePolicy, StructuredReviewPolicy
+        from .agent_graph_artifacts import approved_gate_version
+        from .agent_graph_rework import final_gate_visit
+        from .connector_effects import load_evidence
+        from .goal_models import Goal
+        from .models import Effect, Event, Turn
+        from .target_claim_models import TargetClaim
+        from .target_claims import inputs_digest
+
+        reads = {
+            "gitlab_project", "gitlab_repository_branch", "gitlab_repository_tree",
+            "gitlab_repository_commits", "gitlab_repository_file",
+        }
+        if name not in reads | {"gitlab_create_commit", "gitlab_create_merge_request"}:
+            raise PermissionError("Terminal delivery permits only its selected project operations.")
+        try:
+            schema = CreateCommit if name == "gitlab_create_commit" else Create if name == "gitlab_create_merge_request" else TOOLS[name][2]
+            request = schema.model_validate(args)
+        except ValueError:
+            raise PermissionError("The terminal delivery request is not a valid typed mutation.") from None
+        database = self.connections.database
+        async with database.sessions.begin() as db:
+            goal = await db.get(Goal, scope.session_id)
+            child = await db.get(Turn, scope.turn_id)
+            if (
+                goal is None or child is None or goal.source_turn_id != child.id or child.session_id != scope.session_id
+                or child.actor_id != scope.actor_id or goal.owner_id != scope.actor_id or goal.status != "active"
+                or scope.goal_generation != goal.generation or scope.goal_contract != database.goals.contract(goal)
+            ):
+                raise PermissionError("The terminal delivery child is not the admitted goal.")
+            child_event = await db.scalar(select(Event).where(
+                Event.identity == f"graph-terminal-delivery-child:{child.id}",
+            ))
+            if (child_event is None or child_event.kind != "graph_terminal_delivery_child"
+                    or (child_event.session_id, child_event.turn_id) != (child.session_id, child.id)):
+                raise PermissionError("The terminal delivery child identity is unavailable.")
+            try:
+                child_identity = json.loads(database.security.unseal(child_event.content))
+                root_id = child_identity["root_turn_id"]
+            except (InvalidToken, ValueError, TypeError, KeyError):
+                raise PermissionError("The terminal delivery child identity is invalid.") from None
+            if (not isinstance(root_id, str)
+                    or child_identity != {"root_turn_id": root_id, "child_session_id": child.session_id,
+                                          "child_turn_id": child.id}):
+                raise PermissionError("The terminal delivery child identity changed.")
+            event = await db.scalar(select(Event).where(Event.identity == f"graph-terminal-delivery:{root_id}"))
+            if event is None or event.kind != "graph_terminal_delivery" or event.turn_id != root_id:
+                raise PermissionError("The terminal delivery receipt is unavailable.")
+            try:
+                receipt = json.loads(database.security.unseal(event.content))
+                proof = receipt["proof"]
+            except (InvalidToken, ValueError, TypeError, KeyError):
+                raise PermissionError("The terminal delivery receipt is invalid.") from None
+            admission, definition, pin = await database.graphs.lock_terminal_delivery_pin(db, root_id)
+            root = await db.get(Turn, root_id)
+            if (not isinstance(proof, dict) or root is None or event.session_id != root.session_id
+                    or receipt.get("child_turn_id") != child.id or receipt.get("child_session_id") != child.session_id
+                    or proof.get("root_turn_id") != root.id or root.actor_id != scope.actor_id):
+                raise PermissionError("The terminal delivery receipt belongs to another child.")
+            gate = next((node for node in definition.nodes if node.id == proof.get("gate_id")), None)
+            if gate is None or getattr(gate, "delivery", None) is None:
+                raise PermissionError("The approved terminal delivery is unavailable.")
+            delivery = gate.delivery
+            visit = await final_gate_visit(db, database, definition, root.id, gate.id)
+            if visit is None:
+                raise PermissionError("The approved terminal gate has no current visit.")
+            parent_scope = RunScope(root.session_id, root.id, root.actor_id, root.model,
+                                    graph=database.graphs.pin(admission, gate, visit.ordinal))
+            subject = await approved_gate_version(db, database, parent_scope, definition, gate)
+            choice = next((item for item in pin["choices"] if item.get("gate_id") == gate.id), None)
+            policy = scope.goal_contract.terms.acceptance_policy if scope.goal_contract is not None else None
+            if (
+                choice is None or proof != {
+                    "root_turn_id": root.id, "gate_id": gate.id, "version": subject.digest,
+                    "artifact_id": delivery.artifact_id,
+                    "artifact_digest": subject.artifact_digests.get(delivery.artifact_id),
+                }
+                or grant.id != delivery.grant_id or grant.revision != choice["grant_revision"]
+                or grant.kind != "gitlab" or grant.read_only or request.project_id != delivery.project_id
+                or not isinstance(policy, DeliveryAcceptancePolicy)
+                or (policy.grant_id, policy.project_id, policy.target_branch) != (
+                    delivery.grant_id, delivery.project_id, delivery.target_ref,
+                )
+                or policy.external_decision != delivery.external_decision or policy.pinned_candidate is not MISSING
+                or policy.stand is not None or not isinstance(policy.structured_review, StructuredReviewPolicy)
+            ):
+                raise PermissionError("The delivery request does not match the retained approval and grant.")
+            if name in reads:
+                return None, None
+            token = hashlib.sha256(f"{root.id}:{child.id}".encode()).hexdigest()
+            commit_target = f"grant:terminal-delivery:{token}:commit"
+            target = commit_target if name == "gitlab_create_commit" else f"grant:terminal-delivery:{token}:mr"
+            effect = "write" if name == "gitlab_create_commit" else "publish"
+            fence = (target, effect, name, inputs_digest(name, args, grant_id=grant.id))
+            if name == "gitlab_create_commit":
+                if any(action.action == "delete" for action in request.actions):
+                    raise PermissionError("Terminal delivery does not authorize file deletion.")
+                return fence, None
+            reservation = await db.get(TargetClaim, commit_target)
+            if (reservation is None or reservation.state != "remediation_held"
+                    or (reservation.actor_id, reservation.session_id, reservation.turn_id)
+                    != (scope.actor_id, scope.session_id, scope.turn_id)
+                    or reservation.intent != "gitlab_create_commit"
+                    or reservation.policy_generation != (scope.goal_generation or 0)
+                    or reservation.policy_key != scope.grants_key):
+                raise PermissionError("The delivery commit has no permanent dispatch reservation.")
+            rows = list(await db.scalars(select(Effect).where(
+                Effect.session_id == scope.session_id, Effect.turn_id == scope.turn_id,
+                Effect.actor_id == scope.actor_id, Effect.state == "confirmed",
+            )))
+            matches = []
+            for row in rows:
+                evidence = load_evidence(database, row)
+                if evidence.binding.operation != "gitlab_create_commit":
+                    continue
+                try:
+                    original = json.loads(database.security.unseal(row.arguments))
+                    original_request = CreateCommit.model_validate(original)
+                    digest = inputs_digest("gitlab_create_commit", original, grant_id=grant.id)
+                    reserved = json.loads(reservation.digests)
+                except (InvalidToken, ValueError, TypeError):
+                    raise PermissionError("The delivery commit reservation is invalid.") from None
+                if reserved != [{"effect": "write", "digest": digest}]:
+                    continue
+                dispatch, ack = evidence.dispatch, evidence.acknowledgement
+                if (evidence.binding.grant_id != grant.id or evidence.binding.scope.turn_id != child.id
+                        or evidence.binding.scope.session_id != scope.session_id
+                        or evidence.binding.scope.actor_id != scope.actor_id
+                        or evidence.binding.scope.grants_key != scope.grants_key
+                        or evidence.phase != "dispatch_claimed" or dispatch is None or ack is None
+                        or not any(item.outcome == "confirmed" for item in evidence.observations)):
+                    continue
+                observed = evidence.readbacks[-1] if evidence.readbacks else None
+                desired = dispatch.desired
+                if (not isinstance(observed, dict) or observed != ack
+                        or row.fingerprint != hashlib.sha256(
+                            f"{row.tool_name}:{json.dumps(original, sort_keys=True, default=str)}".encode()
+                        ).hexdigest()
+                        or original_request.project_id != delivery.project_id
+                        or original_request.start_sha != desired.get("start_sha")
+                        or dispatch.method != "POST"
+                        or dispatch.path != f"/projects/{delivery.project_id}/repository/commits"
+                        or dispatch.payload.get("branch") != desired.get("branch")
+                        or dispatch.payload.get("start_sha") != desired.get("start_sha")
+                        or dispatch.payload.get("commit_message") != original_request.commit_message
+                        or dispatch.payload.get("actions") != [
+                            action.model_dump(exclude_none=True) for action in original_request.actions
+                        ]
+                        or dispatch.payload.get("force") is not False
+                        or desired.get("project_id") != delivery.project_id
+                        or ack.get("project_id") != delivery.project_id
+                        or ack.get("branch") != desired.get("branch")
+                        or ack.get("start_sha") != desired.get("start_sha")
+                        or not isinstance(ack.get("branch"), str) or not ack["branch"].startswith("taskonaut/")
+                        or not isinstance(ack.get("id"), str)
+                        or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", ack["id"]) is None):
+                    continue
+                matches.append(ack)
+            if (len(matches) != 1 or request.source_branch != matches[0]["branch"]
+                    or request.target_branch != delivery.target_ref):
+                raise PermissionError("The merge request does not match the confirmed delivery commit.")
+            return fence, matches[0]
+
+    async def terminal_delivery_candidate(
+        self, scope: RunScope, grant: Grant, iid: int, sha: str,
+    ) -> dict[str, Any]:
+        """Resolve only this child's confirmed, permanently reserved new MR."""
+        from cryptography.fernet import InvalidToken
+        from sqlalchemy import select
+
+        from .connector_effects import load_evidence
+        from .models import Effect
+        from .target_claim_models import TargetClaim
+
+        database = self.connections.database
+        async with database.sessions() as db:
+            rows = list(await db.scalars(select(Effect).where(
+                Effect.session_id == scope.session_id, Effect.turn_id == scope.turn_id,
+                Effect.actor_id == scope.actor_id, Effect.state == "confirmed",
+            )))
+            candidates = []
+            for row in rows:
+                evidence = load_evidence(database, row)
+                if evidence.binding.operation != "gitlab_create_merge_request":
+                    continue
+                try:
+                    args = json.loads(database.security.unseal(row.arguments))
+                except (InvalidToken, ValueError):
+                    raise PermissionError("The delivery MR effect is invalid.") from None
+                candidates.append((row.id, row.fingerprint, row.tool_name, args, evidence))
+        matches = []
+        for effect_id, fingerprint, tool_name, args, evidence in candidates:
+            fence, commit = await self.terminal_delivery_fence(scope, grant, "gitlab_create_merge_request", args)
+            async with database.sessions() as db:
+                reservation = await db.get(TargetClaim, fence[0])
+                if (reservation is None or reservation.state != "remediation_held"
+                        or (reservation.actor_id, reservation.session_id, reservation.turn_id)
+                        != (scope.actor_id, scope.session_id, scope.turn_id)
+                        or reservation.intent != fence[2]
+                        or reservation.policy_generation != (scope.goal_generation or 0)
+                        or reservation.policy_key != scope.grants_key):
+                    continue
+                try:
+                    if json.loads(reservation.digests) != [{"effect": fence[1], "digest": fence[3]}]:
+                        continue
+                except ValueError:
+                    continue
+            dispatch, ack = evidence.dispatch, evidence.acknowledgement
+            observed = evidence.readbacks[-1] if evidence.readbacks else None
+            if (
+                commit is None or evidence.binding.grant_id != grant.id
+                or evidence.binding.scope.session_id != scope.session_id
+                or evidence.binding.scope.turn_id != scope.turn_id
+                or evidence.binding.scope.actor_id != scope.actor_id
+                or evidence.phase != "dispatch_claimed" or dispatch is None or not isinstance(ack, dict)
+                or not isinstance(observed, dict) or not any(item.outcome == "confirmed" for item in evidence.observations)
+                or fingerprint != hashlib.sha256(
+                    f"{tool_name}:{json.dumps(args, sort_keys=True, default=str)}".encode()
+                ).hexdigest()
+                or dispatch.method != "POST" or dispatch.path != f"/projects/{args['project_id']}/merge_requests"
+                or dispatch.desired.get("source_sha") != commit["id"]
+                or dispatch.payload.get("source_branch") != commit["branch"]
+                or dispatch.payload.get("target_branch") != args["target_branch"]
+                or ack.get("iid") != iid or type(ack.get("id")) is not int
+                or ack.get("project_id") != int(args["project_id"])
+                or observed.get("iid") != iid or observed.get("id") != ack.get("id")
+                or observed.get("project_id") != ack.get("project_id")
+                or observed.get("source_branch") != commit["branch"]
+                or observed.get("target_branch") != args["target_branch"]
+                or observed.get("source_sha") != sha or sha != commit["id"]
+            ):
+                continue
+            matches.append({
+                "effect_id": effect_id, "project_id": args["project_id"], "iid": iid,
+                "mr_id": ack["id"], "source_branch": commit["branch"],
+                "target_branch": args["target_branch"], "sha": sha,
+            })
+        if len(matches) != 1:
+            raise PermissionError("The candidate is not this delivery's confirmed new merge request and head.")
+        return matches[0]
+
     def _context_read(self, scope: RunScope, grant: Grant, operation: str,
                       arguments: dict[str, Any]) -> dict[str, Any]:
         """Validate each collection constituent without widening its outer grant."""
@@ -158,12 +461,19 @@ class CanonicalConnectorExecution:
         from .connections import canonical_connection_operation
 
         full_name = scoped_operation_name(grant.kind, grant.id, name)
-        if (scope.graph is None or not isinstance(host, HostInvocation)
+        graph_ok = scope.graph is not None and (
+            host.call_id == f"visit_{scope.graph.visit}"
+            or host.call_id.startswith(f"wait_{scope.graph.visit}_")
+        )
+        continuation_ok = (
+            scope.graph is None and bool(scope.acceptance_continuation_id)
+            and host.continuation_id == scope.acceptance_continuation_id
+            and bool(host.input_turn_id)
+            and host.call_id.startswith("acceptance_merge")
+        )
+        if (not isinstance(host, HostInvocation)
                 or not all(isinstance(value, str) and value for value in (host.run_id, host.call_id, host.input_id))
-                or host.run_id != scope.root_run_id or not (
-                    host.call_id == f"visit_{scope.graph.visit}"
-                    or host.call_id.startswith(f"wait_{scope.graph.visit}_")
-                )
+                or host.run_id != scope.root_run_id or not (graph_ok or continuation_ok)
                 or host.tool_name != full_name or host.arguments != arguments):
             raise ToolFailed("The host invocation does not match the original tool request.")
         descriptor = descriptor_for(name)
@@ -177,18 +487,209 @@ class CanonicalConnectorExecution:
         policy = ConnectionPolicy.model_validate(grant.policy)
         if not policy.allows(name):
             raise PermissionError("The selected account policy does not permit this operation.")
-        if policy.needs_approval(descriptor.approval):
+        if policy.needs_approval(descriptor.approval) and not continuation_ok:
             raise PermissionError("This operation requires an approved agent tool invocation.")
         args = descriptor.schema.model_validate(arguments).model_dump(exclude_unset=True)
         return full_name, args
 
+    async def _remediation_publication(
+        self, scope: RunScope, grant: Grant, name: str, args: dict[str, Any],
+        host_invocation: HostInvocation,
+    ) -> RemediationPublication:
+        """Derive one commit or merge request only from the saved admitted finding."""
+        from app.remediation import PUBLICATION_OPERATIONS
+
+        from .remediation_admission import validate_saved_remediation_publication
+
+        if name not in PUBLICATION_OPERATIONS:
+            raise PermissionError("This operation is not a remediation publication.")
+        if (scope.graph is None or grant.read_only
+                or host_invocation.call_id != f"visit_{scope.graph.visit}"):
+            raise PermissionError("This remediation publication requires the deterministic write grant.")
+        product = grant.policy.get("product") if isinstance(grant.policy, dict) else None
+        base_url = product.get("base_url") if isinstance(product, dict) else None
+        if not isinstance(base_url, str) or not base_url:
+            raise PermissionError("The remediation publication has no confirmed GitLab destination.")
+        async with self.connections.database.sessions() as db:
+            node = await self.connections.database.graphs.authorize(db, scope)
+            _, definition, _ = await self.connections.database.graphs.definition_for(
+                db, scope.turn_id, invocation_id=scope.graph.invocation_id,
+            )
+            outputs = await self.connections.database.graphs.previous_outputs(
+                db, scope.graph, definition,
+            )
+        try:
+            return validate_saved_remediation_publication(node, definition, outputs, args, base_url)
+        except (TypeError, ValueError) as error:
+            raise PermissionError(str(error)) from None
+
+    async def _review_job_admission(self, scope: RunScope, grant: Grant, host_invocation: HostInvocation):
+        """Resolve review job authority from the authorized deterministic visit."""
+        from .review_job_admission import validate_saved_review_job
+
+        if (scope.graph is None or grant.kind != "gitlab" or grant.read_only
+                or host_invocation.call_id != f"visit_{scope.graph.visit}"):
+            raise PermissionError("A review job requires an authorized deterministic GitLab write visit.")
+        async with self.connections.database.sessions() as db:
+            node = await self.connections.database.graphs.authorize(db, scope)
+            _, definition, _ = await self.connections.database.graphs.definition_for(
+                db, scope.turn_id, invocation_id=scope.graph.invocation_id,
+            )
+            outputs = await self.connections.database.graphs.previous_outputs(db, scope.graph, definition)
+        if getattr(node, "grant_id", None) != grant.id:
+            raise PermissionError("The review job visit does not use this grant.")
+        try:
+            return validate_saved_review_job(node, definition, outputs)
+        except (TypeError, ValueError) as error:
+            raise PermissionError(str(error)) from None
+
+    async def _planfix_comment_admission(
+        self, scope: RunScope, grant: Grant, args: dict[str, Any], host: HostInvocation,
+    ) -> str:
+        from .agent_graph_contracts import DeterministicNode
+        from .planfix_comment_admission import planfix_comment_source, planfix_comment_target
+
+        if scope.graph is None or host.call_id != f"visit_{scope.graph.visit}":
+            raise PermissionError("A Planfix comment requires a saved deterministic visit.")
+        policy = ConnectionPolicy.model_validate(grant.policy)
+        reads = ("planfix_task_read", "planfix_task_comments")
+        if not all(policy.allows(operation) for operation in reads):
+            raise PermissionError("The Planfix comment connection must allow task and comment readback.")
+        graphs = self.connections.database.graphs
+        async with self.connections.database.sessions() as db:
+            node = await graphs.authorize(db, scope)
+            if not isinstance(node, DeterministicNode) or node.grant_id != grant.id:
+                raise PermissionError("The Planfix comment visit does not use this grant.")
+            _, definition, _ = await graphs.definition_for(db, scope.turn_id, invocation_id=scope.graph.invocation_id)
+            try:
+                source = planfix_comment_source(definition, node)
+                outputs = await graphs.previous_outputs(db, scope.graph, definition)
+                resolved = graphs.resolve_inputs(node, outputs, "", definition)
+            except ValueError as error:
+                raise PermissionError(str(error)) from None
+        readers = [item for item in scope.grants if item.id == source.grant_id]
+        if len(readers) != 1 or type(resolved.get("task_id")) is not int or resolved != args:
+            raise PermissionError("The comment differs from the saved Planfix task read or publication intent.")
+        return planfix_comment_target(grant, readers[0], args)
+
+    @staticmethod
+    def _remediation_sonar_grant(scope: RunScope, read: SonarRead) -> Grant:
+        selected = next((grant for grant in scope.grants if grant.id == read.grant_id), None)
+        if selected is None or selected.kind != "sonarqube" or not selected.read_only:
+            raise PermissionError("SonarQube remediation requires its separate read-only grant.")
+        return selected
+
+    async def _recheck_remediation_sonar(
+        self, scope: RunScope, read: SonarRead, authorize: Callable[[], Awaitable[None]],
+    ) -> str:
+        from app.remediation import SONAR_READ_OPERATION
+
+        grant = self._remediation_sonar_grant(scope, read)
+        args = self._context_read(scope, grant, SONAR_READ_OPERATION, read.arguments.model_dump(mode="json"))
+        service = self.connections
+        if scope.goal_contract is not None:
+            await service.database.authorize_goal_tool(
+                scope, SONAR_READ_OPERATION, args, grant_id=grant.id, claim=False,
+            )
+        credentials = await service.credentials(scope, grant)
+
+        async def observe(bound: Any) -> Any:
+            config = bound.sonarqube.configuration(credentials)
+            return await bound.sonarqube.project_findings(args, config)
+
+        try:
+            result = await self.call(observe, authorize=authorize, recheck=True)
+            read.confirm(result)
+        except (ConnectorError, ValueError) as error:
+            raise ToolFailed(str(error)) from None
+        # The canonical adapter builds the link from the authorized endpoint and
+        # the pinned issue key; provider messages never become MR text.
+        return result["findings"][0]["link"]
+
+    async def _confirmed_tracker_issue(self, scope: RunScope, grant: Grant,
+                                       args: dict[str, Any]) -> dict[str, Any]:
+        """The issue value this run and grant confirmed for the comment target."""
+        product = grant.policy.get("product") or {}
+        issue_id = args.get("issue_id")
+        project = product.get("project_id")
+        if not isinstance(issue_id, str) or not isinstance(project, str):
+            raise PermissionError("The tracker comment requires a confirmed issue binding.")
+        from sqlalchemy import select
+
+        from .connector_effects import load_evidence
+        from .models import Effect
+
+        full_name = scoped_operation_name(grant.kind, grant.id, "youtrack_issue_find_or_create")
+        async with self.connections.database.sessions() as db:
+            rows = (await db.scalars(select(Effect).where(
+                Effect.session_id == scope.session_id,
+                Effect.turn_id == scope.turn_id,
+                Effect.tool_name == full_name,
+                Effect.state == "confirmed",
+            ).limit(50))).all()
+        for row in rows:
+            try:
+                evidence = load_evidence(self.connections.database, row)
+            except ToolFailed:
+                continue
+            if (evidence.binding.grant_id != grant.id
+                    or evidence.binding.scope.session_id != scope.session_id
+                    or evidence.binding.scope.turn_id != scope.turn_id):
+                continue
+            value = (evidence.host_result or {}).get("value")
+            if not isinstance(value, dict) or value.get("issue_id") != issue_id:
+                continue
+            if (value.get("project") or {}).get("id") != project:
+                continue
+            return value
+        raise PermissionError("This comment target is not the issue confirmed by this run and grant.")
+
     async def _authorize(self, scope: RunScope, grant: Grant, name: str, args: dict[str, Any],
                          input_id: str, host: HostInvocation | None, effect: ConnectorEffect | None,
-                         ctx: RunContext[RunScope] | None = None, *, claim: bool = True) -> None:
+                         ctx: RunContext[RunScope] | None = None, *, claim: bool = True,
+                         ) -> dict[str, Any] | None:
         service = self.connections
+        # A delivery child may only use its approved project and typed operations.
+        from app.capabilities import descriptor_for
+        from sqlalchemy import select
+
+        from .goal_models import Goal
+        from .models import Event, Turn
+
+        async with service.database.sessions() as db:
+            goal = await db.get(Goal, scope.session_id)
+            source = await db.get(Turn, goal.source_turn_id) if goal and goal.source_turn_id else None
+            child_event = await db.scalar(select(Event.id).where(
+                Event.identity == f"graph-terminal-delivery-child:{scope.turn_id}",
+            ))
+            source_event = await db.scalar(select(Event.id).where(
+                Event.identity == f"graph-terminal-delivery-child:{source.id}",
+            )) if source is not None else None
+            delivery = child_event is not None or source_event is not None or (
+                source is not None and source.request_key.startswith("terminal-delivery:")
+            )
+        descriptor = descriptor_for(name)
+        if delivery and descriptor is not None and descriptor.effect == "read" and not descriptor.remote_inference:
+            await self.terminal_delivery_fence(scope, grant, name, args)
+        if delivery and (descriptor is None or descriptor.effect != "read" or descriptor.remote_inference):
+            if name in {"gitlab_create_commit", "gitlab_create_merge_request"}:
+                fence, commit = await self.terminal_delivery_fence(scope, grant, name, args)
+                if effect is not None:
+                    effect.once_fence = fence
+                    effect.delivery_constraint = {
+                        "project_id": args["project_id"],
+                        "target_ref": scope.goal_contract.terms.acceptance_policy.target_branch,
+                        "commit": commit,
+                    }
+            else:
+                raise PermissionError("Terminal delivery permits only its typed commit and merge request.")
+        confirmed_issue = None
         if name == MCP_OPERATION and (host is not None or scope.graph is None or scope.authority_id is None):
             raise PermissionError("Piping MCP requires an explicitly admitted agent-node connection.")
         await service.check(scope, grant)
+        if (name == "youtrack_issue_comment" and grant.kind == "youtrack"
+                and (grant.policy.get("product") or {}).get("account_scope") != "full"):
+            confirmed_issue = await self._confirmed_tracker_issue(scope, grant, args)
         if effect is not None:
             await effect.check_requester()
         await service.database.authorize_scope(scope, input_id=input_id)
@@ -240,9 +741,13 @@ class CanonicalConnectorExecution:
                     definition = ToolDefinition(name=full_name, metadata={"taskonaut_connection": {
                         "operation": name, "grant_id": grant.id,
                     }})
-                await service.database.graphs.authorize_authority(
+                policy = await service.database.graphs.authorize_authority(
                     db, scope, operation=name, grant_id=grant.id, tool_definition=definition,
                 )
+                if policy.youtrack_issue is not None:
+                    from .youtrack_issue_scope import check_issue_dispatch
+
+                    check_issue_dispatch(policy.youtrack_issue, grant, name, args)
                 rows = list((await db.scalars(select(AgentGraphReservation).where(
                     AgentGraphReservation.turn_id == scope.graph.run_id,
                     AgentGraphReservation.identity.in_([
@@ -261,11 +766,17 @@ class CanonicalConnectorExecution:
                                or row.visit != scope.graph.visit for row in rows)
                         or output_mismatch):
                     raise PermissionError("The connector invocation lacks its original accounting reservations.")
-        if host is not None:
+        if host is not None and scope.graph is None:
+            if not scope.acceptance_continuation_id:
+                raise PermissionError("A host invocation without a graph is not an admitted continuation.")
+            await service.database.acceptance.authorize_merge_continuation(
+                scope, grant, name, args, host.input_turn_id,
+            )
+        elif host is not None:
             from .agent_graph_contracts import DeterministicNode, PredicateWait, WaitNode
 
             if scope.graph is None:
-                raise PermissionError("Missing graph binding.")
+                raise PermissionError("The graph host invocation requires its binding.")
             async with service.database.sessions() as db:
                 if input_id != await service.database.goals.acceptance_input_frontier(db, scope.turn_id):
                     raise PermissionError("New guidance superseded this connector operation's input.")
@@ -310,6 +821,7 @@ class CanonicalConnectorExecution:
         # the existing connection policy; the claim still fences the dispatch.
         await service.database.authorize_goal_tool(
             scope, name, args, input_id=input_id, grant_id=grant.id, claim=claim,
+            continuation=bool(scope.acceptance_continuation_id and scope.graph is None),
         )
         if effect is not None and claim:
             from .goals import Goals
@@ -321,6 +833,7 @@ class CanonicalConnectorExecution:
                     admission.target, admission.effect,
                     inputs_digest(name, args, grant_id=grant.id),
                 )
+        return confirmed_issue
 
     async def recover_host_result(self, scope: RunScope, grant: Grant, name: str, arguments: dict[str, Any], *,
                                   host_invocation: HostInvocation) -> Any:
@@ -341,33 +854,121 @@ class CanonicalConnectorExecution:
                                   claim=False)
 
         effect = ConnectorEffect(self.connections.database, identity, binding, full_name, arguments, authorize)
-        await self._authorize(scope, grant, name, args, host_invocation.input_id, host_invocation, effect,
-                              claim=False)
+        confirmed_issue = await self._authorize(
+            scope, grant, name, args, host_invocation.input_id, host_invocation, effect, claim=False,
+        )
         state, evidence = await effect.retained_state()
-        if (state != "confirmed" or not evidence.observations or evidence.observations[-1].outcome != "confirmed"
-                or evidence.host_result is None or set(evidence.host_result) != {"value"}):
+        if (state != "confirmed"
+                or not any(item.outcome == "confirmed" for item in evidence.observations)):
             raise ToolFailed("The confirmed connector result is unavailable and will not be repeated.")
+        host_result = evidence.host_result
+        if host_result is not None:
+            if set(host_result) != {"value"}:
+                raise ToolFailed("The confirmed connector result is unavailable and will not be repeated.")
+            try:
+                encoded = json.dumps(host_result["value"], ensure_ascii=False, allow_nan=False,
+                                     separators=(",", ":")).encode()
+                if len(encoded) > 256 * 1024:
+                    raise ValueError("Result exceeds the retention limit.")
+            except (TypeError, ValueError, OverflowError):
+                raise ToolFailed(
+                    "The confirmed connector result is unavailable and will not be repeated.",
+                ) from None
+            return host_result["value"]
+        if name != "youtrack_issue_comment":
+            raise ToolFailed("The confirmed connector result is unavailable and will not be repeated.")
+        recovered = recover_comment_result(evidence, args, confirmed_issue)
+        if recovered is None:
+            raise ToolFailed("The confirmed connector result is unavailable and will not be repeated.")
+        await self._check_reserved_output(scope, host_invocation, recovered)
+        credentials = await self.connections.credentials_for_grant(
+            grant, authorize=authorize, write=True,
+        )
+        return await self._retain_confirmed_result(
+            scope, host_invocation, effect, recovered, credentials,
+        )
+
+    async def _check_reserved_output(self, scope: RunScope, host_invocation: HostInvocation | None,
+                                     value: Any, ctx: RunContext[RunScope] | None = None) -> None:
+        """The existing output reservation and strict NodeResult limit of each host call."""
+        if scope.authority_id is None or scope.graph is None:
+            return
+        service = self.connections
+        if host_invocation is None:
+            from pydantic import TypeAdapter
+
+            from .contracts import NativeToolInvocation
+
+            if ctx is None:
+                raise PermissionError("The connector result has no invocation context.")
+            receipt = NativeToolInvocation.model_validate(native_receipt_payload(ctx.metadata, ctx.tool_call_id))
+            if len(TypeAdapter(Any).dump_json(value)) > receipt.output_hold:
+                from .agent_graph_service import GraphBudgetExceeded
+
+                raise GraphBudgetExceeded("The connector output exceeds its reserved allowance.")
+            return
+        from sqlalchemy import select
+
+        from .agent_graph_contracts import DeterministicNode, PredicateWait, WaitNode
+        from .agent_graph_models import AgentGraphReservation
+        from .agent_graph_service import GraphBudgetExceeded
+
+        identity = f"{scope.graph.run_id}:visit:{scope.graph.visit}:output"
+        if host_invocation.call_id.startswith("wait_"):
+            parts = host_invocation.call_id.split("_")
+            if len(parts) != 3 or parts[1] != str(scope.graph.visit) or not parts[2].isascii() or not parts[2].isdigit():
+                raise PermissionError("Invalid retained wait invocation identity.")
+            identity = f"{scope.graph.run_id}:wait:{scope.graph.visit}:{parts[2]}:output"
+        async with service.database.sessions() as db:
+            binding, node = await service.database.graphs.binding(db, scope.turn_id)
+            row = await db.scalar(select(AgentGraphReservation).where(
+                AgentGraphReservation.turn_id == scope.graph.run_id,
+                AgentGraphReservation.kind == "output",
+                AgentGraphReservation.identity == hashlib.sha256(identity.encode()).hexdigest(),
+            ))
+            if (binding != scope.graph or not (isinstance(node, DeterministicNode)
+                    or isinstance(node, WaitNode) and isinstance(node.wait, PredicateWait))
+                    or row is None or row.authority_id != scope.authority_id):
+                raise PermissionError("The connector result has no retained output reservation.")
+            if isinstance(node, DeterministicNode):
+                result_bytes = len(service.database.graphs.deterministic_result(node, value).model_dump_json().encode())
+            else:
+                result_bytes = len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode())
+            if row.reserved_units is None or result_bytes > row.reserved_units:
+                raise GraphBudgetExceeded("The connector output exceeds its reserved allowance.")
+
+    async def _retain_confirmed_result(self, scope: RunScope, host_invocation: HostInvocation | None,
+                                       effect: ConnectorEffect, result: Any, credentials: dict[str, Any],
+                                       ctx: RunContext[RunScope] | None = None) -> Any:
+        """One redaction and JSON projection for every retained host result."""
+        from .presentation import redact
+        from .source_captures import credential_secrets
+
+        result = redact(result, [self.connections.database.settings.gateway_key.get_secret_value(),
+                                 *credential_secrets(credentials)])
+        await self._check_reserved_output(scope, host_invocation, result, ctx)
         try:
-            encoded = json.dumps(evidence.host_result["value"], ensure_ascii=False, allow_nan=False,
-                                 separators=(",", ":")).encode()
+            encoded = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
             if len(encoded) > 256 * 1024:
                 raise ValueError("Result exceeds the retention limit.")
+            result = json.loads(encoded)
         except (TypeError, ValueError, OverflowError):
-            raise ToolFailed("The confirmed connector result is unavailable and will not be repeated.") from None
-        return evidence.host_result["value"]
+            raise ToolFailed("The confirmed connector result cannot be retained and will not be repeated.") from None
+        await effect.retain_host_result(result)
+        return result
 
     async def call[T](
         self, operation: Callable[[Any], Awaitable[T]], *,
         authorize: Callable[[], Awaitable[None]] | None = None, recheck: bool = False,
+        effect: ConnectorEffect | None = None,
     ) -> T:
         """Run a canonical helper off-loop, guarding each request when scoped.
 
         Reads may require a result recheck; writes must retain received evidence
-        after revocation. Unscoped account/setup calls retain their own admission.
-        Each invocation owns its locks; SQL CAS remains the cross-process fence.
-        Cancellation drains the helper before propagating to its caller.
+        after revocation. A host continuation supplies its already-reserved
+        effect so the same connector lifecycle records and reconciles the write.
         """
-        invocation = _Invocation(self.connections.connectors, authorize, recheck=recheck)
+        invocation = _Invocation(self.connections.connectors, authorize, recheck=recheck, effect=effect)
         with dispatch_authorization(invocation.check if authorize is not None else None):
             return await source_database(invocation.run, operation)
 
@@ -383,6 +984,10 @@ class CanonicalConnectorExecution:
         descriptor = descriptor_for(name)
         if descriptor is None or descriptor.remote_inference:
             raise ToolFailed("This operation is not confirmed mechanical and cannot run without inference accounting.")
+        from .remediation_admission import requires_host_only
+
+        if requires_host_only(name) and host_invocation is None:
+            raise PermissionError("This operation requires its deterministic host binding.")
         full_name = scoped_operation_name(grant.kind, grant.id, name)
         if host_invocation is not None:
             full_name, args = self._host_request(scope, grant, name, arguments, host_invocation)
@@ -400,15 +1005,119 @@ class CanonicalConnectorExecution:
             _, _, model, _ = TOOLS[name]
             # Forward supplied fields, not defaults that a provider may treat as edits.
             args = model.model_validate(arguments).model_dump(exclude_unset=True)
+        from .review_job_admission import REVIEW_JOB_OPERATION, review_job_target
+
+        review_job = None
+        if name == REVIEW_JOB_OPERATION:
+            if host_invocation is None:
+                raise PermissionError("Review job play requires a deterministic host visit.")
+            review_job = await self._review_job_admission(scope, grant, host_invocation)
+            expected = {
+                "project_id": review_job.project_id, "job_id": review_job.job_id,
+                "job_name": review_job.name, "pipeline_id": review_job.pipeline_id,
+                "ref": review_job.ref, "sha": review_job.sha, "mr_iid": review_job.mr_iid,
+                "source_branch": review_job.source_branch, "default_branch": review_job.default_branch,
+                "protected": False,
+            }
+            if args != expected:
+                raise PermissionError("The review job request differs from the saved authority.")
+        from app.remediation import ADMISSION_OPERATION, COMMIT_OPERATION, PUBLICATION_OPERATIONS
+
+        from .target_claims import inputs_digest
+
+        comment_target = None
+        if name == COMMENT_OPERATION:
+            assert host_invocation is not None
+            comment_target = await self._planfix_comment_admission(scope, grant, args, host_invocation)
+        publication = (
+            await self._remediation_publication(scope, grant, name, args, host_invocation)
+            if host_invocation is not None and name in PUBLICATION_OPERATIONS else None
+        )
+        finding_digest = (
+            inputs_digest(ADMISSION_OPERATION, publication.admission_args, grant_id=grant.id)
+            if publication is not None else None
+        )
         write = descriptor.write
         effect = None
 
         async def authorize(claim: bool = True) -> None:
+            if publication is not None and finding_digest is not None:
+                await service.database.target_claims.verify_finding_reservation(
+                    scope, target=publication.target, intent=ADMISSION_OPERATION, digest=finding_digest,
+                )
             await self._authorize(
                 scope, grant, name, args, current_input, host_invocation, effect, ctx, claim=claim,
             )
 
         await authorize()
+        if name == ADMISSION_OPERATION:
+            from app.remediation import (
+                FINDINGS_FIELD,
+                PILOT_PROJECT,
+                admission_result,
+                destination_identity,
+                finding_identity,
+                remediation_target,
+            )
+
+            from .remediation_admission import publication_finding, validate_saved_remediation_source
+
+            if (scope.graph is None or host_invocation is None or grant.read_only
+                    or host_invocation.call_id != f"visit_{scope.graph.visit}"):
+                raise PermissionError("This remediation admission requires the deterministic write grant.")
+            async with service.database.sessions() as db:
+                node = await service.database.graphs.authorize(db, scope)
+                _, definition, _ = await service.database.graphs.definition_for(
+                    db, scope.turn_id, invocation_id=scope.graph.invocation_id,
+                )
+                outputs = await service.database.graphs.previous_outputs(db, scope.graph, definition)
+            try:
+                report = validate_saved_remediation_source(node, definition, outputs, args[FINDINGS_FIELD])
+            except (TypeError, ValueError) as error:
+                raise PermissionError(str(error)) from None
+            packet = report.packet
+            product = grant.policy.get('product') if isinstance(grant.policy, dict) else None
+            base_url = product.get('base_url') if isinstance(product, dict) else None
+            if not isinstance(base_url, str) or not base_url:
+                raise PermissionError("The remediation admission has no confirmed GitLab destination.")
+            destination = destination_identity(base_url, packet)
+            reservations = []
+            reserved = False
+            finding_keys = dict.fromkeys(finding_identity(destination, packet, finding)
+                                         for finding in packet[FINDINGS_FIELD])
+            finding_key = publication_finding(definition)
+            if finding_key is not None:
+                if finding_key not in finding_keys:
+                    raise PermissionError("The approved finding was not present in the saved report.")
+                finding_keys = dict.fromkeys([finding_key])
+            if report.sonar is not None:
+                self._remediation_sonar_grant(scope, report.sonar)
+                credentials = await service.credentials(scope, grant, write=True)
+
+                async def confirm_default(bound: Any) -> None:
+                    await bound.gitlab.confirm_remediation_default(
+                        packet["default_branch"], packet["default_sha"], bound.gitlab.configuration(credentials),
+                    )
+
+                try:
+                    await self.call(confirm_default, authorize=authorize, recheck=True)
+                except ConnectorError as error:
+                    raise ToolFailed(str(error)) from None
+            for finding_key in finding_keys:
+                target = remediation_target(finding_key)
+                reservation = await service.database.target_claims.reserve_once(
+                    scope, target=target, effect='write', intent=name,
+                    digest=inputs_digest(name, args, grant_id=grant.id),
+                )
+                reserved = reserved or reservation.status == 'reserved'
+                reservations.append({'finding_key': finding_key, 'target': target,
+                                     'status': reservation.status})
+            return admission_result(PILOT_PROJECT,
+                                    'reserved' if reserved else 'already_reserved',
+                                    reservations)
+        sonar_link = None
+        if publication is not None and publication.sonar is not None:
+            sonar_link = await self._recheck_remediation_sonar(scope, publication.sonar, authorize)
         selected_instance = await service.instance_id_for_grant(grant)
         collection = None
         planned_reads = ()
@@ -524,7 +1233,8 @@ class CanonicalConnectorExecution:
             canonical_connection_operation(scope, full_name, definition)
             binding = ConnectorBinding(scope=scope, operation=name, grant_id=grant.id,
                                        run_id=run_id, call_id=tool_call_id,
-                                       input_id=current_input)
+                                       input_id=current_input,
+                                       input_turn_id=host_invocation.input_turn_id if host_invocation is not None else "")
             eff_id = (effect_id(ctx, ToolCallPart(full_name, arguments, tool_call_id=tool_call_id)) if ctx
                       else binding.effect_id())
             if host_invocation is not None:
@@ -537,15 +1247,24 @@ class CanonicalConnectorExecution:
             effect = ConnectorEffect(
                 service.database, eff_id, binding, full_name, args if name == MCP_OPERATION else arguments, authorize,
             )
+            if review_job is not None:
+                from app.project_connections import gitlab_connection
+
+                config = gitlab_connection(credentials)
+                target = review_job_target(config, review_job.project_id, review_job.job_id)
+                effect.once_fence = (target, "deploy", name, inputs_digest(name, expected))
+            if comment_target is not None:
+                effect.once_fence = (comment_target, "publish", name, inputs_digest(name, args))
             state, retained = await effect.retained_state()
             if state != "pending" or retained.phase != "reserved":
                 await authorize(claim=False)
-                if host_invocation is not None and (
-                    not retained.observations or retained.observations[-1].outcome != "confirmed"
-                ):
-                    raise ToolFailed("The earlier connector action is not confirmed and will not be repeated.")
                 if host_invocation is not None:
-                    if retained.host_result is None or set(retained.host_result) != {"value"}:
+                    # The retained host result is the original proof of the
+                    # action. A later state observation must not erase it, but
+                    # a row with no confirming observation is never proof.
+                    if (not any(item.outcome == "confirmed" for item in retained.observations)
+                            or retained.host_result is None
+                            or set(retained.host_result) != {"value"}):
                         raise ToolFailed("The confirmed connector result is unavailable and will not be repeated.")
                     return retained.host_result["value"]
                 return {"retained_effect": effect.identity,
@@ -603,7 +1322,25 @@ class CanonicalConnectorExecution:
             bound.slack_identities.connectors = bound
             bound.slack_identities.check_requester = lambda *_args, **_kwargs: None
             try:
-                if collection is not None:
+                if review_job is not None:
+                    config = bound.gitlab.configuration(await selected_credentials(selected_instance))
+                    result = await bound.gitlab.play_review_job(args, config, instance_id=selected_instance)
+                elif comment_target is not None:
+                    result = await bound.planfix.create_task_comment(
+                        args, credentials=await selected_credentials(selected_instance),
+                    )
+                elif publication is not None:
+                    gitlab_args = publication.provider_args
+                    config = bound.gitlab.configuration(await selected_credentials(selected_instance))
+                    if name == COMMIT_OPERATION:
+                        result = await bound.gitlab.create_commit(gitlab_args, config, finding_key=gitlab_args["finding_key"])
+                    else:
+                        if sonar_link is not None:
+                            gitlab_args = {**gitlab_args, "description": (
+                                gitlab_args["description"].rstrip() + "\n\nSonarQube finding: " + sonar_link
+                            ).lstrip()}
+                        result = await bound.gitlab.remediation_merge_request(gitlab_args, config)
+                elif collection is not None:
                     from app.context_contracts import ContextCollection
 
                     adapter = getattr(bound, grant.kind)
@@ -618,18 +1355,19 @@ class CanonicalConnectorExecution:
                            for item in observed.observations):
                         raise ToolFailed("The collector changed a requested source identity.")
                     return observed.model_dump(mode="json")
-                if name == "linear_my_issues":
+                elif name == "linear_my_issues":
                     return await bound.my_linear_issues(
                         {"active_user_id": scope.actor_id}, args, instance_id=selected_instance,
                     )
-                if bot_history:
-                    await invocation.check()
-                personal_owner = grant.policy["product"]["personal_owner"]
-                result = await bound.call(
-                    name, provider_args, instance_id=selected_instance, personal_owner=personal_owner,
-                    run={"id": scope.session_id, "active_user_id": scope.actor_id}
-                    if name in {"slack_me", "slack_send"} else None,
-                )
+                else:
+                    if bot_history:
+                        await invocation.check()
+                    personal_owner = grant.policy["product"]["personal_owner"]
+                    result = await bound.call(
+                        name, provider_args, instance_id=selected_instance, personal_owner=personal_owner,
+                        run={"id": scope.session_id, "active_user_id": scope.actor_id}
+                        if name in {"slack_me", "slack_send"} else None,
+                    )
             except ConnectorError as error:
                 if effect is not None:
                     retained = await effect.native(effect.retained())
@@ -653,75 +1391,16 @@ class CanonicalConnectorExecution:
             await authorize(claim=False)
         invocation_finished_at = datetime.now(UTC)
 
-        async def check_reserved_output(value: Any) -> None:
-            if scope.authority_id is None or scope.graph is None:
-                return
-            if host_invocation is None:
-                from pydantic import TypeAdapter
-
-                from .contracts import NativeToolInvocation
-
-                if ctx is None:
-                    raise PermissionError("The connector result has no invocation context.")
-                receipt = NativeToolInvocation.model_validate(native_receipt_payload(ctx.metadata, ctx.tool_call_id))
-                if len(TypeAdapter(Any).dump_json(value)) > receipt.output_hold:
-                    from .agent_graph_service import GraphBudgetExceeded
-
-                    raise GraphBudgetExceeded("The connector output exceeds its reserved allowance.")
-                return
-            from sqlalchemy import select
-
-            from .agent_graph_contracts import DeterministicNode, PredicateWait, WaitNode
-            from .agent_graph_models import AgentGraphReservation
-            from .agent_graph_service import GraphBudgetExceeded
-
-            identity = f"{scope.graph.run_id}:visit:{scope.graph.visit}:output"
-            if host_invocation.call_id.startswith("wait_"):
-                parts = host_invocation.call_id.split("_")
-                if len(parts) != 3 or parts[1] != str(scope.graph.visit) or not parts[2].isascii() or not parts[2].isdigit():
-                    raise PermissionError("Invalid retained wait invocation identity.")
-                identity = f"{scope.graph.run_id}:wait:{scope.graph.visit}:{parts[2]}:output"
-            async with service.database.sessions() as db:
-                binding, node = await service.database.graphs.binding(db, scope.turn_id)
-                row = await db.scalar(select(AgentGraphReservation).where(
-                    AgentGraphReservation.turn_id == scope.graph.run_id,
-                    AgentGraphReservation.kind == "output",
-                    AgentGraphReservation.identity == hashlib.sha256(identity.encode()).hexdigest(),
-                ))
-                if (binding != scope.graph or not (isinstance(node, DeterministicNode)
-                        or isinstance(node, WaitNode) and isinstance(node.wait, PredicateWait))
-                        or row is None or row.authority_id != scope.authority_id):
-                    raise PermissionError("The connector result has no retained output reservation.")
-                if isinstance(node, DeterministicNode):
-                    result_bytes = len(service.database.graphs.deterministic_result(node, value).model_dump_json().encode())
-                else:
-                    result_bytes = len(json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode())
-                if row.reserved_units is None or result_bytes > row.reserved_units:
-                    raise GraphBudgetExceeded("The connector output exceeds its reserved allowance.")
-
-        await check_reserved_output(result)
+        await self._check_reserved_output(scope, host_invocation, result, ctx)
         if host_invocation is not None and effect is not None:
             retained = await effect.retained()
             if not retained.observations or retained.observations[-1].outcome != "confirmed":
                 raise ToolFailed("The connector action is not confirmed and will not be repeated.")
-            from .presentation import redact
-            from .source_captures import credential_secrets
-
             if name == "gitlab_api_write":
                 from app.gitlab import redacted_evidence
 
                 result = redacted_evidence(result)
-            result = redact(result, [service.database.settings.gateway_key.get_secret_value(),
-                                     *credential_secrets(credentials)])
-            await check_reserved_output(result)
-            try:
-                encoded = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
-                if len(encoded) > 256 * 1024:
-                    raise ValueError("Result exceeds the retention limit.")
-                result = json.loads(encoded)
-            except (TypeError, ValueError, OverflowError):
-                raise ToolFailed("The confirmed connector result cannot be retained and will not be repeated.") from None
-            await effect.retain_host_result(result)
+            result = await self._retain_confirmed_result(scope, host_invocation, effect, result, credentials, ctx)
         if not write:
             await authorize()
         if run_id and tool_call_id and not write:

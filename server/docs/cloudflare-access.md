@@ -25,10 +25,19 @@ Taskonaut preserves an unambiguous existing account and pins the verified issuer
 subject. Conflicting identities fail closed. Saved roles remain authoritative;
 CSRF, current authorization and session visibility checks still apply.
 
-Keep webhook exceptions exact. Existing-product Slack retains `/hooks/slack`,
-`/hooks/slack/events` and `/hooks/slack/interactions`; requests still require
-Slack signature verification. Automation exceptions apply only to configured
-individual webhook paths. Never bypass Access for all `/api/*` or `/hooks/*`.
+Keep webhook exceptions exact. The fixed existing-product Slack exceptions are
+`/hooks/slack/events` for event callbacks and `/hooks/slack/interactions` for
+interactions; both are registered by the existing-product Slack adapter and
+verify the Slack signature before admission. The standalone bot documents
+`/hooks/slack` as its event callback; that is a separate installation path and is
+not an existing-product Access exception. Do not point an existing-product Slack
+app at `/hooks/slack`: Access requires a signed assertion for any path outside
+the fixed set, Slack cannot supply one, and `CLOUDFLARE_ACCESS_WEBHOOK_PATHS`
+accepts only exact automation webhook paths. Configure the existing-product
+Slack owner's event subscription on `/hooks/slack/events` and its interaction
+request URL on `/hooks/slack/interactions`. Automation exceptions apply only to
+configured individual webhook paths. Never bypass Access for all `/api/*` or
+`/hooks/*`.
 Provider OAuth callbacks and all new paths need their actual deployed policies.
 
 During the maintenance release, preserve both source and candidate routing.
@@ -44,19 +53,3 @@ runbooks are maintained in a private repository. Follow Cloudflare's
 [Access documentation](https://developers.cloudflare.com/cloudflare-one/access-controls/)
 for edge changes. Rotate connector and application service credentials separately;
 do not regenerate product encryption keys when rotating edge credentials.
-
-## Local Modal connections through WARP
-
-Modal command routers use public names under `*.w.modal.host`. WARP's default
-Local Domain Fallback list includes `host`, which also matches these names.
-Those queries use the configured fallback DNS servers instead of Gateway DNS.
-If those servers are unreachable, sandbox creation can succeed while its first
-command fails to resolve the router.
-
-Check `warp-cli dns fallback list` and `warp-cli dns default-fallbacks`, then
-compare a live sandbox router's system DNS lookup with a public DNS lookup.
-An administrator should review whether the active device profile needs the
-broad `host` fallback. Removing it routes these public names through Gateway;
-retain more specific fallback entries for any required internal names.
-This is a device-profile change, separate from Taskonaut's Access authentication.
-See Cloudflare's [Local Domain Fallback documentation](https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/configure/route-traffic/local-domains/).

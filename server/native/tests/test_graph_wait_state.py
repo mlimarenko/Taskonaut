@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from taskonaut.agent_graph_contracts import (
     AgentEdge,
     AgentGraphDefinition,
+    InputBinding,
     NodeLimits,
     NodeResult,
     PredicateWait,
@@ -33,7 +34,7 @@ from taskonaut.agent_graph_models import (
     AgentGraphRun,
     AgentGraphVisit,
 )
-from taskonaut.agent_graph_service import AgentGraphs
+from taskonaut.agent_graph_service import GRAPH_WEBHOOK_INPUT, AgentGraphs
 from taskonaut.agent_graph_wait import GraphWaits
 from taskonaut.contracts import Grant, PreparedTurn, RunScope
 from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
@@ -53,7 +54,7 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
         self.security = Security(Fernet.generate_key())
         self.allowed = True
 
-        async def authorize(scope, *, input_id=None, db=None):
+        async def authorize(scope, *, input_id=None, db=None, settled_receipt=False):
             if not self.allowed:
                 raise PermissionError("Revoked.")
             return []
@@ -77,8 +78,10 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
                               interval_seconds=5, max_attempts=2)
                 if self._testMethodName.startswith("test_read_") else TimerWait(duration_seconds=10))
         self.node = WaitNode(id="wait", label="Wait", outcomes=("satisfied", "timeout", "unavailable"),
-                             wait=spec, timeout_seconds=30, reason="Waiting",
-                             limits=NodeLimits(deadline_seconds=60))
+                              wait=spec, timeout_seconds=30, reason="Waiting",
+                              inputs={"search": InputBinding(kind="input", key="ticket")}
+                              if self._testMethodName == "test_read_uses_admitted_webhook_arguments" else {},
+                              limits=NodeLimits(deadline_seconds=60))
         definition = AgentGraphDefinition(id="graph", name="Graph", entry_node_id="wait", nodes=(self.node,),
             edges=tuple(AgentEdge(id=outcome, source_node_id="wait", on_outcome=outcome, target_node_id=None)
                         for outcome in self.node.outcomes))
@@ -220,6 +223,20 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
             result = await self.waits.advance(self.scope, "input")
         self.assertEqual(result.result.outcome, "unavailable")
         self.assertEqual(tool.await_count, 1)
+
+    async def test_read_uses_admitted_webhook_arguments(self):
+        async with self.sessions.begin() as db:
+            db.add(Event(
+                session_id="session", turn_id="turn", kind=GRAPH_WEBHOOK_INPUT,
+                identity=f"{GRAPH_WEBHOOK_INPUT}:turn", content=self.security.seal({"ticket": "fixture"}),
+            ))
+        tool = AsyncMock(return_value={"ready": True})
+        runtime = SimpleNamespace(product_connections=SimpleNamespace(execution=SimpleNamespace(tool=tool)))
+        with patch("taskonaut.runtime.current", return_value=runtime):
+            decision = await self.waits.advance(self.scope, "input")
+        self.assertEqual(decision.result.outcome, "satisfied")
+        tool.assert_awaited_once()
+        self.assertEqual(tool.await_args.args[3], {"search": "fixture"})
 
     async def test_read_attempt_cap(self):
         tool = AsyncMock(return_value={"ready": False})

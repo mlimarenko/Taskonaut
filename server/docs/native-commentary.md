@@ -95,12 +95,7 @@ explicit `plan` missing code instead of an invented history.
 
 ## Verification
 
-```sh
-uv run --frozen --directory native ruff check src
-uv run --frozen --directory native pyright
-npm run typecheck
-npm run build
-```
+Run the [native source and frontend checks](verification.md) from the repository root.
 
 In an isolated browser test, deliver two public text fragments before making the
 saved answer available. Check that both appear without opening Activity, the

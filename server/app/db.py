@@ -978,8 +978,8 @@ class Store:
     def external_identity(self, identity, *, method):
         """Enroll a new person or use an explicitly reviewed issuer-subject binding.
 
-        An email assertion never adopts an existing account. Historical account
-        IDs are reachable only through bindings installed by a reviewed migration.
+        An email assertion never adopts an existing account. Returning users
+        must match the existing issuer and subject binding.
         """
         with self.connect() as conn:
             conn.begin_write()

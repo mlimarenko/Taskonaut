@@ -33,6 +33,7 @@ from app.security import digest as state_digest
 from app.slack_origin import installation_authority
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from taskonaut.contracts import Grant
 from taskonaut.product_connections import ProductConnections, routes
@@ -258,6 +259,29 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
         before = {row["instance_id"]: row for row in await self.service.catalog("owner")}
         self.assertEqual([before[key]["name"] for key in github_ids], ["GitHub 0 · org/repo", "GitHub 1 · org/repo"])
         self.assertEqual([before[key]["name"] for key in (PERSONAL_A, PERSONAL_B)], ["Private 0", "Private 1"])
+        engine = create_async_engine(f"sqlite+aiosqlite:///{self.store.path}", pool_size=1, max_overflow=0)
+        try:
+            async with async_sessionmaker(engine)() as db, db.begin():
+                ids = [row["id"] for row in before.values()]
+                with patch("taskonaut.product_connections.source_database", side_effect=AssertionError("external checkout")):
+                    selected = await self.service.selected_catalog(
+                        "owner", ids + ["missing"], shared_session=False, surface="web", db=db,
+                    )
+                    shared = await self.service.selected_catalog(
+                        "owner", ids, shared_session=True, surface="web", db=db,
+                    )
+                    other = await self.service.selected_catalog(
+                        "other", ids, shared_session=False, surface="web", db=db,
+                    )
+                fields = ("id", "instance_id", "name", "kind", "read_only", "policy")
+                self.assertEqual(
+                    {row["instance_id"]: row for row in selected},
+                    {key: {field: row[field] for field in fields} for key, row in before.items()},
+                )
+                self.assertEqual({row["instance_id"] for row in shared}, set(github_ids))
+                self.assertEqual({row["instance_id"] for row in other}, set(github_ids))
+        finally:
+            await engine.dispose()
         self.service.connectors.personal_slack.rename("owner", PERSONAL_A, "Renamed personal")
         self.service.connectors.rename_instance(github_ids[1], "Renamed GitHub")
         after = {row["instance_id"]: row for row in await self.service.catalog("owner")}
@@ -746,6 +770,7 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
             ("youtrack", {"base_url": GITLAB_BASE, "token": token, "project_ids": ["0-1"]}, {"base_url": "https://other.example.test"}),
             ("piping", {"base_url": "https://piping.example.test/api/v1/mcp", "token": token}, {"base_url": "https://other.example.test/api/v1/mcp"}),
             ("piping", {"base_url": "https://piping.example.test/api/v1/mcp", "token": token, "verification_device_id": "device-a"}, {"verification_device_id": "device-b"}),
+            ("planfix", {"base_url": "https://acme.planfix.com/rest", "token": token, "project_numbers": [7], "kind": "personal"}, {"base_url": "https://other.planfix.com/rest"}),
             ("ssh", CONNECTIONS["ssh"](ssh_body()).as_credentials(), {"username": "other"}),
             ("ssh", CONNECTIONS["ssh"](ssh_body()).as_credentials(), {"known_hosts": ssh_body("other.example")["hosts"][0]["known_hosts"]}),
             ("kubernetes", CONNECTIONS["kubernetes"](kubernetes_body()).as_credentials(), {"api_server": "https://other.example.test"}),
@@ -763,6 +788,79 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 422, response.text)
                 self.assertIn("new credential", response.text)
                 verify.assert_not_awaited()
+
+    async def test_planfix_settings_keep_or_replace_the_token_by_destination(self):
+        instance_id = str(uuid5(NAMESPACE_URL, "synthetic-planfix-settings"))
+        original = {
+            "base_url": "https://acme.planfix.com/rest", "token": "synthetic-planfix-token",
+            "project_numbers": [7], "kind": "personal",
+        }
+        self.seed_connection(instance_id, "planfix", "Planfix", original, label="Planfix")
+        verify = AsyncMock(return_value="Planfix: 7")
+        with patch.object(self.service.connectors, "verify", new=verify):
+            async with self.client() as client:
+                unchanged = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"project_numbers": [8]},
+                )
+                self.assertEqual(unchanged.status_code, 200, unchanged.text)
+                self.assertEqual(verify.await_args.args[1]["token"], "synthetic-planfix-token")
+                verify.reset_mock()
+                changed = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"base_url": "https://other.planfix.com/rest"},
+                )
+                self.assertEqual(changed.status_code, 422, changed.text)
+                self.assertIn("new credential", changed.text)
+                verify.assert_not_awaited()
+                replaced = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"base_url": "https://other.planfix.com/rest",
+                          "token": "synthetic-new-planfix", "project_numbers": [7]},
+                )
+                self.assertEqual(replaced.status_code, 200, replaced.text)
+                self.assertEqual(verify.await_args.args[1]["token"], "synthetic-new-planfix")
+        row = self.store.rows("SELECT encrypted FROM connections WHERE instance_id=?", (instance_id,))[0]
+        saved = json.loads(self.security.unseal(row["encrypted"]))
+        self.assertEqual(saved["base_url"], "https://other.planfix.com/rest")
+        self.assertEqual(saved["token"], "synthetic-new-planfix")
+        self.assertEqual(saved["project_numbers"], [7])
+        self.assertTrue(self.service.connectors.policy(instance_id)["read_only"])
+
+    async def test_planfix_policy_is_forced_and_presented_read_only(self):
+        instance_id = str(uuid5(NAMESPACE_URL, "synthetic-planfix-policy"))
+        credentials = {
+            "base_url": "https://acme.planfix.com/rest", "token": "synthetic-planfix-token",
+            "project_numbers": [7], "kind": "personal",
+        }
+        self.seed_connection(instance_id, "planfix", "Planfix", credentials, label="Planfix")
+        policy = self.service.connectors.policy(instance_id)
+        self.assertTrue(policy["read_only"])
+        self.assertTrue(policy["read_only_enforced"])
+        async with self.client() as client:
+            refused = await client.patch(
+                f"/api/product/connections/{instance_id}/policy",
+                json={"enabled": True, "read_only": False, "excluded_tools": []},
+            )
+            self.assertEqual(refused.status_code, 422, refused.text)
+            self.assertIn("only supports read access", refused.text)
+            allowed = await client.patch(
+                f"/api/product/connections/{instance_id}/policy",
+                json={"enabled": True, "read_only": True, "excluded_tools": []},
+            )
+            self.assertEqual(allowed.status_code, 200, allowed.text)
+            self.assertTrue(allowed.json()["read_only"])
+            self.assertTrue(allowed.json()["read_only_enforced"])
+            rows = (await client.get("/api/product/connections")).json()
+        row = next(item for item in rows if item["id"] == instance_id)
+        self.assertTrue(row["read_only"])
+        self.assertTrue(row["read_only_enforced"])
+        # A draft Planfix instance still presents the shared read-only policy.
+        draft_id = str(uuid5(NAMESPACE_URL, "synthetic-planfix-draft"))
+        self.seed_connection(draft_id, "planfix", "Planfix draft", None)
+        draft = self.service.connectors.policy(draft_id)
+        self.assertTrue(draft["read_only"])
+        self.assertTrue(draft["read_only_enforced"])
 
     async def test_scoped_settings_preserve_write_fields_and_reject_multiple_targets(self):
         from app.infrastructure_connections import CONNECTIONS

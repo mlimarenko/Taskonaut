@@ -22,7 +22,7 @@ import psycopg
 from sqlalchemy.exc import SQLAlchemyError
 from temporalio.service import RPCError
 
-from . import deployment_bootstrap, deployment_checks
+from . import catalog_provisioning, deployment_bootstrap, deployment_checks
 from .deployment_config import (
     InstallationError,
     configuration,
@@ -49,15 +49,18 @@ async def initialize_locked(environment: dict[str, str], state: dict | None, val
             raise InstallationError("An earlier setup or upgrade is incomplete; inspect its state before recovery.")
         if state["revision"] != values["TASKONAUT_BUILD_SHA"]:
             raise InstallationError("The image revision changed; use the maintenance upgrade procedure.")
-        await deployment_checks.check(values)
+        catalog = await catalog_provisioning.materialize(state, deployment_checks.settings(values))
+        await deployment_checks.check(values, catalog=catalog)
         await deployment_bootstrap.verify(values)
+        write_state(environment, state)
         return {"installation": "verified", "revision": state["revision"], "model_execution": "not_checked"}
     await asyncio.to_thread(deployment_bootstrap.require_empty, values)
     if values["TASKONAUT_PRODUCT_MODE"] == "existing":
         ingress(environment, ready=False)
     state = new_state(environment, values)
     values = configuration(environment, state)
-    await deployment_checks.check(values)
+    catalog = await catalog_provisioning.materialize(state, deployment_checks.settings(values))
+    await deployment_checks.check(values, catalog=catalog)
     write_state(environment, state)
     try:
         schemas = await deployment_bootstrap.provision(values, fresh=True)
@@ -413,7 +416,10 @@ def installed_schema_receipt(state: dict) -> str | None:
         raise InstallationError("The protected native schema receipt is invalid.") from None
 
 
-async def apply_upgrade(environment: dict[str, str], state: dict, values: dict[str, str]) -> dict:
+async def apply_upgrade(
+    environment: dict[str, str], state: dict, values: dict[str, str], *, verify_only: bool = False,
+) -> dict:
+    """Prepare the drained upgrade, or only verify an already matching target."""
     from .deployment_guard import recorded_upgrade_pause, split_guard
     from .product_schema import INFERENCE_BUDGET_SCHEMA_VERSION, PRODUCT_SCHEMA_VERSION
 
@@ -427,6 +433,13 @@ async def apply_upgrade(environment: dict[str, str], state: dict, values: dict[s
             installed_version = version
             source_current = (version == PRODUCT_SCHEMA_VERSION and
                               await asyncio.to_thread(deployment_bootstrap.source_upgrade_state, values) == "current")
+            if verify_only and not source_current:
+                # Restrict this delivery to an already matching target: never
+                # begin a migration, provision or state write it forbids.
+                raise InstallationError(
+                    "--verify-only requires the source schemas and native manifest to match the target; "
+                    "no migration was started."
+                )
             if source_current:
                 schemas = state.get("schemas")
                 if (not isinstance(schemas, dict) or not isinstance(schemas.get("product"), dict)
@@ -436,9 +449,15 @@ async def apply_upgrade(environment: dict[str, str], state: dict, values: dict[s
                 native["app_schema"] = version
                 schemas = {**schemas, "native": native}
                 state.update(phase="initialized", revision=values["TASKONAUT_BUILD_SHA"], schemas=schemas)
+                await catalog_provisioning.materialize(
+                    state, deployment_checks.settings(values), revision=values["TASKONAUT_BUILD_SHA"],
+                )
                 upgrade["phase"] = "awaiting_resume"
                 write_state(environment, state)
                 return {"upgrade": "prepared", "revision": state["revision"], "execution": "paused"}
+            await catalog_provisioning.materialize(
+                state, deployment_checks.settings(values), revision=values["TASKONAUT_BUILD_SHA"],
+            )
             upgrade["phase"] = "migrating"
             write_state(environment, state)
         # The migrator reacquires the native-owner and writer locks on its own
@@ -489,6 +508,9 @@ async def standalone_upgrade(
         or state["revision"] == values["TASKONAUT_BUILD_SHA"] or state.get("standalone_lock_protocol") != 1
     ):
         raise InstallationError("Standalone upgrades require the original stopped installation and a new image revision.")
+    await catalog_provisioning.materialize(
+        state, deployment_checks.settings(values), revision=values["TASKONAUT_BUILD_SHA"],
+    )
     with standalone_lock(environment):
         async with deployment_bootstrap.installation_lock(values):
             counts = await standalone_unsettled(values)
@@ -847,7 +869,7 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
     if args.command == "begin-upgrade":
         return await begin_upgrade(args, environment, state, values)
     if args.command == "apply-upgrade":
-        return await apply_upgrade(environment, state, values)
+        return await apply_upgrade(environment, state, values, verify_only=args.verify_only)
     if args.command == "standalone-upgrade":
         return await standalone_upgrade(args, environment, state, values)
     if args.command == "check":
@@ -894,15 +916,20 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
             await deployment_bootstrap.verify(values)
             runtime = Runtime(deployment_checks.settings(values), product_config=load_product_config(values))
             try:
+                product = runtime.product
+                identity = runtime.product_identity
+                if product is None or identity is None:
+                    raise InstallationError("First graph installation requires the existing product runtime.")
+                await provision_runtime_catalog(runtime)
                 # The initial graph is published while all serving roles are still stopped.
-                await runtime.product.start(serving=False)
+                await product.start(serving=False)
                 role, _ = await asyncio.to_thread(enroll_password, runtime, password, admin_only=True)
                 del password
-                principal = await runtime.product_identity.current(f"shared:password:{role}")
+                principal = await identity.current(f"shared:password:{role}")
                 if not principal.enabled or principal.role != "admin":
                     raise PermissionError("An enabled administrator is required.")
                 async with runtime.database.sessions.begin() as db:
-                    actor = await runtime.product_identity.project_native_user(db, principal)
+                    actor = await identity.project_native_user(db, principal)
                     auth_version = actor.auth_version
                 bootstrap = bootstrap_state()
                 intent = GraphInstallation(
@@ -933,6 +960,7 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
             raise InstallationError("Graph manifest identity or validation failed; no configuration was written.") from None
         runtime = Runtime(deployment_checks.settings(values), product_config=load_product_config(values))
         try:
+            await provision_runtime_catalog(runtime)
             async with asyncio.timeout(args.timeout):
                 return await configure_default_graph(runtime, intent, args.manifest_sha256, args.actor_id)
         except (HTTPException, PermissionError, ValueError):
@@ -989,7 +1017,7 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
                 args.request_id, evidence, args.evidence_sha256,
             )
             return {"request_id": args.request_id, "failure_reconciled": reconciled,
-                    "model_execution": "not_requested", "cost": "unchanged"}
+                    "model_execution": "not_requested"}
         finally:
             await runtime.close()
     if args.command == "pause":
@@ -1062,12 +1090,23 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
     raise InstallationError("Unsupported installation command.")
 
 
+async def provision_runtime_catalog(runtime) -> None:
+    """Bind the gateway catalog for a maintenance check that never starts services."""
+    from .gateway_catalog import GatewayCatalogError
+
+    try:
+        await runtime.provision_gateway_catalog()
+    except GatewayCatalogError as error:
+        raise InstallationError(str(error)) from None
+
+
 async def require_default_graph(values: dict[str, str]) -> None:
     from .product_config import load_product_config
     from .runtime import Runtime
 
     runtime = Runtime(deployment_checks.settings(values), product_config=load_product_config(values))
     try:
+        await provision_runtime_catalog(runtime)
         async with runtime.database.sessions() as db:
             reference = await runtime.database.graphs.selected(db)
             if reference is None:
@@ -1087,10 +1126,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for command in (
-        "initialize", "validate", "ready", "check", "activate", "status", "resume", "namespace", "apply-upgrade",
+        "initialize", "validate", "ready", "check", "activate", "status", "resume", "namespace",
         "recover-setup", "recover-maintenance-bootstrap", "finalize-upgrade-paused",
     ):
         commands.add_parser(command)
+    apply_upgrade_command = commands.add_parser("apply-upgrade")
+    apply_upgrade_command.add_argument(
+        "--verify-only", action="store_true",
+        help="Require the source schemas and native manifest to already match the target; never migrate.",
+    )
     upgrade = commands.add_parser("begin-upgrade")
     upgrade.add_argument("--revision", required=True)
     upgrade.add_argument("--timeout", type=int, default=900)

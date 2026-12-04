@@ -3,7 +3,7 @@ import test from "node:test"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import type { Turn } from "./conversation-state"
-import { setLocale, t } from "./i18n.ts"
+import { setLocale, t, inferenceOverloadMessage, inferenceRateLimitMessage } from "./i18n.ts"
 import { newestFailedTurn, SaveWarningNotice, TurnFailure } from "./turn-failure"
 
 const preservation = "Work stopped before its conversation state could be saved. Saved downloads remain available."
@@ -18,8 +18,8 @@ function failedTurn(overrides: Partial<Turn> = {}): Turn {
   }
 }
 
-/** Text a user sees without opening the diagnostics disclosure. */
-const visibleText = (markup: string) => markup.replace(/<details[\s\S]*?<\/details>/g, "")
+/** Each notice renders one outer disclosure, which may contain nested details. */
+const visibleText = (markup: string) => markup.replace(/<details\b[\s\S]*<\/details>/, "")
 
 test("a failed turn shows one localized state and keeps record text behind details", () => {
   setLocale("ru")
@@ -55,6 +55,53 @@ test("a session preservation warning is localized and keeps its record available
   assert.ok(visible.includes(t("workspace.sessionWarning")))
   assert.equal(visible.includes(preservation), false)
   assert.ok(markup.includes(preservation))
+})
+
+test("only a known absent final answer gets an absence notice; failure never recommends an automatic retry", () => {
+  setLocale("en")
+  const props = { sessionId: "session-1", turn: failedTurn(), canInspect: true, onDenied: () => {} }
+  const unknown = visibleText(renderToStaticMarkup(<TurnFailure {...props} />))
+  const absent = visibleText(renderToStaticMarkup(<TurnFailure {...props} noSavedAnswer />))
+  assert.ok(!unknown.includes(t("workspace.noSavedAnswer")))
+  assert.ok(absent.includes(t("workspace.noSavedAnswer")))
+  assert.ok(absent.includes(t("workspace.turnFailureGuidance")))
+  assert.doesNotMatch(absent, /<button|retry/iu)
+})
+
+test("known gateway notices keep their own safe next step without capacity claims", () => {
+  setLocale("en")
+  const notices = [
+    { message: inferenceRateLimitMessage, guidance: "workspace.turnFailureRateLimitGuidance" as const },
+    { message: inferenceOverloadMessage, guidance: "workspace.turnFailureOverloadGuidance" as const },
+  ]
+  for (const { message, guidance } of notices) {
+    const markup = renderToStaticMarkup(<TurnFailure sessionId="session-1"
+      turn={failedTurn({ error: message })} canInspect={false} onDenied={() => {}} />)
+    const visible = visibleText(markup)
+    assert.ok(visible.includes(t(guidance)))
+    assert.equal(visible.includes(t("workspace.turnFailureGuidance")), false)
+    assert.doesNotMatch(visible, /one slot|concurrency|at capacity/iu)
+    assert.doesNotMatch(visible, /produced no model response|no automatic retry|are retained|wait before/iu)
+    assert.doesNotMatch(visible, /<button/iu)
+  }
+})
+
+test("the saved-final-answer prefix stays conditional for gateway notices", () => {
+  setLocale("en")
+  const props = { sessionId: "session-1", canInspect: false, onDenied: () => {},
+    turn: failedTurn({ error: inferenceRateLimitMessage }) }
+  const without = visibleText(renderToStaticMarkup(<TurnFailure {...props} />))
+  const withAbsence = visibleText(renderToStaticMarkup(<TurnFailure {...props} noSavedAnswer />))
+  assert.equal(without.includes(t("workspace.noSavedAnswer")), false)
+  assert.ok(withAbsence.includes(t("workspace.noSavedAnswer")))
+})
+
+test("the run context distinguishes subsecond work from zero elapsed time", () => {
+  setLocale("en")
+  const turn = failedTurn({ finished_at: "2026-11-22T09:00:00.400Z" })
+  const markup = renderToStaticMarkup(<TurnFailure sessionId="session-1" turn={turn}
+    canInspect={false} onDenied={() => {}} />)
+  assert.ok(markup.includes(t("workspace.elapsedUnderSecond")))
 })
 
 test("a queued newer turn keeps the failed turn as the failure owner", () => {

@@ -4,7 +4,6 @@ import { Checkbox as CheckboxPrimitive } from "radix-ui"
 import { Button, Textarea } from "@piping-space/ui"
 import type { Question } from "./generated/api"
 import { useI18n } from "./i18n"
-import "./question-choices.css"
 
 type Props = {
   question: Question
@@ -13,9 +12,26 @@ type Props = {
   disabled: boolean
   onSelect: (values: string[]) => void
   onCustomAnswer: (value: string) => void
+  /** Genuine options stay visible; platform-generated wait options do not. */
+  showChoices?: boolean
+  /** False when the conversation composer owns the one text reply surface. */
+  showCustomAnswer?: boolean
 }
 
-export function QuestionChoices({ question, selected, customAnswer, disabled, onSelect, onCustomAnswer }: Props) {
+/** A graph wait authors only its question; the native Yes/No options are generated transport labels. */
+export function isGraphWaitRequest(metadata: Record<string, Record<string, unknown>> | undefined, requestId: string): boolean {
+  return metadata?.[requestId]?.taskonaut_graph_wait !== undefined
+}
+
+/** The composer owns the one text surface; a graph wait contributes no choices of its own. */
+export function pendingQuestionVisibility(
+  metadata: Record<string, Record<string, unknown>> | undefined, requestId: string, textReply: boolean,
+): { showChoices: boolean; showCustomAnswer: boolean } {
+  return { showChoices: !isGraphWaitRequest(metadata, requestId), showCustomAnswer: !textReply }
+}
+
+export function QuestionChoices({ question, selected, customAnswer, disabled, onSelect, onCustomAnswer,
+  showChoices = true, showCustomAnswer = true }: Props) {
   const { t } = useI18n()
   const id = useId()
   const buttons = useRef<(HTMLButtonElement | null)[]>([])
@@ -51,7 +67,7 @@ export function QuestionChoices({ question, selected, customAnswer, disabled, on
     buttons.current[index]?.focus()
     choose(question.options[index].label)
   }
-  const options = question.options.map((option, index) => {
+  const options = showChoices ? question.options.map((option, index) => {
     const description = option.description ? `${id}-description-${index}` : undefined
     const content = <>
       <span className="question-choice-number" aria-hidden="true">{index + 1}</span>
@@ -77,12 +93,12 @@ export function QuestionChoices({ question, selected, customAnswer, disabled, on
     return question.multi_select
       ? <CheckboxPrimitive.Root key={option.label} asChild checked={active.includes(option.label)} disabled={disabled} onCheckedChange={() => choose(option.label)}>{button}</CheckboxPrimitive.Root>
       : button
-  })
+  }) : []
   return <fieldset className="question-choice-field" disabled={disabled} onKeyDown={shortcut}>
     <legend id={`${id}-question`}>{question.question}</legend>
-    {question.multi_select && <p className="question-choice-hint">{t('chat.questionHint')}</p>}
-    <div className="question-choice-list">{options}</div>
-    <div className="question-custom-answer">
+    {showChoices && question.multi_select && <p className="question-choice-hint">{t('chat.questionHint')}</p>}
+    {showChoices && <div className="question-choice-list">{options}</div>}
+    {showCustomAnswer && <div className="question-custom-answer">
       <Pencil size={14} aria-hidden="true" />
       <Textarea
         className="question-custom-input" rows={1} disabled={disabled}
@@ -97,6 +113,6 @@ export function QuestionChoices({ question, selected, customAnswer, disabled, on
           }
         }}
       />
-    </div>
+    </div>}
   </fieldset>
 }

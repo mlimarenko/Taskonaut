@@ -7,7 +7,7 @@ export type GraphEditorDraft = {
   version: number
   selected: string
   scope: "block" | "graph"
-  blockTab: "settings" | "transitions"
+  blockTab: "settings" | "data" | "transitions"
   pane: "stage" | "inspector"
 }
 

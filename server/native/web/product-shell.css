@@ -1,24 +1,15 @@
-.sidebar .rail-destinations { display: grid; gap: 2px; }
 .live-action > span:nth-child(2) { min-width: 0; overflow-wrap: anywhere; }
 .live-action > button { margin-inline-start: auto; flex-shrink: 0; }
 @media (min-width: 601px) {
-  .app.sidebar-collapsed:not(.settings-open) { grid-template-columns: 52px minmax(0, 1fr); }
+  .app.sidebar-collapsed { grid-template-columns: 52px minmax(0, 1fr); }
   .app.sidebar-collapsed > .sidebar { gap: 6px; padding: 12px 7px 8px; overflow-x: hidden; overflow-y: auto; }
-  .app.sidebar-collapsed > .sidebar > :not(.sidebar-brand-row):not(.new-chat):not(.rail-destinations):not(.account) { display: none; }
+  .app.sidebar-collapsed > .sidebar > :not(.sidebar-brand-row):not(.shell-sections):not(.account) { display: none; }
   .app.sidebar-collapsed > .sidebar .brand-link,
   .app.sidebar-collapsed .nav-label,
   .app.sidebar-collapsed .key-hint,
   .app.sidebar-collapsed .account-name { display: none; }
   .app.sidebar-collapsed .sidebar-brand-row { flex-direction: column; justify-content: center; gap: 4px; }
   .app.sidebar-collapsed .sidebar .rail-palette-trigger,
-  .app.sidebar-collapsed .sidebar .sidebar-toggle,
-  .app.sidebar-collapsed .sidebar .new-chat,
-  .app.sidebar-collapsed .sidebar .rail-destinations .rail-button,
-  .app.sidebar-collapsed .sidebar .account > button,
-  .app.sidebar-collapsed .sidebar .account > .language-selector,
-  .app.sidebar-collapsed .sidebar .language-trigger { width: 36px; height: 36px; min-height: 36px; padding: 0; }
-  .app.sidebar-collapsed .sidebar .new-chat,
-  .app.sidebar-collapsed .sidebar .rail-destinations .rail-button { justify-content: center; }
-  .app.sidebar-collapsed .sidebar .rail-destinations { gap: 4px; justify-items: center; }
-  .app.sidebar-collapsed .sidebar .account { margin-top: auto; display: flex; flex-direction: column; gap: 6px; padding: 8px 0 0; align-items: center; }
+  .app.sidebar-collapsed .sidebar .sidebar-toggle { width: 36px; height: 36px; min-height: 36px; padding: 0; }
+  .app.sidebar-collapsed .sidebar .account { --ui-utility-size: 2.25rem; margin-top: auto; display: flex; flex-direction: column; gap: 6px; padding: 8px 0 0; align-items: center; }
 }

@@ -28,8 +28,6 @@ class MeUser(BaseModel):
 class Me(BaseModel):
     user: MeUser
     csrf: str
-    models: list[str]
-    default_model: str
     preferences: GeneralPreferences
     product_mode: Literal["existing", "standalone"]
 
@@ -579,6 +577,14 @@ class ConnectionView(ApiView):
     revision: int
     policy: ConnectionPolicyView
     source: Literal["product"] | None = None
+
+    @computed_field
+    @property
+    def supports_youtrack_issue_scope(self) -> bool:
+        from .youtrack_issue_scope import supports_youtrack_issue_scope
+
+        return (self.enabled and self.source == "product"
+                and supports_youtrack_issue_scope(self.kind, self.read_only, self.policy))
 
     @computed_field
     @property

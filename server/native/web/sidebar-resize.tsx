@@ -8,7 +8,7 @@ const defaultWidth = () => window.innerWidth <= 1250 ? 230 : 240
 const maxWidth = () => Math.max(MIN_WIDTH, Math.min(440, window.innerWidth - 360))
 const clamp = (width: number) => Math.round(Math.max(MIN_WIDTH, Math.min(maxWidth(), width)))
 
-/** Ephemeral layout: the shell remounts this control when the conversation changes. */
+/** The workspace keeps a custom width across task and settings routes. */
 export function SidebarResizeHandle({ enabled }: { enabled: boolean }) {
   const { t } = useI18n()
   const handle = useRef<HTMLDivElement>(null)

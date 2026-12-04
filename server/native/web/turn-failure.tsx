@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react"
 import { AlertCircle, Check, Copy, Download } from "lucide-react"
-import { Button } from "@piping-space/ui"
+import { ActionGroup, Button } from "@piping-space/ui"
 import { ApiError, csrfToken } from "./api"
 import type { Turn } from "./conversation-state"
 import { downloadDebugTrace } from "./debug-trace"
 import { getTurnFailureDetails, type TurnFailureDetails as FailureDetails } from "./generated/api"
-import { useI18n, t, formatDate, formatNumber, localizedError, localizedTurnError, InterfaceError } from "./i18n"
+import { useI18n, t, formatDate, formatNumber, localizedError, localizedTurnError, turnFailureNotice, InterfaceError } from "./i18n"
+import { closeDetailsOnEscape } from "./disclosure"
 
 function dateLabel(value?: string | null): string {
   if (!value) return t("workspace.notRecorded")
@@ -14,7 +15,7 @@ function dateLabel(value?: string | null): string {
 }
 
 export type TurnFailureInput = {
-  sessionId: string; turn: Turn; canInspect: boolean; onDenied: () => void
+  sessionId: string; turn: Turn; canInspect: boolean; onDenied: () => void; noSavedAnswer?: boolean
 }
 
 /** A newer queued turn does not erase the failure details of the last failed turn. */
@@ -22,7 +23,7 @@ export function newestFailedTurn(turns: readonly Turn[]): Turn | undefined {
   return turns.find(turn => turn.status === "failed")
 }
 
-export function TurnFailure({ sessionId, turn, canInspect, onDenied }: TurnFailureInput) {
+export function TurnFailure({ sessionId, turn, canInspect, onDenied, noSavedAnswer }: TurnFailureInput) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const [details, setDetails] = useState<FailureDetails | null>(null)
@@ -52,32 +53,52 @@ export function TurnFailure({ sessionId, turn, canInspect, onDenied }: TurnFailu
   const elapsed = turn.finished_at && turn.created_at
     ? (Date.parse(turn.finished_at) - Date.parse(turn.created_at)) / 1000 : null
   const contextDetails = canInspect ? details : null
-  const metadata: [string, string, boolean][] = [
-    [t("workspace.model"), contextDetails?.model ?? turn.model ?? t("workspace.notRecorded"), true],
-    [t("workspace.submitted"), dateLabel(contextDetails?.created_at ?? turn.created_at), false],
-    [t("workspace.finished"), dateLabel(contextDetails?.finished_at ?? turn.finished_at), false],
-    [t("workspace.totalTime"), elapsed !== null && Number.isFinite(elapsed) ? t("workspace.seconds", { count: Math.max(0, Math.round(elapsed)) }) : t("workspace.notRecorded"), false],
-    [t("workspace.sessionId"), sessionId, true], [t("workspace.turnId"), turn.id, true],
-    ...(contextDetails ? [[t("workspace.workflowId"), contextDetails.workflow_id, true] as [string, string, boolean]] : []),
-  ]
+  const notice = turnFailureNotice(turn.error)
+  const guidance = notice === "rate-limit" ? t("workspace.turnFailureRateLimitGuidance")
+    : notice === "overload" ? t("workspace.turnFailureOverloadGuidance")
+    : t("workspace.turnFailureGuidance")
+  const duration = elapsed !== null && Number.isFinite(elapsed)
+    ? elapsed > 0 && elapsed < 1
+      ? t("workspace.elapsedUnderSecond")
+      : t("workspace.seconds", { count: Math.max(0, Math.round(elapsed)) })
+    : t("workspace.notRecorded")
   return <section className="turn-failure" aria-label={t("workspace.workError")}>
     <div className="turn-failure-head" role="alert">
       <AlertCircle size={17} aria-hidden="true" />
       <div>
         <p className="turn-failure-title">{t("workspace.workError")}</p>
-        <p className="turn-failure-guidance">{t("workspace.turnFailureGuidance")}</p>
+        <p className="turn-failure-guidance">{noSavedAnswer ? `${t("workspace.noSavedAnswer")} ` : null}{guidance}</p>
       </div>
     </div>
-    <details className="turn-failure-details" onToggle={event => setOpen(event.currentTarget.open)}>
+    <details className="turn-failure-details" onKeyDown={closeDetailsOnEscape} onToggle={event => setOpen(event.currentTarget.open)}>
       <summary>{t("workspace.details")}</summary>
       <div className="turn-failure-body">
+        <div className="failure-context">
+          <h3>{t("workspace.runContext")}</h3>
+          <dl className="failure-metadata failure-metadata-summary">
+            <div><dt>{t("workspace.model")}</dt><dd>{contextDetails?.model ?? turn.model ?? t("workspace.notRecorded")}</dd></div>
+            <div><dt>{t("workspace.totalTime")}</dt><dd>{duration}</dd></div>
+          </dl>
+          <dl className="failure-metadata failure-metadata-timing">
+            <div><dt>{t("workspace.submitted")}</dt><dd>{dateLabel(contextDetails?.created_at ?? turn.created_at)}</dd></div>
+            <div><dt>{t("workspace.finished")}</dt><dd>{dateLabel(contextDetails?.finished_at ?? turn.finished_at)}</dd></div>
+          </dl>
+          <details className="failure-diagnostics" onKeyDown={closeDetailsOnEscape}>
+            <summary>{t("workspace.diagnostics")}</summary>
+            <dl className="failure-metadata failure-metadata-identifiers">
+              <div><dt>{t("workspace.turnId")}</dt><dd><code>{turn.id}</code></dd></div>
+              <div><dt>{t("workspace.sessionId")}</dt><dd><code>{sessionId}</code></dd></div>
+              {contextDetails && <div><dt>{t("workspace.workflowId")}</dt><dd><code>{contextDetails.workflow_id}</code></dd></div>}
+            </dl>
+          </details>
+        </div>
         {turn.error && <><h3>{t("workspace.turnFailureReason")}</h3>
           <p className="turn-failure-reason">{localizedTurnError(turn.error)}</p></>}
         {!canInspect ? <p className="muted">{t("workspace.privateActivity")}</p>
           : loadError ? <div role="alert"><p className="error">{localizedError(loadError)}</p>
             <Button type="button" variant="outline" size="sm" onClick={() => setRevision(value => value + 1)}>{t("workspace.retryDetails")}</Button></div>
             : !details ? <p className="muted" role="status">{t("workspace.loadingFailure")}</p> : <>
-              <div className="failure-actions">
+              <ActionGroup className="failure-actions">
                 <Button type="button" variant="outline" size="sm" onClick={async () => {
                   setActionError(null)
                   try { await navigator.clipboard.writeText(JSON.stringify(details, null, 2)); setCopied(true) }
@@ -89,7 +110,7 @@ export function TurnFailure({ sessionId, turn, canInspect, onDenied }: TurnFailu
                   catch (reason) { setActionError(reason) }
                   finally { setDownloading(false) }
                 }}><Download size={14} />{downloading ? t("workspace.downloading") : t("workspace.downloadTrace")}</Button>
-              </div>
+              </ActionGroup>
               {Boolean(actionError) && <p className="error" role="alert">{localizedError(actionError)}</p>}
               <section aria-label={t("workspace.recentToolFailures")}><h3>{t("workspace.recentToolErrors")}</h3>
                 <p className="muted">{t("workspace.errorsRecovered")}</p>
@@ -113,10 +134,6 @@ export function TurnFailure({ sessionId, turn, canInspect, onDenied }: TurnFailu
                 {details.usage.output_tokens !== undefined && <> · {t("workspace.outputTokens")}: {formatNumber(details.usage.output_tokens)}</>}</p>}
               {details.notes.map(note => <p className="muted" key={note}>{note}</p>)}
             </>}
-        <h3>{t("workspace.runContext")}</h3>
-        <dl className="failure-metadata">{metadata.map(([label, value, code]) => <div key={String(label)}>
-          <dt>{label}</dt><dd>{code ? <code>{value}</code> : value}</dd>
-        </div>)}</dl>
       </div>
     </details>
   </section>
@@ -129,7 +146,7 @@ export function SaveWarningNotice({ warning }: { warning: string }) {
       <AlertCircle size={17} aria-hidden="true" />
       <div><p className="turn-failure-title">{t("workspace.sessionWarning")}</p></div>
     </div>
-    <details className="turn-failure-details">
+    <details className="turn-failure-details" onKeyDown={closeDetailsOnEscape}>
       <summary>{t("workspace.details")}</summary>
       <div className="turn-failure-body">
         <h3>{t("workspace.saveWarningTechnical")}</h3>

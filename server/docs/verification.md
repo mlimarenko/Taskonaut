@@ -1,19 +1,15 @@
 # Verification
 
-Run Python commands from the product repository root. Run npm commands from
-`server/`. Install the one workspace environment and frontend dependencies
-before checking:
+Run these commands from the repository root with Python 3.13, uv, Node.js and
+npm. `--prefix server` selects the frontend project.
 
 ```sh
 uv sync --frozen --group server-dev
 npm --prefix server ci
-# Build with the emitted-package/CSS/runtime legal inventory:
-npm --prefix server run build
 ```
 
-The repository holds no non-product test suite. Verification is native source
-validation, packaging and the operational checks below; a product surface that
-ships its own tests is the only place repository tests live.
+The native Python tests are in `server/native/tests`; frontend tests live
+beside the components in `server/native/web`.
 
 ## Source validation
 
@@ -21,9 +17,12 @@ ships its own tests is the only place repository tests live.
 uv run --no-sync --directory server/native ruff check src
 uv run --no-sync --directory server/native pyright
 uv run --no-sync ruff check --isolated --target-version py313 --select F821 server/app
+npm --prefix server run api:check
 ```
 
 The isolated app check selects Python 3.13 builtin names explicitly.
+`api:check` regenerates OpenAPI and the TypeScript client, then fails if the
+generated files differ from the committed versions.
 
 ## Schema evidence
 
@@ -49,11 +48,12 @@ From the repository root, run:
 uv run --no-sync --directory server python scripts/docker_smoke.py taskonaut-local
 ```
 
-Docker smoke uses disposable containers and volumes: it verifies login, CSRF,
-credential redaction, persistent sessions and connections across restart, UID
-and mounted-directory ownership, symlink handling, staging, and invalid
-distributed configuration. It makes no model or cloud-computer requests. It does
-not qualify the host's installation policy. Inspect the image's OCI source and
+Docker smoke runs `taskonaut serve` in disposable containers without network
+access. It verifies login, CSRF, credential redaction, sessions and connections
+across restart, UID and mounted-directory ownership, symlink handling, staging,
+and invalid distributed configuration. It does not start a Temporal server or
+execute a workflow. Check Temporal and worker registration during installation.
+Inspect the image's OCI source and
 revision labels, upstream labels and installed `taskonaut/resources/legal` contents
 before accepting an image that CI did not build.
 
@@ -75,9 +75,9 @@ live gateway enforcement or permission to spend.
 
 Source checks and local smoke do not certify every live provider token,
 production identity policy, cloud image build or handoff. Before accepting a
-deployment, check application health, user sign-in, historical files, a real
-model/Modal task and continuation/approval recovery. Preserve uncertain external
-effects for explicit reconciliation. No deployment is performed by these checks.
+deployment, check application health, user sign-in, historical files, a task on
+the configured model and prepared runner, and recovery after a continuation or
+approval. Preserve uncertain external effects for explicit reconciliation.
 
 ## Coding computer Node runtime
 

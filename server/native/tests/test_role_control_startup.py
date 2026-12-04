@@ -19,30 +19,6 @@ IDENTITY = {"role": "worker", "owner_pid": "42", "owner_started": "2026-11-02T00
 
 
 class NativeCallerSettings(unittest.IsolatedAsyncioTestCase):
-    async def test_subscription_uses_canonical_settings_without_runtime(self):
-        product = SimpleNamespace(product_mode="existing")
-        @asynccontextmanager
-        async def locked():
-            yield
-
-        store = SimpleNamespace(logout=AsyncMock(), locked=locked,
-                                load=lambda: SimpleNamespace(expires_at=0))
-        settings = SimpleNamespace(subscription_store=lambda account: store)
-        args = SimpleNamespace(command="subscription", action="logout", account="fixture", data_dir=None)
-        with patch.object(cli, "load_dotenv"), patch.object(cli, "load_product_config", return_value=product) as config, \
-             patch.object(cli, "_settings", return_value=settings) as projection, \
-             patch.object(cli, "Settings", side_effect=AssertionError("unscoped Settings")), \
-             patch.object(cli, "Runtime", side_effect=AssertionError("runtime started")), \
-             patch("taskonaut.openai_subscription.login", new=AsyncMock()) as login:
-            for action in ("login", "status", "logout"):
-                args.action = action
-                await cli.run(args)
-        self.assertEqual(config.call_count, 3)
-        self.assertEqual(projection.call_count, 3)
-        self.assertTrue(all(call.args == (product,) for call in projection.call_args_list))
-        login.assert_awaited_once_with(store)
-        store.logout.assert_awaited_once()
-
     async def test_existing_unsupported_commands_refuse_without_runtime(self):
         product = SimpleNamespace(product_mode="existing", local_rehearsal=False, role="worker")
         with patch.object(cli, "load_dotenv"), patch.object(cli, "load_product_config", return_value=product), \
@@ -55,11 +31,13 @@ class NativeCallerSettings(unittest.IsolatedAsyncioTestCase):
             runtime.assert_not_called()
 
     async def test_standalone_data_dir_is_retained(self):
-        settings = SimpleNamespace(data_dir=Path("original"), subscription_store=lambda account: SimpleNamespace(logout=AsyncMock()))
-        args = SimpleNamespace(command="subscription", action="logout", account="fixture", data_dir="/data/tmp/example")
+        settings = SimpleNamespace(data_dir=Path("original"))
+        args = SimpleNamespace(command="serve", data_dir="/data/tmp/example", host="127.0.0.1", port=8796)
         with patch.object(cli, "load_dotenv"), \
              patch.object(cli, "load_product_config", return_value=SimpleNamespace(product_mode="standalone")), \
-             patch.object(cli, "Settings", return_value=settings), patch.object(cli, "_settings") as projection:
+             patch.object(cli, "Settings", return_value=settings), patch.object(cli, "_settings") as projection, \
+             patch.object(cli, "Runtime", side_effect=RuntimeError("fixture stop")), \
+             self.assertRaisesRegex(RuntimeError, "fixture stop"):
             await cli.run(args)
         self.assertEqual(settings.data_dir, Path("/data/tmp/example"))
         projection.assert_not_called()

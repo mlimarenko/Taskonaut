@@ -1,11 +1,13 @@
 """Typed graph steps, bindings, and output validation."""
 
+import json
 import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from pydantic_ai import Conversation, ConversationTypeAdapter
+from pydantic import ValidationError
+from pydantic_ai import Conversation, ConversationTypeAdapter, DeferredToolRequests
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -15,9 +17,13 @@ from taskonaut.agent_graph_contracts import (
     AgentNode,
     ConditionNode,
     DeterministicNode,
+    MissingNodeOutputs,
     NodeResult,
+    ReferenceBinding,
     SubworkflowNode,
     WaitNode,
+    graph_result_instruction,
+    graph_result_output,
 )
 from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
@@ -52,6 +58,12 @@ class TypedStepContractTests(unittest.TestCase):
         node = graph.node("step1")
         self.assertIsInstance(node, AgentNode)
         self.assertEqual(node.kind, "agent")
+
+    def test_node_result_rejects_unknown_top_level_fields(self):
+        with self.assertRaises(ValidationError):
+            NodeResult.model_validate({
+                "outcome": "done", "summary": "Complete", "data": {"report": "R"}, "unknown": "extra",
+            })
 
     def test_discriminated_node_variants(self):
         graph_def = {
@@ -218,6 +230,127 @@ class TypedStepContractTests(unittest.TestCase):
             AgentGraphDefinition.model_validate(graph_def)
 
 
+class GraphResultWireTests(unittest.IsolatedAsyncioTestCase):
+    def test_public_failure_preserves_graph_keys_and_escapes_control_characters(self):
+        from temporalio.exceptions import ApplicationError
+
+        from taskonaut.failure_diagnostics import missing_output_notice
+
+        error = MissingNodeOutputs("step", ("итог", 'name\n"\u202e', "report\u034f", "\U000E0100", "x" * 100))
+        transported = ApplicationError("Untrusted wire text", *error.details, type=error.type)
+        message = missing_output_notice(transported)
+        self.assertIsNotNone(message)
+        assert message is not None
+        self.assertIn("итог", message)
+        self.assertIn(r'name\n\"\u202e', message)
+        self.assertIn(r'"report\u034f"', message)
+        self.assertIn(json.dumps("\U000E0100", ensure_ascii=True), message)
+        self.assertIn("x" * 64 + "…", message)
+        self.assertNotIn("x" * 65, message)
+        self.assertNotIn("Untrusted wire text", message)
+        self.assertTrue(message.isprintable())
+
+    def test_declared_outputs_are_required_in_the_final_result_wire(self):
+        from pydantic_ai._output import OutputSchema
+
+        node = AgentNode(
+            id="step",
+            label="Step",
+            selection=ModelSelection(model="test", effort=None),
+            outputs=("request",),
+            outcomes=("question",),
+        )
+        # The SDK's own output-schema builder is what Agent.iter(output_type=...)
+        # installs as the `final_result` tool; no model request is needed.
+        built = OutputSchema.build([graph_result_output(node, ()), DeferredToolRequests])
+        toolset = built.toolset
+        assert toolset is not None
+        definitions = {definition.name: definition for definition in toolset._tool_defs}
+        self.assertIn("final_result", definitions)
+        definition = definitions["final_result"]
+        self.assertIn("data", definition.parameters_json_schema["required"])
+        data_schema = definition.parameters_json_schema["properties"]["data"]
+        self.assertEqual(data_schema["required"], ["request"])
+        self.assertEqual(set(data_schema["properties"]), {"request"})
+        self.assertIn("Required NodeResult.data fields: request", graph_result_instruction(node, ()))
+
+        validator = toolset.processors["final_result"].validator
+        # The reported shape: outcome, summary and error, but no data.request.
+        with self.assertRaises(MissingNodeOutputs) as caught:
+            validator.validate_python({
+                "outcome": "question", "summary": "Need a decision.", "error": "No request.",
+            })
+        self.assertIn(
+            "Node 'step' result is missing declared outputs: request.",
+            str(caught.exception),
+        )
+
+        value = validator.validate_python({
+            "outcome": "question", "summary": "Need a decision.",
+            "data": {"request": {"question": "Which branch?"}},
+        })
+        self.assertIsInstance(value, NodeResult)
+        self.assertEqual(value.data, {"request": {"question": "Which branch?"}})
+
+    async def test_sdk_does_not_repeat_an_action_and_leaves_terminal_outcomes_to_the_contract(self):
+        from jsonschema import Draft202012Validator
+        from pydantic_ai import Agent
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+        from temporalio.exceptions import ApplicationError
+
+        from taskonaut.failure_diagnostics import missing_output_notice
+
+        node = AgentNode(id="step", label="Step", selection=ModelSelection(model="test"),
+                         outputs=("report", "merge_request"), outcomes=("next", "done"))
+
+        async def scenario(outcome):
+            requests, actions = [], []
+            wire = {"outcome": outcome, "summary": "Ready.", "data": {"report": "complete"}}
+
+            def observed_action() -> str:
+                actions.append("called")
+                return "recorded"
+
+            def model(_messages, info):
+                requests.append(outcome)
+                self.assertLessEqual(len(requests), 2, "The SDK requested another model response after final_result")
+                schema = Draft202012Validator(info.output_tools[0].parameters_json_schema)
+                self.assertFalse(schema.is_valid({"outcome": "next", "summary": "Missing data"}))
+                self.assertEqual(schema.is_valid(wire), outcome == "done")
+                call = ToolCallPart("observed_action", {}) if len(requests) == 1 else ToolCallPart("final_result", wire)
+                return ModelResponse(parts=[call])
+
+            agent = Agent(FunctionModel(model), tools=[observed_action], retries=2)
+
+            async def visit():
+                async with agent.iter("Run the step", output_type=[
+                    graph_result_output(node, ("done",)), DeferredToolRequests,
+                ]) as run:
+                    async for _ in run:
+                        pass
+                assert run.result is not None
+                return run.result.output
+
+            with self.subTest(outcome=outcome):
+                if outcome == "next":
+                    with self.assertRaisesRegex(MissingNodeOutputs, r"Node 'step'.*missing.*merge_request") as caught:
+                        await visit()
+                    error = caught.exception
+                    self.assertTrue(error.non_retryable)
+                    self.assertEqual(missing_output_notice(error), "Node 'step' result is missing declared outputs: merge_request.")
+                    child = ApplicationError("Worker error", *error.details, type=error.type)
+                    self.assertEqual(missing_output_notice(child), missing_output_notice(error))
+                else:
+                    self.assertEqual((await visit()).data, {"report": "complete"})
+                self.assertEqual(actions, ["called"])
+                self.assertEqual(len(requests), 2)
+
+        await scenario("next")
+        await scenario("done")
+        self.assertIs(graph_result_output(node, None), NodeResult)
+
+
 class TypedExecutionHandoffTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from taskonaut.inference_usage import InferenceUsage
@@ -229,10 +362,11 @@ class TypedExecutionHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.sessions = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
         self.route = SimpleNamespace(
             authority_identity=("test", "test", "litellm", None, ("admin", "member")),
+            protocol="responses", decision_bound=None,
             authorize=lambda _role: None,
         )
         self.security = SimpleNamespace(
-            seal=lambda s: b"sealed:" + s.encode(),
+            seal=lambda s: b"sealed:" + (s if isinstance(s, str) else json.dumps(s)).encode(),
             unseal=lambda b: b.removeprefix(b"sealed:"),
         )
         self.objects = SimpleNamespace(put=AsyncMock(return_value="ref123"))
@@ -243,24 +377,12 @@ class TypedExecutionHandoffTests(unittest.IsolatedAsyncioTestCase):
             authorize_scope=AsyncMock(),
         )
         self.graphs = AgentGraphs(self.database)
+        self.database.graphs = self.graphs
 
     async def asyncTearDown(self):
         await self.engine.dispose()
 
-    async def test_complete_validates_required_outputs(self):
-        manifest = AgentGraphDefinition(
-            id="req-out",
-            name="Req Out",
-            entry_node_id="step",
-            nodes=(AgentNode(
-                id="step",
-                label="Step",
-                selection=ModelSelection(model="test", effort=None),
-                outputs=("report", "metrics"),
-                outcomes=("done",),
-            ),),
-            edges=(AgentEdge(id="e1", source_node_id="step", on_outcome="done", target_node_id=None),),
-        )
+    async def _seed(self, manifest: AgentGraphDefinition, *, node_id: str = "step") -> None:
         routes = self.graphs.route_pins(manifest)
         async with self.sessions.begin() as db:
             db.add(User(id="actor", username="actor", display_name="Actor", password="p", role="admin", enabled=True, auth_version="v1"))
@@ -268,39 +390,84 @@ class TypedExecutionHandoffTests(unittest.IsolatedAsyncioTestCase):
                         request_fingerprint="f", prompt="fixture", model="test", status="running",
                         workflow_id="taskonaut-turn-turn"))
             db.add(AgentGraphAdmission(
-                turn_id="turn", root_turn_id="turn", graph_id="req-out", revision=1, revision_digest="a" * 64,
+                turn_id="turn", root_turn_id="turn", graph_id=manifest.id, revision=1, revision_digest="a" * 64,
                 manifest=manifest.model_dump_json(), routes=routes,
                 manifest_digest=self.graphs.manifest_digest(manifest, routes),
                 deadline=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
             ))
-            db.add(AgentGraphRun(turn_id="turn", node_id="step", visit=1, transitions=0, state="active"))
-            db.add(AgentGraphVisit(turn_id="turn", ordinal=1, node_id="step", started_at=datetime.now(UTC).isoformat()))
+            db.add(AgentGraphRun(turn_id="turn", node_id=node_id, visit=1, transitions=0, state="active"))
+            db.add(AgentGraphVisit(turn_id="turn", ordinal=1, node_id=node_id, started_at=datetime.now(UTC).isoformat()))
 
-        binding, _node = await self.graphs.binding(self.sessions(), "turn")
+    async def test_complete_validates_required_outputs(self):
+        manifest = AgentGraphDefinition(
+            id="req-out",
+            name="Req Out",
+            entry_node_id="step",
+            nodes=(
+                AgentNode(
+                    id="step",
+                    label="Step",
+                    selection=ModelSelection(model="test", effort=None),
+                    outputs=("report", "metrics"),
+                    outcomes=("done",),
+                ),
+                AgentNode(
+                    id="consumer",
+                    label="Consumer",
+                    selection=ModelSelection(model="test", effort=None),
+                    outputs=("rendered",),
+                    outcomes=("done",),
+                    inputs={"report": ReferenceBinding(node_id="step", field="report")},
+                ),
+            ),
+            edges=(
+                AgentEdge(id="e1", source_node_id="step", on_outcome="done", target_node_id="consumer"),
+                AgentEdge(id="e2", source_node_id="consumer", on_outcome="done", target_node_id=None),
+            ),
+        )
+        await self._seed(manifest)
+
+        async with self.sessions() as db:
+            binding, _node = await self.graphs.binding(db, "turn")
         scope = SimpleNamespace(turn_id="turn", graph=binding, model="test", acceptance_review_id=None,
                                 actor_id="actor", authority_id=None)
         conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id="turn")).decode()
 
-        # Missing required outputs raises PermissionError
-        with self.assertRaisesRegex(PermissionError, "missing required outputs: report, metrics"):
+        # Missing required outputs raises PermissionError naming the node and fields.
+        with self.assertRaisesRegex(
+            PermissionError, "Node 'step' result is missing declared outputs: report, metrics",
+        ):
             await self.graphs.complete(scope, NodeResult(outcome="done", summary="Missing data"), conversation, self.objects)
 
-        # Providing partial required outputs raises PermissionError
-        with self.assertRaisesRegex(PermissionError, "missing required outputs: metrics"):
+        # Providing partial required outputs names only the absent field.
+        with self.assertRaisesRegex(
+            PermissionError, "Node 'step' result is missing declared outputs: metrics",
+        ):
             await self.graphs.complete(scope, NodeResult(
                 outcome="done", summary="Partial data", data={"report": "Full Report"}
             ), conversation, self.objects)
 
-        # Providing all required outputs succeeds
+        # An extra data key is preserved but never substitutes for a declared output.
+        exact = {"report": "Full Report", "metrics": {"acc": 0.99}, "note": "extra"}
         terminal = await self.graphs.complete(scope, NodeResult(
-            outcome="done", summary="Complete data", data={"report": "Full Report", "metrics": {"acc": 0.99}}
+            outcome="done", summary="Complete data", data=exact,
         ), conversation, self.objects)
-        self.assertTrue(terminal)
+        self.assertFalse(terminal)
+
+        # The consumer receives the exact persisted value of every declared field.
+        async with self.sessions() as db:
+            next_binding, next_node = await self.graphs.binding(db, "turn")
+            handoff = await self.graphs.previous_outputs(db, next_binding, manifest)
+        self.assertEqual(next_binding.visit, 2)
+        self.assertEqual(next_node.id, "consumer")
+        self.assertEqual(handoff, {"step": exact})
+
+        # The model contract names every declared field before inference.
+        self.assertIn("Required NodeResult.data fields: report, metrics", graph_result_instruction(manifest.node("step"), ()))
 
         # Check steps projection reflects the saved data
         async with self.sessions() as db:
             steps_page = await self.graphs.steps(db, "turn")
-        self.assertEqual(len(steps_page.steps), 1)
-        step = steps_page.steps[0]
-        self.assertEqual(step.output_data, {"report": "Full Report", "metrics": {"acc": 0.99}})
+        step = next(item for item in steps_page.steps if item.node_id == "step")
+        self.assertEqual(step.output_data, exact)
         self.assertIsNone(step.error)

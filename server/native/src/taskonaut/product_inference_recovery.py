@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 import httpx
+from cryptography.fernet import InvalidToken
 from sqlalchemy import and_, or_, select, text
 from sqlalchemy.exc import IntegrityError
 
@@ -22,6 +23,8 @@ from .models import Event, Turn, now
 from .product_inference import ProductInferenceRequest
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from .product_inference import ProductInferenceService
 
 log = logging.getLogger(__name__)
@@ -63,19 +66,36 @@ class ProductInferenceRecovery:
         return await carried_request_ids(db)
 
     def matches(self, row: ProductInferenceRequest) -> bool:
-        try:
-            if self.service.database.settings.route_for(row.model).transport != "litellm":
-                return False
-        except ValueError:
-            return False
+        from .inference_routes import SUBSCRIPTION_GATEWAY_SCOPE
+
+        # A withdrawn model can still owe a receipt for a request it already served.
+        # Recovery is bound to the original gateway and key, not today's model grants.
         return bool(
             self.service.settings.litellm_spend_recovery_enabled
-            and row.key_hash and row.gateway_scope
+            and row.key_hash and row.gateway_scope and row.gateway_scope != SUBSCRIPTION_GATEWAY_SCOPE
             and (row.gateway_scope, row.key_hash) == self.service.scope()
         )
 
-    def _response_case(
-        self, row: ProductInferenceRequest | None, usage: InferenceUsage | None, turn: Turn | None,
+    async def _incomplete_tool_call(self, db: AsyncSession, turn: Turn) -> bool:
+        from .failure_diagnostics import FAILURE_KIND, safe_failure_metadata
+
+        sealed = await db.scalar(select(Event.content).where(
+            Event.session_id == turn.session_id, Event.turn_id == turn.id,
+            Event.kind == FAILURE_KIND, Event.identity == f"failure-diagnostics:{turn.id}",
+        ))
+        if sealed is None:
+            return False
+        try:
+            metadata = safe_failure_metadata(json.loads(self.service.database.security.unseal(sealed)))
+        except (InvalidToken, ValueError):
+            return False
+        if metadata is None:
+            return False
+        terminal = metadata["exception_chain"][-1]
+        return terminal.get("application_type", terminal["type"]) == "IncompleteToolCall"
+
+    async def _response_case(
+        self, db: AsyncSession, row: ProductInferenceRequest | None, usage: InferenceUsage | None, turn: Turn | None,
     ) -> str | None:
         if not (
             row is not None and row.status == "unknown" and row.finished_at and self.matches(row)
@@ -83,19 +103,42 @@ class ProductInferenceRecovery:
             and usage is not None and usage.finished_at == row.finished_at
             and usage.provider == "litellm" and usage.provider_request_id
             and usage.provider_request_id == row.gateway_id
-            and usage.response_id is None and usage.coverage_error is None
+            and usage.response_id is None
             and (usage.session_id, usage.turn_id, usage.actor_id, usage.model)
             == (row.session_id, row.turn_id, row.actor_id, row.model)
         ):
             return None
+        if (
+            turn.status == "stopped" and usage.status == "interrupted"
+            and usage.coverage_error == "invalid_usage_frame"
+            and usage.provider_scope == row.gateway_scope and usage.request_key == row.request_key
+            and usage.cost_status == "missing"
+            and all(value is None for value in (row.cost_usd, usage.cost_usd, row.cost_source,
+                                                usage.cost_source, row.cost_receipt_id,
+                                                row.receipt_key, usage.receipt_key))
+        ):
+            return "stopped_invalid_frame"
+        if usage.coverage_error is not None:
+            return None
         if turn.status == "failed" and usage.status == "failed":
             return "gateway_rejection"
         cost = money(row.cost_usd)
-        if (
-            turn.status == "completed" and usage.status == "interrupted"
-            and cost is not None and Decimal(cost) > 0 and money(usage.cost_usd) == cost
-        ):
+        if usage.status != "interrupted" or cost is None or Decimal(cost) <= 0 or money(usage.cost_usd) != cost:
+            return None
+        if turn.status == "completed":
             return "interrupted_stream"
+        reservation = money(row.reserved_usd)
+        if (
+            turn.status == "failed" and turn.finished_at and turn.result is None and turn.result_accepted is not True
+            and (turn.session_id, turn.actor_id) == (row.session_id, row.actor_id)
+            and reservation is not None and Decimal(cost) <= Decimal(reservation)
+            and usage.operation == "inference" and usage.cost_status == "actual"
+            and row.cost_source == usage.cost_source == "response_usage" and row.recovery_error is None
+            and usage.provider_scope == row.gateway_scope and usage.request_key == row.request_key
+            and row.receipt_key and usage.receipt_key == row.receipt_key
+            and await self._incomplete_tool_call(db, turn)
+        ):
+            return "failed_incomplete_tool_call"
         return None
 
     async def reconcile_failed_response(self, request_id: str, evidence: dict, evidence_sha256: str) -> bool:
@@ -127,7 +170,7 @@ class ProductInferenceRecovery:
                 return False
             usage = await db.get(InferenceUsage, row.request_key)
             turn = await db.get(Turn, row.turn_id)
-            case = self._response_case(row, usage, turn)
+            case = await self._response_case(db, row, usage, turn)
             if row is None or usage is None or case is None:
                 return False
         if evidence["gateway_scope"] != row.gateway_scope:
@@ -141,6 +184,7 @@ class ProductInferenceRecovery:
             "id": row.id, "gateway_id": row.gateway_id or "", "key_hash": row.key_hash,
         })
         error = record["metadata"].get("error_information")
+        recovered_cost = None
         if case == "gateway_rejection":
             if (
                 record.get("status") != "failure" or not isinstance(error, dict)
@@ -150,12 +194,21 @@ class ProductInferenceRecovery:
             evidence_kind = "operator_verified_gateway_bad_request_400"
         else:
             cost = money(record.get("spend"))
-            if (
-                record.get("status") != "success" or error not in (None, {})
-                or cost is None or cost != money(row.cost_usd) or cost != money(usage.cost_usd)
-            ):
+            if record.get("status") != "success" or error not in (None, {}) or cost is None:
                 return False
-            evidence_kind = "operator_verified_gateway_terminal_interrupted_stream"
+            if case == "stopped_invalid_frame":
+                reservation = money(row.reserved_usd)
+                if reservation is None or not 0 < Decimal(cost) <= Decimal(reservation):
+                    return False
+                recovered_cost = cost
+                evidence_kind = "operator_verified_gateway_terminal_invalid_usage_frame"
+            else:
+                if cost != money(row.cost_usd) or cost != money(usage.cost_usd):
+                    return False
+                evidence_kind = (
+                    "operator_verified_gateway_terminal_incomplete_tool_call" if case == "failed_incomplete_tool_call"
+                    else "operator_verified_gateway_terminal_interrupted_stream"
+                )
         try:
             ended = datetime.fromisoformat(record.get("endTime", ""))
             collected = datetime.fromisoformat(evidence["collected_at"])
@@ -170,7 +223,8 @@ class ProductInferenceRecovery:
             return (
                 current.gateway_scope, current.key_hash, current.gateway_id, current.request_key,
                 current.session_id, current.turn_id, current.actor_id, current.model,
-                current.created_at, current.finished_at, current.cost_usd,
+                current.created_at, current.finished_at, current.cost_usd, current.reserved_usd,
+                current.cost_source, current.cost_receipt_id, current.receipt_key,
             )
 
         original_scope = binding(row)
@@ -180,27 +234,28 @@ class ProductInferenceRecovery:
             turn = await db.get(Turn, row.turn_id, with_for_update=True)
             row = await db.get(ProductInferenceRequest, request_id, with_for_update=True)
             usage = await db.get(InferenceUsage, row.request_key, with_for_update=True) if row else None
-            if row is None or usage is None or self._response_case(row, usage, turn) != case:
+            if row is None or usage is None or await self._response_case(db, row, usage, turn) != case:
                 return False
             if binding(row) != original_scope:
                 return False
             row.status = "failed"
-            if case == "interrupted_stream":
+            if case != "gateway_rejection":
                 # The response was not delivered; only the gateway's terminal
                 # charge is known. Neither this result nor inference is replayed.
                 usage.status = "failed"
-            # Leave every cost field, recovery schedule and replay identity as
-            # recorded. An HTTP failure does not qualify an actual zero cost.
+            if recovered_cost is not None:
+                self._record_charge(row, usage, record["request_id"], recovered_cost)
             db.add(Event(
                 session_id=row.session_id, turn_id=row.turn_id,
                 kind="inference_response_failure_reconciled",
                 identity=f"inference-response-failure:{row.id}",
                 content=json.dumps({
                     "request_id": row.id, "provider_request_id": usage.provider_request_id,
-                    "previous_status": "unknown", "status": "failed", "cost": "unchanged",
+                    "previous_status": "unknown", "status": "failed",
+                    "cost": "recovered" if recovered_cost is not None else "unchanged",
                     "evidence": evidence_kind,
                     "gateway_status": record["status"],
-                    "response_delivery": "interrupted" if case == "interrupted_stream" else "rejected",
+                    "response_delivery": "rejected" if case == "gateway_rejection" else "interrupted",
                     "evidence_sha256": evidence_sha256,
                     "gateway_pod_uid": evidence["gateway_pod_uid"],
                     "gateway_receipt_id": record["request_id"],
@@ -265,6 +320,22 @@ class ProductInferenceRecovery:
                 datetime.now(UTC) + timedelta(seconds=min(3600, 60 * 2 ** min(current.recovery_attempts - 1, 6)))
             ).isoformat() if retryable else None
 
+    @staticmethod
+    def _record_charge(
+        row: ProductInferenceRequest, usage: InferenceUsage, receipt_id: str, cost: str,
+    ) -> None:
+        key = hashlib.sha256(f"{row.gateway_scope}/{row.key_hash}/{receipt_id}".encode()).hexdigest()
+        row.receipt_key = usage.receipt_key = key
+        row.cost_usd = usage.cost_usd = cost
+        row.cost_source = usage.cost_source = "gateway_recovery"
+        # Keep long Responses IDs addressable within the existing column width.
+        row.cost_receipt_id = (
+            receipt_id if len(receipt_id) <= 200
+            else "sha256:" + hashlib.sha256(receipt_id.encode()).hexdigest()
+        )
+        row.recovery_error, row.next_attempt_at = None, None
+        usage.cost_status = "actual"
+
     async def settle(self, row: ProductInferenceRequest, receipt_id: str, cost: str) -> bool:
         if money(cost) is None:
             return False
@@ -281,21 +352,7 @@ class ProductInferenceRecovery:
             usage = await db.get(InferenceUsage, current.request_key, with_for_update=True)
             if usage is None:
                 return False
-            receipt_key = hashlib.sha256(
-                f"{current.gateway_scope}/{current.key_hash}/{receipt_id}".encode()
-            ).hexdigest()
-            current.receipt_key = usage.receipt_key = receipt_key
-            current.cost_usd = usage.cost_usd = cost
-            current.cost_source = usage.cost_source = "gateway_recovery"
-            # The original ID is already incorporated into the scoped unique
-            # receipt_key above. Preserve a stable reference within the
-            # existing varchar(200) column for long Responses gateway IDs.
-            current.cost_receipt_id = (
-                receipt_id if len(receipt_id) <= 200
-                else "sha256:" + hashlib.sha256(receipt_id.encode()).hexdigest()
-            )
-            current.recovery_error, current.next_attempt_at = None, None
-            usage.cost_status = "actual"
+            self._record_charge(current, usage, receipt_id, cost)
             if current.status == "dispatching":
                 # A spend receipt proves the charge, not delivery of the SDK
                 # response. Never claim that missing response acknowledgement.

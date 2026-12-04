@@ -27,6 +27,7 @@ from .live_events import PUBLIC_UPDATE_PREFIXES, ResponseStart
 # republishing note text. Their removal from the product never made old payloads public.
 PRIVATE_TOOLS = {
     "read_memory", "search_memory", "write_memory", "delete_memory", "load_capability",
+    "graph_write_file", "graph_read_file",
 }
 
 

@@ -1,4 +1,4 @@
-"""Optional, library-scoped IronRAG source reads through the pinned MCP client.
+"""Library-scoped IronRAG source access.
 
 Grounded answers are deliberately absent: they need an execution/budget contract.
 Every wire request, including SDK handshake and cleanup, enters request().
@@ -16,6 +16,7 @@ from mcp.client import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import Field, model_validator
 
+from .capabilities import CapabilityDescriptor
 from .connector_errors import ConnectorError
 from .connector_schemas import UUID, Args
 
@@ -25,6 +26,9 @@ MAX_WINDOW_CHARS = 16_000
 OPERATION_TIMEOUT_SECONDS = 45
 PROTOCOL_VERSION = "2025-11-25"
 REF_PATTERN = r"[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*"
+UUID_PATTERN = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+EDITOR_MARKDOWN = "editor_markdown"
+READ_TEXT_REVISION = "ironrag_read_text_revision"
 LibraryRef = Annotated[str, Field(pattern=f"^{REF_PATTERN}$", max_length=256)]
 
 
@@ -113,6 +117,13 @@ class ReadDocument(Args):
         return self
 
 
+class ReadTextRevision(Args):
+    library: LibraryRef
+    document_id: UUID
+    revision_id: UUID
+    length: int = Field(ge=1, le=MAX_WINDOW_CHARS, strict=True)
+
+
 TOOLS = {
     "ironrag_search_documents": (
         "ironrag", False, SearchDocuments,
@@ -122,9 +133,15 @@ TOOLS = {
         "ironrag", False, ReadDocument,
         "Read one revision-pinned source window. Follow next_arguments while has_more; full mode may still be partial.",
     ),
+    READ_TEXT_REVISION: CapabilityDescriptor(
+        "ironrag", False, ReadTextRevision,
+        "Read up to length characters of stored Markdown from the start of an exact, currently readable revision. "
+        "No inference or continuation. Fails if the revision changed or the stored response is too large.",
+        operation=READ_TEXT_REVISION, remote_inference=False,
+    ),
 }
 READS = frozenset(TOOLS)
-SOURCE_KINDS = {"ironrag_search_documents": "search", "ironrag_read_document": "read"}
+SOURCE_KINDS = {"ironrag_search_documents": "search", "ironrag_read_document": "read", READ_TEXT_REVISION: "read"}
 
 
 def source_capture(name, value):
@@ -133,23 +150,24 @@ def source_capture(name, value):
     if not isinstance(data, dict):
         data = {}
     start, end, total = (data.get(key) for key in ("sliceStartOffset", "sliceEndOffset", "totalContentLength"))
-    complete = (name == "ironrag_read_document" and data.get("readabilityState") == "readable"
+    is_read = SOURCE_KINDS.get(name) == "read"
+    complete = (is_read and data.get("readabilityState") == "readable"
                 and start == 0 and total is not None and end == total and data.get("hasMore") is False)
     return value, {
         "observed_scope": {key: data[key] for key in
-                           ("documentId", "libraryId", "workspaceId", "sourceUri") if key in data},
+                           ("documentId", "libraryId", "workspaceId", "sourceUri", "representation") if key in data},
         "source_revision": data.get("latestRevisionId"),
         "source_coordinates": ({"unit": "chars", "start": start, "end": end, "total": total,
-                                "has_more": data.get("hasMore")} if name == "ironrag_read_document" else {}),
+                                "has_more": data.get("hasMore")} if is_read else {}),
         "readability": data.get("readabilityState", "unknown"),
         "source_completeness": ("complete" if complete else "partial"
-                                if name == "ironrag_read_document" and data.get("content") is not None else "unknown"),
+                                if is_read and data.get("content") is not None else "unknown"),
     }
 RETRY_SAFE_READS = READS
 
 
 def identity(value):
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value)
+    return isinstance(value, str) and re.fullmatch(UUID_PATTERN, value)
 
 
 def scoped(value, library, *, document_id=None):
@@ -183,7 +201,7 @@ def source_projection(result, api_key):
                  "document_id", "mode", "expected_library_ref", "expected_library_id", "expected_workspace_id",
                  "expected_document_id", "expected_revision_id", "sourceUri", "next_arguments", "coverage",
                  "sliceStartOffset", "sliceEndOffset", "totalContentLength", "hasMore", "start_offset", "length",
-                 "expected_start_offset", "expected_total_length"}
+                 "expected_start_offset", "expected_total_length", "representation"}
 
     def sanitize(value, key=None, navigation=False):
         nonlocal applied
@@ -220,9 +238,12 @@ class IronRAG:
         redirects (the SDK otherwise follows them independently of client flags).
         """
         config = ironrag_connection(credentials)
-        if not (path == "/v1/mcp" and method in {"POST", "GET", "DELETE"}) and not (
-            method == "GET" and re.fullmatch(r"/v1/content/libraries/[a-f0-9-]{36}/documents", path)
-        ):
+        mcp = path == "/v1/mcp" and method in {"POST", "GET", "DELETE"}
+        membership = method == "GET" and re.fullmatch(r"/v1/content/libraries/[a-f0-9-]{36}/documents", path)
+        stored_text = (method == "GET" and re.fullmatch(rf"/v1/content/documents/{UUID_PATTERN}/source", path)
+                       and isinstance(params, dict) and set(params) == {"revisionId", "representation"}
+                       and identity(params["revisionId"]) and params["representation"] == EDITOR_MARKDOWN)
+        if not (mcp or membership or stored_text):
             raise failure("Invalid internal IronRAG request.", dispatched=False)
         selected_headers = {key: value for key, value in (headers or {}).items()
                             if key.lower() not in {"authorization", "cookie", "origin", "host"}}
@@ -332,6 +353,59 @@ class IronRAG:
             raise failure("IronRAG key cannot discover the configured libraries.", code="scope_denied")
         return found
 
+    async def _document_member(self, credentials, library, document_id):
+        response = await self.request(
+            "GET", f"/v1/content/libraries/{library['libraryId']}/documents", credentials=credentials,
+            params={"ids": document_id, "limit": 1},
+        )
+        membership = response.json()
+        items = membership.get("items") if isinstance(membership, dict) else None
+        if (not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)
+                or items[0].get("id") != document_id
+                or items[0].get("libraryId") != library["libraryId"]
+                or items[0].get("workspaceId") != library["workspaceId"]):
+            raise failure("Document is not a member of the selected IronRAG library.", code="scope_denied")
+        return items[0]
+
+    async def _read_text_revision(self, session, config, credentials, library, args):
+        member = await self._document_member(credentials, library, args.document_id)
+        if member.get("readableRevisionId") != args.revision_id:
+            raise failure("The requested IronRAG revision is not currently readable.", code="source_changed")
+        response = await self.request(
+            "GET", f"/v1/content/documents/{args.document_id}/source", credentials=credentials,
+            headers={"Accept": "text/markdown"},
+            params={"revisionId": args.revision_id, "representation": EDITOR_MARKDOWN},
+        )
+        if (response.status_code != 200
+                or response.headers.get("content-type", "").partition(";")[0].strip().lower() != "text/markdown"):
+            raise failure()
+        try:
+            text = response.content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise failure() from None
+        if not text.strip():
+            raise failure("IronRAG has no readable stored text for this revision.", code="source_unavailable")
+
+        # A library ref can be renamed or rebound without changing its documents.
+        selected = (await self._libraries(session, config))[args.library]
+        if (selected["libraryId"], selected["workspaceId"]) != (library["libraryId"], library["workspaceId"]):
+            raise failure("The selected IronRAG library changed during the read.", code="scope_denied")
+        current = await self._document_member(credentials, selected, args.document_id)
+        if (current.get("readableRevisionId") != args.revision_id
+                or current.get("visibilityIntentId") != member.get("visibilityIntentId")):
+            raise failure("The requested IronRAG revision changed during the read.", code="source_changed")
+        content = text[:args.length]
+        key = credentials["api_key"]
+        if 0 <= text.find(key, max(0, len(content) - len(key) + 1)) < len(content):
+            raise failure("The IronRAG text window splits a redacted credential.", code="source_unavailable")
+        more = len(content) < len(text)
+        return {"data": {
+            "documentId": current["id"], "libraryId": current["libraryId"], "workspaceId": current["workspaceId"],
+            "latestRevisionId": current["readableRevisionId"], "representation": EDITOR_MARKDOWN,
+            "content": content, "readabilityState": "readable", "sliceStartOffset": 0,
+            "sliceEndOffset": len(content), "totalContentLength": len(text), "hasMore": more,
+        }, "scope": {"library": args.library}, "coverage": {"has_more": more}, "next_arguments": None}
+
     async def verify(self, credentials):
         async def verify(session, config):
             await self._libraries(session, config)
@@ -367,17 +441,9 @@ class IronRAG:
                     scoped(hit, library)
                 return {"data": payload, "scope": {"library": args.library},
                         "coverage": {"has_more": None}, "next_arguments": None}
-            response = await self.request(
-                "GET", f"/v1/content/libraries/{library['libraryId']}/documents", credentials=credentials,
-                params={"ids": args.document_id, "limit": 1},
-            )
-            membership = response.json()
-            items = membership.get("items") if isinstance(membership, dict) else None
-            if (not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)
-                    or items[0].get("id") != args.document_id
-                    or items[0].get("libraryId") != library["libraryId"]
-                    or items[0].get("workspaceId") != library["workspaceId"]):
-                raise failure("Document is not a member of the selected IronRAG library.", code="scope_denied")
+            if isinstance(args, ReadTextRevision):
+                return await self._read_text_revision(session, config, credentials, library, args)
+            await self._document_member(credentials, library, args.document_id)
             remote = {"documentId": args.document_id, "includeReferences": True}
             if args.continuation_token:
                 remote["continuationToken"] = args.continuation_token

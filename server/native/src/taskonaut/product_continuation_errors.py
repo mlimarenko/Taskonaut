@@ -1,8 +1,17 @@
-"""Public preparation notices; never expose arbitrary provider exception text."""
+"""Public blocked-operation notices; never expose arbitrary provider exception text."""
 
+from pydantic_ai.exceptions import ModelOverloadedError, ModelRateLimitError
 from temporalio.exceptions import ApplicationError
 
 PREPARATION_BLOCKED_TYPE = "ProductPreparationBlocked"
+INFERENCE_RATE_LIMIT_MESSAGE = (
+    "Check Activity to see what already ran before another request. The model gateway reported "
+    "a rate limit for this step, so it may have stopped before or during the model response."
+)
+INFERENCE_OVERLOAD_MESSAGE = (
+    "Check Activity to see what already ran before another request. The model gateway reported "
+    "an overload for this step, so it may have stopped before or during the model response."
+)
 MESSAGES = {
     "workspace_checkpoint_missing": (
         "This conversation's computer expired without a current, verified checkpoint. "
@@ -39,11 +48,21 @@ MESSAGES = {
         "The old computer has not been drained. Review its original recovery package "
         "and move the missing files before retrying continuation."
     ),
+    "decision_unavailable": (
+        "The decision step did not produce an accepted answer. "
+        "No branch was selected and the graph did not advance. "
+        "Check the model route and try again."
+    ),
 }
 
 
 def preparation_blocked(code: str) -> ApplicationError:
     return ApplicationError(MESSAGES[code], code, type=PREPARATION_BLOCKED_TYPE, non_retryable=True)
+
+
+def decision_blocked() -> ApplicationError:
+    """One provider-independent notice for a decision step that produced no branch."""
+    return preparation_blocked("decision_unavailable")
 
 
 def public_preparation_message(error: BaseException) -> str | None:
@@ -58,6 +77,37 @@ def public_preparation_message(error: BaseException) -> str | None:
             if len(current.details) == 1 and isinstance(current.details[0], str):
                 return MESSAGES.get(current.details[0])
             return None
+        cause = getattr(current, "cause", None) or current.__cause__
+        current = cause if isinstance(cause, BaseException) else None
+    return None
+
+
+def public_inference_message(error: BaseException) -> str | None:
+    """Name only the SDK-confirmed failure category, never a capacity guess.
+
+    A 429 can be a short rate limit or persistent quota, and the SDK can report
+    the category before a stream, inside a stream after public chunks, or after
+    an unavailable server response. The notice therefore never claims that no
+    model response, action or charge occurred. A child workflow carries only its
+    re-raised application type, so that trusted class name is accepted too.
+    Unknown sends and admission refusals keep the generic inspect-first notice.
+    """
+    trusted_overload = {"ModelOverloadedError"}
+    seen: set[int] = set()
+    current: BaseException | None = error
+    for _ in range(8):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        if isinstance(current, ModelRateLimitError):
+            return INFERENCE_RATE_LIMIT_MESSAGE
+        if isinstance(current, ModelOverloadedError):
+            return INFERENCE_OVERLOAD_MESSAGE
+        if isinstance(current, ApplicationError):
+            if current.type in trusted_overload:
+                return INFERENCE_OVERLOAD_MESSAGE
+            if current.type == "ModelRateLimitError":
+                return INFERENCE_RATE_LIMIT_MESSAGE
         cause = getattr(current, "cause", None) or current.__cause__
         current = cause if isinstance(cause, BaseException) else None
     return None

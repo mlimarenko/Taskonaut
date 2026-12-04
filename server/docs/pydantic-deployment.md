@@ -157,7 +157,7 @@ The public CLI success contract is:
 
 | Command | Required JSON fields on successful exit |
 | --- | --- |
-| `provision --apply` | `core="pydantic-v1"`, configured `native_schema`, nonempty `app_schema` revision, `harness_schema="provisioned"` |
+| `provision --apply` | `product.status="ready"`, `product.schema_revision`, and `native` containing `core="pydantic-v1"`, configured `native_schema`, nonempty `app_schema` revision and `harness_schema="provisioned"` |
 | `verify` | `core="pydantic-v1"`, configured `native_schema`, `app_schema="verified"`, `harness_schema="verified"` |
 
 Additional fields such as `deployment_readiness` do not grant readiness.
@@ -215,12 +215,10 @@ direct callers to `product_start` so role flags cannot be bypassed.
 
 ## Local runtime checks
 
-```sh
-uv run --frozen --directory server/native ruff check src
-uv run --frozen --directory server/native pyright
-```
+Run the [native source checks](verification.md#source-validation) from the repository root.
 
-The repository carries no runtime test module. Qualify runtime admission,
+The repository includes runtime tests, including `test_root_visit_maintenance.py`
+and `test_fresh_install_lifecycle.py`. Qualify runtime admission,
 maintenance generations, preserved schema receipts, startup and shutdown
 through the actual self-hosted application with a disposable PostgreSQL database;
 see [verification](verification.md).

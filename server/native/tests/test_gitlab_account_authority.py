@@ -28,6 +28,7 @@ from taskonaut.database import Database
 from taskonaut.effects import EffectReceipts, effect_id
 from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
 from taskonaut.goals import Goals
+from taskonaut.inference_routes import InferenceRoute
 from taskonaut.models import Base, Effect, Session, Turn, User
 from taskonaut.product_connections import ProductConnections, routes
 from taskonaut.security import Security
@@ -71,11 +72,16 @@ class AccountAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.directory = Path(directory.name)
         security = Security(Fernet.generate_key())
         self.store = Store(self.directory)
+        # One explicit synthetic gateway catalog for every consumer of this
+        # factory: no gateway request, no static catalogue and no bare-ID
+        # discovery. Model identity, roles and transport are declared here only.
         settings = Settings(
             _env_file=None, data_dir=self.directory,
             database_url=f"sqlite+aiosqlite:///{self.store.path}",
-            product_mode="standalone", database_schema="",
+            product_mode="standalone", database_schema="", default_model="test",
+            model_routes=[InferenceRoute(alias="test", model="test", transport="litellm")],
         )
+        settings.provision_models(("test",))
         self.database = Database(settings, security)
         self.addAsyncCleanup(self.database.engine.dispose)
         async with self.database.engine.begin() as connection:

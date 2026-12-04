@@ -35,6 +35,7 @@ from taskonaut.connection_catalog import connection_search
 from taskonaut.connection_policy import ConnectionPolicy
 from taskonaut.contracts import ExecutionContext, Grant, RunScope
 from taskonaut.database import Database
+from taskonaut.inference_routes import InferenceRoute
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.models import Base, Connection, Session, Turn, User
 from taskonaut.product_connections import ProductConnections
@@ -196,17 +197,20 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.security = Security(Fernet.generate_key())
 
     def settings(self):
-        return Settings(
+        settings = Settings(
             _env_file=None,
             data_dir=Path(self.directory.name),
             database_url="sqlite+aiosqlite:///:memory:",
             product_mode="standalone",
             database_schema="",
             default_model="test",
+            model_routes=[InferenceRoute(alias="test", model="test", transport="litellm")],
             runner_bindings=[],
             runner_capacity=[],
             runner_identity_token_file=self.token,
         )
+        settings.provision_models(("test",))
+        return settings
 
     async def database(self, *, read_only=True, policy=None):
         database = Database(self.settings(), self.security)
@@ -453,7 +457,7 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 GraphReference(id="graph", revision=1), stored, True,
             ))),
         ):
-            _, resolved = await service.resolve(
+            _, resolved, _target = await service.resolve(
                 AsyncMock(), SimpleNamespace(role="admin"), "session", None, None,
             )
         entry = resolved.node("worker")

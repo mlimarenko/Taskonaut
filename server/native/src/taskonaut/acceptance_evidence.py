@@ -26,7 +26,11 @@ from .progress import progress_secrets
 if TYPE_CHECKING:
     from .runtime import Runtime
 
-EvidenceKind = Literal["origin", "review", "opinion", "opinion_conflict", "material_read", "check", "research", "provider", "decision", "operator_runtime", "runtime"]
+EvidenceKind = Literal[
+    "origin", "review", "opinion", "opinion_conflict", "material_read", "check", "research",
+    "provider", "decision", "operator_runtime", "runtime", "merge", "delivery_stand",
+    "external_decision",
+]
 KINDS = frozenset(get_args(EvidenceKind))
 RECORD_LIMIT = 100
 
@@ -72,6 +76,10 @@ def public_record(kind: str, value: dict) -> dict:
         "next_action", "decision_id", "settled_at", "code", "category",
         "manifest_digest", "artifact_digest", "resource", "intent_digest", "observed_state_digest",
         "data_preserved", "recovery", "satisfied",
+        "grant_id", "iid", "mr_id", "source_branch", "target_branch",
+        "target_sha256", "merge_commit_sha", "result_sha256",
+        "note_id", "note_url", "pipeline_id", "decision", "user_id", "username", "provider",
+        "area", "verdict", "rationale",
     }
     list_keys = {"covered_items", "advisories", "receipt_references", "evidence_objects", "entrypoints"}
     tree_keys = {"candidate", "subject", "reviewer", "receipt", "opinion", "conflicting_opinion", "observation", "pipeline",
@@ -88,7 +96,8 @@ def public_record(kind: str, value: dict) -> dict:
                 result[key] = item
             elif key in tree_keys and isinstance(item, dict):
                 result[key] = project(item, depth + 1)
-            elif key in {"jobs", "trigger_jobs", "implementers", "roles", "gaps", "behavior"} and isinstance(item, list):
+            elif key in {"jobs", "trigger_jobs", "implementers", "roles", "gaps", "behavior",
+                         "approvers", "reviewers", "judgments"} and isinstance(item, list):
                 if len(item) > 1000 or not all(isinstance(v, dict) for v in item):
                     raise ValueError("Receipt collection exceeds presentation bound.")
                 result[key] = [project(v, depth + 1) for v in item]

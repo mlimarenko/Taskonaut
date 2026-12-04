@@ -1,12 +1,16 @@
 """Recovery must settle only exact independently evidenced response failures."""
 
 import copy
+import hashlib
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from app.spend_recovery import ReceiptError
+from cryptography.fernet import Fernet
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -14,7 +18,8 @@ from taskonaut.inference_usage import InferenceUsage
 from taskonaut.models import ComputerOperation, Effect, Event, Turn
 from taskonaut.product_drain import ProductDrainService
 from taskonaut.product_inference import ProductInferenceRequest
-from taskonaut.product_inference_recovery import ProductInferenceRecovery
+from taskonaut.product_inference_recovery import ProductInferenceRecovery, read_failure_evidence
+from taskonaut.security import Security
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -25,8 +30,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                           Event.__table__, Effect.__table__, ComputerOperation.__table__):
                 await conn.run_sync(lambda sync, table=table: table.create(sync))
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
-        database = SimpleNamespace(sessions=self.sessions, settings=SimpleNamespace(
-            route_for=lambda _: SimpleNamespace(transport="litellm")))
+        database = SimpleNamespace(sessions=self.sessions, security=Security(Fernet.generate_key()))
         self.recovery = ProductInferenceRecovery(SimpleNamespace(
             database=database, settings=SimpleNamespace(litellm_spend_recovery_enabled=True),
             scope=lambda: ("scope", "key")))
@@ -124,6 +128,20 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             await self.recovery.poll(client=object())
         lookup.assert_not_awaited()
 
+    async def test_recovery_of_a_withdrawn_model_still_requires_its_original_gateway_and_key(self):
+        from taskonaut.inference_routes import SUBSCRIPTION_GATEWAY_SCOPE
+
+        async with self.sessions() as db:
+            row = await db.get(ProductInferenceRequest, "request")
+            for scope in (("elsewhere", row.key_hash), (row.gateway_scope, "different")):
+                self.recovery.service.scope = lambda bound=scope: bound
+                self.assertFalse(self.recovery.matches(row))
+            row.gateway_scope = SUBSCRIPTION_GATEWAY_SCOPE
+            self.recovery.service.scope = lambda: (SUBSCRIPTION_GATEWAY_SCOPE, row.key_hash)
+            self.assertFalse(self.recovery.matches(row))
+        self.recovery.service.scope = lambda: ("scope", "key")
+        self.assertTrue(await self.recovery.reconcile_failed_response("request", self.evidence, "a" * 64))
+
     async def test_exact_terminal_success_settles_interrupted_once_without_changing_charge(self):
         self.assertTrue(await self.recovery.reconcile_failed_response("request", self.evidence, "a" * 64))
         self.assertEqual(await self.state(), ("failed", "failed", "0.25", "0.25",
@@ -151,6 +169,171 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(audit["response_delivery"], "interrupted")
             self.assertEqual(audit["status"], "failed")
             self.assertEqual(audit["cost"], "unchanged")
+
+    async def retain_failed_tool_call(self, attempts=1):
+        def clone(row, **updates):
+            fields = {column.name: getattr(row, column.name) for column in row.__table__.columns}
+            return type(row)(**{**fields, **updates})
+
+        evidence = []
+        async with self.sessions.begin() as db:
+            turn = await db.get(Turn, "turn")
+            turn.status, turn.finished_at = "failed", "2026-10-30T12:00:06+00:00"
+            turn.error, turn.conversation = "Review failed.", "retained transcript reference"
+            db.add(Event(
+                session_id=turn.session_id, turn_id=turn.id, kind="failure_diagnostics",
+                identity=f"failure-diagnostics:{turn.id}",
+                content=self.recovery.service.database.security.seal({
+                    "exception_chain": [{"type": "ApplicationError", "application_type": "IncompleteToolCall"}],
+                }),
+            ))
+            row = await db.get(ProductInferenceRequest, "request")
+            usage = await db.get(InferenceUsage, "usage")
+            row.reserved_usd = "0.5"
+            row.cost_source = usage.cost_source = "response_usage"
+            usage.operation = "inference"
+            for index in range(attempts):
+                request_id, key, gateway = ((f"request-{index}", f"usage-{index}", f"gateway-{index}")
+                                            if index else ("request", "usage", "gateway"))
+                receipt = hashlib.sha256(f"scope/key/{gateway}".encode()).hexdigest()
+                if index:
+                    db.add(clone(row, id=request_id, request_key=key, gateway_id=gateway,
+                                 receipt_key=receipt, cost_receipt_id=gateway))
+                    db.add(clone(usage, id=key, request_key=key, provider_request_id=gateway, receipt_key=receipt))
+                else:
+                    row.cost_receipt_id = gateway
+                    row.receipt_key = usage.receipt_key = receipt
+                projection = copy.deepcopy(self.evidence)
+                projection["record"].update(
+                    request_id=f"spend-log-{index}", litellm_call_id=gateway,
+                    metadata={"spend_logs_metadata": {"taskonaut_request_id": request_id}},
+                )
+                evidence.append((request_id, projection))
+        return evidence
+
+    async def priced_failure_snapshot(self):
+        async with self.sessions() as db:
+            return {
+                model.__tablename__: [
+                    {column.name: getattr(row, column.name) for column in row.__table__.columns}
+                    for row in (await db.scalars(select(model).order_by(model.id))).all()
+                ] for model in (ProductInferenceRequest, InferenceUsage, Turn)
+            }
+
+    async def test_three_priced_tool_call_failures_unblock_drain_without_changing_history(self):
+        evidence = await self.retain_failed_tool_call(attempts=3)
+        before = await self.priced_failure_snapshot()
+        async with self.sessions() as db:
+            self.assertEqual(await ProductDrainService._unsettled(db), (0, 6))
+            marker_before = (await db.scalar(select(Event))).content
+        hashes = set()
+        with tempfile.TemporaryDirectory() as directory:
+            for remaining, (request_id, projection) in zip((4, 2, 0), evidence, strict=True):
+                path = Path(directory) / f"{request_id}.json"
+                raw = json.dumps(projection).encode()
+                path.write_bytes(raw)
+                expected_hash = hashlib.sha256(raw).hexdigest()
+                hashes.add(expected_hash)
+                retained = read_failure_evidence(str(path), expected_hash)
+                self.assertTrue(await self.recovery.reconcile_failed_response(request_id, retained, expected_hash))
+                self.assertFalse(await self.recovery.reconcile_failed_response(request_id, retained, expected_hash))
+                async with self.sessions() as db:
+                    self.assertEqual(await ProductDrainService._unsettled(db), (0, remaining))
+        for model in (ProductInferenceRequest, InferenceUsage):
+            for row in before[model.__tablename__]:
+                row["status"] = "failed"
+        self.assertEqual(await self.priced_failure_snapshot(), before)
+        async with self.sessions() as db:
+            records = (await db.scalars(select(Event).order_by(Event.id))).all()
+        marker, *audit = records
+        self.assertEqual(marker.kind, "failure_diagnostics")
+        self.assertEqual(marker.content, marker_before)
+        self.assertEqual(len(audit), 3)
+        self.assertEqual({event.identity for event in audit}, {f"inference-response-failure:{r}" for r, _ in evidence})
+        self.assertEqual({json.loads(event.content)["evidence_sha256"] for event in audit}, hashes)
+        self.assertEqual({json.loads(event.content)["gateway_receipt_id"] for event in audit},
+                         {item["record"]["request_id"] for _, item in evidence})
+        for event in audit:
+            data = json.loads(event.content)
+            self.assertEqual(event.kind, "inference_response_failure_reconciled")
+            self.assertEqual(data["evidence"], "operator_verified_gateway_terminal_incomplete_tool_call")
+            self.assertEqual((data["cost"], data["response_delivery"]), ("unchanged", "interrupted"))
+
+    async def test_priced_tool_call_recovery_refuses_different_failure_or_receipt(self):
+        [(request, evidence)] = await self.retain_failed_tool_call()
+        for field, value in (("spend", "0.26"), ("status", "pending"), ("api_key", "different"),
+                             ("litellm_call_id", "foreign-request")):
+            with self.subTest(field=field):
+                changed = {**evidence, "record": {**evidence["record"], field: value}}
+                try:
+                    reconciled = await self.recovery.reconcile_failed_response(request, changed, "c" * 64)
+                except ReceiptError:
+                    reconciled = False
+                self.assertFalse(reconciled)
+        for model, key, field, value in (
+            (Turn, "turn", "result", "retained answer"),
+            (ProductInferenceRequest, "request", "reserved_usd", "0.24"),
+            (InferenceUsage, "usage", "receipt_key", "f" * 64),
+            (InferenceUsage, "usage", "response_id", "resp_saved"),
+        ):
+            with self.subTest(field=field):
+                async with self.sessions.begin() as db:
+                    row = await db.get(model, key)
+                    original = getattr(row, field)
+                    setattr(row, field, value)
+                self.assertFalse(await self.recovery.reconcile_failed_response(request, evidence, "c" * 64))
+                async with self.sessions.begin() as db:
+                    setattr(await db.get(model, key), field, original)
+        async with self.sessions.begin() as db:
+            marker = await db.scalar(select(Event).where(Event.kind == "failure_diagnostics"))
+            marker.content = self.recovery.service.database.security.seal({"exception_chain": [{"type": "TimeoutError"}]})
+        self.assertFalse(await self.recovery.reconcile_failed_response(request, evidence, "c" * 64))
+        async with self.sessions() as db:
+            self.assertEqual(await ProductDrainService._unsettled(db), (0, 2))
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Event)), 1)
+
+    async def test_stopped_invalid_usage_can_recover_one_bounded_charge(self):
+        async with self.sessions.begin() as db:
+            turn = await db.get(Turn, "turn")
+            row = await db.get(ProductInferenceRequest, "request")
+            usage = await db.get(InferenceUsage, "usage")
+            turn.status = "stopped"
+            row.cost_usd = row.cost_source = usage.cost_usd = None
+            row.reserved_usd = "0.5"
+            usage.cost_status, usage.coverage_error = "missing", "invalid_usage_frame"
+        for field, value in (("spend", "0"), ("spend", "0.51"), ("status", "pending"),
+                             ("litellm_call_id", "other"), ("api_key", "other")):
+            with self.subTest(field=field, value=value):
+                evidence = copy.deepcopy(self.evidence)
+                evidence["record"][field] = value
+                before = await self.state()
+                try:
+                    reconciled = await self.recovery.reconcile_failed_response("request", evidence, "a" * 64)
+                except ReceiptError:
+                    reconciled = False
+                self.assertFalse(reconciled)
+                self.assertEqual(await self.state(), before)
+        async with self.sessions() as db:
+            self.assertEqual(await ProductDrainService._unsettled(db), (0, 2))
+        self.assertTrue(await self.recovery.reconcile_failed_response("request", self.evidence, "b" * 64))
+        self.assertFalse(await self.recovery.reconcile_failed_response("request", self.evidence, "b" * 64))
+        self.assertEqual(await self.state(), ("failed", "failed", "0.25", "0.25",
+                         "2026-10-30T12:00:04+00:00", "2026-10-30T12:00:04+00:00", 1))
+        async with self.sessions() as db:
+            self.assertEqual(await ProductDrainService._unsettled(db), (0, 0))
+            turn = await db.get(Turn, "turn")
+            row = await db.get(ProductInferenceRequest, "request")
+            usage = await db.get(InferenceUsage, "usage")
+            audit = json.loads((await db.scalar(select(Event))).content)
+            self.assertEqual(turn.status, "stopped")
+            self.assertEqual(row.reserved_usd, "0.5")
+            self.assertEqual(usage.coverage_error, "invalid_usage_frame")
+            self.assertEqual(usage.cost_status, "actual")
+            self.assertEqual(row.cost_source, "gateway_recovery")
+            self.assertEqual(row.cost_receipt_id, "request")
+            self.assertTrue(row.receipt_key and row.receipt_key == usage.receipt_key)
+            self.assertEqual((audit["cost"], audit["response_delivery"]), ("recovered", "interrupted"))
+            self.assertEqual(audit["evidence_sha256"], "b" * 64)
 
     async def test_bad_evidence_and_ambiguous_native_state_do_not_settle(self):
         variants = [("gateway_scope", "other"), ("api_key", "other"), ("spend", "0.26"),

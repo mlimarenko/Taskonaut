@@ -128,7 +128,7 @@ function PaletteContents(props: CommandPaletteProps & {
     return Boolean(currentIs(session) && mutableSession(now) && !latest.current.busy && now?.capabilities?.[capability] === true)
   }
   const commands: PaletteRow[] = [
-    { key: "command:new", label: t('nav.startPrompt'), keywords: "new session new chat", Icon: Plus, shortcut: `${modifier} ⇧ O`, run: () => latest.current.onNewSession(), allowed: enabled },
+    { key: "command:new", label: t('nav.newSession'), keywords: "new session new chat новая сессия новый чат", Icon: Plus, shortcut: `${modifier} ⇧ O`, run: () => latest.current.onNewSession(), allowed: enabled },
     { key: "command:search", label: t('nav.searchSessions'), Icon: Search, keepOpen: true, run: () => switchMode("sessions"), allowed: enabled },
   ]
   const current = props.currentSession
@@ -214,7 +214,14 @@ function PaletteContents(props: CommandPaletteProps & {
       const action = pending.current
       pending.current = null
       if (!isCurrent()) return
-      if (!document.querySelector('[data-slot="dialog-content"][data-state="open"]:not(.native-command-palette)') && opener.current?.isConnected) opener.current.focus({ preventScroll: true })
+      if (!document.querySelector('[data-slot="dialog-content"][data-state="open"]:not(.native-command-palette)')) {
+        // Selecting a session can unmount the Home search trigger. Return
+        // focus to the opener when it survives, otherwise to the visible
+        // navigation control that owns the same action.
+        const fallback = [opener.current, document.querySelector<HTMLElement>(".mobile-menu"), document.querySelector<HTMLElement>("#session-sidebar .rail-palette-trigger")]
+          .find(element => element?.isConnected && element.getClientRects().length > 0)
+        fallback?.focus({ preventScroll: true })
+      }
       if (action) queueMicrotask(() => {
         if (!isCurrent() || !action.allowed()) return
         void Promise.resolve().then(action.run).catch(error => { if (isCurrent()) latest.current.onError(error) })

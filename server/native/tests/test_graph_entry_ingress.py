@@ -1,0 +1,709 @@
+"""Real ingress handlers record the declared first visit, not a mock argument.
+
+The product run API and the ordinary chat message both go through the real
+FastAPI routes and the real admission transaction on the isolated SQLite
+fixture. The chosen graph starts the dialog at ``01``, the API at ``02`` and the
+schedule at ``03``; each handler must leave the persisted first visit, entry and
+model of its own declared step, and a source without a declaration is refused.
+"""
+
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from app.automation_definitions import Timing
+from app.automation_sources import EventTrigger
+from pydantic import ValidationError
+from sqlalchemy import func, select
+
+from taskonaut.agent_graph_contracts import (
+    AgentEdge,
+    AgentGraphDefinition,
+    AgentNode,
+    GraphConfiguration,
+    GraphEntry,
+)
+from taskonaut.agent_graph_models import (
+    AgentGraphAdmission,
+    AgentGraphRevision,
+    AgentGraphRun,
+    AgentGraphVisit,
+)
+from taskonaut.api import COOKIE, create_app
+from taskonaut.inference_routes import InferenceRoute
+from taskonaut.model_catalog import ModelSelection
+from taskonaut.models import Base, Session, Turn, User
+from taskonaut.product_runs import ProductRunCreate
+from taskonaut.runtime import Runtime
+from taskonaut.settings import Settings
+
+CHAT_MODEL = "ingress-chat-model"
+API_MODEL = "ingress-api-model"
+CRON_MODEL = "ingress-cron-model"
+SUPPORT_MODEL = "ingress-support-model"
+SUPPORT = "0b3f1c52-6f1d-4f0a-9d4e-2a1a7c5e8d90"
+TIMING = Timing.model_validate({"frequency": "cron", "cron": "0 9 * * 1-5", "timezone": "UTC"})
+EVENT = EventTrigger.model_validate({
+    "provider": "pagerduty", "event": "incident.triggered",
+    "service_id": "PSUPPORT", "urgency": "high",
+})
+
+
+def node(identity, label, model):
+    return AgentNode(
+        id=identity, label=label, outcomes=("done",), selection=ModelSelection(model=model),
+        instructions=f"Handle {label}.",
+    )
+
+
+def graph(entries, *, with_api_node=True):
+    nodes = [node("first", "01", CHAT_MODEL), node("cron_step", "03", CRON_MODEL),
+             node("support", "04", SUPPORT_MODEL)]
+    edges = [
+        AgentEdge(id="first-done", source_node_id="first", on_outcome="done", target_node_id=None),
+        AgentEdge(id="cron-done", source_node_id="cron_step", on_outcome="done", target_node_id=None),
+        AgentEdge(id="support-done", source_node_id="support", on_outcome="done", target_node_id=None),
+    ]
+    if with_api_node:
+        nodes.insert(1, node("api_step", "02", API_MODEL))
+        edges.insert(1, AgentEdge(
+            id="api-done", source_node_id="api_step", on_outcome="done", target_node_id=None,
+        ))
+    return AgentGraphDefinition(
+        id="ingress", name="Ingress",
+        entry_node_id="first",
+        entries=tuple(entries),
+        nodes=tuple(nodes), edges=tuple(edges),
+    )
+
+
+def same_node_graph():
+    return AgentGraphDefinition(
+        id="same-node", name="Same node", entry_node_id="first",
+        allow_entry_override=True,
+        entries=(GraphEntry.model_validate({
+            "id": "call", "kind": "api", "target_node_id": "first",
+        }),),
+        nodes=(node("first", "01", CHAT_MODEL), node("second", "02", CHAT_MODEL)),
+        edges=(
+            AgentEdge(id="first-done", source_node_id="first", on_outcome="done", target_node_id="second"),
+            AgentEdge(id="second-done", source_node_id="second", on_outcome="done", target_node_id=None),
+        ),
+    )
+
+
+def entries(*, api=True):
+    declared = [
+        GraphEntry.model_validate({
+            "id": "cron", "kind": "schedule", "target_node_id": "cron_step", "schedule": TIMING,
+        }),
+        GraphEntry.model_validate({
+            "id": "support", "kind": "event", "target_node_id": "support",
+            "connection_id": SUPPORT, "event": EVENT,
+        }),
+    ]
+    if api:
+        declared.append(GraphEntry.model_validate({
+            "id": "call", "kind": "api", "target_node_id": "api_step",
+        }))
+    return declared
+
+
+class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import httpx
+
+        self.directory = tempfile.TemporaryDirectory(prefix="graph-entry-ingress-")
+        self.addCleanup(self.directory.cleanup)
+        token = Path(self.directory.name) / "runner-token"
+        token.write_text("test-runner-token\n")
+        self.runtime = Runtime(Settings(
+            _env_file=None, data_dir=Path(self.directory.name),
+            database_url=f"sqlite+aiosqlite:///{Path(self.directory.name) / 'test.db'}",
+            product_mode="standalone", database_schema="", default_model=CHAT_MODEL,
+            runner_bindings=[], runner_capacity=[], runner_identity_token_file=token,
+            model_routes=[
+                InferenceRoute(alias=model, model=model, transport="litellm")
+                for model in (CHAT_MODEL, API_MODEL, CRON_MODEL, SUPPORT_MODEL)
+            ],
+        ))
+        self.addAsyncCleanup(self.runtime.close)
+        self.runtime.settings.provision_models((CHAT_MODEL, API_MODEL, CRON_MODEL, SUPPORT_MODEL))
+        # Offline fixture: no gateway catalog call; use the provisioned table.
+        self.runtime.database.graphs.live_model_routes = None
+        async with self.runtime.database.engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with self.runtime.database.sessions.begin() as db:
+            user = User(id="actor", username="actor", display_name="Actor", password="unused", role="admin")
+            db.add(user)
+            await db.flush()
+            cookie, csrf = self.runtime.security.issue_session(user.id, user.auth_version)
+            db.add(Session(id="session", owner_id="actor", model=CHAT_MODEL,
+                           visibility="private", surface="web", status="running"))
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app(self.runtime, run_dispatcher=False)),
+            base_url="http://test", cookies={COOKIE: cookie},
+            headers={"x-taskonaut-csrf": csrf},
+        )
+        self.addAsyncCleanup(self.client.aclose)
+
+    async def publish(self, definition):
+        async with self.runtime.database.sessions.begin() as db:
+            actor = await db.get(User, "actor")
+            draft = await self.runtime.database.graphs.save(definition, 0, actor, transaction=db)
+            return await self.runtime.database.graphs.publish(
+                definition.id, draft.version, actor, transaction=db,
+            )
+
+    async def first_visit(self, turn_id):
+        async with self.runtime.database.sessions() as db:
+            run = await db.get(AgentGraphRun, turn_id)
+            visits = list((await db.scalars(select(AgentGraphVisit).where(
+                AgentGraphVisit.turn_id == turn_id,
+            ).order_by(AgentGraphVisit.ordinal))).all())
+            admission = await db.get(AgentGraphAdmission, turn_id)
+            turn = await db.get(Turn, turn_id)
+            binding, _ = await self.runtime.database.graphs.binding(db, turn_id)
+        return run, visits, admission, turn, binding
+
+    async def test_api_and_dialog_handlers_record_their_own_first_visit(self):
+        publication = await self.publish(graph(entries()))
+        async with self.runtime.database.sessions() as db:
+            before = await db.scalar(select(func.count()).select_from(Turn))
+
+        response = await self.client.post("/api/product/runs", json={
+            "session_id": "session", "request_key": "api-call", "prompt": "Run the API entry",
+            "graph": publication.graph.model_dump(mode="json"),
+        })
+        self.assertEqual(response.status_code, 202, response.text)
+        api_turn = response.json()["turn_id"]
+        run, visits, admission, turn, binding = await self.first_visit(api_turn)
+        self.assertEqual(run.node_id, "api_step")
+        self.assertEqual([visit.node_id for visit in visits], ["api_step"])
+        self.assertEqual(turn.model, API_MODEL)
+        self.assertEqual(json.loads(admission.manifest)["entry_node_id"], "first")
+        assert binding.selection is not None
+        self.assertEqual(binding.selection.model, API_MODEL)
+        async with self.runtime.database.sessions() as db:
+            receipt = await self.runtime.database.graphs.launch(db, api_turn)
+            revision = await db.get(AgentGraphRevision, ("ingress", 1))
+        self.assertEqual(receipt.entry_node_id, "api_step")
+        self.assertEqual(revision.definition, publication.definition.model_dump_json())
+
+        dialog = await self.client.post("/api/sessions/session/messages", json={
+            "prompt": "Run the dialog entry", "request_key": "dialog-call",
+            "graph": publication.graph.model_dump(mode="json"),
+        })
+        self.assertEqual(dialog.status_code, 202, dialog.text)
+        run, visits, admission, turn, binding = await self.first_visit(dialog.json()["id"])
+        self.assertEqual(run.node_id, "first")
+        self.assertEqual([visit.node_id for visit in visits], ["first"])
+        self.assertEqual(turn.model, CHAT_MODEL)
+        self.assertEqual(json.loads(admission.manifest)["entry_node_id"], "first")
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), before + 2)
+
+    async def test_only_the_admitting_entry_can_return_a_previous_turn(self):
+        publication = await self.publish(graph(entries()))
+        graph_ref = publication.graph.model_dump(mode="json")
+        for first in ("chat", "api"):
+            with self.subTest(first=first):
+                key = f"receipt-{first}"
+                api = ("/api/product/runs", {
+                    "session_id": "session", "request_key": key, "prompt": "Run", "graph": graph_ref,
+                })
+                chat = ("/api/sessions/session/messages", {
+                    "request_key": f"api:{key}", "prompt": "Run", "graph": graph_ref,
+                })
+                (path, body), (other_path, other_body) = (chat, api) if first == "chat" else (api, chat)
+                field = "id" if first == "chat" else "turn_id"
+                accepted = await self.client.post(path, json=body)
+                self.assertEqual(accepted.status_code, 202, accepted.text)
+                refused = await self.client.post(other_path, json=other_body)
+                self.assertEqual(refused.status_code, 409, refused.text)
+                repeat = await self.client.post(path, json=body)
+                self.assertEqual(repeat.status_code, 202, repeat.text)
+                self.assertEqual(repeat.json()[field], accepted.json()[field])
+                _, visits, _, _, _ = await self.first_visit(accepted.json()[field])
+                self.assertEqual([v.node_id for v in visits], ["first" if first == "chat" else "api_step"])
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), 2)
+
+    async def test_first_successful_chat_admission_owns_revision_and_parameters(self):
+        from taskonaut.agent_graph_contracts import GraphParameter, InputBinding
+        from taskonaut.agent_graph_instance import admitted_parameters
+
+        base = same_node_graph()
+        process = base.model_copy(update={"nodes": (
+            base.nodes[0].model_copy(update={"inputs": {"project": InputBinding(key="project")}}), base.nodes[1],
+        ), "parameters": (
+            GraphParameter(key="project", label="Project", type="string", required=True),
+            GraphParameter(key="limit", label="Limit", type="integer", default=0),
+            GraphParameter(key="verbose", label="Detailed", type="boolean", default=False),
+        )})
+        ref = (await self.publish(process)).graph.model_dump(mode="json")
+        other = (await self.publish(graph(entries()))).graph.model_dump(mode="json")
+        config, messages = "/api/sessions/session/agent-graph", "/api/sessions/session/messages"
+        request = {"graph": ref, "prompt": "Describe the change", "request_key": "launch"}
+        invalid = await self.client.post(messages, json=request)
+        self.assertEqual(invalid.status_code, 422, invalid.text)
+        self.assertFalse((await self.client.get(config)).json()["instance"])
+        request["parameters"] = {"project": "reports", "limit": 0}
+        accepted = await self.client.post(messages, json=request)
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        first = accepted.json()["id"]
+        replay = await self.client.post(messages, json={**request, "parameters": {"limit": 0, "project": "reports"}})
+        self.assertEqual(replay.status_code, 202, replay.text)
+        self.assertEqual(replay.json()["id"], first)
+        conflict = await self.client.post(messages, json={**request, "parameters": {"project": "other"}})
+        self.assertEqual(conflict.status_code, 409)
+
+        default = await self.client.put("/api/agent-graphs/default", json=other)
+        self.assertEqual(default.status_code, 200, default.text)
+        expected = {"project": "reports", "limit": 0, "verbose": False}
+        response = await self.client.get(config)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {
+            "graph": ref, "selection": None, "instance": True, "parameters": expected, "youtrack_issue": None,
+        })
+        changed = await self.client.put(config, json={"graph": other})
+        self.assertEqual(changed.status_code, 409, changed.text)
+        for invalid in ({"graph": other}, {"parameters": {"project": "different"}}, {"connections": ["unrelated"]}):
+            rejected = await self.client.post(messages, json={"prompt": "Again", "request_key": "again", **invalid})
+            self.assertIn(rejected.status_code, (409, 422), rejected.text)
+        next_turn = await self.client.post(messages, json={"prompt": "Continue", "request_key": "again"})
+        self.assertEqual(next_turn.status_code, 202, next_turn.text)
+        database = self.runtime.database
+        async with database.sessions() as db:
+            for tid in (first, next_turn.json()["id"]):
+                admitted = await db.get(AgentGraphAdmission, tid)
+                self.assertEqual((admitted.graph_id, admitted.revision), (ref["id"], ref["revision"]))
+                self.assertEqual(await admitted_parameters(database, db, tid), expected)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), 2)
+
+        external = await self.client.post("/api/product/runs", json={
+            "session_id": "session", "request_key": "external", "prompt": "Run separately", "graph": ref,
+            "parameters": {"project": "automation"},
+        })
+        self.assertEqual(external.status_code, 202, external.text)
+        api_turn = external.json()["turn_id"]
+        async with database.sessions() as db:
+            self.assertEqual((await admitted_parameters(database, db, api_turn))["project"], "automation")
+            self.assertFalse(await database.graphs.compatible_steering(db, first, api_turn))
+        self.assertEqual((await self.client.get(config)).json()["parameters"], expected)
+
+    async def test_external_starts_ignore_chat_only_values_and_check_their_own_defaults(self):
+        from fastapi import HTTPException
+
+        from taskonaut.agent_graph_contracts import GraphParameter, InputBinding
+        from taskonaut.agent_graph_instance import admitted_parameters
+        from taskonaut.contracts import NewMessage
+
+        database = self.runtime.database
+        base = graph(entries())
+        process = base.model_copy(update={
+            "parameters": (
+                GraphParameter(key="ticket", label="Ticket", type="string", required=True),
+                GraphParameter(key="count", label="Count", type="integer", default=0),
+            ),
+            "nodes": tuple(n.model_copy(update={"inputs": {
+                "value": InputBinding(key="ticket" if n.id == "first" else "count"),
+            }}) for n in base.nodes),
+        })
+        ref = (await self.publish(process)).graph
+        chat = {"prompt": "Run the dialog", "request_key": "require-ticket", "graph": ref.model_dump(mode="json")}
+        self.assertEqual((await self.client.post("/api/sessions/session/messages", json=chat)).status_code, 422)
+        accepted = await self.client.post("/api/sessions/session/messages", json={**chat, "parameters": {"ticket": "UI-3", "count": 9}})
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        api = {"prompt": "Run separately", "request_key": "bound-inputs", "graph": chat["graph"], "session_id": "session"}
+        invalid = await self.client.post("/api/product/runs", json={**api, "parameters": {"ticket": "UI-4"}})
+        self.assertEqual(invalid.status_code, 422, invalid.text)
+        accepted_api = await self.client.post("/api/product/runs", json=api)
+        self.assertEqual(accepted_api.status_code, 202, accepted_api.text)
+        async with database.sessions() as db:
+            actor = await db.get(User, "actor")
+            self.assertEqual(await admitted_parameters(database, db, accepted_api.json()["turn_id"]), {"count": 0})
+
+        for source, target, context in (
+            ("schedule", "cron_step", {"entry_schedule": TIMING}),
+            ("event", "support", {"entry_event": EVENT, "entry_connections": (SUPPORT,)}),
+        ):
+            async with database.sessions() as db:
+                await database.graphs.resolve(db, actor, "session", ref, None, entry_source=source, **context, verify_trigger_inputs=True)
+            turn = await database.submit(actor, "session", NewMessage(
+                graph=ref, prompt="Run a trigger", request_key=f"{source}-inputs",
+            ), entry_source=source, **context)
+            async with database.sessions() as db:
+                self.assertEqual((await db.get(AgentGraphRun, turn.id)).node_id, target)
+                self.assertEqual(await admitted_parameters(database, db, turn.id), {"count": 0})
+
+        needs_value = process.model_copy(update={"id": "missing-default", "parameters": (
+            process.parameters[0], GraphParameter(key="count", label="Count", type="integer", required=True),
+        )})
+        ref = (await self.publish(needs_value)).graph
+        async with database.sessions() as db:
+            with self.assertRaisesRegex(HTTPException, "Required launch parameter 'count'") as failure:
+                await database.graphs.resolve(
+                    db, actor, "session", ref, None, entry_source="schedule", entry_schedule=TIMING, verify_trigger_inputs=True,
+                )
+            self.assertEqual(failure.exception.status_code, 422)
+
+    async def test_pinned_issue_preview_and_next_message_agree_after_revocation(self):
+        from test_graph_process_connections import ISSUE_POLICY, FakeProductConnections, grant, row
+
+        from taskonaut.agent_graph_contracts import ConnectorToolRef
+
+        account = "issue-read"
+        adapter = FakeProductConnections(
+            [row(account, "Issue desk", "youtrack", ISSUE_POLICY)], {account: grant(account, "youtrack", ISSUE_POLICY)},
+        )
+        self.runtime.database.product_connections = adapter
+        base = same_node_graph()
+        process = base.model_copy(update={"require_youtrack_issue": True, "nodes": (
+            base.nodes[0].model_copy(update={"tools": (ConnectorToolRef(
+                operation="youtrack_issue_read", grant_id=account, required=False,
+            ),)}), base.nodes[1],
+        )})
+        ref = (await self.publish(process)).graph
+        messages = "/api/sessions/session/messages"
+        view = f"/api/agent-graphs/{ref.id}/revisions/{ref.revision}/connections"
+        start = await self.client.post(messages, json={
+            "prompt": "Read one issue", "request_key": "issue-start", "graph": ref.model_dump(mode="json"),
+            "youtrack_issue": {"grant_id": account, "issue_id": "UI-3"},
+        })
+        self.assertEqual(start.status_code, 202, start.text)
+        before = await self.client.get(view, params={"session_id": "session"})
+        self.assertEqual([item["id"] for item in before.json()["connections"]], [account])
+        adapter.rows.clear()
+        adapter.grants.clear()
+        after = await self.client.get(view, params={"session_id": "session"})
+        self.assertEqual(after.status_code, 200, after.text)
+        self.assertEqual((after.json()["connections"], after.json()["missing_required"]), ([], 1))
+        refused = await self.client.post(messages, json={"prompt": "Continue", "request_key": "issue-again"})
+        self.assertIn(refused.status_code, (403, 409), refused.text)
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), 1)
+
+    async def test_changed_child_cannot_add_a_required_account_to_an_existing_chat(self):
+        from test_subworkflows import root_graph, subworkflow_node
+
+        from taskonaut.agent_graph_contracts import DeterministicNode, SubworkflowTerminalMap
+        from taskonaut.agent_graph_models import AgentGraphDraft
+        from taskonaut.models import Connection
+
+        child = AgentGraphDefinition(
+            id="child", name="Child", entry_node_id="read", nodes=(node("read", "Read", CHAT_MODEL),),
+            edges=(AgentEdge(id="finish", source_node_id="read", on_outcome="done", target_node_id=None),),
+        )
+        child_ref = (await self.publish(child)).graph
+        default = "/api/agent-graphs/default"
+        self.assertEqual((await self.client.put(default, json=child_ref.model_dump(mode="json"))).status_code, 200)
+        parent = root_graph("parent", subworkflow_node(
+            child.id, revision=None, terminal_maps={"finish": SubworkflowTerminalMap(outcome="success")},
+        ))
+        ref = (await self.publish(parent)).graph
+        messages = "/api/sessions/session/messages"
+        first = await self.client.post(messages, json={"prompt": "Run the child", "request_key": "parent", "graph": ref.model_dump(mode="json")})
+        self.assertEqual(first.status_code, 202, first.text)
+        self.assertEqual(first.json()["connections"], [])
+        next_child = child.model_copy(update={"nodes": (DeterministicNode(
+            id="read", label="Read project", operation="gitlab_project", grant_id="extra", outcomes=("done",), success_outcome="done",
+        ),)})
+        database = self.runtime.database
+        async with database.sessions.begin() as db:
+            actor = await db.get(User, "actor")
+            draft = await db.get(AgentGraphDraft, child.id)
+            saved = await database.graphs.save(next_child, draft.version, actor, transaction=db)
+            revision = (await database.graphs.publish(child.id, saved.version, actor, transaction=db)).graph
+            db.add(Connection(
+                id="extra", owner_id="actor", kind="gitlab", name="New account", shared=True,
+                enabled=True, read_only=True, credential=self.runtime.security.seal("fixture"),
+            ))
+        self.assertEqual((await self.client.put(default, json=revision.model_dump(mode="json"))).status_code, 200)
+        url = f"/api/agent-graphs/{ref.id}/revisions/{ref.revision}/connections"
+        fresh = await self.client.get(url, params={"visibility": "private"})
+        self.assertEqual([row["id"] for row in fresh.json()["connections"]], ["extra"])
+        existing = await self.client.get(url, params={"session_id": "session"})
+        self.assertEqual(existing.status_code, 200, existing.text)
+        self.assertEqual((existing.json()["connections"], existing.json()["missing_required"]), ([], 1))
+        refused = await self.client.post(messages, json={"prompt": "Run again", "request_key": "parent-again"})
+        self.assertIn(refused.status_code, (403, 409), refused.text)
+        async with database.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), 1)
+
+    async def test_chat_cannot_inherit_an_api_only_grant_and_preview_uses_session_visibility(self):
+        from taskonaut.agent_graph_contracts import ConnectorToolRef
+        from taskonaut.models import Connection
+
+        process = graph(entries())
+        process = process.model_copy(update={"nodes": tuple(
+            n.model_copy(update={"tools": (ConnectorToolRef(
+                operation="gitlab_project", grant_id="dialog-read" if n.id == "first" else "api-read", required=True,
+            ),)}) if n.id in {"first", "api_step"} else n
+            for n in process.nodes
+        )})
+        ref = (await self.publish(process)).graph
+        database = self.runtime.database
+        async with database.sessions.begin() as db:
+            for grant_id in ("dialog-read", "api-read"):
+                db.add(Connection(
+                    id=grant_id, owner_id="actor", kind="gitlab", name=grant_id,
+                    shared=False, enabled=True, read_only=True, credential=self.runtime.security.seal("fixture"),
+                ))
+        url = f"/api/agent-graphs/{ref.id}/revisions/{ref.revision}/connections"
+        preview = await self.client.get(url, params={"session_id": "session"})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertEqual([r["id"] for r in preview.json()["connections"]], ["dialog-read"])
+        self.assertEqual((await self.client.get(url, params={"visibility": "shared"})).json()["connections"], [])
+        self.assertEqual((await self.client.get(url, params={"session_id": "session", "visibility": "private"})).status_code, 422)
+        first = await self.client.post("/api/sessions/session/messages", json={
+            "prompt": "Run the dialog", "request_key": "restricted", "graph": ref.model_dump(mode="json"),
+        })
+        self.assertEqual(first.status_code, 202, first.text)
+        async with database.sessions() as db:
+            turn = await db.get(Turn, first.json()["id"])
+            self.assertEqual(json.loads(turn.connections), ["dialog-read"])
+
+    async def test_goal_launch_uses_the_instance_and_controls_do_not_replace_it(self):
+        from taskonaut.agent_graph_contracts import GraphParameter
+
+        process = same_node_graph().model_copy(update={"parameters": (
+            GraphParameter(key="ticket", label="Ticket", type="string", required=True),
+        )})
+        ref = (await self.publish(process)).graph
+        url = "/api/sessions/session/messages"
+        request = {"prompt": "/goal Summarize the report", "request_key": "test-goal", "graph": ref.model_dump(mode="json")}
+        invalid = await self.client.post(url, json=request)
+        self.assertEqual(invalid.status_code, 422, invalid.text)
+        request["parameters"] = {"ticket": "REPORT-14"}
+        start = await self.client.post(url, json=request)
+        self.assertEqual(start.status_code, 202, start.text)
+        replay = await self.client.post(url, json=request)
+        self.assertEqual(replay.json()["id"], start.json()["id"])
+        state = (await self.client.get("/api/sessions/session/agent-graph")).json()
+        self.assertTrue(state["instance"])
+        self.assertEqual(state["parameters"], request["parameters"])
+        stopped = await self.client.post(url, json={
+            "prompt": "/goal pause", "request_key": "test-pause", "goal_generation": 1, "goal_status": "active",
+        })
+        self.assertEqual(stopped.status_code, 202, stopped.text)
+        self.assertEqual((await self.client.get("/api/sessions/session/agent-graph")).json(), state)
+
+    async def test_swarm_wakes_and_browser_followups_use_the_original_authorized_mission(self):
+        from taskonaut.agent_graph_contracts import ConnectorToolRef, GraphParameter
+        from taskonaut.agent_graph_instance import admitted_parameters
+        from taskonaut.agent_graph_models import AgentGraphDefault
+        from taskonaut.models import Connection
+
+        base = same_node_graph()
+        process = base.model_copy(update={"nodes": (
+            base.nodes[0].model_copy(update={"tools": (ConnectorToolRef(operation="gitlab_project", required=True),)}),
+            base.nodes[1],
+        ), "parameters": (
+            GraphParameter(key="ticket", label="Ticket", type="string", required=True),
+            GraphParameter(key="count", label="Count", type="integer", default=8),
+        )})
+        database = self.runtime.database
+        async with database.sessions.begin() as db:
+            db.add(Connection(
+                id="team-read", owner_id="actor", kind="gitlab", name="Team repo", shared=True,
+                enabled=True, read_only=True, credential=self.runtime.security.seal("fixture"),
+            ))
+        ref = (await self.publish(process)).graph
+        values = {"ticket": "UI-3", "count": 0}
+        result = await self.client.post("/api/swarms", json={
+            "prompt": "Review the report together", "request_key": "swarm-inputs", "workers": 2,
+            "graph": ref.model_dump(mode="json"), "parameters": values, "connections": ["team-read"],
+        })
+        self.assertEqual(result.status_code, 200, result.text)
+        root = result.json()["session"]["id"]
+        async with database.sessions() as db:
+            turns = list(await db.scalars(select(Turn)))
+            self.assertEqual(len(turns), 3)
+            for turn in turns:
+                self.assertEqual(await admitted_parameters(database, db, turn.id), values)
+                self.assertEqual(json.loads(turn.connections), ["team-read"])
+            member = next(turn.session_id for turn in turns if turn.session_id != root)
+        other = (await self.publish(graph(entries()))).graph.model_dump(mode="json")
+        self.assertEqual((await self.client.put("/api/agent-graphs/default", json=other)).status_code, 200)
+        async with database.sessions.begin() as db:
+            db.add(AgentGraphDefault(
+                id=f"session:{member}", graph_id=ref.id, revision=ref.revision,
+                selection=ModelSelection(model=API_MODEL).model_dump_json(),
+            ))
+        for session_id in (root, member):
+            configuration = f"/api/sessions/{session_id}/agent-graph"
+            state = await self.client.get(configuration)
+            self.assertEqual(state.status_code, 200, state.text)
+            self.assertEqual(state.json(), {
+                "graph": ref.model_dump(mode="json"), "selection": None, "instance": True, "parameters": values, "youtrack_issue": None,
+            })
+            self.assertEqual((await self.client.put(configuration, json={"graph": other})).status_code, 409)
+        preview = f"/api/agent-graphs/{ref.id}/revisions/{ref.revision}/connections"
+        account = await self.client.get(preview, params={"session_id": member})
+        self.assertEqual(account.status_code, 200, account.text)
+        self.assertEqual([(item["id"], item["name"]) for item in account.json()["connections"]], [("team-read", "Team repo")])
+        messages = f"/api/sessions/{member}/messages"
+        request = {"prompt": "Continue the review", "request_key": "team-followup"}
+        for changed in ({"connections": []}, {"connections": ["other"]}, {"parameters": {"count": 1}}, {"graph": other}):
+            self.assertEqual((await self.client.post(messages, json={**request, **changed})).status_code, 409)
+        followup = await self.client.post(messages, json=request)
+        self.assertEqual(followup.status_code, 202, followup.text)
+        repeated = await self.client.post(messages, json=request)
+        self.assertEqual(repeated.json()["id"], followup.json()["id"])
+        async with database.sessions.begin() as db:
+            turn = await db.get(Turn, followup.json()["id"])
+            self.assertEqual(turn.model, CHAT_MODEL)
+            self.assertEqual(json.loads(turn.connections), ["team-read"])
+            self.assertEqual(await admitted_parameters(database, db, turn.id), values)
+            (await db.get(Connection, "team-read")).enabled = False
+        denied = await self.client.post(messages, json={**request, "request_key": "team-revoked"})
+        self.assertEqual(denied.status_code, 403, denied.text)
+        self.assertEqual((await self.client.get(preview, params={"session_id": member})).status_code, 403)
+        async with database.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), 4)
+
+    async def test_retained_preview_validates_the_admitted_override_not_the_retired_published_model(self):
+        process = AgentGraphDefinition(
+            id="override", name="Override", entry_node_id="read", allow_entry_override=True,
+            nodes=(node("read", "Read", CHAT_MODEL),),
+            edges=(AgentEdge(id="end", source_node_id="read", on_outcome="done", target_node_id=None),),
+        )
+        ref = (await self.publish(process)).graph
+        launch = {"graph": ref.model_dump(mode="json"), "selection": {"model": API_MODEL}, "prompt": "Run with the selected model"}
+        start = await self.client.post("/api/swarms", json={**launch, "request_key": "override-swarm", "workers": 2})
+        self.assertEqual(start.status_code, 200, start.text)
+        swarm = start.json()["session"]["id"]
+        start = await self.client.post("/api/sessions/session/messages", json={**launch, "request_key": "override-chat"})
+        self.assertEqual(start.status_code, 202, start.text)
+        self.runtime.settings.provision_models((API_MODEL,))
+        preview = f"/api/agent-graphs/{ref.id}/revisions/{ref.revision}/connections"
+        self.assertEqual((await self.client.get(preview, params={"visibility": "private"})).status_code, 422)
+        for session_id in ("session", swarm):
+            settings = await self.client.get(preview, params={"session_id": session_id})
+            self.assertEqual(settings.status_code, 200, settings.text)
+            self.assertEqual(settings.json()["missing_required"], 0)
+            next_turn = await self.client.post(f"/api/sessions/{session_id}/messages", json={
+                "prompt": "Continue with the original model", "request_key": "retained-override",
+            })
+            self.assertEqual(next_turn.status_code, 202, next_turn.text)
+            self.assertEqual(next_turn.json()["model"], API_MODEL)
+        self.runtime.settings.provision_models(())
+        for session_id in ("session", swarm):
+            settings = await self.client.get(preview, params={"session_id": session_id})
+            self.assertIn(settings.status_code, (409, 422), settings.text)
+            next_turn = await self.client.post(f"/api/sessions/{session_id}/messages", json={
+                "prompt": "Continue", "request_key": "retired-override",
+            })
+            self.assertIn(next_turn.status_code, (409, 422), next_turn.text)
+
+    async def test_unlaunched_chat_can_replace_a_retired_saved_model(self):
+        ref = (await self.publish(same_node_graph())).graph
+        configuration = "/api/sessions/session/agent-graph"
+        request = {"graph": ref.model_dump(mode="json"), "selection": {"model": API_MODEL}}
+        saved = await self.client.put(configuration, json=request)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.runtime.settings.provision_models((CHAT_MODEL, CRON_MODEL))
+        accounts = await self.client.get(
+            f"/api/agent-graphs/{ref.id}/revisions/{ref.revision}/connections", params={"session_id": "session"},
+        )
+        self.assertEqual(accounts.status_code, 200, accounts.text)
+        self.assertEqual(accounts.json()["missing_required"], 0)
+        self.assertFalse((await self.client.get(configuration)).json()["instance"])
+        message = {"prompt": "Run the report", "request_key": "replace-stale", "graph": request["graph"]}
+        original = await self.client.post("/api/sessions/session/messages", json=message)
+        self.assertEqual(original.status_code, 409, original.text)
+        replacement = await self.client.post("/api/sessions/session/messages", json={**message, "selection": {"model": CRON_MODEL}})
+        self.assertEqual(replacement.status_code, 202, replacement.text)
+        self.assertEqual(replacement.json()["model"], CRON_MODEL)
+        pinned = (await self.client.get(configuration)).json()
+        self.assertEqual((pinned["instance"], pinned["selection"]["model"]), (True, CRON_MODEL))
+
+    async def test_the_interval_settings_handler_refuses_a_declared_schedule(self):
+        from taskonaut.settings_models import SettingAutomation
+        from taskonaut.settings_runtime import admit_automation as settings_admit
+
+        publication = await self.publish(graph(entries()))
+        async with self.runtime.database.sessions.begin() as db:
+            db.add(SettingAutomation(
+                id="auto", owner_id="actor", owner_auth_version=1, session_id="session",
+                name="Cron", prompt=self.runtime.security.seal("Run the cron entry"),
+                model=CHAT_MODEL, connections="[]", interval_minutes=60, paused=False,
+                state="ready", revision=1,
+                graph_configuration=GraphConfiguration(graph=publication.graph).model_dump_json(),
+            ))
+        async with self.runtime.database.sessions() as db:
+            before = await db.scalar(select(func.count()).select_from(Turn))
+        result = await settings_admit(self.runtime, "auto", "occurrence-1")
+        # The interval handler carries no authorized Timing: no declaration may
+        # be selected by being the only one, and no turn is admitted.
+        self.assertEqual(result["status"], "denied", result)
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), before)
+
+        # A committed chat turn is not the missing acknowledgement of a schedule.
+        key = hashlib.sha256(b"auto:occurrence-2").hexdigest()
+        chat = await self.client.post("/api/sessions/session/messages", json={
+            "prompt": "Run the cron entry", "request_key": f"automation:{key}",
+            "graph": publication.graph.model_dump(mode="json"),
+        })
+        self.assertEqual(chat.status_code, 202, chat.text)
+        self.assertEqual(await settings_admit(self.runtime, "auto", "occurrence-2"), {"status": "denied"})
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), before + 1)
+
+    async def test_an_external_entry_at_the_dialog_node_keeps_its_published_model(self):
+        publication = await self.publish(same_node_graph())
+        async with self.runtime.database.sessions.begin() as db:
+            from taskonaut.agent_graph_models import AgentGraphDefault
+
+            db.add(AgentGraphDefault(
+                id="session:session", graph_id="same-node", revision=1,
+                selection=ModelSelection(model=API_MODEL).model_dump_json(),
+            ))
+        response = await self.client.post("/api/product/runs", json={
+            "session_id": "session", "request_key": "api-same-node", "prompt": "API at the dialog node",
+            "graph": publication.graph.model_dump(mode="json"),
+        })
+        self.assertEqual(response.status_code, 202, response.text)
+        run, visits, _, turn, _ = await self.first_visit(response.json()["turn_id"])
+        self.assertEqual((run.node_id, [visit.node_id for visit in visits]), ("first", ["first"]))
+        # The stored dialog override belongs to the dialog source, not to the API.
+        self.assertEqual(turn.model, CHAT_MODEL)
+        async with self.runtime.database.sessions() as db:
+            before = await db.scalar(select(func.count()).select_from(Turn))
+        refused = await self.client.post("/api/product/runs", json={
+            "session_id": "session", "request_key": "api-same-node-explicit",
+            "prompt": "Explicit external model",
+            "graph": publication.graph.model_dump(mode="json"),
+            "selection": {"model": API_MODEL, "effort": None},
+        })
+        self.assertEqual(refused.status_code, 422, refused.text)
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), before)
+
+    async def test_an_undeclared_api_source_is_refused_without_a_run(self):
+        publication = await self.publish(graph(entries(api=False), with_api_node=False))
+        async with self.runtime.database.sessions() as db:
+            before = await db.scalar(select(func.count()).select_from(Turn))
+        response = await self.client.post("/api/product/runs", json={
+            "session_id": "session", "request_key": "api-wrong-source", "prompt": "No API entry",
+            "graph": publication.graph.model_dump(mode="json"),
+        })
+        self.assertEqual(response.status_code, 409, response.text)
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), before)
+            self.assertIsNone(await db.scalar(select(AgentGraphAdmission).where(
+                AgentGraphAdmission.turn_id == "api-wrong-source",
+            )))
+        with self.assertRaises(ValidationError):
+            ProductRunCreate.model_validate({
+                "session_id": "session", "request_key": "api-extra", "prompt": "No entry field",
+                "graph": publication.graph.model_dump(mode="json"), "entry_node_id": "api_step",
+            })
+
+
+if __name__ == "__main__":  # pragma: no cover - unittest discovery entrypoint
+    unittest.main()

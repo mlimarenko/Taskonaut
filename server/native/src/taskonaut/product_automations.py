@@ -546,7 +546,43 @@ class ProductAutomationService:
         owner = await db.get(User, owner_id, populate_existing=True)
         if owner is None or not owner.enabled:
             raise HTTPException(403, "The schedule owner is unavailable.")
-        await self.database.graphs.resolve(db, owner, definition.session_id or "", definition.graph, definition.selection)
+        from .agent_graph_contracts import AgentGraphDefinition
+
+        revision = await self.database.graphs.available(db, definition.graph)
+        manifest = AgentGraphDefinition.model_validate_json(revision.definition)
+        if not manifest.entries:
+            if any(trigger.event and trigger.event.webhook_mapping is not None for trigger in definition.triggers):
+                raise HTTPException(409, "A mapped webhook requires an explicit graph entry.")
+            # Historical/manual entry: one dialog-shaped check keeps its
+            # recorded session behavior.
+            await self.database.graphs.resolve(
+                db, owner, definition.session_id or "", definition.graph, definition.selection,
+                verify_trigger_inputs=True,
+            )
+            return
+        for trigger in definition.triggers:
+            # The exact source resolver admission uses; the dialog session
+            # model is never consulted for a declared external start.
+            if trigger.schedule is not None:
+                await self.database.graphs.resolve(
+                    db, owner, definition.session_id or "", definition.graph, definition.selection,
+                    entry_source="schedule", entry_schedule=trigger.schedule, verify_trigger_inputs=True,
+                )
+                continue
+            declared = [
+                entry for entry in manifest.entries
+                if entry.enabled and entry.kind == "event" and entry.event == trigger.event
+            ]
+            if not declared:
+                raise HTTPException(
+                    409, "The published graph declares no entry for this trigger's source.",
+                )
+            for entry in declared:
+                await self.database.graphs.resolve(
+                    db, owner, definition.session_id or "", definition.graph, definition.selection,
+                    entry_source="event", entry_connections=(entry.connection_id,) if entry.connection_id else (),
+                    entry_event=trigger.event, verify_trigger_inputs=True,
+                )
 
     @staticmethod
     def _context_fingerprint(
@@ -613,9 +649,15 @@ class ProductAutomationService:
             if self.workspace is not None:
                 self.workspace.authorize_project_grants(workspace, grants)
             if any(trigger.event for trigger in definition.triggers):
+                event_authority = await self.events.capture_authority(db, binding, definition)
+                planfix = (event_authority.get("webhook_connections") or {}).get("planfix")
+                if planfix and planfix.get("grant_id") not in connections:
+                    raise HTTPException(
+                        409, "The Planfix source grant is not in the selected execution connections.",
+                    )
                 workspace = {
                     "format": "taskonaut-automation-context-v2", "workspace": workspace,
-                    "events": await self.events.capture_authority(db, binding, definition),
+                    "events": event_authority,
                 }
         else:
             previous = await db.get(ExecutionContext, (binding.id, previous_generation))
@@ -655,6 +697,11 @@ class ProductAutomationService:
             if self.events is None:
                 raise HTTPException(409, "The canonical event adapter is unavailable.")
             await self.events.validate_authority(db, binding, definition, event_authority)
+            planfix = (event_authority.get("webhook_connections") or {}).get("planfix")
+            if planfix and planfix.get("grant_id") not in connections:
+                raise HTTPException(
+                    409, "The Planfix source grant is not in the saved execution selection.",
+                )
         if definition.session_id:
             selected, current_workspace = await self._chat_context(db, binding.owner_id, definition.session_id)
             if selected != connections or current_workspace != workspace:
@@ -1577,6 +1624,7 @@ class ProductAutomationService:
             session, turn = await self.database.admit_automation(
                 db, grant=original, title=f"Automation · {definition.name}",
                 prompt=definition.prompt, graph=definition.graph, selection=definition.selection,
+                entry_source="schedule", entry_schedule=trigger.schedule,
                 request_key="automation-" + hashlib.sha256(key.encode()).hexdigest(),
                 connections=connections, session_id=definition.session_id,
             )
@@ -1627,6 +1675,10 @@ class ProductAutomationService:
             session, turn = await self.database.admit_automation(
                 db, grant=original, title=f"Automation · {definition.name}", prompt=definition.prompt,
                 graph=definition.graph, selection=definition.selection,
+                # Run now is the owner's manual start, not the automation's
+                # external source: it uses the dialog entry and never an event
+                # or API declaration.
+                entry_source="chat",
                 request_key="automation-" + hashlib.sha256(key.encode()).hexdigest(), connections=connections,
                 session_id=definition.session_id,
             )
@@ -1801,11 +1853,20 @@ def routes(service: ProductAutomationService | None) -> APIRouter:
     @router.get("", operation_id="listProductAutomations")
     async def listing(
         request: Request, limit: int = Query(50, ge=1, le=50), offset: int = Query(0, ge=0),
+        instance_events: bool = False,
     ) -> ProductAutomationInventory:
+        from .product_automation_events import CONNECTION_WEBHOOK_PROVIDERS, INSTANCE_EVENT_PROVIDERS
+
         actor = await principal(request)
-        return ProductAutomationInventory.model_validate(
+        inventory = ProductAutomationInventory.model_validate(
             await service.listing(actor.grant, limit=limit, offset=offset, shared_library=True),
         )
+        if instance_events:
+            connected = INSTANCE_EVENT_PROVIDERS | CONNECTION_WEBHOOK_PROVIDERS
+            inventory.event_choices = {
+                kind: choices for kind, choices in inventory.event_choices.items() if kind in connected
+            }
+        return inventory
 
     @router.get("/{identity}/preview", operation_id="getProductAutomationPreview")
     async def preview(

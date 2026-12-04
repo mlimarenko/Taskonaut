@@ -120,7 +120,10 @@
               "provider",
               "decision",
               "operator_runtime",
-              "runtime"
+              "runtime",
+              "merge",
+              "delivery_stand",
+              "external_decision"
             ],
             "title": "Kind",
             "type": "string"
@@ -321,6 +324,14 @@
             ],
             "title": "Report Download Url"
           },
+          "required_checks": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RequiredCheckResult"
+            },
+            "title": "Required Checks",
+            "type": "array"
+          },
           "research_report": {
             "anyOf": [
               {
@@ -330,6 +341,14 @@
                 "type": "null"
               }
             ]
+          },
+          "review_judgments": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ReviewJudgment"
+            },
+            "title": "Review Judgments",
+            "type": "array"
           },
           "settled_at": {
             "anyOf": [
@@ -358,6 +377,8 @@
           "settled_at",
           "advisories",
           "receipt_references",
+          "review_judgments",
+          "required_checks",
           "research_report",
           "report_artifact_id",
           "report_download_url"
@@ -499,6 +520,15 @@
             "title": "Allow Entry Override",
             "type": "boolean"
           },
+          "artifact_outputs": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphArtifactOutput"
+            },
+            "maxItems": 512,
+            "title": "Artifact Outputs",
+            "type": "array"
+          },
           "edges": {
             "items": {
               "$ref": "#/components/schemas/AgentEdge"
@@ -506,6 +536,15 @@
             "maxItems": 2048,
             "minItems": 1,
             "title": "Edges",
+            "type": "array"
+          },
+          "entries": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphEntry-Input"
+            },
+            "maxItems": 32,
+            "title": "Entries",
             "type": "array"
           },
           "entry_node_id": {
@@ -527,13 +566,24 @@
             "title": "Name",
             "type": "string"
           },
+          "needs": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphNeed-Input"
+            },
+            "maxItems": 512,
+            "title": "Needs",
+            "type": "array"
+          },
           "nodes": {
             "items": {
               "discriminator": {
                 "mapping": {
                   "agent": "#/components/schemas/AgentNode-Input",
                   "condition": "#/components/schemas/ConditionNode-Input",
+                  "decision": "#/components/schemas/DecisionNode-Input",
                   "deterministic": "#/components/schemas/DeterministicNode-Input",
+                  "evidence_gate": "#/components/schemas/EvidenceGateNode-Input",
                   "subworkflow": "#/components/schemas/SubworkflowNode-Input",
                   "wait": "#/components/schemas/WaitNode-Input",
                   "workspace": "#/components/schemas/WorkspaceNode-Input"
@@ -543,6 +593,9 @@
               "oneOf": [
                 {
                   "$ref": "#/components/schemas/AgentNode-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/DecisionNode-Input"
                 },
                 {
                   "$ref": "#/components/schemas/DeterministicNode-Input"
@@ -558,6 +611,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/SubworkflowNode-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/EvidenceGateNode-Input"
                 }
               ]
             },
@@ -565,6 +621,20 @@
             "minItems": 1,
             "title": "Nodes",
             "type": "array"
+          },
+          "parameters": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphParameter-Input"
+            },
+            "maxItems": 32,
+            "title": "Parameters",
+            "type": "array"
+          },
+          "require_youtrack_issue": {
+            "default": false,
+            "title": "Require Youtrack Issue",
+            "type": "boolean"
           },
           "result_contract": {
             "anyOf": [
@@ -601,6 +671,15 @@
             "title": "Allow Entry Override",
             "type": "boolean"
           },
+          "artifact_outputs": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphArtifactOutput"
+            },
+            "maxItems": 512,
+            "title": "Artifact Outputs",
+            "type": "array"
+          },
           "edges": {
             "items": {
               "$ref": "#/components/schemas/AgentEdge"
@@ -608,6 +687,15 @@
             "maxItems": 2048,
             "minItems": 1,
             "title": "Edges",
+            "type": "array"
+          },
+          "entries": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphEntry-Output"
+            },
+            "maxItems": 32,
+            "title": "Entries",
             "type": "array"
           },
           "entry_node_id": {
@@ -629,13 +717,24 @@
             "title": "Name",
             "type": "string"
           },
+          "needs": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphNeed-Output"
+            },
+            "maxItems": 512,
+            "title": "Needs",
+            "type": "array"
+          },
           "nodes": {
             "items": {
               "discriminator": {
                 "mapping": {
                   "agent": "#/components/schemas/AgentNode-Output",
                   "condition": "#/components/schemas/ConditionNode-Output",
+                  "decision": "#/components/schemas/DecisionNode-Output",
                   "deterministic": "#/components/schemas/DeterministicNode-Output",
+                  "evidence_gate": "#/components/schemas/EvidenceGateNode-Output",
                   "subworkflow": "#/components/schemas/SubworkflowNode-Output",
                   "wait": "#/components/schemas/WaitNode-Output",
                   "workspace": "#/components/schemas/WorkspaceNode-Output"
@@ -645,6 +744,9 @@
               "oneOf": [
                 {
                   "$ref": "#/components/schemas/AgentNode-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/DecisionNode-Output"
                 },
                 {
                   "$ref": "#/components/schemas/DeterministicNode-Output"
@@ -660,6 +762,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/SubworkflowNode-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/EvidenceGateNode-Output"
                 }
               ]
             },
@@ -667,6 +772,20 @@
             "minItems": 1,
             "title": "Nodes",
             "type": "array"
+          },
+          "parameters": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphParameter-Output"
+            },
+            "maxItems": 32,
+            "title": "Parameters",
+            "type": "array"
+          },
+          "require_youtrack_issue": {
+            "default": false,
+            "title": "Require Youtrack Issue",
+            "type": "boolean"
           },
           "result_contract": {
             "anyOf": [
@@ -689,10 +808,15 @@
           "id",
           "name",
           "entry_node_id",
+          "entries",
           "nodes",
           "edges",
+          "artifact_outputs",
+          "needs",
+          "parameters",
           "limits",
           "allow_entry_override",
+          "require_youtrack_issue",
           "result_contract",
           "system_policy"
         ],
@@ -6766,6 +6890,8 @@
               "get_goal",
               "update_goal",
               "save_artifact",
+              "graph_write_file",
+              "graph_read_file",
               "attach_link",
               "browser_open",
               "browser_read",
@@ -6825,6 +6951,8 @@
               "get_goal",
               "update_goal",
               "save_artifact",
+              "graph_write_file",
+              "graph_read_file",
               "attach_link",
               "browser_open",
               "browser_read",
@@ -6922,6 +7050,7 @@
           "subject": {
             "discriminator": {
               "mapping": {
+                "delivery": "#/components/schemas/DeliverySubject",
                 "deployment": "#/components/schemas/DeploymentSubject",
                 "git": "#/components/schemas/GitSubject",
                 "operation": "#/components/schemas/OperationSubject",
@@ -6932,6 +7061,9 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/GitSubject"
+              },
+              {
+                "$ref": "#/components/schemas/DeliverySubject"
               },
               {
                 "$ref": "#/components/schemas/DeploymentSubject"
@@ -7876,6 +8008,34 @@
             ],
             "title": "Project Ids"
           },
+          "project_numbers": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Numbers"
+          },
+          "project_refs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Refs"
+          },
           "read_units": {
             "anyOf": [
               {
@@ -7928,7 +8088,9 @@
           "base_url",
           "account_scope",
           "project_ids",
+          "project_numbers",
           "library_refs",
+          "project_refs",
           "verification_device_id",
           "write",
           "host",
@@ -8103,6 +8265,36 @@
             ],
             "title": "Project Ids"
           },
+          "project_numbers": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Numbers"
+          },
+          "project_refs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Refs"
+          },
           "read_units": {
             "anyOf": [
               {
@@ -8205,11 +8397,13 @@
               "gitlab",
               "youtrack",
               "ironrag",
+              "glitchtip",
               "ssh",
               "kubernetes",
               "api",
               "piping",
-              "sonarqube"
+              "sonarqube",
+              "planfix"
             ],
             "title": "Provider",
             "type": "string"
@@ -8296,6 +8490,11 @@
               }
             ],
             "title": "Source"
+          },
+          "supports_youtrack_issue_scope": {
+            "readOnly": true,
+            "title": "Supports Youtrack Issue Scope",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8310,6 +8509,7 @@
           "revision",
           "policy",
           "source",
+          "supports_youtrack_issue_scope",
           "available_operations"
         ],
         "title": "ConnectionView",
@@ -8968,6 +9168,40 @@
             "title": "Model",
             "type": "null"
           },
+          "parameters": {
+            "anyOf": [
+              {
+                "maxProperties": 32,
+                "patternProperties": {
+                  "^[a-z][a-z0-9_]{0,63}$": {
+                    "anyOf": [
+                      {
+                        "maxLength": 65536,
+                        "type": "string"
+                      },
+                      {
+                        "maximum": 9007199254740991.0,
+                        "minimum": -9007199254740991.0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "boolean"
+                      }
+                    ]
+                  }
+                },
+                "propertyNames": {
+                  "maxLength": 64,
+                  "minLength": 1
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameters"
+          },
           "prompt": {
             "default": "",
             "maxLength": 500000,
@@ -9028,11 +9262,13 @@
               "gitlab",
               "youtrack",
               "ironrag",
+              "glitchtip",
               "ssh",
               "kubernetes",
               "api",
               "piping",
-              "sonarqube"
+              "sonarqube",
+              "planfix"
             ],
             "title": "Provider",
             "type": "string"
@@ -9586,6 +9822,207 @@
         "title": "CredentialSecretMetadata",
         "type": "object"
       },
+      "DecisionNode-Input": {
+        "additionalProperties": false,
+        "properties": {
+          "choices": {
+            "additionalProperties": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxProperties": 32,
+            "minProperties": 2,
+            "title": "Choices",
+            "type": "object"
+          },
+          "id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "inputs": {
+            "additionalProperties": {
+              "discriminator": {
+                "mapping": {
+                  "input": "#/components/schemas/InputBinding-Input",
+                  "literal": "#/components/schemas/LiteralBinding-Input",
+                  "reference": "#/components/schemas/ReferenceBinding-Input"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/LiteralBinding-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/ReferenceBinding-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/InputBinding-Input"
+                }
+              ]
+            },
+            "title": "Inputs",
+            "type": "object"
+          },
+          "instructions": {
+            "default": "",
+            "maxLength": 8192,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "kind": {
+            "const": "decision",
+            "default": "decision",
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/NodeLimits-Input"
+          },
+          "outcomes": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "title": "Outcomes",
+            "type": "array"
+          },
+          "outputs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "title": "Outputs",
+            "type": "array"
+          },
+          "selection": {
+            "$ref": "#/components/schemas/ModelSelection-Input"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "outcomes",
+          "selection",
+          "choices"
+        ],
+        "title": "DecisionNode",
+        "type": "object"
+      },
+      "DecisionNode-Output": {
+        "additionalProperties": false,
+        "properties": {
+          "choices": {
+            "additionalProperties": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxProperties": 32,
+            "minProperties": 2,
+            "title": "Choices",
+            "type": "object"
+          },
+          "id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "inputs": {
+            "additionalProperties": {
+              "discriminator": {
+                "mapping": {
+                  "input": "#/components/schemas/InputBinding-Output",
+                  "literal": "#/components/schemas/LiteralBinding-Output",
+                  "reference": "#/components/schemas/ReferenceBinding-Output"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/LiteralBinding-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/ReferenceBinding-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/InputBinding-Output"
+                }
+              ]
+            },
+            "title": "Inputs",
+            "type": "object"
+          },
+          "instructions": {
+            "default": "",
+            "maxLength": 8192,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "kind": {
+            "const": "decision",
+            "default": "decision",
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/NodeLimits-Output"
+          },
+          "outcomes": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "title": "Outcomes",
+            "type": "array"
+          },
+          "outputs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "title": "Outputs",
+            "type": "array"
+          },
+          "selection": {
+            "$ref": "#/components/schemas/ModelSelection-Output"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "outcomes",
+          "inputs",
+          "outputs",
+          "limits",
+          "kind",
+          "selection",
+          "instructions",
+          "choices"
+        ],
+        "title": "DecisionNode",
+        "type": "object"
+      },
       "DelegationCreate": {
         "properties": {
           "deadline": {
@@ -9802,6 +10239,240 @@
         "title": "Deliverable",
         "type": "object"
       },
+      "DeliveryAcceptancePolicy-Input": {
+        "additionalProperties": false,
+        "description": "Owner terms for one reviewed merge request delivery.\n\nA new source branch is observed at submission. For an existing merge\nrequest, the owner can bind the candidate before submission.",
+        "properties": {
+          "expected_target_protected": {
+            "default": true,
+            "title": "Expected Target Protected",
+            "type": "boolean"
+          },
+          "external_decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExternalDecisionPolicy-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "extra_required_checks": {
+            "default": [],
+            "items": {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^\\S(?:.*\\S)?$",
+              "type": "string"
+            },
+            "title": "Extra Required Checks",
+            "type": "array"
+          },
+          "grant_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Grant Id",
+            "type": "string"
+          },
+          "kind": {
+            "const": "delivery",
+            "default": "delivery",
+            "title": "Kind",
+            "type": "string"
+          },
+          "pinned_candidate": {
+            "$ref": "#/components/schemas/DeliveryCandidatePin"
+          },
+          "pipeline_source": {
+            "default": "merge_request_event",
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Pipeline Source",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "stand": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryStandRequirement"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "structured_review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StructuredReviewPolicy-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_branch": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Target Branch",
+            "type": "string"
+          }
+        },
+        "required": [
+          "grant_id",
+          "project_id",
+          "target_branch"
+        ],
+        "title": "DeliveryAcceptancePolicy",
+        "type": "object"
+      },
+      "DeliveryAcceptancePolicy-Output": {
+        "additionalProperties": false,
+        "description": "Owner terms for one reviewed merge request delivery.\n\nA new source branch is observed at submission. For an existing merge\nrequest, the owner can bind the candidate before submission.",
+        "properties": {
+          "expected_target_protected": {
+            "default": true,
+            "title": "Expected Target Protected",
+            "type": "boolean"
+          },
+          "external_decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExternalDecisionPolicy-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "extra_required_checks": {
+            "default": [],
+            "items": {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^\\S(?:.*\\S)?$",
+              "type": "string"
+            },
+            "title": "Extra Required Checks",
+            "type": "array"
+          },
+          "grant_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Grant Id",
+            "type": "string"
+          },
+          "kind": {
+            "const": "delivery",
+            "default": "delivery",
+            "title": "Kind",
+            "type": "string"
+          },
+          "pinned_candidate": {
+            "$ref": "#/components/schemas/DeliveryCandidatePin"
+          },
+          "pipeline_source": {
+            "default": "merge_request_event",
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Pipeline Source",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "stand": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryStandRequirement"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "structured_review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StructuredReviewPolicy-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_branch": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Target Branch",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "grant_id",
+          "project_id",
+          "target_branch",
+          "pipeline_source",
+          "expected_target_protected",
+          "extra_required_checks",
+          "stand",
+          "external_decision"
+        ],
+        "title": "DeliveryAcceptancePolicy",
+        "type": "object"
+      },
+      "DeliveryCandidatePin": {
+        "additionalProperties": false,
+        "description": "The owner-selected head and CI of an existing merge request.",
+        "properties": {
+          "iid": {
+            "exclusiveMinimum": 0.0,
+            "title": "Iid",
+            "type": "integer"
+          },
+          "mr_id": {
+            "exclusiveMinimum": 0.0,
+            "title": "Mr Id",
+            "type": "integer"
+          },
+          "pipeline_id": {
+            "exclusiveMinimum": 0.0,
+            "title": "Pipeline Id",
+            "type": "integer"
+          },
+          "sha": {
+            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+            "title": "Sha",
+            "type": "string"
+          }
+        },
+        "required": [
+          "iid",
+          "mr_id",
+          "sha",
+          "pipeline_id"
+        ],
+        "title": "DeliveryCandidatePin",
+        "type": "object"
+      },
       "DeliveryFailure": {
         "properties": {
           "exception_chain": {
@@ -9816,6 +10487,83 @@
           "exception_chain"
         ],
         "title": "DeliveryFailure",
+        "type": "object"
+      },
+      "DeliveryReturnOptions": {
+        "additionalProperties": false,
+        "properties": {
+          "head": {
+            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+            "title": "Head",
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "title": "Steps",
+            "type": "array"
+          }
+        },
+        "required": [
+          "head",
+          "steps"
+        ],
+        "title": "DeliveryReturnOptions",
+        "type": "object"
+      },
+      "DeliveryReturnReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "turn_id"
+        ],
+        "title": "DeliveryReturnReceipt",
+        "type": "object"
+      },
+      "DeliveryReturnRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "head": {
+            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+            "title": "Head",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "step": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Step",
+            "type": "string"
+          },
+          "submission_id": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Submission Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "submission_id",
+          "head",
+          "step",
+          "reason"
+        ],
+        "title": "DeliveryReturnRequest",
         "type": "object"
       },
       "DeliveryStage": {
@@ -9870,6 +10618,30 @@
         "title": "DeliveryStage",
         "type": "object"
       },
+      "DeliveryStandRequirement": {
+        "additionalProperties": false,
+        "description": "Run the read-only scenario on the selected API grant's exact path.",
+        "properties": {
+          "grant_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Grant Id",
+            "type": "string"
+          },
+          "result_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Result Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "grant_id",
+          "result_sha256"
+        ],
+        "title": "DeliveryStandRequirement",
+        "type": "object"
+      },
       "DeliveryStep": {
         "properties": {
           "tool": {
@@ -9887,6 +10659,113 @@
           "tool"
         ],
         "title": "DeliveryStep",
+        "type": "object"
+      },
+      "DeliverySubject": {
+        "additionalProperties": false,
+        "description": "Provider-confirmed merge request identity for one reviewed delivery.\n\nEvery field is read from GitLab at submission: the selected account grant,\ninstance origin, project, merge request IID and permanent ID, source and\ntarget branch, exact head SHA, head pipeline and the observed target\nprotection. A caller cannot supply or edit these claims.",
+        "properties": {
+          "grant_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Grant Id",
+            "type": "string"
+          },
+          "iid": {
+            "exclusiveMinimum": 0.0,
+            "title": "Iid",
+            "type": "integer"
+          },
+          "kind": {
+            "const": "delivery",
+            "default": "delivery",
+            "title": "Kind",
+            "type": "string"
+          },
+          "mr_id": {
+            "exclusiveMinimum": 0.0,
+            "title": "Mr Id",
+            "type": "integer"
+          },
+          "origin": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Origin",
+            "type": "string"
+          },
+          "pipeline_id": {
+            "exclusiveMinimum": 0.0,
+            "title": "Pipeline Id",
+            "type": "integer"
+          },
+          "pipeline_source": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Pipeline Source",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "sha": {
+            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+            "title": "Sha",
+            "type": "string"
+          },
+          "source_branch": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Source Branch",
+            "type": "string"
+          },
+          "target_branch": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Target Branch",
+            "type": "string"
+          },
+          "target_protected": {
+            "title": "Target Protected",
+            "type": "boolean"
+          },
+          "web_url": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Web Url"
+          }
+        },
+        "required": [
+          "kind",
+          "grant_id",
+          "origin",
+          "project_id",
+          "iid",
+          "mr_id",
+          "source_branch",
+          "target_branch",
+          "sha",
+          "pipeline_id",
+          "pipeline_source",
+          "target_protected"
+        ],
+        "title": "DeliverySubject",
         "type": "object"
       },
       "DeploymentAcceptancePolicy-Input": {
@@ -10393,6 +11272,7 @@
                 "discriminator": {
                   "mapping": {
                     "browser": "#/components/schemas/BrowserAcceptancePolicy-Input",
+                    "delivery": "#/components/schemas/DeliveryAcceptancePolicy-Input",
                     "git": "#/components/schemas/GitAcceptancePolicy-Input",
                     "research": "#/components/schemas/ResearchAcceptancePolicy-Input"
                   },
@@ -10401,6 +11281,9 @@
                 "oneOf": [
                   {
                     "$ref": "#/components/schemas/GitAcceptancePolicy-Input"
+                  },
+                  {
+                    "$ref": "#/components/schemas/DeliveryAcceptancePolicy-Input"
                   },
                   {
                     "$ref": "#/components/schemas/ResearchAcceptancePolicy-Input"
@@ -10529,6 +11412,7 @@
                 "discriminator": {
                   "mapping": {
                     "browser": "#/components/schemas/BrowserAcceptancePolicy-Output",
+                    "delivery": "#/components/schemas/DeliveryAcceptancePolicy-Output",
                     "git": "#/components/schemas/GitAcceptancePolicy-Output",
                     "research": "#/components/schemas/ResearchAcceptancePolicy-Output"
                   },
@@ -10537,6 +11421,9 @@
                 "oneOf": [
                   {
                     "$ref": "#/components/schemas/GitAcceptancePolicy-Output"
+                  },
+                  {
+                    "$ref": "#/components/schemas/DeliveryAcceptancePolicy-Output"
                   },
                   {
                     "$ref": "#/components/schemas/ResearchAcceptancePolicy-Output"
@@ -10653,6 +11540,12 @@
       "EventTrigger-Input": {
         "additionalProperties": false,
         "properties": {
+          "account": {
+            "default": "",
+            "maxLength": 2048,
+            "title": "Account",
+            "type": "string"
+          },
           "action": {
             "default": "",
             "maxLength": 80,
@@ -10713,6 +11606,12 @@
             "title": "Label Id",
             "type": "string"
           },
+          "mention": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Mention",
+            "type": "string"
+          },
           "payload_pattern": {
             "default": "",
             "maxLength": 500,
@@ -10744,10 +11643,12 @@
               "slack",
               "github",
               "gitlab",
+              "planfix",
               "linear",
               "jira",
               "pylon",
               "pagerduty",
+              "youtrack",
               "webhook"
             ],
             "title": "Provider",
@@ -10828,6 +11729,16 @@
             "maxLength": 30,
             "title": "Urgency",
             "type": "string"
+          },
+          "webhook_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WebhookMapping-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -10839,6 +11750,12 @@
       "EventTrigger-Output": {
         "additionalProperties": false,
         "properties": {
+          "account": {
+            "default": "",
+            "maxLength": 2048,
+            "title": "Account",
+            "type": "string"
+          },
           "action": {
             "default": "",
             "maxLength": 80,
@@ -10899,6 +11816,12 @@
             "title": "Label Id",
             "type": "string"
           },
+          "mention": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Mention",
+            "type": "string"
+          },
           "payload_pattern": {
             "default": "",
             "maxLength": 500,
@@ -10930,10 +11853,12 @@
               "slack",
               "github",
               "gitlab",
+              "planfix",
               "linear",
               "jira",
               "pylon",
               "pagerduty",
+              "youtrack",
               "webhook"
             ],
             "title": "Provider",
@@ -11014,6 +11939,16 @@
             "maxLength": 30,
             "title": "Urgency",
             "type": "string"
+          },
+          "webhook_mapping": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WebhookMapping-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -11044,6 +11979,436 @@
           "payload_pattern"
         ],
         "title": "EventTrigger",
+        "type": "object"
+      },
+      "EvidenceGateNode-Input": {
+        "additionalProperties": false,
+        "description": "Independent evidence decisions bound to one exact version of a handoff.\n\n``subject`` names artifact declarations whose retained versions are reviewed;\n``inputs`` carries the authored criteria under review. Each decider is an\nordinary agent visit that receives exactly those declared materials through\nits own needs and records its decision through ``submit_evidence_decision``.\nThe gate never approves its own subject, and a changed artifact, criterion\nor SHA changes the version digest so earlier decisions stop applying.",
+        "properties": {
+          "blocked_outcome": {
+            "default": "blocked",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Blocked Outcome",
+            "type": "string"
+          },
+          "deciders": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Deciders",
+            "type": "array"
+          },
+          "delivery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TerminalGateDelivery-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "distinct_model": {
+            "default": false,
+            "title": "Distinct Model",
+            "type": "boolean"
+          },
+          "id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "inputs": {
+            "additionalProperties": {
+              "discriminator": {
+                "mapping": {
+                  "input": "#/components/schemas/InputBinding-Input",
+                  "literal": "#/components/schemas/LiteralBinding-Input",
+                  "reference": "#/components/schemas/ReferenceBinding-Input"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/LiteralBinding-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/ReferenceBinding-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/InputBinding-Input"
+                }
+              ]
+            },
+            "title": "Inputs",
+            "type": "object"
+          },
+          "kind": {
+            "const": "evidence_gate",
+            "default": "evidence_gate",
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/NodeLimits-Input"
+          },
+          "outcomes": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "title": "Outcomes",
+            "type": "array"
+          },
+          "outputs": {
+            "default": [
+              "decisions",
+              "version"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "title": "Outputs",
+            "type": "array"
+          },
+          "required_decisions": {
+            "default": 1,
+            "maximum": 8.0,
+            "minimum": 1.0,
+            "title": "Required Decisions",
+            "type": "integer"
+          },
+          "rework": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EvidenceReworkPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subject": {
+            "default": [],
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Subject",
+            "type": "array"
+          },
+          "success_outcome": {
+            "default": "approved",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Success Outcome",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "outcomes",
+          "deciders"
+        ],
+        "title": "EvidenceGateNode",
+        "type": "object"
+      },
+      "EvidenceGateNode-Output": {
+        "additionalProperties": false,
+        "description": "Independent evidence decisions bound to one exact version of a handoff.\n\n``subject`` names artifact declarations whose retained versions are reviewed;\n``inputs`` carries the authored criteria under review. Each decider is an\nordinary agent visit that receives exactly those declared materials through\nits own needs and records its decision through ``submit_evidence_decision``.\nThe gate never approves its own subject, and a changed artifact, criterion\nor SHA changes the version digest so earlier decisions stop applying.",
+        "properties": {
+          "blocked_outcome": {
+            "default": "blocked",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Blocked Outcome",
+            "type": "string"
+          },
+          "deciders": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Deciders",
+            "type": "array"
+          },
+          "delivery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TerminalGateDelivery-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "distinct_model": {
+            "default": false,
+            "title": "Distinct Model",
+            "type": "boolean"
+          },
+          "id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "inputs": {
+            "additionalProperties": {
+              "discriminator": {
+                "mapping": {
+                  "input": "#/components/schemas/InputBinding-Output",
+                  "literal": "#/components/schemas/LiteralBinding-Output",
+                  "reference": "#/components/schemas/ReferenceBinding-Output"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/LiteralBinding-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/ReferenceBinding-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/InputBinding-Output"
+                }
+              ]
+            },
+            "title": "Inputs",
+            "type": "object"
+          },
+          "kind": {
+            "const": "evidence_gate",
+            "default": "evidence_gate",
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/NodeLimits-Output"
+          },
+          "outcomes": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "title": "Outcomes",
+            "type": "array"
+          },
+          "outputs": {
+            "default": [
+              "decisions",
+              "version"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "title": "Outputs",
+            "type": "array"
+          },
+          "required_decisions": {
+            "default": 1,
+            "maximum": 8.0,
+            "minimum": 1.0,
+            "title": "Required Decisions",
+            "type": "integer"
+          },
+          "rework": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EvidenceReworkPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subject": {
+            "default": [],
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Subject",
+            "type": "array"
+          },
+          "success_outcome": {
+            "default": "approved",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Success Outcome",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "outcomes",
+          "inputs",
+          "outputs",
+          "limits",
+          "kind",
+          "subject",
+          "deciders",
+          "required_decisions",
+          "distinct_model",
+          "success_outcome",
+          "blocked_outcome"
+        ],
+        "title": "EvidenceGateNode",
+        "type": "object"
+      },
+      "EvidenceReworkPolicy": {
+        "additionalProperties": false,
+        "properties": {
+          "from_nodes": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "From Nodes",
+            "type": "array"
+          },
+          "max_attempts": {
+            "maximum": 8.0,
+            "minimum": 2.0,
+            "title": "Max Attempts",
+            "type": "integer"
+          },
+          "return_process": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GraphReference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "from_nodes",
+          "max_attempts"
+        ],
+        "title": "EvidenceReworkPolicy",
+        "type": "object"
+      },
+      "ExternalApprover": {
+        "additionalProperties": false,
+        "description": "One human the owner authorizes to decide this merge request in GitLab.\n\n``user_id`` is the provider's permanent numeric identity. It is matched\nagainst the provider read, never against a comment author name or text.",
+        "properties": {
+          "user_id": {
+            "exclusiveMinimum": 0.0,
+            "title": "User Id",
+            "type": "integer"
+          },
+          "username": {
+            "maxLength": 255,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "username"
+        ],
+        "title": "ExternalApprover",
+        "type": "object"
+      },
+      "ExternalDecisionPolicy-Input": {
+        "additionalProperties": false,
+        "description": "Accept the reviewed head by an authorized human GitLab review decision.\n\nThe decision is one exact merge request note body: ``<marker> accepted\n<sha>``, ``<marker> changes-requested <sha>`` or ``<marker> withdrawn\n<sha>``. The host reads the note from the provider at the exact pinned head\nand never merges. A policy with no approvers cannot accept anything.",
+        "properties": {
+          "approvers": {
+            "items": {
+              "$ref": "#/components/schemas/ExternalApprover"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "title": "Approvers",
+            "type": "array"
+          },
+          "kind": {
+            "const": "gitlab_review",
+            "default": "gitlab_review",
+            "title": "Kind",
+            "type": "string"
+          },
+          "marker": {
+            "default": "taskonaut-decision",
+            "maxLength": 64,
+            "minLength": 3,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "title": "Marker",
+            "type": "string"
+          }
+        },
+        "required": [
+          "approvers"
+        ],
+        "title": "ExternalDecisionPolicy",
+        "type": "object"
+      },
+      "ExternalDecisionPolicy-Output": {
+        "additionalProperties": false,
+        "description": "Accept the reviewed head by an authorized human GitLab review decision.\n\nThe decision is one exact merge request note body: ``<marker> accepted\n<sha>``, ``<marker> changes-requested <sha>`` or ``<marker> withdrawn\n<sha>``. The host reads the note from the provider at the exact pinned head\nand never merges. A policy with no approvers cannot accept anything.",
+        "properties": {
+          "approvers": {
+            "items": {
+              "$ref": "#/components/schemas/ExternalApprover"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "title": "Approvers",
+            "type": "array"
+          },
+          "kind": {
+            "const": "gitlab_review",
+            "default": "gitlab_review",
+            "title": "Kind",
+            "type": "string"
+          },
+          "marker": {
+            "default": "taskonaut-decision",
+            "maxLength": 64,
+            "minLength": 3,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "title": "Marker",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "marker",
+          "approvers"
+        ],
+        "title": "ExternalDecisionPolicy",
         "type": "object"
       },
       "ExternalWait-Input": {
@@ -13221,6 +14586,45 @@
         "title": "GoalView",
         "type": "object"
       },
+      "GraphArtifactOutput": {
+        "additionalProperties": false,
+        "description": "One authored file, JSON value or text a node may hand to another node.\n\n``id`` is the handoff key for every artifact type, never ``name``. A\nproducing visit writes the actual session artifact ID into\n``NodeResult.data[id]`` and also lists it in ``NodeResult.artifacts``.",
+        "properties": {
+          "id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "node_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Node Id",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "file",
+              "json",
+              "text"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "node_id",
+          "name",
+          "type"
+        ],
+        "title": "GraphArtifactOutput",
+        "type": "object"
+      },
       "GraphCapabilityState": {
         "additionalProperties": false,
         "description": "One authored capability and its mechanical admissibility at admission.",
@@ -13396,6 +14800,44 @@
         "title": "GraphConfiguration",
         "type": "object"
       },
+      "GraphConnectionsPreview": {
+        "additionalProperties": false,
+        "properties": {
+          "connections": {
+            "items": {
+              "$ref": "#/components/schemas/GraphProcessConnection"
+            },
+            "title": "Connections",
+            "type": "array"
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphReference"
+          },
+          "issue_required": {
+            "title": "Issue Required",
+            "type": "boolean"
+          },
+          "missing_optional": {
+            "minimum": 0.0,
+            "title": "Missing Optional",
+            "type": "integer"
+          },
+          "missing_required": {
+            "minimum": 0.0,
+            "title": "Missing Required",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "graph",
+          "connections",
+          "missing_required",
+          "missing_optional",
+          "issue_required"
+        ],
+        "title": "GraphConnectionsPreview",
+        "type": "object"
+      },
       "GraphDefault": {
         "additionalProperties": false,
         "properties": {
@@ -13455,6 +14897,136 @@
           "published_revision"
         ],
         "title": "GraphDraft",
+        "type": "object"
+      },
+      "GraphEntry-Input": {
+        "additionalProperties": false,
+        "description": "One authored source that may start a published revision.\n\nThe dialog entry is ``entry_node_id``; a schedule, external API call or\nconnection event is declared here with the node it starts. An entry never\nfires anything by itself: schedules, receivers and event matching stay in\nthe existing automations system, and only a published revision can be\ntriggered.",
+        "properties": {
+          "connection_id": {
+            "default": "",
+            "maxLength": 36,
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "event": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EventTrigger-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "schedule",
+              "api",
+              "event"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "schedule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timing-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_node_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Target Node Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "target_node_id"
+        ],
+        "title": "GraphEntry",
+        "type": "object"
+      },
+      "GraphEntry-Output": {
+        "additionalProperties": false,
+        "description": "One authored source that may start a published revision.\n\nThe dialog entry is ``entry_node_id``; a schedule, external API call or\nconnection event is declared here with the node it starts. An entry never\nfires anything by itself: schedules, receivers and event matching stay in\nthe existing automations system, and only a published revision can be\ntriggered.",
+        "properties": {
+          "connection_id": {
+            "default": "",
+            "maxLength": 36,
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "event": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EventTrigger-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "schedule",
+              "api",
+              "event"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "schedule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timing-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_node_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Target Node Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "target_node_id",
+          "enabled",
+          "connection_id",
+          "schedule",
+          "event"
+        ],
+        "title": "GraphEntry",
         "type": "object"
       },
       "GraphImport": {
@@ -13583,6 +15155,444 @@
         "title": "GraphLimits",
         "type": "object"
       },
+      "GraphNeed-Input": {
+        "additionalProperties": false,
+        "description": "An explicit dependency on a source node and the artifact IDs it hands over.\n\n``artifact_ids`` names declarations from ``artifact_outputs``, not file\nnames. The consumer resolves each one to ``NodeResult.data[id]`` of the\nconfirmed result owned by the producing visit.",
+        "properties": {
+          "artifact_ids": {
+            "default": [],
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "title": "Artifact Ids",
+            "type": "array"
+          },
+          "node_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Node Id",
+            "type": "string"
+          },
+          "source_node_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Source Node Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "source_node_id"
+        ],
+        "title": "GraphNeed",
+        "type": "object"
+      },
+      "GraphNeed-Output": {
+        "additionalProperties": false,
+        "description": "An explicit dependency on a source node and the artifact IDs it hands over.\n\n``artifact_ids`` names declarations from ``artifact_outputs``, not file\nnames. The consumer resolves each one to ``NodeResult.data[id]`` of the\nconfirmed result owned by the producing visit.",
+        "properties": {
+          "artifact_ids": {
+            "default": [],
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "title": "Artifact Ids",
+            "type": "array"
+          },
+          "node_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Node Id",
+            "type": "string"
+          },
+          "source_node_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Source Node Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "source_node_id",
+          "artifact_ids"
+        ],
+        "title": "GraphNeed",
+        "type": "object"
+      },
+      "GraphParameter-Input": {
+        "additionalProperties": false,
+        "description": "One typed, non-secret scalar a launch may supply once per admission.\n\n``default`` is absent when null: every scalar type is non-null, so null is\nnever a value. ``required`` means a value must resolve: a declared default\n(including false, zero or an empty string) satisfies it, while absence\nwithout a default is refused.",
+        "properties": {
+          "choices": {
+            "default": [],
+            "items": {
+              "anyOf": [
+                {
+                  "maxLength": 65536,
+                  "type": "string"
+                },
+                {
+                  "maximum": 9007199254740991.0,
+                  "minimum": -9007199254740991.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            },
+            "maxItems": 32,
+            "title": "Choices",
+            "type": "array"
+          },
+          "default": {
+            "anyOf": [
+              {
+                "maxLength": 65536,
+                "type": "string"
+              },
+              {
+                "maximum": 9007199254740991.0,
+                "minimum": -9007199254740991.0,
+                "type": "integer"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default"
+          },
+          "key": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-z][a-z0-9_]{0,63}$",
+            "title": "Key",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "required": {
+            "default": false,
+            "title": "Required",
+            "type": "boolean"
+          },
+          "type": {
+            "enum": [
+              "string",
+              "integer",
+              "boolean"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "type"
+        ],
+        "title": "GraphParameter",
+        "type": "object"
+      },
+      "GraphParameter-Output": {
+        "additionalProperties": false,
+        "description": "One typed, non-secret scalar a launch may supply once per admission.\n\n``default`` is absent when null: every scalar type is non-null, so null is\nnever a value. ``required`` means a value must resolve: a declared default\n(including false, zero or an empty string) satisfies it, while absence\nwithout a default is refused.",
+        "properties": {
+          "choices": {
+            "default": [],
+            "items": {
+              "anyOf": [
+                {
+                  "maxLength": 65536,
+                  "type": "string"
+                },
+                {
+                  "maximum": 9007199254740991.0,
+                  "minimum": -9007199254740991.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            },
+            "maxItems": 32,
+            "title": "Choices",
+            "type": "array"
+          },
+          "default": {
+            "anyOf": [
+              {
+                "maxLength": 65536,
+                "type": "string"
+              },
+              {
+                "maximum": 9007199254740991.0,
+                "minimum": -9007199254740991.0,
+                "type": "integer"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default"
+          },
+          "key": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-z][a-z0-9_]{0,63}$",
+            "title": "Key",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "required": {
+            "default": false,
+            "title": "Required",
+            "type": "boolean"
+          },
+          "type": {
+            "enum": [
+              "string",
+              "integer",
+              "boolean"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "type",
+          "required",
+          "default",
+          "choices"
+        ],
+        "title": "GraphParameter",
+        "type": "object"
+      },
+      "GraphPlan": {
+        "additionalProperties": false,
+        "properties": {
+          "entry_node_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Entry Node Id",
+            "type": "string"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/GraphPlanNode"
+            },
+            "title": "Nodes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "entry_node_id",
+          "nodes"
+        ],
+        "title": "GraphPlan",
+        "type": "object"
+      },
+      "GraphPlanArtifact": {
+        "additionalProperties": false,
+        "description": "One artifact ID a planned consumer receives from an explicit dependency.\n\n``artifact_id`` is the declared handoff key. A consumer resolves it through\n``NodeResult.data[artifact_id]`` of the confirmed producing visit, which\nyields the actual session artifact ID also listed in ``NodeResult.artifacts``.",
+        "properties": {
+          "artifact_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Artifact Id",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "node_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Node Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "artifact_id",
+          "name"
+        ],
+        "title": "GraphPlanArtifact",
+        "type": "object"
+      },
+      "GraphPlanNode": {
+        "additionalProperties": false,
+        "description": "One node's placement in a checked plan, never a dispatched visit.",
+        "properties": {
+          "node_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Node Id",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "received": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphPlanArtifact"
+            },
+            "title": "Received",
+            "type": "array"
+          },
+          "state": {
+            "enum": [
+              "planned",
+              "blocked",
+              "skipped"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "tool_gaps": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphPlanToolGap"
+            },
+            "title": "Tool Gaps",
+            "type": "array"
+          },
+          "waits": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphPlanWait"
+            },
+            "title": "Waits",
+            "type": "array"
+          },
+          "wave": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wave"
+          }
+        },
+        "required": [
+          "node_id",
+          "state",
+          "wave",
+          "reason",
+          "received",
+          "waits",
+          "tool_gaps"
+        ],
+        "title": "GraphPlanNode",
+        "type": "object"
+      },
+      "GraphPlanRequest": {
+        "additionalProperties": false,
+        "description": "Check one saved or edited definition without publishing or running it.",
+        "properties": {
+          "definition": {
+            "$ref": "#/components/schemas/AgentGraphDefinition-Input"
+          },
+          "entry_node_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Entry Node Id",
+            "type": "string"
+          },
+          "outcomes": {
+            "patternProperties": {
+              "^[a-z][a-z0-9_-]{0,63}$": {
+                "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+                "type": "string"
+              }
+            },
+            "title": "Outcomes",
+            "type": "object"
+          }
+        },
+        "required": [
+          "definition",
+          "entry_node_id"
+        ],
+        "title": "GraphPlanRequest",
+        "type": "object"
+      },
+      "GraphPlanToolGap": {
+        "additionalProperties": false,
+        "description": "One explicit operation that needs a builtin discovery step on the node.",
+        "properties": {
+          "operation": {
+            "maxLength": 150,
+            "minLength": 1,
+            "title": "Operation",
+            "type": "string"
+          },
+          "requires": {
+            "const": "search_tools",
+            "default": "search_tools",
+            "title": "Requires",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "requires"
+        ],
+        "title": "GraphPlanToolGap",
+        "type": "object"
+      },
+      "GraphPlanWait": {
+        "additionalProperties": false,
+        "description": "One factual unmet explicit dependency of a blocked node.\n\n``artifact_ids`` names authored declarations from ``artifact_outputs``;\nan empty tuple is a hold for source completion without a file. Names stay\nout of the plan so the UI resolves them from the definition.",
+        "properties": {
+          "artifact_ids": {
+            "default": [],
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "title": "Artifact Ids",
+            "type": "array"
+          },
+          "source_node_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Source Node Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_node_id",
+          "artifact_ids"
+        ],
+        "title": "GraphPlanWait",
+        "type": "object"
+      },
       "GraphPortable": {
         "additionalProperties": false,
         "properties": {
@@ -13602,6 +15612,35 @@
           "digest"
         ],
         "title": "GraphPortable",
+        "type": "object"
+      },
+      "GraphProcessConnection": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "supports_youtrack_issue_scope": {
+            "title": "Supports Youtrack Issue Scope",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "supports_youtrack_issue_scope"
+        ],
+        "title": "GraphProcessConnection",
         "type": "object"
       },
       "GraphPublication": {
@@ -14069,6 +16108,81 @@
         "title": "GraphSelectionRequest",
         "type": "object"
       },
+      "GraphSessionConfiguration": {
+        "additionalProperties": false,
+        "properties": {
+          "graph": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GraphReference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "instance": {
+            "title": "Instance",
+            "type": "boolean"
+          },
+          "parameters": {
+            "maxProperties": 32,
+            "patternProperties": {
+              "^[a-z][a-z0-9_]{0,63}$": {
+                "anyOf": [
+                  {
+                    "maxLength": 65536,
+                    "type": "string"
+                  },
+                  {
+                    "maximum": 9007199254740991.0,
+                    "minimum": -9007199254740991.0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "boolean"
+                  }
+                ]
+              }
+            },
+            "propertyNames": {
+              "maxLength": 64,
+              "minLength": 1
+            },
+            "title": "Parameters",
+            "type": "object"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelSelection-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "youtrack_issue": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/YouTrackIssueScope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "graph",
+          "selection",
+          "instance",
+          "parameters",
+          "youtrack_issue"
+        ],
+        "title": "GraphSessionConfiguration",
+        "type": "object"
+      },
       "GraphStep": {
         "additionalProperties": false,
         "description": "One durable agent visit with the counts and usage already recorded for it.",
@@ -14202,11 +16316,13 @@
           "node_kind": {
             "enum": [
               "agent",
+              "decision",
               "deterministic",
               "condition",
               "workspace",
               "wait",
-              "subworkflow"
+              "subworkflow",
+              "evidence_gate"
             ],
             "title": "Node Kind",
             "type": "string"
@@ -17070,17 +19186,6 @@
             "title": "Csrf",
             "type": "string"
           },
-          "default_model": {
-            "title": "Default Model",
-            "type": "string"
-          },
-          "models": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Models",
-            "type": "array"
-          },
           "preferences": {
             "$ref": "#/components/schemas/GeneralPreferences-Output"
           },
@@ -17099,8 +19204,6 @@
         "required": [
           "user",
           "csrf",
-          "models",
-          "default_model",
           "preferences",
           "product_mode"
         ],
@@ -17434,6 +19537,17 @@
             ],
             "title": "Capability Source"
           },
+          "decision_output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decision Output Tokens"
+          },
           "default_effort": {
             "anyOf": [
               {
@@ -17450,6 +19564,14 @@
           },
           "model_id": {
             "title": "Model Id",
+            "type": "string"
+          },
+          "protocol": {
+            "enum": [
+              "responses",
+              "decisions"
+            ],
+            "title": "Protocol",
             "type": "string"
           },
           "provider": {
@@ -17478,9 +19600,11 @@
           "provider",
           "model_id",
           "transport",
+          "protocol",
           "supported_efforts",
           "default_effort",
-          "capability_source"
+          "capability_source",
+          "decision_output_tokens"
         ],
         "title": "ModelDescriptor",
         "type": "object"
@@ -17562,6 +19686,7 @@
         "type": "object"
       },
       "NewMessage": {
+        "additionalProperties": false,
         "properties": {
           "attachments": {
             "items": {
@@ -17643,6 +19768,40 @@
             "title": "Model",
             "type": "null"
           },
+          "parameters": {
+            "anyOf": [
+              {
+                "maxProperties": 32,
+                "patternProperties": {
+                  "^[a-z][a-z0-9_]{0,63}$": {
+                    "anyOf": [
+                      {
+                        "maxLength": 65536,
+                        "type": "string"
+                      },
+                      {
+                        "maximum": 9007199254740991.0,
+                        "minimum": -9007199254740991.0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "boolean"
+                      }
+                    ]
+                  }
+                },
+                "propertyNames": {
+                  "maxLength": 64,
+                  "minLength": 1
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameters"
+          },
           "prompt": {
             "default": "",
             "maxLength": 500000,
@@ -17672,6 +19831,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ModelSelection-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "youtrack_issue": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/YouTrackIssueScope"
               },
               {
                 "type": "null"
@@ -17733,6 +19902,7 @@
         "type": "object"
       },
       "NewSwarm": {
+        "additionalProperties": false,
         "properties": {
           "attachments": {
             "items": {
@@ -17820,6 +19990,40 @@
             "description": "Task model-only selection is forbidden. Null preserves stored request identity; use graph and selection.",
             "title": "Model",
             "type": "null"
+          },
+          "parameters": {
+            "anyOf": [
+              {
+                "maxProperties": 32,
+                "patternProperties": {
+                  "^[a-z][a-z0-9_]{0,63}$": {
+                    "anyOf": [
+                      {
+                        "maxLength": 65536,
+                        "type": "string"
+                      },
+                      {
+                        "maximum": 9007199254740991.0,
+                        "minimum": -9007199254740991.0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "boolean"
+                      }
+                    ]
+                  }
+                },
+                "propertyNames": {
+                  "maxLength": 64,
+                  "minLength": 1
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameters"
           },
           "prompt": {
             "default": "",
@@ -18362,11 +20566,13 @@
               "gitlab",
               "youtrack",
               "ironrag",
+              "glitchtip",
               "ssh",
               "kubernetes",
               "api",
               "piping",
-              "sonarqube"
+              "sonarqube",
+              "planfix"
             ],
             "title": "Provider",
             "type": "string"
@@ -19063,6 +21269,46 @@
           "depends_on"
         ],
         "title": "PlanStep",
+        "type": "object"
+      },
+      "PlanfixTokenConnection": {
+        "additionalProperties": false,
+        "properties": {
+          "base_url": {
+            "maxLength": 2048,
+            "title": "Base Url",
+            "type": "string"
+          },
+          "project_numbers": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Project Numbers",
+            "type": "array"
+          },
+          "token": {
+            "format": "password",
+            "maxLength": 100000,
+            "minLength": 1,
+            "title": "Token",
+            "type": "string",
+            "writeOnly": true
+          },
+          "write": {
+            "default": false,
+            "description": "Consent to add comments in one project.",
+            "title": "Write",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "token",
+          "base_url",
+          "project_numbers"
+        ],
+        "title": "PlanfixTokenConnection",
         "type": "object"
       },
       "PolicyChange": {
@@ -21377,6 +23623,7 @@
         "type": "object"
       },
       "ProductRunCreate": {
+        "additionalProperties": false,
         "description": "One explicit API admission; a repeated key returns the same native run.",
         "properties": {
           "connections": {
@@ -21389,6 +23636,40 @@
           },
           "graph": {
             "$ref": "#/components/schemas/GraphReference"
+          },
+          "parameters": {
+            "anyOf": [
+              {
+                "maxProperties": 32,
+                "patternProperties": {
+                  "^[a-z][a-z0-9_]{0,63}$": {
+                    "anyOf": [
+                      {
+                        "maxLength": 65536,
+                        "type": "string"
+                      },
+                      {
+                        "maximum": 9007199254740991.0,
+                        "minimum": -9007199254740991.0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "boolean"
+                      }
+                    ]
+                  }
+                },
+                "propertyNames": {
+                  "maxLength": 64,
+                  "minLength": 1
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameters"
           },
           "prompt": {
             "default": "",
@@ -22343,6 +24624,26 @@
           "revision"
         ],
         "title": "ProductUserRoleResult",
+        "type": "object"
+      },
+      "ProductWebhookReceipt": {
+        "properties": {
+          "status": {
+            "enum": [
+              "accepted",
+              "duplicate",
+              "ignored",
+              "resumed",
+              "rejected"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "ProductWebhookReceipt",
         "type": "object"
       },
       "Projects": {
@@ -24573,6 +26874,45 @@
         "title": "Repository",
         "type": "object"
       },
+      "RequiredCheckResult": {
+        "additionalProperties": false,
+        "description": "One owner-required provider check and its current observed state.",
+        "properties": {
+          "name": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Name",
+            "type": "string"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pending",
+                  "running",
+                  "success",
+                  "failed",
+                  "cancelled",
+                  "skipped"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "missing",
+                "type": "string"
+              }
+            ],
+            "title": "State"
+          }
+        },
+        "required": [
+          "name",
+          "state"
+        ],
+        "title": "RequiredCheckResult",
+        "type": "object"
+      },
       "RequiredDeliverable-Input": {
         "additionalProperties": false,
         "description": "One owner-named result the accepted settlement must establish.\n\n``code`` is the owner-facing identity and defaults to the kind, so the\ncanonical default set needs no invented labels.",
@@ -24591,7 +26931,8 @@
               "source_commit",
               "runnable",
               "artifact",
-              "target_observation"
+              "target_observation",
+              "merge_request"
             ],
             "title": "Kind",
             "type": "string"
@@ -24621,7 +26962,8 @@
               "source_commit",
               "runnable",
               "artifact",
-              "target_observation"
+              "target_observation",
+              "merge_request"
             ],
             "title": "Kind",
             "type": "string"
@@ -25472,6 +27814,41 @@
           "message"
         ],
         "title": "ResultReason",
+        "type": "object"
+      },
+      "ReviewJudgment": {
+        "additionalProperties": false,
+        "description": "One required part of a structured independent review.\n\nThe verdict is the reviewer's own judgement of that area, and the rationale\nmust say what the reviewer observed. The two areas are fixed by the owner\npolicy; an opinion that names only one cannot establish readiness.",
+        "properties": {
+          "area": {
+            "enum": [
+              "technical",
+              "product"
+            ],
+            "title": "Area",
+            "type": "string"
+          },
+          "rationale": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Rationale",
+            "type": "string"
+          },
+          "verdict": {
+            "enum": [
+              "accepted",
+              "changes_requested"
+            ],
+            "title": "Verdict",
+            "type": "string"
+          }
+        },
+        "required": [
+          "area",
+          "verdict",
+          "rationale"
+        ],
+        "title": "ReviewJudgment",
         "type": "object"
       },
       "RevocationResult": {
@@ -28781,6 +31158,37 @@
         "title": "StandingInferenceBudget",
         "type": "object"
       },
+      "StructuredReviewPolicy-Input": {
+        "additionalProperties": false,
+        "description": "Owner opt-in for two structured assigned-review judgments.\n\nThe assigned independent review records both parts; the owner's external\nGitLab decision and required provider checks remain separate gates.",
+        "properties": {
+          "kind": {
+            "const": "technical_product",
+            "default": "technical_product",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "title": "StructuredReviewPolicy",
+        "type": "object"
+      },
+      "StructuredReviewPolicy-Output": {
+        "additionalProperties": false,
+        "description": "Owner opt-in for two structured assigned-review judgments.\n\nThe assigned independent review records both parts; the owner's external\nGitLab decision and required provider checks remain separate gates.",
+        "properties": {
+          "kind": {
+            "const": "technical_product",
+            "default": "technical_product",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "StructuredReviewPolicy",
+        "type": "object"
+      },
       "SubagentDetail": {
         "properties": {
           "id": {
@@ -29048,6 +31456,13 @@
           "limits": {
             "$ref": "#/components/schemas/NodeLimits-Input"
           },
+          "max_attempts": {
+            "default": 1,
+            "maximum": 8.0,
+            "minimum": 1.0,
+            "title": "Max Attempts",
+            "type": "integer"
+          },
           "on_error": {
             "default": "collect",
             "enum": [
@@ -29196,6 +31611,13 @@
           "limits": {
             "$ref": "#/components/schemas/NodeLimits-Output"
           },
+          "max_attempts": {
+            "default": 1,
+            "maximum": 8.0,
+            "minimum": 1.0,
+            "title": "Max Attempts",
+            "type": "integer"
+          },
           "on_error": {
             "default": "collect",
             "enum": [
@@ -29280,6 +31702,7 @@
           "success_outcome",
           "failure_outcome",
           "on_error",
+          "max_attempts",
           "workspace"
         ],
         "title": "SubworkflowNode",
@@ -29305,6 +31728,11 @@
             "maxItems": 64,
             "title": "Outputs",
             "type": "array"
+          },
+          "rework": {
+            "default": false,
+            "title": "Rework",
+            "type": "boolean"
           }
         },
         "required": [
@@ -29333,11 +31761,17 @@
             "maxItems": 64,
             "title": "Outputs",
             "type": "array"
+          },
+          "rework": {
+            "default": false,
+            "title": "Rework",
+            "type": "boolean"
           }
         },
         "required": [
           "outcome",
-          "outputs"
+          "outputs",
+          "rework"
         ],
         "title": "SubworkflowTerminalMap",
         "type": "object"
@@ -29709,6 +32143,126 @@
           "turn"
         ],
         "title": "SwarmStarted",
+        "type": "object"
+      },
+      "TerminalGateDelivery-Input": {
+        "additionalProperties": false,
+        "description": "Explicit delivery terms; authority is still checked at launch and dispatch.",
+        "properties": {
+          "artifact_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Artifact Id",
+            "type": "string"
+          },
+          "deadline": {
+            "format": "date-time",
+            "title": "Deadline",
+            "type": "string"
+          },
+          "external_decision": {
+            "$ref": "#/components/schemas/ExternalDecisionPolicy-Input"
+          },
+          "grant_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Grant Id",
+            "type": "string"
+          },
+          "process_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Process Id",
+            "type": "string"
+          },
+          "process_revision": {
+            "minimum": 1.0,
+            "title": "Process Revision",
+            "type": "integer"
+          },
+          "project_id": {
+            "maxLength": 20,
+            "pattern": "^[1-9][0-9]*$",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "target_ref": {
+            "maxLength": 255,
+            "minLength": 1,
+            "pattern": "^\\S+$",
+            "title": "Target Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "artifact_id",
+          "process_id",
+          "process_revision",
+          "grant_id",
+          "project_id",
+          "target_ref",
+          "deadline",
+          "external_decision"
+        ],
+        "title": "TerminalGateDelivery",
+        "type": "object"
+      },
+      "TerminalGateDelivery-Output": {
+        "additionalProperties": false,
+        "description": "Explicit delivery terms; authority is still checked at launch and dispatch.",
+        "properties": {
+          "artifact_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Artifact Id",
+            "type": "string"
+          },
+          "deadline": {
+            "format": "date-time",
+            "title": "Deadline",
+            "type": "string"
+          },
+          "external_decision": {
+            "$ref": "#/components/schemas/ExternalDecisionPolicy-Output"
+          },
+          "grant_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Grant Id",
+            "type": "string"
+          },
+          "process_id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Process Id",
+            "type": "string"
+          },
+          "process_revision": {
+            "minimum": 1.0,
+            "title": "Process Revision",
+            "type": "integer"
+          },
+          "project_id": {
+            "maxLength": 20,
+            "pattern": "^[1-9][0-9]*$",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "target_ref": {
+            "maxLength": 255,
+            "minLength": 1,
+            "pattern": "^\\S+$",
+            "title": "Target Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "artifact_id",
+          "process_id",
+          "process_revision",
+          "grant_id",
+          "project_id",
+          "target_ref",
+          "deadline",
+          "external_decision"
+        ],
+        "title": "TerminalGateDelivery",
         "type": "object"
       },
       "TestEvent": {
@@ -30968,6 +33522,179 @@
           "unavailable_outcome"
         ],
         "title": "WaitNode",
+        "type": "object"
+      },
+      "WebhookInput": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$",
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Path",
+            "type": "array"
+          },
+          "type": {
+            "enum": [
+              "string",
+              "integer",
+              "boolean"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "path",
+          "type"
+        ],
+        "title": "WebhookInput",
+        "type": "object"
+      },
+      "WebhookMapping-Input": {
+        "additionalProperties": false,
+        "description": "Map JSON properties to named graph inputs, without running expressions.",
+        "properties": {
+          "event_path": {
+            "default": [
+              "event"
+            ],
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Event Path",
+            "type": "array"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookInput"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "title": "Inputs",
+            "type": "array"
+          },
+          "resource_path": {
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Resource Path",
+            "type": "array"
+          },
+          "success_status": {
+            "default": 202,
+            "enum": [
+              200,
+              202
+            ],
+            "title": "Success Status",
+            "type": "integer"
+          },
+          "version_path": {
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Version Path",
+            "type": "array"
+          }
+        },
+        "required": [
+          "resource_path",
+          "version_path",
+          "inputs"
+        ],
+        "title": "WebhookMapping",
+        "type": "object"
+      },
+      "WebhookMapping-Output": {
+        "additionalProperties": false,
+        "description": "Map JSON properties to named graph inputs, without running expressions.",
+        "properties": {
+          "event_path": {
+            "default": [
+              "event"
+            ],
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Event Path",
+            "type": "array"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookInput"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "title": "Inputs",
+            "type": "array"
+          },
+          "resource_path": {
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Resource Path",
+            "type": "array"
+          },
+          "success_status": {
+            "default": 202,
+            "enum": [
+              200,
+              202
+            ],
+            "title": "Success Status",
+            "type": "integer"
+          },
+          "version_path": {
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Version Path",
+            "type": "array"
+          }
+        },
+        "required": [
+          "event_path",
+          "resource_path",
+          "version_path",
+          "inputs",
+          "success_status"
+        ],
+        "title": "WebhookMapping",
         "type": "object"
       },
       "WebhookSetup": {
@@ -32430,6 +35157,29 @@
         "title": "YouTrackIssue",
         "type": "object"
       },
+      "YouTrackIssueScope": {
+        "additionalProperties": false,
+        "properties": {
+          "grant_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Grant Id",
+            "type": "string"
+          },
+          "issue_id": {
+            "maxLength": 200,
+            "pattern": "^[A-Z][A-Z0-9_]*-[1-9][0-9]*$",
+            "title": "Issue Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "grant_id",
+          "issue_id"
+        ],
+        "title": "YouTrackIssueScope",
+        "type": "object"
+      },
       "YouTrackIssueSearch": {
         "additionalProperties": false,
         "properties": {
@@ -33105,6 +35855,93 @@
           }
         },
         "summary": "Tools"
+      }
+    },
+    "/api/agent-graphs/{graph_id}/revisions/{revision}/connections": {
+      "get": {
+        "operationId": "getAgentGraphConnections",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "graph_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "title": "Graph Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "title": "Revision",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 36,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "visibility",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "private",
+                    "shared"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Visibility"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphConnectionsPreview"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Process Connections"
       }
     },
     "/api/auth/config": {
@@ -34383,6 +37220,16 @@
               "title": "Offset",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "instance_events",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Instance Events",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -35141,6 +37988,9 @@
                   },
                   {
                     "$ref": "#/components/schemas/IronRAGTokenConnection"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PlanfixTokenConnection"
                   },
                   {
                     "$ref": "#/components/schemas/SSHConnectionBody"
@@ -37546,7 +40396,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/GraphDefault"
+                  "$ref": "#/components/schemas/GraphSessionConfiguration"
                 }
               }
             },
@@ -38457,6 +41307,102 @@
           }
         },
         "summary": "Evidence"
+      }
+    },
+    "/api/sessions/{session_id}/goal/acceptance-return": {
+      "get": {
+        "operationId": "getDeliveryReturnOptions",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "submission_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-f0-9]{64}$",
+              "title": "Submission Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryReturnOptions"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delivery Return Options"
+      },
+      "post": {
+        "operationId": "startDeliveryReturn",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryReturnRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryReturnReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Return Delivery"
       }
     },
     "/api/sessions/{session_id}/links": {
@@ -39518,6 +42464,44 @@
           }
         },
         "summary": "Import Graph"
+      }
+    },
+    "/api/settings/agent-graphs/plan": {
+      "post": {
+        "operationId": "previewAgentGraphPlan",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GraphPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphPlan"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Plan"
       }
     },
     "/api/settings/agent-graphs/validate": {
@@ -42179,7 +45163,7 @@
     },
     "/hooks/automations/{identity}": {
       "post": {
-        "operationId": "default_webhook_hooks_automations__identity__post",
+        "operationId": "receiveDefaultProductAutomationWebhook",
         "parameters": [
           {
             "in": "path",
@@ -42192,10 +45176,22 @@
           }
         ],
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductWebhookReceipt"
+                }
+              }
+            },
+            "description": "OK"
+          },
           "202": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ProductWebhookReceipt"
+                }
               }
             },
             "description": "Successful Response"
@@ -42216,7 +45212,7 @@
     },
     "/hooks/automations/{identity}/{provider}": {
       "post": {
-        "operationId": "webhook_hooks_automations__identity___provider__post",
+        "operationId": "receiveProductAutomationWebhook",
         "parameters": [
           {
             "in": "path",
@@ -42238,10 +45234,22 @@
           }
         ],
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductWebhookReceipt"
+                }
+              }
+            },
+            "description": "OK"
+          },
           "202": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ProductWebhookReceipt"
+                }
               }
             },
             "description": "Successful Response"
@@ -42431,11 +45439,13 @@
                 "gitlab",
                 "youtrack",
                 "ironrag",
+                "glitchtip",
                 "ssh",
                 "kubernetes",
                 "api",
                 "piping",
-                "sonarqube"
+                "sonarqube",
+                "planfix"
               ],
               "title": "Provider",
               "type": "string"

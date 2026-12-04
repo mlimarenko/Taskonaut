@@ -679,7 +679,10 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
                 db, user.id, body.connections, shared_session=context.visibility == "shared", surface=context.surface,
             )
             config = body.graph_configuration
-            _, manifest = await runtime.database.graphs.resolve(db, user, session.id, config.graph, config.selection)
+            _, manifest, _entry = await runtime.database.graphs.resolve(
+                db, user, session.id, config.graph, config.selection, entry_source="schedule",
+                verify_trigger_inputs=not body.paused,
+            )
             model = manifest.record_model(runtime.settings.default_model)
             row = SettingAutomation(
                 owner_id=user.id, owner_auth_version=user.auth_version, session_id=session.id,
@@ -712,7 +715,10 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             if config is None and not body.paused:
                 raise HTTPException(409, "This historical schedule requires an explicit published graph configuration before enabling.")
             if config is not None:
-                _, manifest = await runtime.database.graphs.resolve(db, user, row.session_id, config.graph, config.selection)
+                _, manifest, _entry = await runtime.database.graphs.resolve(
+                    db, user, row.session_id, config.graph, config.selection, entry_source="schedule",
+                    verify_trigger_inputs=not body.paused,
+                )
                 row.model = manifest.record_model(runtime.settings.default_model)
                 row.graph_configuration = config.model_dump_json()
             row.paused, row.state, row.updated_at = body.paused, "pending", now()

@@ -1,0 +1,66 @@
+.agent-graph-wiring { display: grid; gap: 18px; min-width: 0; }
+.agent-graph-wiring-section { display: grid; gap: 2px; min-width: 0; }
+.agent-graph-wiring-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 38px; border-bottom: 1px solid var(--ui-border); }
+.agent-graph-wiring-head h3 { margin: 0; font-size: 13px; font-weight: 600; line-height: 1.4; }
+.agent-graph-wiring-head [data-slot="button"] { color: var(--ui-muted); }
+.agent-graph-wiring-head [data-slot="button"]:hover { color: var(--ui-foreground); }
+
+.agent-graph-wiring-list { margin: 0; padding: 0; list-style: none; }
+.agent-graph-wiring-list > li { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; padding: 10px 0; }
+.agent-graph-wiring-list > li + li { border-top: 1px solid var(--ui-border); }
+.agent-graph-wiring-record { display: grid; gap: 3px; min-width: 0; padding-block: 2px; }
+.agent-graph-wiring-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; font-size: 13px; font-weight: 550; line-height: 1.45; }
+.agent-graph-wiring-name strong { font-weight: 600; overflow-wrap: anywhere; }
+.agent-graph-wiring-name small { color: var(--ui-muted); font-size: 12px; font-weight: 400; }
+.agent-graph-wiring-name code { padding: 0; color: var(--ui-muted); font-family: var(--ui-font-mono); font-size: 11px; }
+.agent-graph-wiring-meta { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.agent-graph-wiring-empty { margin: 10px 0 2px; color: var(--ui-muted); font-size: 12px; line-height: 1.5; }
+.agent-graph-wiring-edit { flex: none; color: var(--ui-muted); }
+.agent-graph-wiring-edit:hover { color: var(--ui-foreground); }
+
+.agent-graph-wiring-routes { display: grid; min-width: 0; }
+.agent-graph-wiring-route-item { min-width: 0; padding-block: 4px; }
+.agent-graph-wiring-route-item + .agent-graph-wiring-route-item { border-top: 1px solid var(--ui-border); }
+.agent-graph-wiring-route { display: grid; grid-template-columns: minmax(0, 0.6fr) auto minmax(0, 1.3fr) auto; align-items: baseline; gap: 8px; width: 100%; min-height: 40px; padding: 7px 4px; border: 0; border-radius: var(--ui-radius-row); background: transparent; color: var(--ui-foreground); font: inherit; text-align: start; cursor: pointer; }
+.agent-graph-wiring-route:hover, .agent-graph-wiring-route[aria-expanded="true"] { background: var(--ui-background); }
+.agent-graph-wiring-route:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 1px; }
+.agent-graph-wiring-route code { min-width: 0; overflow-wrap: anywhere; color: var(--ui-foreground); font-family: var(--ui-font-mono); font-size: 12px; }
+.agent-graph-wiring-route svg { align-self: center; width: 14px; height: 14px; color: var(--ui-muted); }
+.agent-graph-wiring-arrow { color: var(--ui-muted); }
+.agent-graph-wiring-targets { display: grid; gap: 2px; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.agent-graph-wiring-hint { margin: 0 4px 6px; }
+.agent-graph-wiring-add { justify-self: start; }
+
+.agent-graph-wiring-route-form { display: grid; gap: 12px; min-width: 0; margin-block: 6px 8px; padding: 12px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); background: var(--ui-background); }
+.agent-graph-wiring-fields { display: grid; gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.agent-graph-wiring-fields .ns-field { display: grid; gap: 6px; }
+.agent-graph-wiring-fields .ns-field > label { font-size: 13px; font-weight: 500; line-height: 1.4; }
+.agent-graph-wiring-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 12px; min-width: 0; }
+.agent-graph-wiring-options { display: grid; gap: 2px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.agent-graph-wiring-options legend { margin-bottom: 4px; padding: 0; color: var(--ui-muted); font-size: 12px; font-weight: 600; }
+.agent-graph-wiring-choice { display: flex; align-items: center; gap: 9px; min-height: 36px; padding: 2px; font-size: 13px; cursor: pointer; }
+.agent-graph-wiring-choice span { min-width: 0; overflow-wrap: anywhere; }
+.agent-graph-wiring-choice small { margin-inline-start: 6px; color: var(--ui-muted); font-size: 12px; font-weight: 400; }
+.agent-graph-wiring-choice:has(:disabled) { color: var(--ui-muted); cursor: not-allowed; }
+.agent-graph-wiring-choice input[type="radio"] { flex: none; accent-color: var(--ui-primary); }
+.agent-graph-wiring-search { max-width: 100%; }
+.agent-graph-wiring-error { margin: 0; color: var(--ui-danger); font-size: 12px; line-height: 1.5; }
+.agent-graph-wiring-danger { color: var(--ui-danger); }
+.agent-graph-wiring-danger:hover { color: var(--ui-danger); background: var(--ui-danger-bg); }
+.agent-graph-wiring-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.agent-graph-wiring-actions .agent-graph-wiring-danger { margin-inline-start: auto; }
+.agent-graph-wiring-confirm { display: grid; gap: 8px; padding-block-start: 10px; border-top: 1px solid var(--ui-border); }
+.agent-graph-wiring-confirm p { margin: 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.agent-graph-wiring-dialog { max-width: min(540px, calc(100vw - 24px)); }
+
+.agent-graph-incoming-record { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 4px; min-height: 28px; padding: 2px 6px; color: var(--ui-muted); font-size: 12px; overflow-wrap: anywhere; }
+
+@media (max-width: 660px) {
+  .agent-graph-wiring-grid { grid-template-columns: minmax(0, 1fr); }
+  .agent-graph-wiring-route { grid-template-columns: minmax(0, 1fr) auto; }
+  .agent-graph-wiring-route code, .agent-graph-wiring-targets { grid-column: 1; }
+  .agent-graph-wiring-arrow { display: none; }
+  .agent-graph-wiring-route svg { grid-column: 2; grid-row: 1 / span 2; }
+  .agent-graph-wiring-choice, .agent-graph-wiring-route, .agent-graph-wiring-edit { min-height: 44px; }
+  .agent-graph-wiring-route-form { padding: 10px; }
+}

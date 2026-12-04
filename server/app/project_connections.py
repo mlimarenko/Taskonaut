@@ -16,7 +16,7 @@ class ProjectConnection:
     project_ids: tuple[str, ...]
     token: str = field(repr=False)
     all_projects: bool = False
-    # Consent for account-wide writes; finite grants do not carry this flag.
+    # Explicit consent. A finite write grant must name exactly one project.
     write: bool = False
 
 
@@ -92,6 +92,15 @@ def sonarqube_connection(credentials: Mapping[str, object]) -> SonarQubeConnecti
     return SonarQubeConnection(base_url, token, write=write)
 
 
+def carried_write_consent(current_write, current_binding, new_binding, requested_write):
+    """A changed scope, project or endpoint does not inherit write consent."""
+    if requested_write is not None:
+        return requested_write is True
+    if current_write is not True:
+        return False
+    return current_binding == new_binding
+
+
 def project_connection(provider: str, credentials: Mapping[str, object]) -> ProjectConnection:
     """Validate the YouTrack project boundary without widening it."""
     if provider != "youtrack":
@@ -104,8 +113,6 @@ def project_connection(provider: str, credentials: Mapping[str, object]) -> Proj
         if credentials["account_scope"] != "full" or "project_ids" in credentials:
             raise ConnectorError("Choose all readable projects or an exact list of project IDs, not both.", dispatched=False)
         return ProjectConnection(canonical, (), token, all_projects=True, write=write is True)
-    if write:
-        raise ConnectorError("Write consent applies to the all-projects YouTrack scope only.", dispatched=False)
     projects = credentials.get("project_ids")
     if not isinstance(projects, list) or not 1 <= len(projects) <= 100:
         raise ConnectorError("Configure allowed project IDs.", dispatched=False)
@@ -114,4 +121,8 @@ def project_connection(provider: str, credentials: Mapping[str, object]) -> Proj
         raise ConnectorError("Select canonical project IDs for this connection.", dispatched=False)
     if len(set(projects)) != len(projects):
         raise ConnectorError("Select each allowed project only once.", dispatched=False)
-    return ProjectConnection(canonical, tuple(sorted(projects)), token)
+    if write is True and len(projects) != 1:
+        raise ConnectorError(
+            "YouTrack write consent requires exactly one explicit project ID.", dispatched=False,
+        )
+    return ProjectConnection(canonical, tuple(sorted(projects)), token, write=write is True)

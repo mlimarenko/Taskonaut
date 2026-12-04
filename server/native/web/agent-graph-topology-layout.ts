@@ -20,7 +20,7 @@ export type TopologyPlacement = {
   id: string
   x: number
   y: number
-  /** Shortest edge distance from the entry step; disconnected blocks continue after it. */
+  /** Forward band from the entry step; disconnected blocks continue after it. */
   depth: number
 }
 
@@ -73,7 +73,7 @@ const endShoulder = 6
 const endLead = 56
 const endGap = 6
 
-function shortestDepths(nodes: readonly TopologyLayoutNode[], edges: readonly TopologyLayoutEdge[], entry: string): Map<string, number> {
+function graphDepths(nodes: readonly TopologyLayoutNode[], edges: readonly TopologyLayoutEdge[], entry: string): Map<string, number> {
   const order = new Map<string, number>()
   nodes.forEach((node, index) => { if (!order.has(node.id)) order.set(node.id, index) })
   const outgoing = new Map<string, string[]>()
@@ -99,6 +99,30 @@ function shortestDepths(nodes: readonly TopologyLayoutNode[], edges: readonly To
         depths.set(next, depths.get(current)! + 1)
         reached = Math.max(reached, depths.get(next)!)
         queue.push(next)
+      }
+    }
+    const members = new Set(queue)
+    const incoming = new Map(queue.map(id => [id, 0]))
+    for (const id of queue) for (const next of outgoing.get(id)!) {
+      if (members.has(next)) incoming.set(next, incoming.get(next)! + 1)
+    }
+    const ready = queue.filter(id => incoming.get(id) === 0)
+    const ordered: string[] = []
+    for (let index = 0; index < ready.length; index++) {
+      const id = ready[index]
+      ordered.push(id)
+      for (const next of outgoing.get(id)!) {
+        if (!members.has(next)) continue
+        incoming.set(next, incoming.get(next)! - 1)
+        if (incoming.get(next) === 0) ready.push(next)
+      }
+    }
+    if (ordered.length === queue.length) {
+      for (const id of ordered) for (const next of outgoing.get(id)!) {
+        if (!members.has(next)) continue
+        const depth = Math.max(depths.get(next)!, depths.get(id)! + 1)
+        depths.set(next, depth)
+        reached = Math.max(reached, depth)
       }
     }
     return reached
@@ -135,7 +159,7 @@ export function layoutGraphTopology(
   extraGaps: readonly number[] = [],
 ): TopologyLayout {
   const given = { ...topologyMetrics, ...overrides }
-  const depths = shortestDepths(nodes, edges, entry)
+  const depths = graphDepths(nodes, edges, entry)
   const ids = [...new Set(nodes.map(node => node.id))]
   const bands: string[][] = []
   for (const id of ids) {

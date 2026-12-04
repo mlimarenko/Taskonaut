@@ -1,14 +1,58 @@
-import type { AgentGraphDefinitionOutput } from "./generated/api"
+import type { AgentGraphDefinitionOutput, GraphPublication, SubworkflowTerminalMapOutput, TerminalGateDeliveryOutput } from "./generated/api"
+import { externalDecision, goalPolicyDeadline } from "./goal-policy"
 
 type GraphNode = AgentGraphDefinitionOutput["nodes"][number]
 type AgentNode = Extract<GraphNode, { kind: "agent" }>
+type SubworkflowNode = Extract<GraphNode, { kind: "subworkflow" }>
 type NodeTool = AgentNode["tools"][number]
-type SupportedKind = Exclude<GraphNode["kind"], "subworkflow">
+// A gate and a Decisions step are authored in the portable JSON document; the
+// editor reads their contract but never invents a second creation form.
+type SupportedKind = Exclude<GraphNode["kind"], "subworkflow" | "decision" | "evidence_gate">
+
+const maxSubworkflowAttempts = 8
+const deliveryOperations = new Set(["gitlab_project", "gitlab_repository_branch", "gitlab_repository_tree", "gitlab_repository_commits", "gitlab_repository_file", "gitlab_create_commit", "gitlab_create_merge_request"])
+
+export function eligibleDeliveryRevision(item: GraphPublication, grant: string): boolean {
+  const graph = item.definition, node = graph.nodes[0]
+  if (!grant || graph.nodes.length !== 1 || node?.kind !== "agent" || node.connector_tools_default || node.context || graph.entries.length || graph.parameters.length
+    || graph.result_contract || graph.artifact_outputs.length || graph.needs.length
+    || graph.edges.some(edge => edge.target_node_id !== null)
+    || new Set(graph.edges.map(edge => `${edge.source_node_id}:${edge.on_outcome}`)).size !== graph.edges.length) return false
+  return node.tools.every(tool => tool.kind === "builtin" ? tool.name === "submit_acceptance_candidate" : deliveryOperations.has(tool.operation) && tool.grant_id === grant)
+    && node.tools.some(tool => tool.kind === "builtin" && tool.name === "submit_acceptance_candidate" && tool.required)
+    && ["gitlab_create_commit", "gitlab_create_merge_request"].every(operation => node.tools.some(tool => tool.kind === "connector" && tool.operation === operation && tool.required))
+}
+
+export type DeliveryDraft = {
+  enabled: boolean; artifact: string; process: string; grant: string; project: string; ref: string; deadline: string
+  externalMarker: string; externalApprovers: string
+}
+
+export function deliveryDraftValue(
+  draft: DeliveryDraft, terminal: boolean, artifacts: readonly string[], grants: readonly string[],
+  publications: readonly GraphPublication[], now: number,
+): TerminalGateDeliveryOutput | null {
+  if (!draft.enabled) return null
+  const publication = publications.find(item => `${item.graph.id}:${item.graph.revision}` === draft.process
+    && eligibleDeliveryRevision(item, draft.grant))
+  if (!terminal || !artifacts.includes(draft.artifact) || !publication || !grants.includes(draft.grant)
+    || !/^[1-9][0-9]{0,19}$/.test(draft.project) || !/^\S{1,255}$/.test(draft.ref)) return null
+  try {
+    const deadline = goalPolicyDeadline(draft.deadline, now)
+    if (!deadline) return null
+    return {
+      artifact_id: draft.artifact, process_id: publication.graph.id, process_revision: publication.graph.revision,
+      grant_id: draft.grant, project_id: draft.project, target_ref: draft.ref, deadline,
+      external_decision: externalDecision(draft),
+    }
+  } catch { return null }
+}
 
 /** One label source for node kinds in the editor and the run inspector. */
 export const nodeKindLabelKeys = {
   agent: "graphs.kindAgent", deterministic: "graphs.deterministic", condition: "graphs.kindCondition",
-  workspace: "graphs.kindWorkspace", wait: "graphs.wait", subworkflow: "graphs.kindSubworkflow",
+  workspace: "graphs.kindWorkspace", wait: "graphs.wait", subworkflow: "graphs.kindSubworkflow", decision: "graphs.kindDecision",
+  evidence_gate: "graphs.kindEvidenceGate",
 } as const
 
 export function updatePendingFields(current: ReadonlyMap<string, string>, key: string, fieldId: string, pending: boolean): Map<string, string> {
@@ -56,6 +100,37 @@ export function compoundLiteralError(value: unknown): "invalid" | "precision" | 
 }
 
 export const supportedGraphNodeKinds: readonly SupportedKind[] = ["agent", "deterministic", "workspace", "condition", "wait"]
+
+/** One declared child terminal mapping, distinct from the opaque map value type. */
+export function declaredTerminalMap(value: unknown): SubworkflowTerminalMapOutput | null {
+  if (!value || typeof value !== "object") return null
+  const map = value as Partial<SubworkflowTerminalMapOutput>
+  if (map.outcome !== "success" && map.outcome !== "failure") return null
+  return {
+    outcome: map.outcome,
+    outputs: Array.isArray(map.outputs) ? map.outputs : [],
+    rework: map.rework === true,
+  }
+}
+
+/** Repeating is only meaningful with a second attempt, so a single attempt clears it. */
+export function setSubworkflowMaxAttempts(node: SubworkflowNode, value: number): SubworkflowNode {
+  const max_attempts = Math.min(maxSubworkflowAttempts, Math.max(1, Math.trunc(value)))
+  if (max_attempts > 1) return { ...node, max_attempts }
+  const terminal_maps: SubworkflowNode["terminal_maps"] = { ...node.terminal_maps }
+  for (const [edgeId, value] of Object.entries(terminal_maps)) {
+    const map = declaredTerminalMap(value)
+    if (map) terminal_maps[edgeId] = { ...map, rework: false }
+  }
+  return { ...node, max_attempts, terminal_maps }
+}
+
+/** Only an authored failure terminal may carry the rework switch. */
+export function setSubworkflowTerminalRework(node: SubworkflowNode, edgeId: string, rework: boolean): SubworkflowNode {
+  const map = declaredTerminalMap(node.terminal_maps[edgeId])
+  if (!map || map.outcome !== "failure" || (rework && node.max_attempts < 2)) return node
+  return { ...node, terminal_maps: { ...node.terminal_maps, [edgeId]: { ...map, rework } } }
+}
 
 /**
  * The graph id and outcome name contract from the API schema, written for an

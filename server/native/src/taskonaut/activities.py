@@ -27,6 +27,8 @@ from .workspace_recovery import prepare_workspace
 @activity.defn(name="taskonaut_prepare_turn_v1")
 async def prepare_turn(
     turn_id: str, recover_workspace: bool = False, invocation_id: str | None = None,
+    root_visit: int | None = None, parent_workflow_id: str | None = None,
+    check_caller: bool = True,
 ) -> PreparedTurn:
     async def heartbeat():
         while True:
@@ -36,16 +38,25 @@ async def prepare_turn(
     heartbeats = asyncio.create_task(heartbeat()) if recover_workspace and activity.in_activity() else None
     try:
         runtime = current()
-        prepared = await runtime.database.prepare(turn_id, invocation_id=invocation_id)
+        prepared = await runtime.database.prepare(
+            turn_id, invocation_id=invocation_id, root_visit=root_visit,
+            parent_workflow_id=parent_workflow_id, check_caller=check_caller,
+        )
         if invocation_id is not None:
             # Invocation preparation already selected the pinned child prompt,
             # empty conversation and explicit workspace; root inputs never apply.
+            return prepared
+        if root_visit is not None and prepared.scope.turn_id != turn_id:
+            # The evidence child already has its declared inputs and a fresh session.
             return prepared
         if prepared.scope.acceptance_review_id is not None:
             return prepared  # Pinned evidence only: no computer, bootstrap or skill selection.
         if prepared.scope.graph is not None:
             async with runtime.database.sessions.begin() as db:
-                binding, node = await runtime.database.graphs.binding(db, turn_id)
+                binding, node = await runtime.database.graphs.binding(
+                    db, turn_id, root_visit=root_visit,
+                    dispatch_receipt=root_visit is not None,
+                )
                 if not isinstance(node, AgentNode):
                     scope = replace(prepared.scope, graph=binding)
                     await runtime.database.authorize_scope(scope, db=db)

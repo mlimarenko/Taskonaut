@@ -85,6 +85,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(self.path)
         self.security = Security(self.settings, UserRoles(self.store, self.settings))
         self.runtime = SimpleNamespace(product=SimpleNamespace(settings=self.settings, security=self.security, store=self.store),
+                                       provision_gateway_catalog=AsyncMock(),
                                        database=SimpleNamespace(limit_login=AsyncMock()))
         self.engine = create_async_engine(f'sqlite+aiosqlite:///file:{self.path}?mode=ro&uri=true')
         self.addAsyncCleanup(self.engine.dispose)
@@ -157,6 +158,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
               patch("sys.stdin", stdin)):
             result = await deployment.dispatch(args, {})
         self.assertEqual(result["model_execution"], "not_requested")
+        self.runtime.provision_gateway_catalog.assert_awaited_once()
         self.runtime.product.start.assert_awaited_once_with(serving=False)
         self.runtime.start.assert_not_awaited()
         self.runtime.close.assert_awaited_once()
@@ -164,6 +166,38 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((intent.generation, intent.drain_request_key), (0, "bootstrap"))
         self.assertEqual(install.await_args.args[3], "shared:password:admin")
         self.assertTrue(install.await_args.kwargs["first_install"])
+
+    async def test_first_graph_requires_the_existing_product_runtime(self):
+        from taskonaut import deployment
+
+        state = {"phase": "initialized", "revision": "revision", "activation_pending": True}
+        values = {"TASKONAUT_PRODUCT_MODE": "existing", "TASKONAUT_BUILD_SHA": "revision"}
+        self.runtime.product = None
+        self.runtime.product_identity = None
+        self.runtime.close = AsyncMock()
+        stdin = StringIO('a-long-workspace-password\n')
+        install = AsyncMock()
+        args = SimpleNamespace(command="install-first-graph", model="selected", password_stdin=True)
+
+        @asynccontextmanager
+        async def lock(_values):
+            yield
+
+        with (patch.object(deployment, "read_state", return_value=state),
+              patch.object(deployment, "configuration", return_value=values),
+              patch.object(deployment, "state_path", return_value=self.path),
+              patch.object(deployment, "installed_schema_receipt", return_value="v1"),
+              patch("taskonaut.product_schema.PRODUCT_SCHEMA_VERSION", "v1"),
+              patch.object(deployment.deployment_bootstrap, "installation_lock", lock),
+              patch.object(deployment.deployment_bootstrap, "verify", new_callable=AsyncMock),
+              patch.object(deployment.deployment_checks, "settings"),
+              patch("taskonaut.product_config.load_product_config"),
+              patch("taskonaut.runtime.Runtime", return_value=self.runtime),
+              patch("taskonaut.agent_graph_installation.configure_default_graph", install),
+              patch("sys.stdin", stdin), self.assertRaises(deployment.InstallationError)):
+            await deployment.dispatch(args, {})
+        install.assert_not_awaited()
+        self.runtime.close.assert_awaited_once()
 
     def oidc_app(self):
         signin = OIDCSignIn(self.settings, self.security, self.store)

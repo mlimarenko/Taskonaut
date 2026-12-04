@@ -8,7 +8,7 @@
   overflow: hidden auto;
   scrollbar-gutter: stable;
   border: 1px solid var(--ui-border);
-  border-radius: 10px;
+  border-radius: var(--ui-radius-surface);
   background: var(--agent-graph-surface);
 }
 .agent-graph-topology:focus-visible {
@@ -63,7 +63,7 @@
   margin: 0;
   padding: 2px 5px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--ui-radius-action);
   background: var(--agent-graph-surface);
   color: var(--ui-muted);
   font: inherit;
@@ -109,7 +109,7 @@
   padding: 10px 12px;
   overflow: visible;
   border: 1px solid var(--ui-border);
-  border-radius: 10px;
+  border-radius: var(--ui-radius-surface);
   background: var(--ui-background);
   color: var(--ui-foreground);
   font: inherit;
@@ -215,6 +215,10 @@
 }
 .agent-graph-node[aria-pressed="true"] .agent-graph-node-glyph {
   color: var(--ui-primary);
+}
+/* The tinted selection surface needs the stronger text pair for AA contrast. */
+.agent-graph-node[aria-pressed="true"] :is(.agent-graph-node-meta, .agent-graph-node-badge) {
+  color: var(--ui-foreground);
 }
 .agent-graph-node[aria-pressed="true"] .agent-graph-node-port {
   background: var(--ui-primary);

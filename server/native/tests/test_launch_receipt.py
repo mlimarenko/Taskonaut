@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from taskonaut.agent_graph_contracts import AgentEdge, AgentGraphDefinition, AgentNode, content_digest
-from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphRun
+from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphRun, AgentGraphVisit
 from taskonaut.agent_graph_service import AgentGraphs
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.models import Turn
@@ -29,11 +29,14 @@ class LaunchReceiptTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         async with self.engine.begin() as connection:
-            for table in (Turn.__table__, AgentGraphAdmission.__table__, AgentGraphRun.__table__,
+            for table in (Turn.__table__, AgentGraphAdmission.__table__, AgentGraphRun.__table__, AgentGraphVisit.__table__,
                           ProductAutomationOccurrence.__table__):
                 await connection.run_sync(table.create)
         self.sessions = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
-        self.route = SimpleNamespace(authority_identity=("test", "test", "litellm", None, ("admin", "member")))
+        self.route = SimpleNamespace(
+            authority_identity=("test", "test", "litellm", None, ("admin", "member")),
+            protocol="responses", decision_bound=None,
+        )
         self.graphs = AgentGraphs(SimpleNamespace(settings=SimpleNamespace(route_for=lambda _alias: self.route)))
         manifest = definition()
         routes = self.graphs.route_pins(manifest)
@@ -48,6 +51,7 @@ class LaunchReceiptTests(unittest.IsolatedAsyncioTestCase):
                 deadline=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
             ))
             db.add(AgentGraphRun(turn_id="turn", node_id="agent", visit=1, transitions=0, state="active"))
+            db.add(AgentGraphVisit(turn_id="turn", ordinal=1, node_id="agent"))
 
     async def asyncTearDown(self):
         await self.engine.dispose()
@@ -77,3 +81,19 @@ class LaunchReceiptTests(unittest.IsolatedAsyncioTestCase):
             receipt = await self.graphs.launch(db, "turn")
         self.assertEqual((receipt.trigger, receipt.automation_id), ("chat", None))
         self.assertIn("automation_trigger_absent", receipt.gaps)
+
+    async def test_resumed_turn_reports_the_root_first_visit(self):
+        async with self.sessions.begin() as db:
+            original = await db.get(AgentGraphAdmission, "turn")
+            db.add(Turn(id="resume", session_id="session", actor_id="actor", parent_turn="turn",
+                        request_key="answer", request_fingerprint="e" * 64, prompt="sealed",
+                        model="test", workflow_id="taskonaut-turn-resume"))
+            db.add(AgentGraphAdmission(
+                turn_id="resume", root_turn_id=original.root_turn_id, graph_id=original.graph_id,
+                revision=original.revision, revision_digest=original.revision_digest, manifest=original.manifest,
+                routes=original.routes, manifest_digest=original.manifest_digest, deadline=original.deadline,
+            ))
+        async with self.sessions() as db:
+            receipt = await self.graphs.launch(db, "resume")
+        self.assertEqual((receipt.entry_node_id, receipt.parent_turn), ("agent", "turn"))
+        self.assertIn("inherited_root_receipt", receipt.gaps)

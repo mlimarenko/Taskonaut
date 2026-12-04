@@ -164,6 +164,13 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         async def limits() -> HistoryLimits:
             return HistoryLimits(max_bytes=1000000, max_events=10000)
 
+        @activity.defn(name="taskonaut_graph_frontier_v1")
+        async def frontier(turn_id: str):
+            # This admitted graph keeps the serial cursor; the frontier answers
+            # its typed serial status and the workflow stays on that path.
+            from taskonaut.graph_frontier import GraphFrontier
+            return GraphFrontier(ready_visits=(), status="serial")
+
         @activity.defn(name="taskonaut_keep_computer_alive_v1")
         async def keepalive(value: RunScope):
             from taskonaut.computer_keepalive import Keepalive
@@ -197,7 +204,8 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
             agent=FakeAgent(), models={"fake": object()},
             settings=SimpleNamespace(model_request_limit=10),
         )
-        activities = [drain, prepare, begin, limits, keepalive, complete, usage, save, save_computer, preserve, fail]
+        activities = [drain, prepare, begin, limits, frontier, keepalive, complete, usage, save,
+                      save_computer, preserve, fail]
         with patch.object(runtime_module, "_runtime", fake_runtime):
             async with await WorkflowEnvironment.start_time_skipping(
                 data_converter=pydantic_data_converter,

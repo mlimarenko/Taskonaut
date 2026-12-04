@@ -25,16 +25,19 @@ test("a page value keeps its section, alias and trailing graph id", () => {
 test("visibility follows role without hiding direct links", () => {
   const ids = (role: string) => visibleSettingsSections(role).map(section => section.id)
   assert.deepEqual(ids("admin"), SETTINGS_SECTIONS.map(section => section.id))
-  assert.deepEqual(ids("member"), ["general", "skills", "automations", "connections", "secrets"])
-  assert.deepEqual(settingsNavigation("member").map(group => group.group.id), ["Workflows", "Integrations", "Preferences"])
+  assert.deepEqual(ids("member"), ["general", "connections", "secrets", "skills", "automations"])
+  assert.deepEqual(settingsNavigation("member").map(group => group.group.id), ["Workspace", "Knowledge"])
   assert.deepEqual(settingsNavigation("admin").map(group => group.group.id), SETTINGS_GROUPS.map(group => group.id))
   assert.deepEqual(settingsNavigation("admin").map(group => [group.group.id, group.sections.map(section => section.id)]), [
-    ["Workflows", ["agent-graphs", "skills", "automations"]],
-    ["Integrations", ["connections", "secrets"]],
-    ["Preferences", ["general"]],
-    ["Administration", ["authentication", "users", "performance", "usage"]],
+    ["Workspace", ["general", "connections", "secrets"]],
+    ["Access", ["users", "authentication"]],
+    ["Knowledge", ["skills", "automations"]],
+    ["Reports", ["performance", "usage"]],
   ])
-  assert.deepEqual(visibleSettingsSections("admin").filter(section => section.primary).map(section => section.id), ["agent-graphs", "connections"])
+  assert.deepEqual(visibleSettingsSections("admin").filter(section => section.primary).map(section => section.id), ["connections"])
+  // The graph editor is the Processes main section, not a duplicate Settings entry.
+  assert.equal(settingsNavigation("admin").flatMap(group => group.sections).some(section => section.id === "agent-graphs"), false)
+  assert.equal(settingsPageTarget("agent-graphs").section?.id, "agent-graphs")
 })
 
 test("input channels do not depend on access to product personal accounts", () => {

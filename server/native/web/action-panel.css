@@ -6,11 +6,11 @@
 .action-panel header p{margin:4px 0 0;font-size:12px}
 .action-value{min-width:0;margin-top:20px}
 .action-value h3{margin:0 0 8px;color:var(--ui-foreground);font-size:12px;font-weight:500}
-.action-value pre{max-width:100%;padding:14px;border:1px solid var(--ui-border);border-radius:8px;background:var(--ui-subtle);color:var(--ui-foreground);font-family:var(--ui-font-mono);font-size:13px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
+.action-value pre{max-width:100%;padding:14px;border:1px solid var(--ui-border);border-radius: var(--ui-radius-surface);background:var(--ui-subtle);color:var(--ui-foreground);font-family:var(--ui-font-mono);font-size:13px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
 .action-value pre:focus-visible{outline:2px solid var(--ui-primary);outline-offset:2px}
 .action-value>p{font-size:12px;margin-top:8px}
 .action-scope{line-height:1.6;overflow-wrap:anywhere}
-.action-capture{padding:16px;border:1px solid var(--ui-border);border-radius:8px;overflow-wrap:anywhere}
+.action-capture{padding:16px;border:1px solid var(--ui-border);border-radius: var(--ui-radius-surface);overflow-wrap:anywhere}
 .action-capture-heading{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px}
 .action-capture h3{margin:0;font-size:13px;font-weight:500}
 .action-capture label{display:block;margin-bottom:8px}

@@ -13,7 +13,7 @@ function acceptance(overrides: Partial<AcceptanceSummary> = {}): AcceptanceSumma
     advisories: [], candidate: { generation: 1, phase: "runtime", session_id: "session-1", subject: gitSubject },
     decision_id: null, gaps: [], next_action: null, outcome: null,
     pending: false, receipt_references: [], report_artifact_id: null, report_download_url: null,
-    research_report: null, settled_at: null, submission_id: "submission-1",
+    research_report: null, review_judgments: [], required_checks: [], settled_at: null, submission_id: "submission-1",
     ...overrides,
   }
 }

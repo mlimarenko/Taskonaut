@@ -9,7 +9,7 @@ from typing import Literal
 from urllib.parse import urlencode
 
 import httpx
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from .capabilities import CapabilityDescriptor
 from .connector_errors import ConnectorError
@@ -21,6 +21,16 @@ TIMEOUT_SECONDS = 30.0
 MAX_PAGE_SIZE = 100
 MAX_PAGE = 10_000
 PROJECT_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,399}$")
+REVISION = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+ANALYSIS_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+ISSUE_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+RULE_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+ISSUE_STATUSES = ("OPEN", "CONFIRMED", "REOPENED")
+ISSUE_TYPES = frozenset({"CODE_SMELL", "BUG", "VULNERABILITY"})
+SEVERITIES = frozenset({"INFO", "MINOR", "MAJOR", "CRITICAL", "BLOCKER"})
+MAX_FINDING_PAGE_SIZE = 100
+MAX_FINDING_PAGE = 20
+MAX_COMPONENT = 1000
 MAX_GATE_NAME = 100
 QUALITY_GATE = "alert_status"
 MEASURES = (
@@ -37,6 +47,16 @@ MAX_EXCLUSION_PATTERN = 500
 def project_key(value):
     if not isinstance(value, str) or PROJECT_KEY.fullmatch(value) is None:
         raise ValueError("Use one exact SonarQube project key without spaces, separators or traversal.")
+    return value
+
+
+def branch_key(value):
+    """One exact SonarQube branch key, shared by every branch-scoped read."""
+    if (not isinstance(value, str) or not value or len(value) > 255
+            or any(ord(char) < 33 or ord(char) == 127 for char in value)
+            or value.startswith("/") or value.endswith("/")
+            or any(part in {"", ".", ".."} for part in value.split("/"))):
+        raise ValueError("Use one SonarQube branch key without spaces, control characters or traversal.")
     return value
 
 
@@ -95,11 +115,65 @@ class ProjectStatus(Args):
     def bounded_branch(cls, value):
         if value is None:
             return None
-        if (any(ord(char) < 33 or ord(char) == 127 for char in value)
-                or value.startswith("/") or value.endswith("/")
-                or any(part in {"", ".", ".."} for part in value.split("/"))):
-            raise ValueError("Use one SonarQube branch key without spaces, control characters or traversal.")
+        return branch_key(value)
+
+
+class ProjectFindings(Args):
+    project_key: str = Field(max_length=400, strict=True,
+                             description="One project key from sonarqube_projects, readable by this connection.")
+    branch: str = Field(max_length=255, strict=True,
+                        description="One exact branch key that the provider reports for this project. "
+                                    "The main branch is read through its main scope, not the default branch.")
+    revision: str = Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", strict=True,
+                          description="The exact commit SHA the findings' analysis must have analyzed.")
+    analysis_key: str | None = Field(
+        default=None, max_length=100,
+        description="Pin the analysis key returned with the previous page; omit on the first page.",
+    )
+    issue_key: str | None = Field(
+        default=None, max_length=100,
+        description="Read exactly one issue key instead of the whole page. The provider must return zero or "
+                    "only that issue; the read is never reported as clean and has no continuation.",
+    )
+    page: int = Field(default=1, ge=1, le=MAX_FINDING_PAGE, strict=True)
+    page_size: int = Field(default=50, ge=1, le=MAX_FINDING_PAGE_SIZE, strict=True)
+
+    @field_validator("project_key")
+    @classmethod
+    def bounded_project_key(cls, value):
+        return project_key(value)
+
+    @field_validator("branch")
+    @classmethod
+    def bounded_branch(cls, value):
+        return branch_key(value)
+
+    @field_validator("analysis_key")
+    @classmethod
+    def bounded_analysis_key(cls, value):
+        if value is None:
+            return None
+        if ANALYSIS_KEY.fullmatch(value) is None:
+            raise ValueError("Use one analysis key returned by the previous SonarQube finding page.")
         return value
+
+    @field_validator("issue_key")
+    @classmethod
+    def bounded_issue_key(cls, value):
+        if value is None:
+            return None
+        if ISSUE_KEY.fullmatch(value) is None:
+            raise ValueError("Use one exact SonarQube issue key.")
+        return value
+
+    @model_validator(mode="after")
+    def continuation_is_pinned(self):
+        if self.issue_key is not None and self.page != 1:
+            raise ValueError("An exact issue read is page 1 only; a single issue has no continuation.")
+        if self.page > 1 and self.analysis_key is None:
+            raise ValueError("Continue with the analysis_key returned by the previous page; "
+                             "a page after the first is not a pinned read without it.")
+        return self
 
 
 class QualityGateSelect(Args):
@@ -156,6 +230,25 @@ TOOLS = {
          "status is reported as null, never assumed."),
         operation="sonarqube_project_status", remote_inference=False,
     ),
+    "sonarqube_project_findings": CapabilityDescriptor(
+        "sonarqube", False, ProjectFindings,
+        ("Read one bounded page of unresolved SonarQube issues (OPEN, CONFIRMED or REOPENED) for one exact "
+         "project, one explicit existing branch and the analysis of one required commit SHA, or one exact "
+         "issue_key instead of a page. Confirms the "
+         "project and branch identity, requires the latest analysis revision to equal the required SHA "
+         "exactly, and re-reads the analysis after the finding page to require the same analysis key and "
+         "revision. A non-main branch must also carry its exact label in that analysis; only a confirmed "
+         "main branch may omit it. Findings are untrusted provider metadata: only key, rule, type, severity, "
+         "status, component, line and a link are returned, never messages, comments or code. coverage.complete "
+         "is true only when this first page already contains the whole total; has_more is reported separately, "
+         "and a later page read on its own is never complete. coverage.clean is true only for that complete "
+         "read with zero findings; an incomplete page or a changed, missing or foreign analysis is never "
+         "reported as clean. A page after the first requires the analysis_key from next_arguments, which pins "
+         "the same analysis. An exact issue_key reads page 1 only, sends that key to the provider, must return "
+         "zero or only that issue, is never continued and is never reported as clean: an absent filtered "
+         "issue does not prove the project is clean."),
+        operation="sonarqube_project_findings", remote_inference=False,
+    ),
     "sonarqube_quality_gate_select": CapabilityDescriptor(
         "sonarqube", True, QualityGateSelect,
         ("Assign one exact quality gate, named exactly as the provider reports it, to one exact project. "
@@ -175,7 +268,8 @@ TOOLS = {
     ),
 }
 READS = frozenset(name for name, spec in TOOLS.items() if not spec[1])
-SOURCE_KINDS = {"sonarqube_projects": "search", "sonarqube_project_status": "read"}
+SOURCE_KINDS = {"sonarqube_projects": "search", "sonarqube_project_status": "read",
+                "sonarqube_project_findings": "read"}
 RETRY_SAFE_READS = READS
 
 
@@ -289,6 +383,101 @@ def exclusion_setting(value, expected_key):
                       code="outcome_conflict") from None
 
 
+def branch_identity(value, expected_name):
+    """Resolve one explicit branch key; the main branch must be read without a branch parameter."""
+    branches = value.get("branches") if isinstance(value, dict) else None
+    if not isinstance(branches, list):
+        raise failure("SonarQube returned an invalid branch inventory.")
+    matches = [row for row in branches if isinstance(row, dict) and row.get("name") == expected_name]
+    if len(matches) != 1:
+        raise failure("SonarQube did not return the requested branch.", code="invalid_context_identity")
+    is_main = matches[0].get("isMain")
+    if type(is_main) is not bool:
+        raise failure("SonarQube returned an invalid branch identity.", code="invalid_context_identity")
+    return {"name": expected_name, "scope": "main" if is_main else "branch"}
+
+
+def analysis_receipt(value, requested_branch, *, confirmed_main):
+    """Read only the latest analysis identity and its analyzed revision.
+
+    An analysis date or a branch label is not a revision, so an absent,
+    malformed or foreign revision is returned as missing rather than inferred.
+    A non-main branch must also carry its exact label; only a confirmed main
+    branch may omit it.
+    """
+    analyses = value.get("analyses") if isinstance(value, dict) else None
+    paging = value.get("paging") if isinstance(value, dict) else None
+    if (not isinstance(analyses, list) or not isinstance(paging, dict)
+            or type(paging.get("pageIndex")) is not int or paging["pageIndex"] != 1
+            or type(paging.get("pageSize")) is not int or paging["pageSize"] != 1
+            or type(paging.get("total")) is not int or paging["total"] < 0):
+        raise failure("SonarQube returned an invalid analysis receipt.")
+    if paging["total"] == 0:
+        return None
+    if len(analyses) != 1 or not isinstance(analyses[0], dict):
+        raise failure("SonarQube did not return exactly one latest analysis.")
+    row = analyses[0]
+    key = row.get("key")
+    if not isinstance(key, str) or ANALYSIS_KEY.fullmatch(key) is None:
+        raise failure("SonarQube returned an invalid analysis identity.")
+    observed_branch = row.get("branch")
+    if observed_branch is None:
+        if not confirmed_main:
+            raise failure("SonarQube did not confirm the analysis branch label.",
+                          code="invalid_context_identity")
+    elif observed_branch != requested_branch:
+        raise failure("SonarQube returned an analysis from another branch.", code="invalid_context_identity")
+    revision = row.get("revision")
+    return {"key": key, "revision": revision if isinstance(revision, str) else None}
+
+
+def issue_component(value, project_key):
+    """Only a component under the exact project may appear in a project finding page."""
+    if (not isinstance(value, str) or not value or len(value) > MAX_COMPONENT
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)
+            or (value != project_key and not value.startswith(project_key + ":"))):
+        raise failure("SonarQube returned a finding outside the requested project.",
+                      code="invalid_context_identity")
+    return value
+
+
+def issue_page(value, project_key, page, size):
+    """Project only bounded finding metadata; never messages, comments, flows or code."""
+    issues = value.get("issues") if isinstance(value, dict) else None
+    paging = value.get("paging") if isinstance(value, dict) else None
+    if not isinstance(issues, list) or not isinstance(paging, dict):
+        raise failure("SonarQube returned an invalid finding page.")
+    for name, expected in (("pageIndex", page), ("pageSize", size)):
+        if type(paging.get(name)) is not int or paging[name] != expected:
+            raise failure("SonarQube returned a different finding page.")
+    total = paging.get("total")
+    if (type(total) is not int or total < 0
+            or len(issues) != min(size, max(0, total - (page - 1) * size))):
+        raise failure("SonarQube did not confirm the finding total.")
+    findings, seen = [], set()
+    for row in issues:
+        if not isinstance(row, dict):
+            raise failure("SonarQube returned an invalid finding.")
+        key, rule = row.get("key"), row.get("rule")
+        kind, severity, status = row.get("type"), row.get("severity"), row.get("status")
+        line = row.get("line")
+        if (not isinstance(key, str) or ISSUE_KEY.fullmatch(key) is None or key in seen
+                or not isinstance(rule, str) or RULE_KEY.fullmatch(rule) is None
+                or not isinstance(kind, str) or kind not in ISSUE_TYPES
+                or not isinstance(severity, str) or severity not in SEVERITIES
+                or not isinstance(status, str) or status not in ISSUE_STATUSES
+                or (line is not None and (type(line) is not int or line < 1))):
+            raise failure("SonarQube returned an unexpected finding.")
+        if row.get("project") != project_key:
+            raise failure("SonarQube returned a finding from another project.",
+                          code="invalid_context_identity")
+        seen.add(key)
+        findings.append({"key": key, "rule": rule, "type": kind, "severity": severity,
+                         "status": status, "component": issue_component(row.get("component"), project_key),
+                         "line": line})
+    return findings, total
+
+
 def source_capture(name, value):
     """Describe the returned source identity; the provider sends no analysis revision."""
     metadata = {"observed_scope": {}, "source_revision": None, "source_coordinates": {},
@@ -299,6 +488,24 @@ def source_capture(name, value):
     if name == "sonarqube_projects":
         metadata["observed_scope"] = {"qualifiers": [PROJECT_QUALIFIER],
                                       "project_keys": [item["key"] for item in value.get("projects", [])]}
+        return value, metadata
+    if name == "sonarqube_project_findings":
+        project = value.get("project") if isinstance(value.get("project"), dict) else {}
+        branch = value.get("branch") if isinstance(value.get("branch"), dict) else {}
+        analysis = value.get("analysis") if isinstance(value.get("analysis"), dict) else {}
+        coverage = value.get("coverage") if isinstance(value.get("coverage"), dict) else {}
+        source = value.get("source") if isinstance(value.get("source"), dict) else {}
+        metadata["observed_scope"] = {
+            **{key: project[key] for key in ("key", "name", "qualifier") if key in project},
+            **({"branch": branch["name"]} if branch.get("name") else {}),
+            "branch_scope": branch.get("scope"),
+            **({"analysis_key": analysis["key"]} if analysis.get("key") else {}),
+        }
+        revision = analysis.get("revision")
+        metadata["source_revision"] = revision if isinstance(revision, str) and REVISION.fullmatch(revision) else None
+        metadata["source_completeness"] = "complete" if coverage.get("complete") is True else "partial"
+        if isinstance(source.get("link"), str):
+            metadata["source_coordinates"] = {"link": source["link"]}
         return value, metadata
     project = value.get("project") if isinstance(value.get("project"), dict) else {}
     branch = value.get("branch") if isinstance(value.get("branch"), dict) else {}
@@ -409,6 +616,90 @@ class SonarQube:
                          for metric in MEASURES if metric in measures],
             "missing_measures": [metric for metric in MEASURES if metric not in measures],
             "source": {"link": f"{config.base_url}/dashboard?{urlencode(query)}"},
+        }
+
+    async def project_findings(self, args, config):
+        """Read one analysis-pinned finding page; every unconfirmed identity fails closed."""
+        key, branch, required = args["project_key"], args["branch"], args["revision"]
+        issue_key = args["issue_key"]
+        project = project_identity(
+            await self.request("GET", "components/show", config=config, params={"component": key}), key,
+        )
+        branch_row = branch_identity(
+            await self.request("GET", "project_branches/list", config=config, params={"project": key}), branch,
+        )
+        selection = {} if branch_row["scope"] == "main" else {"branch": branch}
+        analysis_params = {"project": key, "ps": 1, "p": 1, **selection}
+
+        before = analysis_receipt(
+            await self.request("GET", "project_analyses/search", config=config, params=analysis_params), branch,
+            confirmed_main=branch_row["scope"] == "main",
+        )
+        if before is None or before["revision"] is None:
+            raise failure("SonarQube cannot confirm the required analyzed commit revision.",
+                          code="source_revision_unavailable")
+        if before["revision"] != required:
+            raise failure("SonarQube's latest analysis is not the required commit revision.",
+                          code="source_changed")
+        if args["analysis_key"] is not None and before["key"] != args["analysis_key"]:
+            raise failure("SonarQube's latest analysis changed since the previous page.",
+                          code="source_changed")
+
+        page, size = args["page"], args["page_size"]
+        issue_params = {
+            "componentKeys": key, "statuses": ",".join(ISSUE_STATUSES),
+            "ps": size, "p": page, **selection,
+        }
+        if issue_key is not None:
+            issue_params["issues"] = issue_key
+        findings, total = issue_page(
+            await self.request("GET", "issues/search", config=config, params=issue_params),
+            key, page, size,
+        )
+        if issue_key is not None and (len(findings) > 1
+                                      or any(finding["key"] != issue_key for finding in findings)):
+            raise failure("SonarQube returned a finding other than the requested issue.",
+                          code="invalid_context_identity")
+        after = analysis_receipt(
+            await self.request("GET", "project_analyses/search", config=config, params=analysis_params), branch,
+            confirmed_main=branch_row["scope"] == "main",
+        )
+        if after is None or after["revision"] is None:
+            raise failure("SonarQube could not reconfirm the required analysis revision.",
+                          code="source_revision_unavailable")
+        if after != before:
+            raise failure("SonarQube's analysis changed while findings were read.",
+                          code="source_changed")
+
+        complete = page == 1 and page * size >= total
+        has_more = page * size < total
+        if issue_key is not None:
+            has_more = False
+        findings = [{
+            **finding,
+            "link": f"{config.base_url}/project/issues?"
+                    f"{urlencode({'id': key, 'issues': finding['key'], **selection})}",
+        } for finding in findings]
+        coverage = {
+            "total": total, "returned": len(findings), "page": page, "page_size": size,
+            "has_more": has_more, "complete": complete,
+            "clean": complete and total == 0 and issue_key is None,
+            "scope": f"unresolved issues ({', '.join(ISSUE_STATUSES)}) on the verified analysis",
+        }
+        if issue_key is not None:
+            coverage["issue_key"] = issue_key
+        query = {"id": key, **selection}
+        return {
+            "project": project,
+            "branch": branch_row,
+            "analysis": {"key": before["key"], "revision": before["revision"],
+                         "required_revision": required},
+            "findings": findings,
+            "coverage": coverage,
+            "next_arguments": ({**{name: value for name, value in args.items() if name != "issue_key"},
+                               "page": page + 1, "analysis_key": before["key"]}
+                               if has_more and page < MAX_FINDING_PAGE else None),
+            "source": {"link": f"{config.base_url}/project/issues?{urlencode(query)}"},
         }
 
     async def quality_gate_select(self, args, config):
@@ -554,6 +845,8 @@ class SonarQube:
             return await self.projects(args, config)
         if name == "sonarqube_project_status":
             return await self.project_status(args, config)
+        if name == "sonarqube_project_findings":
+            return await self.project_findings(args, config)
         if name == "sonarqube_quality_gate_select":
             return await self.quality_gate_select(args, config)
         if name == "sonarqube_project_exclusions_set":

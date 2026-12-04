@@ -7,10 +7,10 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from .contracts import NewMessage
+from .contracts import MessageWithoutIssueScope
 
 
-class NewSwarm(NewMessage):
+class NewSwarm(MessageWithoutIssueScope):
     workers: int = Field(default=20, ge=2, strict=True)
     visibility: Literal["private", "shared"] = "shared"
     worker_models: list[str] = Field(default_factory=list, max_length=20)

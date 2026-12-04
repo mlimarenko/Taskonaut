@@ -13,6 +13,7 @@ dependencies = [
     "fastapi>=0.115,<1",
     "uvicorn[standard]>=0.34,<1",
     "httpx>=0.28,<1",
+    "dnspython>=2.9,<3",
     "websockets>=17.4,<18",
     "pydantic-settings>=2.8,<3",
     "python-dotenv>=1,<2",
@@ -27,6 +28,8 @@ dependencies = [
     "psycopg[binary,pool]>=3.2,<4",
     "temporalio==1.35.0",
     "packaging>=24",
+    "markdown-it-py>=4,<5",
+    "regex>=2024.11.6",
 ]
 
 [project.optional-dependencies]

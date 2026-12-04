@@ -104,23 +104,16 @@ The non-destructive stack tools validate every affected PR independently.
 
 ## Upgrade and validation
 
-Native protocol revision 4 and the `product-github-workflows-v17` execution receipt
-require the supported coordinated upgrade procedure. The receipt adds no table
-and preserves every earlier schema receipt. Do not deploy an old worker against
-new workflow histories. This PR does not upgrade or deploy production.
+Native protocol revision 6 requires the supported coordinated upgrade procedure.
+Do not deploy an old worker against new workflow histories.
 
-From the repository root:
+Run the [native source checks](verification.md#source-validation) from the repository root.
 
-```sh
-uv sync --frozen
-uv run --frozen --directory native pyright
-uv run --frozen --directory native ruff check src
-```
-
-The publication regression modules are no longer in the repository. Qualify the
-coordinated upgrade through the actual self-hosted application: run the
-preflight, publish a branch and confirm the execution receipt and schema
-revisions before accepting the deployment.
+The publication regression remains in the repository as
+`server/native/tests/test_github_publication_instance.py`. Qualify the coordinated
+upgrade through the actual self-hosted application: run the preflight, publish a
+branch and confirm the execution receipt and schema revisions before accepting
+the deployment.
 
 For live acceptance, run baseline and final revisions through the supported
 local existing-product deployment with isolated stores and the scoped E2E

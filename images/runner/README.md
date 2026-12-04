@@ -61,7 +61,7 @@ desktop processes and task commands run as UID/GID 10000 with no supplementary
 groups. Use a read-only root filesystem, bounded writable temporary storage at `/tmp`,
 and distinct persistent mounts for each workload's `/home/taskonaut` and
 `/var/lib/taskonaut-runtime`; mount the scoped project volume at `/workspace` and
-the scoped downloads volume at its installation-selected path. Home and project
+the scoped downloads volume at `/downloads`. Home and project
 mounts must be writable by UID/GID 10000. Journal mounts must be root-owned mode
 0700 and inaccessible to that UID. Do not mount host sockets, host paths, server
 data, service-account tokens or connected-service credentials.
@@ -129,7 +129,7 @@ receipt; the image does not try to embed its own digest. Root system packages
 are defined by the image, not persistent apt changes.
 
 The Catalog receipt is `.ci/images/taskonaut-runner/image.json`, produced by
-`taskonaut-runner:build`, with `TASKONAUT_RUNNER_IMAGE` as its dotenv prefix and
+`image:runner:build`, with `TASKONAUT_RUNNER_IMAGE` as its dotenv prefix and
 `taskonaut-runner` as artifact key and repository. The exact-image runtime diagnostic
 is `taskonaut-runner:image:runtime:verify`. Old Docker guest receipts do not prove
 this image. Source configuration alone does not establish installed behavior.

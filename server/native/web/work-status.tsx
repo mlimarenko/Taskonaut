@@ -1,10 +1,11 @@
-import { useId, useState, type ReactNode } from "react"
-import { AlertCircle, ChevronDown, ChevronRight, CircleHelp, RefreshCw } from "lucide-react"
+import { useState, type ReactNode } from "react"
+import { AlertCircle, CircleHelp, RefreshCw } from "lucide-react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@piping-space/ui"
 import { ApiError } from "./api"
 import { reconcileEffect, type EffectReconcileResult, type SessionDetail } from "./generated/api"
 import { useI18n } from "./i18n"
+import { closeDetailsOnEscape } from "./disclosure"
 import {
   classifyActionFailure, currentPlanStep, laneLabelKey, laneTone, workStatus,
   type FailureReason, type PlanStepView, type WorkLane, type WorkStatusInput,
@@ -30,7 +31,7 @@ export type StatusView = {
  * One run region above the composer: observable state, the known current action,
  * the durable lanes, the events journal and the confirmed stop.
  */
-export function WorkStatusStrip({ view, plan, onRequests, onEditBudget, onResume, stopControl, onChanged, onActivity, runDetail, failureOwned }: {
+export function WorkStatusStrip({ view, plan, onRequests, onEditBudget, onResume, stopControl, onChanged, onActivity, runDetail, failureOwned, busy, requestsSubmitted }: {
   view: StatusView
   plan?: readonly PlanStepView[]
   onRequests?: () => void
@@ -38,27 +39,26 @@ export function WorkStatusStrip({ view, plan, onRequests, onEditBudget, onResume
   onResume?: () => void
   stopControl?: ReactNode
   onChanged?: () => void
-  /** The single direct entry to the events journal; the run region owns it. */
   onActivity?: () => void
   /** Recorded current action, never a computed estimate or percentage. */
   runDetail?: string
   /** The failed turn's inline state already states the run failure. */
   failureOwned?: boolean
+  busy?: boolean
+  requestsSubmitted?: boolean
 }) {
   const { t } = useI18n()
-  const detailsId = useId()
-  const [detailsOpen, setDetailsOpen] = useState(false)
   const input: WorkStatusInput = {
     session: view.session, turns: view.turns, goal: view.goal, pending: view.pending,
     effects: view.effects, plan,
   }
   const status = workStatus(input)
-  const requesterOnly = Boolean(view.pending) && !onRequests
+  const requesterOnly = Boolean(view.pending) && !onRequests && !requestsSubmitted
   const quiet = status.lanes.every(lane => laneTone(lane) === "idle")
   const hasSignal = status.reasons.length > 0 || status.actions.length > 0 || Boolean(view.effects?.length)
     || status.stopAcknowledged || requesterOnly
   if (quiet && !hasSignal && !status.completedTurnNotAccepted) return null
-  const primary = primaryLane(status.lanes)
+  const primary = primaryLane(status.lanes.filter(lane => lane.key !== "task"))
   const failureSummaryOwned = Boolean(failureOwned && primary.key === "turn" && laneTone(primary) === "failed")
   const settled = laneTone(primary) === "done" && !view.goal && !view.session.active_turn && !hasSignal
   const laneLabel = t(laneLabelKey(primary))
@@ -71,73 +71,63 @@ export function WorkStatusStrip({ view, plan, onRequests, onEditBudget, onResume
   // A stop is only offered where the advertised actions scope it; its own guards stay unchanged.
   const stop = stopControl && status.actions.some(action => action.kind === "cancel_run") ? stopControl : undefined
   // Effect observation is presented by its own row; the action list never renders an empty holder.
-  const actions = status.actions.filter(action => action.kind !== "cancel_run" && action.kind !== "reconcile_effect")
+  const requests = onRequests && status.actions.some(action => action.kind === "provide_input" || action.kind === "confirm_effect")
+    ? <Button type="button" size="sm" variant="outline" onClick={onRequests}>{t("status.action.reviewRequest")}</Button> : null
+  const resume = onResume && status.actions.some(action => action.kind === "resume_task")
+    ? <Button type="button" size="sm" disabled={busy} onClick={onResume}>{t("goals.resume")}</Button> : null
+  const budget = onEditBudget && status.actions.some(action => action.kind === "adjust_budget")
+    ? <Button type="button" size="sm" variant="outline" onClick={onEditBudget}>{t("status.action.adjustBudget")}</Button> : null
   const completionNote = status.completedTurnNotAccepted
-    ? <p className="work-status-note" role={settled ? undefined : "status"}>{t("status.completedNotAccepted")}</p>
+    ? <p className="work-status-note">{t("status.completedNotAccepted")}</p>
     : null
-  return <section className={`work-status${settled ? " is-settled" : ""}`} aria-label={t("status.title")}>
+  const summary = !settled && !failureSummaryOwned && laneTone(primary) !== "idle"
+    && (!view.goal || laneTone(primary) !== "done")
+  return <div className="work-status">
     <div className="work-status-main">
-      {!quiet && !settled && !failureSummaryOwned && <p className="work-status-summary" role="status">
+      {summary && <p className="work-status-summary" role="status">
         <span className={`work-status-dot is-${laneTone(primary)}`} aria-hidden="true" />
         <span className="work-status-state">{laneLabel}</span>
       </p>}
-      {!settled && detail && <span className="work-status-detail" title={detail}>{detail}</span>}
-      {!settled && progress && <span className="work-status-progress">{progress}</span>}
+      {detail && summary && view.session.active_turn && <span className="work-status-detail" title={detail}>{detail}</span>}
       <div className="work-status-tools">
-        {onActivity && <Button type="button" variant="ghost" size="sm" onClick={onActivity}>{t("chat.activity")}</Button>}
-        <Button type="button" variant="ghost" size="sm" aria-expanded={detailsOpen} aria-controls={detailsId}
-          onClick={() => setDetailsOpen(open => !open)}>
-          {detailsOpen ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
-          {t("status.details")}
-        </Button>
+        {requests ?? resume ?? budget}
         {stop && <span className="work-status-stop">{stop}</span>}
       </div>
     </div>
-    <div className="work-status-details" id={detailsId} hidden={!detailsOpen}>
-      {progress && <p className="work-status-progress work-status-progress-details">{progress}</p>}
+    {status.stopAcknowledged && <p className="work-status-note" role="status">{t("status.stopAcknowledged")}</p>}
+    {requesterOnly && <p className="work-status-note">{t("status.requesterOnly")}</p>}
+    {status.reasons.map(reason => <ReasonCard key={reason} reason={reason}
+      onRefresh={reason === "stale_approval" ? onChanged : undefined} />)}
+    {view.effects?.length ? <EffectChecks effects={view.effects} onChanged={onChanged} /> : null}
+    <details className="work-status-details" onKeyDown={closeDetailsOnEscape}>
+      <summary>{t("status.title")}</summary>
+      {detail && <p className="work-status-note">{detail}</p>}
+      {progress && <p className="work-status-note">{progress}</p>}
       <dl className="work-status-lanes">
         {status.lanes.map(lane => <div className={`work-status-lane is-${laneTone(lane)}`} key={lane.key}>
           <dt>{t(`status.lane.${lane.key}.name`)}</dt>
           <dd>{t(laneLabelKey(lane))}</dd>
         </div>)}
       </dl>
-      {settled && completionNote}
+      {completionNote}
+      {requests && (resume ?? budget)}
+      {onActivity && <Button type="button" variant="ghost" size="sm" onClick={onActivity}>{t("chat.activity")}</Button>}
       {failureOwned && view.session.save_warning && <>
         <h3>{t("workspace.saveWarningTechnical")}</h3>
         <pre className="turn-failure-record" tabIndex={0}>{view.session.save_warning}</pre>
       </>}
-    </div>
-    {!settled && completionNote}
-    {status.stopAcknowledged && <p className="work-status-note" role="status">{t("status.stopAcknowledged")}</p>}
-    {status.reasons.map(reason => <ReasonCard key={reason} reason={reason} onEditBudget={onEditBudget}
-      onRefresh={reason === "stale_approval" ? onChanged : undefined} />)}
-    {view.effects?.length ? <EffectChecks effects={view.effects} onChanged={onChanged} /> : null}
-    {actions.length > 0 && <div className="work-status-actions">
-      {actions.map(action => {
-        if (action.kind === "provide_input") return onRequests
-          ? <Button key="input" type="button" size="sm" variant="outline" onClick={onRequests}>{t("status.action.provideInput", { count: action.count })}</Button> : null
-        if (action.kind === "confirm_effect") return onRequests
-          ? <Button key="approve" type="button" size="sm" variant="outline" onClick={onRequests}>{t("status.action.confirmEffect", { count: action.count })}</Button> : null
-        if (action.kind === "resume_task") return onResume
-          ? <Button key="resume" type="button" size="sm" variant="outline" onClick={onResume}>{t("status.action.resumeTask")}</Button> : null
-        if (action.kind === "adjust_budget") return onEditBudget
-          ? <Button key="budget" type="button" size="sm" variant="outline" onClick={onEditBudget}>{t("status.action.adjustBudget")}</Button> : null
-        return null
-      })}
-    </div>}
-    {requesterOnly && <p className="work-status-note">{t("status.requesterOnly")}</p>}
-  </section>
+    </details>
+  </div>
 }
 
-function ReasonCard({ reason, onEditBudget, onRefresh }: {
-  reason: FailureReason; onEditBudget?: () => void; onRefresh?: () => void
+function ReasonCard({ reason, onRefresh }: {
+  reason: FailureReason; onRefresh?: () => void
 }) {
   const { t } = useI18n()
   return <Alert className="work-status-reason" variant={reason === "stale_approval" ? "default" : "destructive"}>
     <AlertCircle aria-hidden="true" />
     <AlertTitle>{t(`status.reason.${reason}.title`)}</AlertTitle>
     <AlertDescription>{t(`status.reason.${reason}.body`)}
-      {onEditBudget && reason === "budget_denial" && <Button type="button" size="sm" variant="outline" onClick={onEditBudget}>{t("status.action.adjustBudget")}</Button>}
       {onRefresh && reason === "stale_approval" && <Button type="button" size="sm" variant="outline" onClick={onRefresh}><RefreshCw size={13} aria-hidden="true" />{t("status.action.refresh")}</Button>}
     </AlertDescription>
   </Alert>

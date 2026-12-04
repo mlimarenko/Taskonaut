@@ -1,6 +1,6 @@
 import React from "react"
 import { AlertTriangle, Ban, CircleCheck, CircleHelp, LoaderCircle, OctagonAlert, type LucideIcon } from "lucide-react"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow } from "@piping-space/ui"
 import { formatNumber, useI18n } from "./i18n"
 import type { ProductStatusTone, ProductStatusValue } from "./product-list-status"
 import "./product-list.css"
@@ -83,10 +83,10 @@ export function ProductListCount({ shown, note }: { shown: number; note?: string
 
 /** One keyboard-focusable table region for product records and run history. */
 export function ProductRecordTable({ label, headings, children }: { label: string; headings: string[]; children: React.ReactNode }) {
-  return <div className="ns-table" role="region" aria-label={label} tabIndex={0}><Table>
+  return <TableRegion className="ns-table" aria-label={label}><Table>
     <TableHeader><TableRow>{headings.map(heading => <TableHead key={heading} scope="col">{heading}</TableHead>)}</TableRow></TableHeader>
     <TableBody>{children}</TableBody>
-  </Table></div>
+  </Table></TableRegion>
 }
 
 export interface ProductRunRow {

@@ -101,6 +101,16 @@ class CancelledRun:
     workflow_ids: tuple[str, ...]
 
 
+def activity_workflow_id() -> str | None:
+    """The current Temporal activity's workflow, or None outside an activity."""
+    from temporalio import activity
+
+    try:
+        return activity.info().workflow_id
+    except RuntimeError:
+        return None
+
+
 class Database:
     def __init__(self, settings: Settings, security: Security):
         self.settings = settings
@@ -327,6 +337,29 @@ class Database:
                 deadline=deadline, delegation_id=delegation, delegation_epoch=epoch,
             ))
 
+    async def inherit_product_authority(
+        self, db: AsyncSession, source_turn: Turn, target_turn: Turn,
+    ) -> None:
+        """Reuse the saved product authority of one order for its host continuation.
+
+        The continuation never mints a new token or widens the order. It inherits
+        the original actor, authority version and delegation pins through the same
+        binding owner used by resumed turns.
+        """
+        if not self.product_authority_enabled:
+            return
+        inherited = await db.get(ProductTurnAuthority, source_turn.id)
+        if inherited is None:
+            raise PermissionError("The source order has no admitted product authority.")
+        if inherited.actor_id != target_turn.actor_id:
+            raise PermissionError("Product authority belongs to a different requester.")
+        if await db.get(ProductTurnAuthority, target_turn.id) is not None:
+            return
+        await self._bind_product_grant(
+            db, target_turn, ProductGrant(inherited.actor_id, inherited.authority_version),
+            inherited=inherited,
+        )
+
     async def user(self, user_id: str) -> User:
         async with self.sessions() as db:
             user = await db.get(User, user_id)
@@ -442,25 +475,31 @@ class Database:
     async def create_session(
         self, actor: User, body: NewSession, *, db: AsyncSession | None = None,
     ) -> Session:
-        model = body.model or self.settings.default_model
-        try:
-            self.settings.authorize_model(model, actor.role)
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from error
-        except PermissionError as error:
-            raise HTTPException(403, str(error)) from error
+        # A new conversation contains no inference request. Its first admitted
+        # graph sets Session.model; callers pinning a model must still qualify.
+        model = body.model or ""
+        if body.model is not None:
+            try:
+                self.settings.authorize_model(model, actor.role)
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from error
+            except PermissionError as error:
+                raise HTTPException(403, str(error)) from error
         async with self._admission_session(db) as transaction:
-            grant = await self._actor_product_grant(transaction, actor)
-            if grant is not None:
-                principal = await self._identity().authorize_admission(transaction, grant)
-                if body.visibility == "private" and not principal.individual and not principal.machine:
-                    raise HTTPException(403, "Private sessions require individual Google or Cloudflare sign-in.")
+            await self.authorize_new_session(transaction, actor, body.visibility)
             session = Session(
                 id=new_id(), owner_id=actor.id, title=body.title,
                 visibility=body.visibility, model=model,
             )
             transaction.add(session)
         return session
+
+    async def authorize_new_session(self, db: AsyncSession, actor: User, visibility: str) -> None:
+        grant = await self._actor_product_grant(db, actor)
+        if grant is not None:
+            principal = await self._identity().authorize_admission(db, grant)
+            if visibility == "private" and not principal.individual and not principal.machine:
+                raise HTTPException(403, "Private sessions require individual Google or Cloudflare sign-in.")
 
     async def list_sessions(self, actor: User, *, archived: bool = False, deleted: bool = False) -> list[Session]:
         async with self.sessions() as db:
@@ -589,12 +628,20 @@ class Database:
         delegated_authority: DelegatedAuthority | None = None,
         received_at: str | None = None,
         acceptance_submission_id: str | None = None,
+        entry_source: str = "chat",
+        entry_connections: tuple[str, ...] = (),
+        entry_schedule: Any = None,
+        entry_event: Any = None,
+        chat_launch: bool = False,
     ) -> Turn:
         admitted_at = now()
         body.validate_event(actor.id)
         if body.engineering_contract is not None:
             raise HTTPException(422, "Engineering contract terms require a goal set/edit command.")
-        fingerprint = body.request_fingerprint()
+        fingerprint = body.request_fingerprint(
+            entry_source=entry_source, entry_connections=entry_connections,
+            entry_schedule=entry_schedule, entry_event=entry_event,
+        )
         if db is not None:
             # Do not recover a conflicting receipt in an independent transaction.
             # The caller must roll back/retry its complete occurrence admission.
@@ -604,12 +651,18 @@ class Database:
                 delegated_authority=delegated_authority,
                 acceptance_submission_id=acceptance_submission_id,
                 received_at=received_at, admitted_at=admitted_at,
+                entry_source=entry_source, entry_connections=entry_connections,
+                entry_schedule=entry_schedule, entry_event=entry_event,
+                chat_launch=chat_launch,
             )
         if swarm_generated or automation_generated or delegated_authority is not None or acceptance_submission_id is not None:
             raise ValueError("Generated input requires its admission transaction.")
         try:
             return await self._submit(
                 actor, session_id, body, fingerprint, received_at=received_at, admitted_at=admitted_at,
+                entry_source=entry_source, entry_connections=entry_connections,
+                entry_schedule=entry_schedule, entry_event=entry_event,
+                chat_launch=chat_launch,
             )
         except IntegrityError:
             # Two requests can race the first lookup. The database's unique identity decides.
@@ -632,6 +685,11 @@ class Database:
         automation_generated: bool = False,
         delegated_authority: DelegatedAuthority | None = None,
         acceptance_submission_id: str | None = None,
+        entry_source: str = "chat",
+        entry_connections: tuple[str, ...] = (),
+        entry_schedule: Any = None,
+        entry_event: Any = None,
+        chat_launch: bool = False,
     ) -> Turn:
         if db is None and not swarm_generated and not automation_generated and delegated_authority is None:
             await self.prefetch_session_audiences(actor, [session_id])
@@ -645,7 +703,9 @@ class Database:
             ).values(auth_version=User.auth_version).returning(User.id))
             if authorized is None:
                 raise HTTPException(401, "Your access changed. Sign in again.")
-            mission = await self.swarms.admit(transaction, actor, session_id, body, generated=swarm_generated)
+            web_input = (chat_launch and entry_source == "chat" and not swarm_generated and not automation_generated
+                         and delegated_authority is None and acceptance_submission_id is None and body._event is None)
+            mission = await self.swarms.admit(transaction, actor, session_id, body, generated=swarm_generated, chat_launch=web_input)
             session = await (self.execution_session if swarm_generated or delegated_authority is not None
                              else self.allowed_session)(transaction, session_id, actor)
             locked = await transaction.scalar(update(Session).where(
@@ -656,6 +716,12 @@ class Database:
             await transaction.refresh(session)
             if await self.acceptance.reviewer(transaction, session_id) is not None:
                 raise HTTPException(403, "An assigned acceptance review cannot admit follow-ups or new authority.")
+            from .agent_graph_evidence_session import EVENT_KIND as EVIDENCE_SESSION_EVENT
+
+            if await transaction.scalar(select(Event.id).where(
+                Event.session_id == session_id, Event.kind == EVIDENCE_SESSION_EVENT,
+            ).limit(1)) is not None:
+                raise HTTPException(403, "An isolated graph visit cannot admit follow-ups or new authority.")
             await settle_failed_action_attempts(transaction, session_id)
             existing = await transaction.scalar(select(Turn).where(
                 Turn.session_id == session_id, Turn.actor_id == actor.id,
@@ -669,6 +735,47 @@ class Database:
                 if self.product_authority_enabled:
                     await self._check_product_turn(transaction, existing, product_grant)
                 return existing
+            from .agent_graph_contracts import (
+                GraphParameterRefusal,
+                parameters_for_entry,
+                resolve_launch_parameters,
+            )
+            from .agent_graph_instance import LaunchInputs, admitted_parameters, chat_instance, record_inputs
+
+            web_input = web_input and session.surface == "web"
+            dialog = web_input and mission is None
+            if web_input and body.reply_to is not None:
+                from .questions import can_reply_with_text, pending_questions, text_results
+
+                previous = await transaction.get(Turn, body.reply_to)
+                if (previous is None or previous.session_id != session_id or previous.id != session.active_turn
+                        or previous.actor_id != actor.id or previous.status != "waiting"):
+                    raise HTTPException(409, "That question is no longer waiting.")
+                if (body.graph is not None or body.selection is not None or body.parameters is not None
+                        or body.youtrack_issue is not None or body.attachments
+                        or body.connections and set(body.connections) != set(json.loads(previous.connections))):
+                    raise HTTPException(409, "An answer cannot change the pending process or its connections.")
+                pending = pending_questions(self, previous)
+                if pending is None or not can_reply_with_text(pending):
+                    raise HTTPException(409, "Answer the pending requests in their form.")
+                # Resume checks the original grant revisions and wait binding. A
+                # reply must not acquire the new-chat defaults or open another run.
+                return await self._resume(
+                    actor, session_id, previous.id, body.request_key, text_results(pending, body.prompt), fingerprint,
+                    received_at=received_at, admitted_at=admitted_at, transaction=transaction, reply=body,
+                )
+            instance = await chat_instance(self, transaction, session_id) if web_input else None
+            requested_graph, requested_model = body.graph, body.selection
+            issue = body.youtrack_issue
+            if instance is not None:
+                instance.check_request(body)
+                requested_graph, requested_model = instance.graph, instance.selection
+                issue = instance.inputs.youtrack_issue
+            if body.reply_to and body.parameters is not None:
+                raise HTTPException(409, "An answer cannot change the pending process.")
+            if issue != body.youtrack_issue:
+                body = body.model_copy(update={"youtrack_issue": issue})
+            pending_pin = None
             if acceptance_submission_id is not None:
                 from .acceptance_models import AcceptanceDispatch
                 submission, _ = await self.acceptance.load(transaction, acceptance_submission_id)
@@ -679,6 +786,7 @@ class Database:
                     or dispatch.state not in {"pending", "dispatched"} or body.graph is not None or body.selection is not None):
                     raise PermissionError("Only the host's pinned acceptance dispatcher may admit a system reviewer.")
                 revision = manifest = None
+                entry_node_id = None
                 model = session.model  # Host-owned reviewer session, not a task model selector.
             else:
                 if body.model is not None:
@@ -695,11 +803,16 @@ class Database:
                     ))
                     manifest = AgentGraphDefinition.model_validate_json(pending_pin.manifest)
                     self.graphs.validate_pinned(manifest, actor)
+                    entry_node_id = manifest.entry_node_id
                 else:
-                    revision, manifest = await self.graphs.resolve(
-                        transaction, actor, session_id, body.graph, body.selection,
+                    # A retained launch already owns its model, including no override.
+                    session_hint = None if instance is not None or swarm_generated else session_id
+                    revision, manifest, entry_node_id = await self.graphs.resolve(
+                        transaction, actor, session_hint, requested_graph, requested_model,
+                        entry_source=entry_source, entry_connections=entry_connections,
+                        entry_schedule=entry_schedule, entry_event=entry_event,
                     )
-                model = manifest.record_model(self.settings.default_model)
+                model = manifest.record_model(self.settings.default_model, entry_node_id)
                 member = await transaction.get(SwarmMember, session_id) if mission is not None else None
                 if member is not None and model != member.model:
                     raise HTTPException(409, "The graph entry must retain this swarm member's admitted model.")
@@ -717,10 +830,64 @@ class Database:
                     403, "Use a private web conversation for connected accounts. "
                     "Slack account export policies are not configured."
                 )
-            grants = await self.resolve_grants(
-                transaction, actor.id, body.connections, shared_session=context.visibility == "shared",
-                surface=context.surface,
-            )
+            if body.reply_to and pending_pin is not None:
+                pending_turn = await transaction.get(Turn, body.reply_to)
+                original_ids = json.loads(pending_turn.connections)
+                if body.connections and set(body.connections) != set(original_ids):
+                    raise HTTPException(409, "An answer cannot change the pending connections.")
+                grants = await self.resolve_grants(
+                    transaction, actor.id, original_ids, shared_session=context.visibility == "shared", surface=context.surface,
+                )
+            elif dialog:
+                from .agent_graph_connections import resolve_process_connections
+
+                grants = await resolve_process_connections(
+                    self, transaction, actor, revision, manifest, context,
+                    initial_ids=instance.connection_ids if instance else None, youtrack_issue=issue,
+                )
+                if body.connections and set(body.connections) != {grant.id for grant in grants}:
+                    raise HTTPException(422, "Chat connections are determined by the selected process.")
+            else:
+                grants = await self.resolve_grants(
+                    transaction, actor.id, list(instance.connection_ids) if instance else body.connections,
+                    shared_session=context.visibility == "shared",
+                    surface=context.surface,
+                )
+            try:
+                if pending_pin is not None:
+                    parameters = await admitted_parameters(self, transaction, pending_pin.root_turn_id)
+                elif instance is not None:
+                    parameters = instance.inputs.parameters
+                elif manifest is not None:
+                    external = entry_source != "chat" or automation_generated
+                    declarations = parameters_for_entry(manifest, entry_node_id) if external else manifest
+                    parameters = resolve_launch_parameters(declarations, body.parameters)
+                else:
+                    parameters = {}
+            except GraphParameterRefusal as error:
+                raise HTTPException(422, str(error)) from None
+            if manifest is not None and (manifest.require_youtrack_issue or body.youtrack_issue is not None):
+                from .youtrack_issue_scope import compatible_issue_node
+
+                if body.youtrack_issue is None and any(grant.kind == "youtrack" for grant in grants):
+                    raise HTTPException(422, "Select a YouTrack issue before using the YouTrack connection.")
+                if any(not compatible_issue_node(node, body.youtrack_issue) for node in manifest.nodes):
+                    raise HTTPException(422, "This graph uses nodes incompatible with issue-scoped runs.")
+            if body.youtrack_issue is not None:
+                from .goal_models import Goal
+                from .youtrack_issue_scope import check_issue_grant
+
+                if (manifest is None or self.product_connections is None
+                        or mission is not None or swarm_generated or automation_generated or delegated_authority is not None
+                        or body.reply_to is not None or len(grants) != 1):
+                    raise HTTPException(422, "An issue-scoped run requires one selected YouTrack grant and a new graph run.")
+                try:
+                    check_issue_grant(body.youtrack_issue, grants[0])
+                except (PermissionError, ValueError) as error:
+                    raise HTTPException(403, str(error)) from error
+                goal = await transaction.get(Goal, session_id)
+                if goal is not None and goal.status == "active":
+                    raise HTTPException(409, "Pause the active goal before starting an issue-scoped run.")
             if delegated_authority is not None and grants != delegated_authority.grants:
                 raise PermissionError("Connection access changed before delegation.")
             selected_ids = [grant.id for grant in grants]
@@ -730,13 +897,17 @@ class Database:
             ):
                 raise HTTPException(409, "That question is no longer waiting. Review the current conversation.")
             if active and active.status == "waiting" and (body.reply_to or body.mode == "asap"):
+                if body.youtrack_issue is not None or await self.graphs._has_issue_scope(transaction, active.id):
+                    raise HTTPException(
+                        409, "Answer the pending question in its form, or queue a separate new run.",
+                    )
                 from .questions import can_reply_with_text, pending_questions, text_results
                 pending = pending_questions(self, active)
                 eligible = (
                     not swarm_generated and not automation_generated and active.actor_id == actor.id
                     and active.model == model and not body.attachments
                     and revision is not None and manifest is not None
-                    and await self.graphs.matches_request(transaction, active.id, revision, manifest)
+                    and await self.graphs.matches_request(transaction, active.id, revision, manifest, parameters)
                     and set(json.loads(active.connections)) == set(selected_ids)
                     and can_reply_with_text(pending)
                 )
@@ -771,17 +942,22 @@ class Database:
                 # parent finishes. Retain its own immutable root before enqueue.
                 capability = await self.graphs.admit(
                     transaction, turn, revision, manifest, grants=grants, context=context,
+                    entry_node_id=entry_node_id,
+                    web_launch=(dialog and body.reply_to is None
+                                and not getattr(getattr(actor, "product_principal", None), "machine", False)),
                 )
-                if body.selection is not None:
+                if dialog and instance is None:
                     from .agent_graph_contracts import GraphReference
 
-                    entry = manifest.node(manifest.entry_node_id)
-                    admitted = getattr(entry, "selection", None)
-                    if admitted is not None:
-                        await self.graphs.persist_selection(
-                            transaction, session_id,
-                            GraphReference(id=revision.graph_id, revision=revision.revision), admitted,
-                        )
+                    reference = GraphReference(id=revision.graph_id, revision=revision.revision)
+                    prior, prior_model, _ = await self.graphs.stored_entry(transaction, session_id)
+                    model_override = body.selection or (prior_model if prior == reference and manifest.allow_entry_override else None)
+                    await self.graphs.persist_selection(transaction, session_id, reference, model_override)
+                if (dialog and instance is None) or manifest.parameters or issue is not None:
+                    record_inputs(
+                        self, transaction, turn, LaunchInputs(parameters=parameters, youtrack_issue=issue),
+                        start_instance=dialog and instance is None,
+                    )
             if body.mode == "asap" and session.active_turn and not automation_generated:
                 active = await transaction.get(Turn, session.active_turn)
                 same_authority = True
@@ -793,7 +969,7 @@ class Database:
                     )
                 if (
                     active and active.status == "running" and active.actor_id == actor.id
-                    and active.model == model
+                    and active.model == model and body.youtrack_issue is None
                     and set(json.loads(active.connections)) == set(selected_ids)
                     and same_authority
                     and await self.graphs.compatible_steering(transaction, active.id, turn.id)
@@ -850,10 +1026,15 @@ class Database:
                 if capability is not None:
                     blocked = set(capability.blocked_operations)
                     tools = {tool for tool in tools if tool not in blocked}
+                if body.youtrack_issue is not None or manifest.require_youtrack_issue:
+                    from .youtrack_issue_scope import issue_graph_operations
+
+                    tools = issue_graph_operations(tools, grants, body.youtrack_issue)
                 policy = GraphAuthorityPolicy(
                     models=tuple(sorted(models)),
                     tools=tuple(sorted(tools)), capability_pins=self.graphs.capability_pins(tuple(sorted(tools))),
                     grants=tuple(sorted(grant.id for grant in grants)),
+                    youtrack_issue=body.youtrack_issue,
                     deadline=datetime.fromisoformat(admission_row.deadline),
                     visits=manifest.limits.visits, transitions=manifest.limits.transitions,
                     model_steps=manifest.limits.model_steps, inference_requests=manifest.limits.inference_requests,
@@ -893,7 +1074,10 @@ class Database:
 
     async def admit_automation(
         self, db: AsyncSession, *, grant: ProductGrant, title: str, prompt: str,
-        graph, selection: ModelSelection | None, request_key: str, connections: list[str] | None = None, session_id: str | None = None,
+        graph, selection: ModelSelection | None, request_key: str, connections: list[str] | None = None,
+        session_id: str | None = None, entry_source: str = "chat",
+        entry_connections: tuple[str, ...] = (), entry_schedule: Any = None,
+        entry_event: Any = None,
     ) -> tuple[Session, Turn]:
         """Admit using the original owner grant in the caller's occurrence transaction.
 
@@ -923,8 +1107,12 @@ class Database:
             cast(Any, actor).product_grant = grant
             if graph is None:
                 raise HTTPException(409, "The saved schedule has no published graph; explicitly update its configuration.")
-            _, manifest = await self.graphs.resolve(db, actor, session_id or "", graph, selection)
-            model = manifest.record_model(self.settings.default_model)
+            _, manifest, entry_node_id = await self.graphs.resolve(
+                db, actor, session_id or "", graph, selection,
+                entry_source=entry_source, entry_connections=entry_connections,
+                entry_schedule=entry_schedule, entry_event=entry_event,
+            )
+            model = manifest.record_model(self.settings.default_model, entry_node_id)
             if session_id:
                 session = await self.automation_session(db, actor.id, session_id)
             else:
@@ -933,8 +1121,11 @@ class Database:
                 ), db=db)
                 session.surface = "automation"
             turn = await self.submit(actor, session.id, NewMessage(
-                prompt=prompt, graph=graph, selection=selection, request_key=request_key, connections=connections or [],
-            ), db=db, automation_generated=True)
+                prompt=prompt, graph=graph, selection=selection,
+                request_key=request_key, connections=connections or [],
+            ), db=db, automation_generated=True,
+                entry_source=entry_source, entry_connections=entry_connections,
+                entry_schedule=entry_schedule, entry_event=entry_event)
             await db.flush()
             return session, turn
 
@@ -1133,12 +1324,49 @@ class Database:
 
     async def prepare(
         self, turn_id: str, *, picked_up_at: str | None = None, invocation_id: str | None = None,
+        root_visit: int | None = None, parent_workflow_id: str | None = None,
+        check_caller: bool = False,
     ) -> PreparedTurn:
+        from .agent_graph_contracts import AgentNode
+
+        if invocation_id is not None and root_visit is not None:
+            raise PermissionError("A child invocation cannot prepare a root graph visit.")
         picked_up_at = picked_up_at or now()
         async with self.sessions.begin() as db:
             turn = await db.get(Turn, turn_id)
             if turn is None:
                 raise ValueError("Unknown turn.")
+            current_workflow = activity_workflow_id()
+            if current_workflow is not None:
+                if invocation_id is not None:
+                    expected_workflow = f"taskonaut-subworkflow:{turn_id}:{invocation_id}"
+                elif root_visit is not None:
+                    expected_workflow = f"taskonaut-root-visit:{turn_id}:{root_visit}"
+                else:
+                    expected_workflow = turn.workflow_id
+                if not expected_workflow or current_workflow != expected_workflow:
+                    raise PermissionError("The preparation caller does not own this turn or invocation.")
+            if check_caller:
+                if invocation_id is not None:
+                    from .agent_graph_models import AgentGraphInvocation, AgentGraphVisit
+
+                    invocation = await db.get(AgentGraphInvocation, invocation_id)
+                    caller = (
+                        await db.get(AgentGraphVisit, (turn_id, invocation.parent_visit))
+                        if invocation is not None else None
+                    )
+                    if caller is None:
+                        raise PermissionError("The invocation caller is unavailable.")
+                    expected_parent = (
+                        turn.workflow_id if caller.invocation_id is None
+                        else f"taskonaut-subworkflow:{turn_id}:{caller.invocation_id}"
+                    )
+                elif root_visit is not None:
+                    expected_parent = turn.workflow_id
+                else:
+                    expected_parent = None
+                if parent_workflow_id != expected_parent:
+                    raise PermissionError("The preparation does not match its Temporal parent.")
             actor = await db.get(User, turn.actor_id)
             if actor is None or not actor.enabled:
                 raise PermissionError("The requester no longer has access.")
@@ -1199,18 +1427,30 @@ class Database:
                 return await self.prepare_invocation(db, turn, session, scope, invocation_id)
             review = await self.acceptance.reviewer(db, session.id)
             graph_node = None
+            contract_outcomes = None
             if review is not None:
+                if root_visit is not None:
+                    raise PermissionError("An acceptance review has no root graph visit.")
                 scope.acceptance_review_id = review.submission_id
                 await self.acceptance.authorize_reviewer(db, scope)
             else:
-                from .agent_graph_contracts import AgentNode
                 from .agent_graph_models import AgentGraphAuthority
 
-                scope.graph, graph_node = await self.graphs.binding(db, turn.id)
+                scope.graph, graph_node = await self.graphs.binding(
+                    db, turn.id, root_visit=root_visit,
+                    dispatch_receipt=root_visit is not None,
+                )
                 assert scope.graph is not None
-                if isinstance(graph_node, AgentNode):
-                    scope.model = graph_node.selection.model
-                root_id = hashlib.sha256(f"graph-authority/root/{scope.graph.run_id}".encode()).hexdigest()
+                if root_visit is not None:
+                    # The root coordinator is the exact Temporal parent of a
+                    # dispatched visit; the child checks this after preparation.
+                    scope.caller_workflow_id = turn.workflow_id
+                if scope.graph.selection is not None:
+                    scope.model = scope.graph.selection.model
+                if isinstance(graph_node, AgentNode) and graph_node.outputs:
+                    definition = (await self.graphs.definition_for(db, turn.id))[1]
+                    contract_outcomes = definition.contract_outcomes(graph_node)
+                root_id = self.graphs.root_authority_identity(scope.graph.run_id)
                 if await db.get(AgentGraphAuthority, root_id) is not None:
                     scope.authority_id = root_id
             goal = await self.goals.authorize(db, turn)
@@ -1222,6 +1462,12 @@ class Database:
                 if inherited != grants:
                     raise PermissionError("The delegated task's original account permissions changed.")
                 grants = scope.grants = inherited
+            if root_visit is not None and isinstance(graph_node, AgentNode):
+                from .agent_graph_evidence_session import evidence_gates, isolated_preparation
+
+                definition = (await self.graphs.definition_for(db, turn.id))[1]
+                if gates := evidence_gates(definition, graph_node):
+                    return await isolated_preparation(db, self, scope, definition, graph_node, gates)
             if context.surface == "slack" and grants and self.product_connections is None:
                 raise PermissionError("Connected accounts are not enabled for Slack delivery.")
             if session.workspace and session.workspace_scope != scope.workspace_key:
@@ -1251,62 +1497,90 @@ class Database:
                     raise PermissionError("Connection access changed during preparation.")
                 if delegation or context.surface == "automation":
                     prepared.scope.execution_context = context
-                if (
-                    prepared.scope.graph is not None and scope.graph is not None
-                    and prepared.scope.graph != scope.graph
-                ):
-                    # The saved preparation authorized the visit it was created
-                    # for. Once the run cursor advanced, this visit's own binding
-                    # and model own dispatch, and a previous visit's deferred
-                    # answer never carries over. Same-visit retries keep the
-                    # saved preparation unchanged; begin's dispatch activity
-                    # persists the preparation it actually dispatches.
-                    prepared = replace(
-                        prepared,
-                        scope=replace(
-                            prepared.scope, graph=scope.graph, model=scope.model,
-                            history_segment=0,
-                        ),
-                        graph_node=graph_node,
-                        deferred_results=None,
-                    )
-                    turn.deferred_results = None
-                return prepared
-            if turn.deferred_results:
+                same_visit = root_visit is None or (
+                    prepared.scope.graph is not None
+                    and prepared.scope.graph.invocation_id is None
+                    and prepared.scope.graph.visit == root_visit
+                )
+                if same_visit:
+                    if (
+                        prepared.scope.graph is not None and scope.graph is not None
+                        and prepared.scope.graph != scope.graph
+                    ):
+                        # The saved preparation authorized the visit it was
+                        # created for. Once the run cursor advanced, this visit's
+                        # own binding and model own dispatch, and a previous
+                        # visit's deferred answer never carries over. Same-visit
+                        # retries keep the saved preparation unchanged; begin's
+                        # dispatch activity persists what it actually dispatches.
+                        prepared = replace(
+                            prepared,
+                            scope=replace(
+                                prepared.scope, graph=scope.graph, model=scope.model,
+                                history_segment=0,
+                            ),
+                            graph_node=graph_node,
+                            contract_outcomes=contract_outcomes,
+                            deferred_results=None,
+                        )
+                        turn.deferred_results = None
+                    return prepared
+                # Another root visit owns the single stored slot. Leave its
+                # conversation, workspace, deferred answer and subscriptions
+                # untouched and rebuild this visit's preparation below.
+            if turn.deferred_results and root_visit is None:
                 from .delegation import resumed_agents
                 scope.background_agents = list(await resumed_agents(self, db, scope))
                 scope.background_delegation = bool(scope.background_agents)
             conversation = None
-            if (
-                session.last_actor_id == actor.id and session.last_model == scope.model
-                and session.last_grants == grant_fingerprint(grants)
-                and session.conversation
-            ):
-                conversation = self.security.unseal(session.conversation).decode()
-            elif session.conversation:
-                conversation = await self.public_conversation(db, turn, scope)
+            if root_visit is None:
+                if (
+                    session.last_actor_id == actor.id and session.last_model == scope.model
+                    and session.last_grants == grant_fingerprint(grants)
+                    and session.conversation
+                ):
+                    conversation = self.security.unseal(session.conversation).decode()
+                elif session.conversation:
+                    conversation = await self.public_conversation(db, turn, scope)
             turn.status = "running"
             turn.accepted_at = turn.accepted_at or now()
             session.status = "running"
             prepared = PreparedTurn(
                 scope=scope,
                 prompt=self.security.unseal(turn.prompt).decode(),
+                # A parallel root visit owns its own conversation and workspace;
+                # the per-turn and per-session slots belong to another sibling.
                 conversation=conversation,
-                workspace=json.loads(session.workspace) if session.workspace else None,
+                workspace=json.loads(session.workspace)
+                if root_visit is None and session.workspace else None,
                 deferred_results=json.loads(self.security.unseal(turn.deferred_results))
-                if turn.deferred_results else None,
+                if root_visit is None and turn.deferred_results else None,
                 graph_node=graph_node if review is None else None,
+                contract_outcomes=contract_outcomes,
             )
-            turn.preparation = self.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
+            if root_visit is None:
+                # The single stored slot is the serial visit's checkpoint. A
+                # concurrent root visit must not overwrite it for its siblings.
+                turn.preparation = self.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
             from .performance import evidence
-            db.add(Event(**evidence(session.id, turn.id, "worker", picked_up_at)))
+            observation = evidence(session.id, turn.id, "worker", picked_up_at)
+            if root_visit is None:
+                db.add(Event(**observation))
+            else:
+                # Parallel root visits share one turn row; each visit keeps its
+                # own first-pickup receipt instead of colliding on the singleton.
+                observation["identity"] = f"{observation['identity']}:visit:{root_visit}"
+                if await db.scalar(select(Event.id).where(
+                    Event.identity == observation["identity"],
+                )) is None:
+                    db.add(Event(**observation))
             return prepared
 
     async def prepare_invocation(
         self, db: AsyncSession, turn: Turn, session: Session, scope: RunScope, invocation_id: str,
     ) -> PreparedTurn:
         """Prepare one pinned child from its frozen inputs; never the root turn."""
-        from .agent_graph_contracts import AgentNode, SubworkflowNode
+        from .agent_graph_contracts import AgentNode, SubworkflowNode, subworkflow_workflow_id
         from .agent_graph_models import AgentGraphVisit
 
         invocation, _plan, node = await self.graphs.require_invocation(db, turn.id, invocation_id)
@@ -1317,13 +1591,17 @@ class Database:
             raise PermissionError("The child invocation cursor changed during preparation.")
         scope.graph = binding
         scope.authority_id = invocation.authority_id
-        if isinstance(node, AgentNode):
-            scope.model = node.selection.model
+        if binding.selection is not None:
+            scope.model = binding.selection.model
         await self.authorize_scope(scope, db=db)
         await self.graphs.authorize_authority(db, scope)
         caller = await db.get(AgentGraphVisit, (binding.run_id, invocation.parent_visit))
         if caller is None:
             raise PermissionError("The child invocation has no caller visit.")
+        scope.caller_workflow_id = (
+            turn.workflow_id if caller.invocation_id is None
+            else subworkflow_workflow_id(binding.run_id, caller.invocation_id)
+        )
         caller_definition = (await self.graphs.definition_for(
             db, turn.id, invocation_id=caller.invocation_id,
         ))[1]
@@ -1338,6 +1616,10 @@ class Database:
                 raise PermissionError("The shared workspace belongs to another account context.")
             workspace = json.loads(session.workspace)
         prompt = self.graphs.child_prompt(node, self.graphs.invocation_inputs(invocation))
+        contract_outcomes = None
+        if isinstance(node, AgentNode) and node.outputs:
+            child_definition = (await self.graphs.definition_for(db, turn.id, invocation_id=invocation_id))[1]
+            contract_outcomes = child_definition.contract_outcomes(node)
         # The root turn row belongs to the caller; siblings must never share it.
         return PreparedTurn(
             scope=scope,
@@ -1345,6 +1627,7 @@ class Database:
             conversation=None,
             workspace=workspace,
             graph_node=node,
+            contract_outcomes=contract_outcomes,
             guidance_input_id=None,
         )
 
@@ -1376,11 +1659,14 @@ class Database:
 
     async def authorize_scope(
         self, scope: RunScope, *, input_id: str | None = None, db: AsyncSession | None = None,
+        settled_receipt: bool = False,
     ) -> list[Grant]:
         """Recheck live authority and return the grants read by this check."""
         if db is None:
             async with self.sessions() as transaction:
-                return await self.authorize_scope(scope, input_id=input_id, db=transaction)
+                return await self.authorize_scope(
+                    scope, input_id=input_id, db=transaction, settled_receipt=settled_receipt,
+                )
         else:
             actor = await db.get(User, scope.actor_id)
             turn = await db.get(Turn, scope.turn_id)
@@ -1398,9 +1684,16 @@ class Database:
             if scope.goal_contract != (self.goals.contract(goal) if goal else None):
                 raise PermissionError("The execution's admitted engineering goal contract changed.")
             session = await self.execution_session(db, scope.session_id, actor)
+            settled_child = (
+                settled_receipt and scope.graph is not None and scope.graph.invocation_id is None
+                and scope.graph.run_id != scope.turn_id and session.active_turn is None
+                and session.status == "completed" and turn.status == "completed"
+            )
             if (
-                session.active_turn != turn.id or session.status != "running" or turn.status != "running"
-                or turn.actor_id != actor.id or turn.session_id != session.id
+                turn.actor_id != actor.id or turn.session_id != session.id or (
+                    not settled_child
+                    and (session.active_turn != turn.id or session.status != "running" or turn.status != "running")
+                )
             ):
                 raise PermissionError("This execution has been stopped or superseded.")
             current = await self.scope_grants(db, scope, session)
@@ -1414,7 +1707,7 @@ class Database:
 
             graph_admission = await db.get(AgentGraphAdmission, turn.id)
             if graph_admission is not None:
-                root_id = hashlib.sha256(f"graph-authority/root/{graph_admission.root_turn_id}".encode()).hexdigest()
+                root_id = self.graphs.root_authority_identity(graph_admission.root_turn_id)
                 if (await db.get(AgentGraphAuthority, root_id) is not None
                         and (scope.graph is None or scope.authority_id is None
                              or scope.graph.run_id != graph_admission.root_turn_id)):
@@ -1423,34 +1716,42 @@ class Database:
                 from .agent_graph_contracts import (
                     AgentNode,
                     ConditionNode,
+                    DecisionNode,
                     DeterministicNode,
+                    EvidenceGateNode,
                     SubworkflowNode,
                     WaitNode,
                     WorkspaceNode,
                 )
 
-                node = await self.graphs.authorize(db, scope)
+                node = await self.graphs.authorize(db, scope, settled_receipt=settled_receipt)
                 if not isinstance(node, (
-                    AgentNode, ConditionNode, DeterministicNode, SubworkflowNode, WaitNode, WorkspaceNode,
+                    AgentNode, ConditionNode, DecisionNode, DeterministicNode, EvidenceGateNode,
+                    SubworkflowNode, WaitNode, WorkspaceNode,
                 )):
                     raise PermissionError("Retained authority is not enabled for this execution boundary.")
-                await self.graphs.authorize_authority(db, scope)
+                await self.graphs.authorize_authority(db, scope, settled_receipt=settled_receipt)
             return current
 
     async def authorize_goal_tool(
         self, scope: RunScope, name: str, args: dict[str, Any], *,
         input_id: str | None = None, grant_id: str | None = None, claim: bool = True,
+        continuation: bool = False,
     ) -> list[Grant]:
         """Authorize a concrete tool before dispatch; adapters supply resolved grant IDs.
 
         ``claim=False`` rechecks live authority and the engineering contract for
         an already claimed or confirmed effect without taking a new target claim.
+        ``continuation=True`` marks the server-verified reviewed-delivery
+        continuation, never a model call or a generic deterministic node.
         """
         grants = await self.authorize_scope(scope, input_id=input_id)
         if await self.acceptance.authorize_tool(scope, name, args):
             return grants
         admission = (
-            self.goals.authorize_tool(scope, name, args, grants, grant_id=grant_id)
+            self.goals.authorize_tool(
+                scope, name, args, grants, grant_id=grant_id, continuation=continuation,
+            )
             if scope.goal_contract is not None else
             self.goals.uncontracted_admission(scope, name, args, grant_id=grant_id)
         )

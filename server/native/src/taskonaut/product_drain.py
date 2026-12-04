@@ -10,13 +10,14 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from temporalio import activity
 
+from .agent_graph_models import AgentGraphAdmission
 from .inference_usage import InferenceUsage
 from .models import ComputerOperation, Effect, Turn, now
 from .product_drain_models import (
@@ -29,6 +30,7 @@ from .product_inference import ProductInferenceRequest
 from .product_role_authority import ProductRoleAuthority
 
 if TYPE_CHECKING:
+    from .agent_graph_contracts import GraphBinding
     from .runtime import Runtime
 
 DRAIN_VERSION = "taskonaut-product-maintenance-v1"
@@ -86,6 +88,66 @@ class DrainDecision:
     paused: bool
 
 
+async def checkpoint_owner(
+    db: AsyncSession, turn: Turn, workflow_id: str, graphs, state: ProductDrainState,
+) -> Literal["parent"] | GraphBinding | None:
+    """Only an admitted, unparked root may have a child finishing a visit."""
+    if workflow_id and workflow_id == turn.workflow_id:
+        return "parent"
+    prefix = f"taskonaut-root-visit:{turn.id}:"
+    if not turn.workflow_id or not workflow_id.startswith(prefix):
+        return await _subworkflow_owner(db, turn, workflow_id, graphs, state)
+    suffix = workflow_id[len(prefix):]
+    if not re.fullmatch(r"[1-9][0-9]*", suffix) or len(suffix) > 9:
+        return None
+    admission = await db.get(AgentGraphAdmission, turn.id)
+    if admission is None or admission.root_turn_id != turn.id or graphs is None:
+        return None
+    if state.paused:
+        receipt = await db.get(ProductDrainReceipt, (turn.id, state.generation))
+        if (state.generation == 0 or turn.status not in {"starting", "running"}
+                or (receipt is not None and receipt.phase == "parked")):
+            return None
+    try:
+        binding, _ = await graphs.binding(db, turn.id, root_visit=int(suffix), dispatch_receipt=True)
+    except PermissionError:
+        return None
+    return binding
+
+
+async def _subworkflow_owner(
+    db: AsyncSession, turn: Turn, workflow_id: str, graphs, state: ProductDrainState,
+) -> GraphBinding | None:
+    """Resolve an exact active subworkflow invocation, never a prefix alone."""
+    prefix = f"taskonaut-subworkflow:{turn.id}:"
+    if not workflow_id.startswith(prefix):
+        return None
+    invocation_id = workflow_id[len(prefix):]
+    if not re.fullmatch(r"[0-9a-f]{64}", invocation_id) or graphs is None:
+        return None
+    from .agent_graph_models import AgentGraphAdmission, AgentGraphInvocation
+
+    admission = await db.get(AgentGraphAdmission, turn.id)
+    if admission is None or admission.root_turn_id != turn.id:
+        return None
+    invocation = await db.get(AgentGraphInvocation, invocation_id)
+    if (
+        invocation is None or invocation.root_turn_id != turn.id
+        or invocation.state not in {"queued", "active"}
+    ):
+        return None
+    if state.paused:
+        receipt = await db.get(ProductDrainReceipt, (turn.id, state.generation))
+        if (state.generation == 0 or turn.status not in {"starting", "running"}
+                or (receipt is not None and receipt.phase == "parked")):
+            return None
+    try:
+        binding, _ = await graphs.binding(db, turn.id, invocation_id=invocation_id)
+    except PermissionError:
+        return None
+    return binding
+
+
 @dataclass(frozen=True)
 class PausePin:
     generation: int
@@ -121,11 +183,12 @@ class ProductDrainService:
     def __init__(
         self, *, sessions: Callable[[], async_sessionmaker[AsyncSession]],
         authority: Callable[[], ProductRoleAuthority | None],
-        native_schema: str, task_queue: str, maintenance_drain: bool = False,
+        native_schema: str, task_queue: str, maintenance_drain: bool = False, graphs=None,
     ):
         self.sessions, self.authority = sessions, authority
         self.native_schema, self.task_queue = native_schema, task_queue
         self.maintenance_drain = maintenance_drain
+        self.graphs = graphs
 
     def _observation_table(self, model):
         return model.__table__
@@ -139,6 +202,7 @@ class ProductDrainService:
             sessions=lambda: runtime.database.sessions, authority=lambda: product.authority,
             native_schema=config.native_schema or "", task_queue=config.native_task_queue,
             maintenance_drain=product.settings.maintenance_drain,
+            graphs=runtime.database.graphs,
         )
 
     async def admit(self, db: AsyncSession) -> bool:
@@ -315,15 +379,21 @@ class ProductDrainService:
         return (await db.scalar(effects)) or 0, request_count
 
     async def checkpoint(
-        self, turn_id: str, *, workflow_id: str, workflow_run_id: str, boundary: str,
+        self, turn_id: str, *, workflow_id: str, workflow_run_id: str, boundary: str, observe_only: bool = False,
     ) -> DrainDecision:
         async with self.sessions().begin() as db:
             state = await db.get(ProductDrainState, 1, with_for_update={"read": True})
             if state is None:
                 return DrainDecision(-1, True)  # Fail closed; no invented bootstrap/park receipt.
             turn = await db.get(Turn, turn_id)
-            if turn is None or turn.workflow_id != workflow_id:
+            if turn is None:
                 raise ProductDrainError("The maintenance checkpoint does not own this turn.")
+            owner = await checkpoint_owner(db, turn, workflow_id, self.graphs, state)
+            if owner is None:
+                raise ProductDrainError("The maintenance checkpoint does not own this turn.")
+            if owner != "parent" or observe_only:
+                # An active child or a coordinator with outstanding children cannot park the turn.
+                return DrainDecision(state.generation, state.paused)
             if not state.paused:
                 receipts = await db.scalars(select(ProductDrainReceipt).where(
                     ProductDrainReceipt.turn_id == turn_id,
@@ -550,7 +620,7 @@ class ProductDrainService:
 
 
 @activity.defn(name="taskonaut_product_drain_checkpoint_v1")
-async def drain_checkpoint(turn_id: str, boundary: str) -> DrainDecision:
+async def drain_checkpoint(turn_id: str, boundary: str, observe_only: bool = False) -> DrainDecision:
     from .runtime import current
 
     service = getattr(current(), "product_drain", None)
@@ -559,7 +629,7 @@ async def drain_checkpoint(turn_id: str, boundary: str) -> DrainDecision:
     info = activity.info()
     return await service.checkpoint(
         turn_id, workflow_id=info.workflow_id or "", workflow_run_id=info.workflow_run_id or "",
-        boundary=boundary,
+        boundary=boundary, observe_only=observe_only,
     )
 
 

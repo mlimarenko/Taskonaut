@@ -1,20 +1,21 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react"
-import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
-import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Textarea } from "@/components/ui/textarea"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import type { AgentGraphDefinitionOutput, AgentNodeOutput, ConnectionView, GraphLimitsOutput, ModelDescriptor } from "./generated/api"
+import { Button, Checkbox, Input, Textarea } from "@piping-space/ui"
+import type { AgentGraphDefinitionOutput, AgentNodeOutput, ConnectionView, GraphLimitsOutput, GraphPublication, ModelDescriptor } from "./generated/api"
 import { ModelSelectionControl } from "./model-selection"
 import { useI18n } from "./i18n"
 import { toolLabel } from "./tool-labels"
 import { connectionProviderLabel } from "./connection-instances"
-import { compoundLiteralError, graphToolRows, parseGraphNumber, renameGraphInput, setConnectorToolsDefault, setNodeToolGrant, toggleNodeTool, toolRefKey, updatePendingFields } from "./agent-graph-fields-model"
+import { compoundLiteralError, declaredTerminalMap, deliveryDraftValue, eligibleDeliveryRevision, graphToolRows, parseGraphNumber, renameGraphInput, setConnectorToolsDefault, setNodeToolGrant, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleNodeTool, toolRefKey, updatePendingFields } from "./agent-graph-fields-model"
+import { authoredParameters, type GraphParameter } from "./agent-graph-parameters-model"
+import { setGateDeciders, setGateSubject } from "./agent-graph-node-wiring-model"
 import { externalEventWaitDraft, externalEventWaitIssues } from "./agent-graph-editor-state"
+import { ExternalDecisionFields } from "./goal-policy-fields"
 export { createGraphNode, supportedGraphNodeKinds } from "./agent-graph-fields-model"
 
 type Node = AgentGraphDefinitionOutput["nodes"][number]
+type EvidenceGate = Extract<Node, { kind: "evidence_gate" }>
 type Tool = AgentNodeOutput["tools"][number]
 type Binding = Node["inputs"][string]
 const toolKey = toolRefKey
@@ -88,6 +89,63 @@ function usePendingField(report: PendingChange, fieldId: string) {
   return (pending: boolean) => report(id, fieldId, pending)
 }
 
+function DeliveryFields({ gate, definition, grants, publications, onChange, report }: {
+  gate: EvidenceGate; definition: AgentGraphDefinitionOutput; grants: readonly ConnectionView[]
+  publications: readonly GraphPublication[]; onChange: (gate: EvidenceGate) => void; report: PendingChange
+}) {
+  const { t } = useI18n(), id = useId()
+  const setPending = usePendingField(report, id)
+  const [draft, setDraft] = useState(() => ({
+    enabled: Boolean(gate.delivery), artifact: gate.delivery?.artifact_id ?? "",
+    process: gate.delivery ? `${gate.delivery.process_id}:${gate.delivery.process_revision}` : "",
+    grant: gate.delivery?.grant_id ?? "", project: gate.delivery?.project_id ?? "",
+    ref: gate.delivery?.target_ref ?? "", deadline: gate.delivery?.deadline ?? "",
+    externalMarker: gate.delivery?.external_decision.marker ?? "taskonaut-decision",
+    externalApprovers: gate.delivery?.external_decision.approvers.map(item => `${item.user_id} ${item.username}`).join("\n") ?? "",
+  }))
+  const eligibleGrants = grants.filter(grant => grant.source === "product" && grant.kind === "gitlab" && grant.enabled && !grant.read_only
+    && grant.available_operations.includes("gitlab_create_commit") && grant.available_operations.includes("gitlab_create_merge_request"))
+  const eligible = publications.filter(item => eligibleDeliveryRevision(item, draft.grant))
+  const terminalEdges = definition.edges.filter(edge => edge.source_node_id === gate.id && edge.on_outcome === gate.success_outcome)
+  const terminal = terminalEdges.length === 1 && terminalEdges[0].target_node_id === null
+  const artifacts = definition.artifact_outputs.filter(item => item.type === "text" && gate.subject.includes(item.id))
+  function valueOf(next: typeof draft): NonNullable<EvidenceGate["delivery"]> | null {
+    return deliveryDraftValue(next, terminal, artifacts.map(item => item.id), eligibleGrants.map(item => item.id), publications, Date.now())
+  }
+  useEffect(() => {
+    setPending(draft.enabled && valueOf(draft) === null)
+  })
+  function change(patch: Partial<typeof draft>) {
+    const next = { ...draft, ...patch }
+    setDraft(next)
+    const value = valueOf(next)
+    setPending(next.enabled && value === null)
+    if (!next.enabled || value) {
+      const rework = !next.enabled && gate.rework?.return_process
+        ? { ...gate.rework, return_process: null }
+        : gate.rework
+      onChange({ ...gate, delivery: value ?? undefined, rework })
+    }
+  }
+  return <section className="agent-graph-node-fields">
+    <h3>{t("graphFields.deliveryTitle")}</h3>
+    <label className="agent-graph-check"><Checkbox id={id} checked={draft.enabled} onChange={event => change({ enabled: event.target.checked })} /><span>{t("graphFields.deliveryEnable")}</span></label>
+    <p className="ns-muted">{t("graphFields.deliveryHint")}</p>
+    {draft.enabled && <>
+      {!terminal && <p role="alert">{t("graphFields.deliveryTerminal")}</p>}
+      <Choice label={t("graphFields.deliveryArtifact")} value={draft.artifact} options={artifacts.map(item => ({ value: item.id, label: `${item.name} · ${item.id}` }))} onChange={artifact => change({ artifact })} hint={artifacts.length ? undefined : t("graphFields.deliveryNoArtifact")} />
+      <GrantSelect grants={eligibleGrants} operation="gitlab_create_commit" value={draft.grant || null} allowAny={false} label={t("graphFields.deliveryGrant")} onChange={grant => change({ grant: grant ?? "", process: "" })} />
+      <Choice label={t("graphFields.deliveryProcess")} value={draft.process} options={eligible.map(item => ({ value: `${item.graph.id}:${item.graph.revision}`, label: `${item.definition.name} · ${item.graph.revision}` }))} onChange={process => change({ process })} hint={eligible.length ? undefined : t("graphFields.deliveryNoProcess")} />
+      <TextField label={t("graphFields.deliveryProject")} value={draft.project} onChange={project => change({ project })} required />
+      <TextField label={t("graphFields.deliveryRef")} value={draft.ref} onChange={ref => change({ ref })} required />
+      <TextField label={t("graphFields.deliveryDeadline")} value={draft.deadline} onChange={deadline => change({ deadline })} required />
+      <ExternalDecisionFields marker={draft.externalMarker} approvers={draft.externalApprovers}
+        onMarkerChange={externalMarker => change({ externalMarker })} onApproversChange={externalApprovers => change({ externalApprovers })} />
+      {valueOf(draft) === null && <p role="status">{t("graphFields.deliveryIncomplete")}</p>}
+    </>}
+  </section>
+}
+
 function CompoundValue({ value, onChange, report }: { value: unknown; onChange: (value: unknown) => void; report: PendingChange }) {
   const { t } = useI18n()
   const [text, setText] = useState(() => JSON.stringify(value, null, 2))
@@ -108,17 +166,36 @@ function CompoundValue({ value, onChange, report }: { value: unknown; onChange: 
   }} />{error && <p role="alert">{t(error === "precision" ? "graphFields.preciseNumber" : "graphFields.invalidJson")}</p>}</div>
 }
 
-function BindingFields({ binding, nodes, onChange, report, pending, stringOnly = false }: { binding: Binding; nodes: Node[]; onChange: (value: Binding) => void; report: PendingChange; pending: boolean; stringOnly?: boolean }) {
+function BindingFields({ binding, nodes, parameters, onChange, report, pending, stringOnly = false }: { binding: Binding; nodes: Node[]; parameters: readonly GraphParameter[]; onChange: (value: Binding) => void; report: PendingChange; pending: boolean; stringOnly?: boolean }) {
   const { t } = useI18n()
   const literalType = binding.kind === "literal" ? binding.value === null ? "null" : typeof binding.value === "object" ? "compound" : typeof binding.value : "string"
   const source = binding.kind === "reference" ? nodes.find(item => item.id === binding.node_id) : undefined
+  const parameter = binding.kind === "input" ? parameters.find(item => item.key === binding.key) : undefined
+  const parameterUsable = parameter !== undefined && (!stringOnly || parameter.type === "string")
+  const parameterOptions = (stringOnly ? parameters.filter(item => item.type === "string") : parameters)
+    .map(item => ({ value: item.key, label: `${item.label} · ${item.key}` }))
   return <div className="agent-graph-binding">
-    <Choice label={t("graphFields.binding")} value={binding.kind} disabled={pending} options={[{ value: "literal", label: t("graphFields.literal") }, { value: "reference", label: t("graphFields.reference") }, { value: "input", label: t("graphFields.context") }]} onChange={kind => {
+    <Choice label={t("graphFields.binding")} value={parameterUsable ? "parameter" : binding.kind} disabled={pending} options={[
+      { value: "literal", label: t("graphFields.literal") },
+      { value: "reference", label: t("graphFields.reference") },
+      ...(parameterOptions.length ? [{ value: "parameter", label: t("parameters.binding") }] : []),
+      { value: "input", label: t("graphFields.context") },
+    ]} onChange={kind => {
       if (kind === "literal") onChange({ kind, value: "" })
+      else if (kind === "parameter") onChange({ kind: "input", key: parameterOptions[0]?.value ?? "" })
       else if (kind === "input") onChange({ kind, key: "" })
       else if (kind === "reference") onChange({ kind, node_id: nodes[0]?.id ?? "", field: nodes[0]?.outputs[0] ?? "" })
     }} />
-    {binding.kind === "input" && <><TextField label={t("graphFields.contextKey")} value={binding.key} maxLength={100} onChange={key => onChange({ ...binding, key })} /><p className="ns-muted">{t("graphFields.contextHelp")}</p></>}
+    {binding.kind === "input" && parameterUsable && <>
+      <Choice label={t("parameters.binding")} value={binding.key} options={parameterOptions} onChange={key => onChange({ ...binding, key })} />
+      <p className="ns-muted">{t("parameters.bindingHelp")}</p>
+    </>}
+    {binding.kind === "input" && !parameterUsable && <>
+      <TextField label={t("graphFields.contextKey")} value={binding.key} maxLength={100} onChange={key => onChange({ ...binding, key })} />
+      {parameter && <p role="alert">{t("parameters.workspaceStringOnly")}</p>}
+      <p className="ns-muted">{t("graphFields.contextHelp")}</p>
+    </>
+    }
     {binding.kind === "reference" && <>
       <Choice label={t("graphFields.refNode")} value={binding.node_id} options={nodes.map(item => ({ value: item.id, label: `${item.label} · ${item.id}` }))} onChange={node_id => onChange({ ...binding, node_id })} />
       <Choice label={t("graphFields.refOutput")} value={binding.field} options={(source?.outputs ?? []).filter(Boolean).map(value => ({ value, label: value }))} onChange={field => onChange({ ...binding, field })} />
@@ -157,14 +234,18 @@ function Mapping({ label, value, outcomes, onChange, optional = false, hint }: {
   ]} onChange={value => onChange(value === "__none__" ? null : value)} />
 }
 
-export function GraphNodeFields({ node, nodes, graphLimits, models, tools, grants, onChange, onPendingChange }: {
+export function GraphNodeFields({ node, nodes, definition, graphLimits, models, tools, grants, deliveryGrants = [], publications = [], onChange, onDefinitionChange, onPendingChange }: {
   node: Node
   nodes: Node[]
+  definition: AgentGraphDefinitionOutput
   graphLimits: GraphLimitsOutput
   models: readonly ModelDescriptor[]
   tools: readonly Tool[]
   grants: readonly ConnectionView[]
+  deliveryGrants?: readonly ConnectionView[]
+  publications?: readonly GraphPublication[]
   onChange: (node: Node) => void
+  onDefinitionChange: (definition: AgentGraphDefinitionOutput) => void
   /** Reports pending fields with the one control the operator has to finish. */
   onPendingChange?: (pending: boolean, fieldId: string | null) => void
 }) {
@@ -188,9 +269,128 @@ export function GraphNodeFields({ node, nodes, graphLimits, models, tools, grant
   const rowIds = useRef(new Map<string, number>())
   const nextRowId = useRef(0)
   useEffect(() => () => { if (pendingFields.current.size) pendingCallback.current?.(false, null) }, [])
-  if (node.kind === "subworkflow") return <div className="agent-graph-node-fields"><p role="status">{t("graphFields.subworkflow")}</p><TextField label={t("graphFields.id")} value={node.id} readOnly /><TextField label={t("graphFields.name")} value={node.label} readOnly /><TextField label={t("graphFields.childGraph")} value={node.graph_id} readOnly /><TextField label={t("graphFields.childRevision")} value={node.revision === null ? t("graphFields.none") : String(node.revision)} readOnly /></div>
+  if (node.kind === "subworkflow") {
+    const failureMaps = Object.entries(node.terminal_maps).flatMap(([edgeId, value]) => {
+      const map = declaredTerminalMap(value)
+      return map?.outcome === "failure" ? [[edgeId, map] as const] : []
+    })
+    return <div className="agent-graph-node-fields">
+      <p role="status">{t("graphFields.subworkflow")}</p>
+      <TextField label={t("graphFields.id")} value={node.id} readOnly />
+      <TextField label={t("graphFields.name")} value={node.label} readOnly />
+      <TextField label={t("graphFields.childGraph")} value={node.graph_id} readOnly />
+      <TextField label={t("graphFields.childRevision")} value={node.revision === null ? t("graphFields.none") : String(node.revision)} readOnly />
+      <NumberField label={t("graphFields.attempts")} value={node.max_attempts} min={1} max={8}
+        onChange={value => onChange(setSubworkflowMaxAttempts(node, value))}
+        hint={t("graphFields.maxAttemptsHelp")} />
+      <section className="agent-graph-tools"><h3>{t("graphFields.rework")}</h3>
+        <p className="ns-muted">{t("graphFields.reworkHelp")}</p>
+        {failureMaps.length === 0 && <p className="ns-muted">{t("graphFields.reworkNoFailure")}</p>}
+        {failureMaps.map(([edgeId, map]) => <label className="agent-graph-check" key={edgeId}>
+          <Checkbox checked={map.rework === true} disabled={node.max_attempts < 2}
+            onChange={event => onChange(setSubworkflowTerminalRework(node, edgeId, event.target.checked))} />
+          <span>{t("graphFields.reworkEdge", { edge: edgeId })}</span>
+        </label>)}
+        <p className="ns-muted" role="status">
+          {node.max_attempts < 2 ? t("graphFields.reworkStopped") : t("graphFields.reworkStop", { attempts: node.max_attempts })}
+        </p>
+      </section>
+    </div>
+  }
+  if (node.kind === "decision") return <div className="agent-graph-node-fields">
+    <p role="status">{t("graphFields.decisionReadOnly")}</p>
+    <TextField label={t("graphFields.id")} value={node.id} readOnly />
+    <TextField label={t("graphFields.name")} value={node.label} readOnly />
+    <TextField label={t("graphFields.decisionAlias")} value={node.selection.model} readOnly />
+    <div className="ns-field"><Label htmlFor={`${id}-decision-instructions`}>{t("graphs.nodeInstructions")}</Label><Textarea id={`${id}-decision-instructions`} value={node.instructions} readOnly rows={4} /></div>
+    <section><h3>{t("graphFields.decisionChoices")}</h3>{Object.entries(node.choices).map(([outcome, description]) => <TextField key={outcome} label={outcome} value={typeof description === "string" ? description : JSON.stringify(description)} readOnly />)}</section>
+  </div>
+  if (node.kind === "evidence_gate") {
+    const gate: EvidenceGate = node
+    const update = (next: EvidenceGate) => onDefinitionChange({ ...definition, nodes: definition.nodes.map(item => item.id === gate.id ? next : item) })
+    const producerLabel = (nodeId: string) => definition.nodes.find(item => item.id === nodeId)?.label ?? nodeId
+    const taken = new Set(definition.nodes.flatMap(item => item.kind === "evidence_gate" && item.id !== gate.id ? item.deciders : []))
+    const agents = definition.nodes.filter(item => item.kind === "agent" && item.id !== gate.id && item.id !== definition.entry_node_id)
+    const requiredMax = Math.max(1, gate.deciders.length)
+    const subjects = new Set(definition.artifact_outputs.filter(item => gate.subject.includes(item.id)).map(item => item.node_id))
+    for (const consumer of subjects) {
+      for (const need of definition.needs) if (need.node_id === consumer) subjects.add(need.source_node_id)
+    }
+    const rework = gate.rework
+    const selected = rework?.from_nodes ?? []
+    const retryOptions = definition.nodes.filter(item =>
+      selected.includes(item.id) || (item.kind === "agent" && subjects.has(item.id) && !gate.deciders.includes(item.id)),
+    )
+    const processKey = ({ id, revision }: GraphPublication["graph"]) => `${id}@${revision}`
+    const returnProcesses = publications.filter(({ definition: candidate }) =>
+      candidate.entries.some(entry => entry.enabled && entry.kind === "api")
+      && candidate.parameters.some(parameter => parameter.key === "return_to" && parameter.type === "string"
+        && parameter.required && parameter.choices.length && parameter.choices.every(step => typeof step === "string" && selected.includes(step)))
+      && candidate.nodes.some(item => item.kind === "evidence_gate")
+      && !candidate.nodes.some(item => item.kind === "evidence_gate" && item.delivery),
+    )
+    return <div className="agent-graph-node-fields">
+      <TextField label={t("graphFields.name")} value={gate.label} maxLength={200} onChange={label => update({ ...gate, label })} />
+      <p className="ns-muted">{t("graphFields.gateHelp")}</p>
+      <section className="agent-graph-node-fields">
+        <h3>{t("graphFields.gateSubject")}</h3>
+        <p className="ns-muted">{t("graphFields.gateSubjectHelp")}</p>
+        {definition.artifact_outputs.length ? definition.artifact_outputs.map(artifact => <label className="agent-graph-check" key={artifact.id}>
+          <Checkbox checked={gate.subject.includes(artifact.id)} onChange={event => onDefinitionChange(setGateSubject(
+            definition, gate.id, event.target.checked ? [...gate.subject, artifact.id] : gate.subject.filter(id => id !== artifact.id),
+          ))} />
+          <span>{artifact.name}<small>{artifact.id} · {producerLabel(artifact.node_id)}</small></span>
+        </label>) : <p className="agent-graph-wiring-empty">{t("graphFields.gateSubjectEmpty")}</p>}
+      </section>
+      <section className="agent-graph-node-fields">
+        <h3>{t("graphFields.gateDeciders")}</h3>
+        <p className="ns-muted">{t("graphFields.gateDecidersHelp")}</p>
+        {agents.length ? agents.map(agent => {
+          const used = taken.has(agent.id) && !gate.deciders.includes(agent.id)
+          return <label className="agent-graph-check" key={agent.id} title={used ? t("graphFields.gateDeciderTaken") : undefined}>
+            <Checkbox checked={gate.deciders.includes(agent.id)} disabled={used} onChange={event => onDefinitionChange(setGateDeciders(
+              definition, gate.id, event.target.checked ? [...gate.deciders, agent.id] : gate.deciders.filter(id => id !== agent.id),
+            ))} />
+            <span>{agent.label}<small>{agent.id}</small>{used && <small>{t("graphFields.gateDeciderTaken")}</small>}</span>
+          </label>
+        }) : <p className="agent-graph-wiring-empty">{t("graphFields.gateDecidersEmpty")}</p>}
+      </section>
+      <NumberField label={t("graphFields.gateRequired")} value={gate.required_decisions} min={1} max={requiredMax} hint={t("graphFields.gateRequiredHelp")}
+        onChange={required_decisions => update({ ...gate, required_decisions })} />
+      <label className="agent-graph-check"><Checkbox checked={gate.distinct_model} onChange={event => update({ ...gate, distinct_model: event.target.checked })} /><span>{t("graphFields.gateDistinctModel")}</span></label>
+      <p className="ns-muted">{t("graphFields.gateDistinctModelHelp")}</p>
+      <DeliveryFields gate={gate} definition={definition} grants={deliveryGrants} publications={publications} onChange={update} report={reportPending} />
+      <section className="agent-graph-node-fields">
+        <h3>{t("graphFields.gateRework")}</h3>
+        <p className="ns-muted">{t("graphFields.gateReworkHelp")}</p>
+        {retryOptions.length === 0 && <p className="agent-graph-wiring-empty">{t("graphFields.gateReworkEmpty")}</p>}
+        {retryOptions.map(item => <label className="agent-graph-check" key={item.id}>
+          <Checkbox checked={selected.includes(item.id)} disabled={!selected.includes(item.id) && selected.length >= 8}
+            onChange={event => {
+              const from_nodes = event.target.checked ? [...selected, item.id] : selected.filter(id => id !== item.id)
+              update({ ...gate, rework: from_nodes.length ? { ...rework, from_nodes, max_attempts: rework?.max_attempts ?? 2 } : null })
+            }} />
+          <span>{item.label}{selected[0] === item.id && <small>{t("graphFields.gateReworkDefault")}</small>}</span>
+        </label>)}
+        {rework && <NumberField label={t("graphFields.gateReworkAttempts")} value={rework.max_attempts}
+          min={2} max={8} onChange={max_attempts => update({ ...gate, rework: { ...rework, max_attempts } })} />}
+        {rework && gate.delivery && <Choice label={t("graphFields.gateReturnProcess")}
+          value={rework.return_process ? processKey(rework.return_process) : "__none__"}
+          options={[{ value: "__none__", label: t("graphFields.none") }, ...returnProcesses.map(item => ({
+            value: processKey(item.graph), label: `${item.definition.name} · ${t("graphs.revision", { number: item.graph.revision })}`,
+          }))]} onChange={value => {
+            const process = returnProcesses.find(item => processKey(item.graph) === value)?.graph
+            if (value !== "__none__" && !process) return
+            update({ ...gate, rework: { ...rework, return_process: process ?? null } })
+          }}
+          hint={t("graphFields.gateReturnProcessHelp")} />}
+      </section>
+      <p className="ns-muted">{t("graphFields.gateJsonHelp")}</p>
+    </div>
+  }
   const usedTools = node.kind === "agent" ? node.tools : []
   const allTools = graphToolRows(tools, usedTools)
+  const parameters = authoredParameters(definition)
   const changeInputs = (inputs: Node["inputs"]) => onChange({ ...node, inputs })
   const availableNodes = nodes.filter(item => item.id !== node.id)
   const operations = tools.filter(tool => tool.kind === "connector").map(tool => ({ value: tool.operation, label: tool.operation }))
@@ -203,7 +403,7 @@ export function GraphNodeFields({ node, nodes, graphLimits, models, tools, grant
         <p id={`${id}-instructions-help`} className="ns-field-hint">{t("editor.agentTaskHelp")}</p>
       </div>
       <section className="agent-graph-tools"><h3>{t("graphFields.tools")}</h3>
-        <label className="agent-graph-check"><Checkbox checked={node.connector_tools_default === true} onCheckedChange={value => onChange(setConnectorToolsDefault(node, value === true))} /><span>{t("graphFields.allConnectorTools")}</span></label>
+        <label className="agent-graph-check"><Checkbox checked={node.connector_tools_default === true} onChange={event => onChange(setConnectorToolsDefault(node, event.target.checked))} /><span>{t("graphFields.allConnectorTools")}</span></label>
         <p className="ns-muted">{t("graphFields.allConnectorToolsHelp")}</p>
         {node.connector_tools_default === true && <p className="ns-muted">{t("graphFields.connectorToolsLocked")}</p>}
         <div className="agent-graph-tool-list">{allTools.map(tool => {
@@ -214,7 +414,7 @@ export function GraphNodeFields({ node, nodes, graphLimits, models, tools, grant
           : !tools.some(item => toolKey(item) === key)
         const grantedByDefault = node.connector_tools_default === true && tool.kind === "connector"
         return <div className="agent-graph-tool" key={key}>
-          <label className="agent-graph-check"><Checkbox checked={grantedByDefault || checked} disabled={grantedByDefault} onCheckedChange={value => onChange(toggleNodeTool(node, tool, value === true))} /><span>{unavailable ? t("graphFields.toolUnavailable", { name: displayTool(tool) }) : displayTool(tool)}</span></label>
+          <label className="agent-graph-check"><Checkbox checked={grantedByDefault || checked} disabled={grantedByDefault} onChange={event => onChange(toggleNodeTool(node, tool, event.target.checked))} /><span>{unavailable ? t("graphFields.toolUnavailable", { name: displayTool(tool) }) : displayTool(tool)}</span></label>
           {tool.kind === "connector" && <GrantSelect grants={grants} operation={tool.operation} value={tool.grant_id ?? null}
             onChange={grant_id => onChange(setNodeToolGrant(node, tool, grant_id))} allowAny disabled={grantedByDefault || !checked} active={checked && !unavailable}
             label={t("graphFields.grantAccount")} ariaLabel={`${t("graphFields.grantAccount")} · ${tool.operation}`} />}
@@ -274,7 +474,7 @@ export function GraphNodeFields({ node, nodes, graphLimits, models, tools, grant
                 rowIds.current.delete(rowKey)
                 changeInputs(renameGraphInput(node.inputs, name, next))
               }} />
-              <BindingFields binding={binding} nodes={availableNodes} report={reportPending} pending={pending} stringOnly={node.kind === "workspace"} onChange={value => changeInputs({ ...node.inputs, [name]: value })} />
+              <BindingFields binding={binding} nodes={availableNodes} parameters={parameters} report={reportPending} pending={pending} stringOnly={node.kind === "workspace"} onChange={value => changeInputs({ ...node.inputs, [name]: value })} />
               <Button type="button" variant="outline" onClick={() => { const inputs = { ...node.inputs }; delete inputs[name]; rowIds.current.delete(rowKey); changeInputs(inputs) }}>{t("graphFields.remove")}</Button>
             </div>
           })}
@@ -356,7 +556,7 @@ function WaitFields({ node, onChange, operations, grants }: { node: Extract<Node
       <p className="ns-muted">{t("graphFields.eventResourceHelp")}</p>
       <TextField label={t("graphFields.eventVersion")} value={wait.version} maxLength={80} onChange={version => onChange({ ...node, wait: { ...wait, version } })} />
       <p className="ns-muted">{t("graphFields.eventVersionHelp")}</p>
-      <label className="agent-graph-check"><Checkbox checked={wait.include_body} onCheckedChange={value => onChange({ ...node, wait: { ...wait, include_body: value === true } })} /><span>{t("graphFields.eventIncludeBody")}<small>{t("graphFields.eventIncludeBodyHelp")}</small></span></label>
+      <label className="agent-graph-check"><Checkbox checked={wait.include_body} onChange={event => onChange({ ...node, wait: { ...wait, include_body: event.target.checked } })} /><span>{t("graphFields.eventIncludeBody")}<small>{t("graphFields.eventIncludeBodyHelp")}</small></span></label>
       <NumberField label={t("graphFields.eventMaxCycles")} value={wait.max_cycles} max={256} onChange={max_cycles => onChange({ ...node, wait: { ...wait, max_cycles } })} />
       <p className="ns-muted">{t("graphFields.eventMaxCyclesHelp")}</p>
       {externalIssues.length > 0 && <p role="alert">{t("graphFields.eventWaitIncomplete", {

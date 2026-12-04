@@ -22,7 +22,7 @@ from .agent_graph_contracts import (
 from .agent_graph_models import AgentGraphAdmission, AgentGraphVisit
 from .agent_graph_service import _persisted_manifest
 from .contracts import RunScope
-from .models import Event, Turn, User
+from .models import Event, User
 from .product_automation_models import (
     ProductAutomationBinding,
     ProductAutomationOccurrence,
@@ -376,10 +376,8 @@ class GraphWaits:
                 raise PermissionError("The admitted graph is unavailable.")
             definition = _persisted_manifest(admission.manifest)
             previous = await graphs.previous_outputs(db, binding, definition)
-            turn = await db.get(Turn, scope.turn_id)
-            prompt = self.database.security.unseal(turn.prompt).decode() if turn and turn.prompt else ""
             try:
-                inputs = graphs.resolve_inputs(node, previous, prompt, definition)
+                inputs = await graphs.resolve_node_inputs(db, scope, node, previous, definition)
             except (ValueError, KeyError, TypeError):
                 return complete("unavailable")
             from app.capabilities import descriptor_for

@@ -1,17 +1,19 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { GraphPublication, ModelDescriptor } from "./generated/api"
+import type { GraphPublication, ModelDescriptor, ModelSelectionInput } from "./generated/api"
 import {
-  availableGraphDraft, clearGraphDraft, decodeGraphDraft, graphChoices, graphDraftStorageKey, readGraphDraft, resolveEntryChoice,
-  selectGraphEntry, visibleGraphChoices, writeGraphDraft, type DraftStorage,
+  clearGraphDraft, decodeGraphDraft, graphChoices, graphDraftStorageKey, graphLibraryOrder, graphRecoveryNeeded, graphSubmission, readGraphDraft,
+  resolveAuthoredSelection, resolveGraphSelection, selectGraphEntry, visibleGraphChoices, writeGraphDraft, type DraftStorage,
 } from "./agent-graph-selection-state.ts"
 
 type Entry = GraphPublication["definition"]["nodes"][number]
 
 const model: ModelDescriptor = {
   alias: "preview-model", label: "Preview model", provider: "preview", model_id: "preview",
-  transport: "litellm", supported_efforts: ["low"], default_effort: null, capability_source: null,
+  transport: "litellm", protocol: "responses", supported_efforts: ["low"],
+  default_effort: null, capability_source: null, decision_output_tokens: null,
 }
+const decisionModel: ModelDescriptor = { ...model, alias: "decisions-alias", protocol: "decisions", decision_output_tokens: 32, supported_efforts: [] }
 
 function entry(kind: Entry["kind"]): Entry {
   const base = {
@@ -20,6 +22,7 @@ function entry(kind: Entry["kind"]): Entry {
   }
   switch (kind) {
     case "agent": return { ...base, kind, selection: { model: model.alias, effort: null }, instructions: "", tools: [], context: null, connector_tools_default: false, connector_reads_only: false }
+    case "decision": return { ...base, kind, selection: { model: "decisions-alias", effort: null }, instructions: "Choose", outcomes: ["yes", "no"], choices: { yes: "Proceed", no: "Stop" } }
     case "deterministic": return { ...base, kind, operation: "preview.read", grant_id: "preview-grant", success_outcome: "success", error_outcome: null }
     case "condition": return {
       ...base, kind, predicate: "True", outcomes: ["true", "false", "missing", "error"],
@@ -44,7 +47,11 @@ function entry(kind: Entry["kind"]): Entry {
     case "subworkflow": return {
       ...base, kind, graph_id: "child", revision: 1, fan_out: null, terminal_maps: {},
       outcomes: ["success", "failure"], success_outcome: "success", failure_outcome: "failure",
-      on_error: "collect", workspace: "none",
+      on_error: "collect", workspace: "none", max_attempts: 1,
+    }
+    case "evidence_gate": return {
+      ...base, kind, subject: [], deciders: ["decider"], required_decisions: 1, distinct_model: false,
+      outcomes: ["approved", "blocked"], success_outcome: "approved", blocked_outcome: "blocked",
     }
   }
 }
@@ -56,7 +63,7 @@ function publication(node: Entry, allowOverride = true): GraphPublication {
     definition: {
       id: `${node.kind}-graph`, name: "Preview graph", entry_node_id: node.id, nodes: [node],
       edges: node.outcomes.map(outcome => ({ id: `edge-${outcome}`, source_node_id: node.id, on_outcome: outcome, target_node_id: null })),
-      allow_entry_override: allowOverride, system_policy: "native-v1", result_contract: null,
+      allow_entry_override: allowOverride, require_youtrack_issue: false, system_policy: "native-v1", result_contract: null, entries: [], artifact_outputs: [], needs: [], parameters: [],
       limits: { visits: 1, transitions: 1, model_steps: 1, inference_requests: 1, tool_calls: 1, deadline_seconds: 60 },
     },
   }
@@ -73,7 +80,22 @@ for (const kind of ["deterministic", "condition", "workspace", "wait"] as const)
   })
 }
 
-for (const kind of ["subworkflow"] as const) {
+test("decision entry retains its pinned alias and ignores an agent override", () => {
+  const graph = publication(entry("decision"))
+  for (const models of [[], [model], [{ ...decisionModel, protocol: "responses" as const }], [{ ...decisionModel, decision_output_tokens: null }], [{ ...decisionModel, decision_output_tokens: 0 }]]) {
+    const unavailable = selectGraphEntry(graph, models, null)
+    assert.equal(unavailable.modelAvailable, false)
+    assert.equal(unavailable.configuration, null)
+  }
+  const state = selectGraphEntry(graph, [decisionModel], { model: "stale-agent-override", effort: "high" })
+  assert.equal(state.entry?.kind, "decision")
+  assert.equal(state.canOverride, false)
+  assert.equal(state.effective, null)
+  assert.deepEqual(state.configuration, { graph: graph.graph, selection: null })
+  assert.equal(selectGraphEntry(publication(entry("agent")), [{ ...decisionModel, alias: model.alias }], null).configuration, null)
+})
+
+for (const kind of ["subworkflow", "evidence_gate"] as const) {
   test(`${kind} entry remains refused`, () => {
     const state = selectGraphEntry(publication(entry(kind)), [model], { model: model.alias })
     assert.equal(state.configuration, null)
@@ -119,15 +141,72 @@ test("missing publications cannot produce an admission", () => {
   assert.equal(selectGraphEntry(undefined, [model], null).configuration, null)
 })
 
-test("entry choice prefers the draft, then the session, then the graph default", () => {
-  const entry = { model: "entry-model", effort: null as string | null }
-  const session = { model: "session-model", effort: "high" as string | null }
-  const draft = { model: "draft-model", effort: null as string | null }
-  assert.deepEqual(resolveEntryChoice(draft, true, session, entry), draft)
-  assert.deepEqual(resolveEntryChoice(null, true, session, entry), null)
-  assert.deepEqual(resolveEntryChoice(null, false, session, entry), session)
-  assert.deepEqual(resolveEntryChoice(null, false, null, entry), entry)
-  assert.equal(resolveEntryChoice(null, false, undefined, undefined), null)
+test("a stored graph displays its saved override but a graph-only send stays null", () => {
+  const stored = { id: "agent-graph", revision: 4 }
+  const alternate = { id: "beta", revision: 1 }
+  const savedModel = { ...model, alias: "saved-model", label: "Saved model" }
+  const authoredModel = { ...model, alias: "authored-model", label: "Authored model" }
+  const models = [model, savedModel, authoredModel]
+  const saved: ModelSelectionInput = { model: savedModel.alias, effort: "low" }
+  const publication = revision("agent-graph", 4)
+  const back = { graph: stored, selection: null }
+  // Display and validation use the exact stored override for its own graph.
+  assert.deepEqual(resolveGraphSelection(stored, back, stored, saved, null), saved)
+  assert.deepEqual(resolveGraphSelection(stored, null, stored, saved, null), saved)
+  assert.equal(resolveGraphSelection(alternate, { graph: alternate, selection: null }, stored, saved, null), null)
+  assert.equal(resolveGraphSelection(alternate, null, stored, saved, null), null)
+  assert.equal(resolveGraphSelection({ id: "agent-graph", revision: 5 }, null, stored, saved, null), null)
+
+  // Returning to the stored graph shows the saved model ...
+  const display = selectGraphEntry(publication, models, resolveGraphSelection(stored, back, stored, saved, null))
+  assert.equal(display.effective?.model, savedModel.alias)
+  // ... but a graph-only send carries no explicit model, so the backend resolves
+  // it against the current pin instead of re-pinning the session.
+  assert.deepEqual(graphSubmission(display.configuration, display.canOverride, resolveAuthoredSelection(stored, back, null)),
+    { graph: stored, selection: null })
+  // A plain send without any local draft is also graph-only.
+  const plain = selectGraphEntry(publication, models, resolveGraphSelection(stored, null, stored, saved, null))
+  assert.deepEqual(graphSubmission(plain.configuration, plain.canOverride, resolveAuthoredSelection(stored, null, null)),
+    { graph: stored, selection: null })
+  // An explicitly authored draft model is still serialized.
+  const authoredDraft = { graph: stored, selection: { model: authoredModel.alias, effort: null } }
+  const authoredDisplay = selectGraphEntry(publication, models, resolveGraphSelection(stored, authoredDraft, stored, saved, null))
+  assert.deepEqual(graphSubmission(authoredDisplay.configuration, authoredDisplay.canOverride,
+    resolveAuthoredSelection(stored, authoredDraft, null)), { graph: stored, selection: authoredDraft.selection })
+  // An alternate graph uses its own entry model and sends no inherited override.
+  const alternateDisplay = selectGraphEntry(revision("beta", 1), models,
+    resolveGraphSelection(alternate, { graph: alternate, selection: null }, stored, saved, null))
+  assert.equal(alternateDisplay.effective?.model, model.alias)
+  assert.deepEqual(graphSubmission(alternateDisplay.configuration, alternateDisplay.canOverride,
+    resolveAuthoredSelection(alternate, { graph: alternate, selection: null }, null)),
+  { graph: alternate, selection: null })
+})
+
+test("an authored model without effort serializes effort null", () => {
+  const graph = { id: "agent-graph", revision: 4 }
+  const authored: ModelSelectionInput = { model: model.alias }
+  const display = selectGraphEntry(revision("agent-graph", 4), [model], authored)
+  assert.deepEqual(graphSubmission(display.configuration, display.canOverride,
+    resolveAuthoredSelection(graph, { graph, selection: authored }, null)),
+  { graph, selection: { model: model.alias, effort: null } })
+})
+
+test("an explicit initial configuration belongs to its own graph only and still serializes", () => {
+  const graph = { id: "agent-graph", revision: 4 }
+  const alternate = { id: "beta", revision: 1 }
+  const initial = { graph, selection: { model: model.alias, effort: "low" as const } }
+  assert.deepEqual(resolveGraphSelection(graph, { graph, selection: null }, null, null, initial), initial.selection)
+  assert.deepEqual(resolveGraphSelection(graph, null, null, null, initial), initial.selection)
+  assert.equal(resolveGraphSelection(alternate, { graph: alternate, selection: null }, null, null, initial), null)
+  // A matching stored session choice wins for display over the initial form default.
+  assert.equal(resolveGraphSelection(graph, null, graph, { model: model.alias, effort: null }, initial)?.effort, null)
+  // An absent stored pin (a plain workspace default) is not a pin.
+  assert.equal(resolveGraphSelection(graph, null, graph, null, null), null)
+  // The automation's own configuration remains an explicit outgoing model.
+  const display = selectGraphEntry(revision("agent-graph", 4), [model], resolveGraphSelection(graph, { graph, selection: null }, null, null, initial))
+  assert.deepEqual(graphSubmission(display.configuration, display.canOverride,
+    resolveAuthoredSelection(graph, { graph, selection: null }, initial)), { graph, selection: initial.selection })
+  assert.equal(resolveAuthoredSelection(alternate, { graph: alternate, selection: null }, initial), null)
 })
 
 function revision(graphId: string, number: number, node: Entry = entry("agent"), name = `${graphId} graph`): GraphPublication {
@@ -173,8 +252,9 @@ test("the workspace default marker needs the exact known revision", () => {
   assert.equal(kept.workspaceDefault, true)
   assert.equal(graphChoices(catalog, [model], null, { id: "agent-graph", revision: 5 })[0].workspaceDefault, true)
   assert.equal(graphChoices(catalog, [model], null, null)[0].workspaceDefault, false)
+  // An older pin of the default graph stays a distinct row; the exact default leads.
   const older = graphChoices(catalog, [model], { id: "agent-graph", revision: 4 }, { id: "agent-graph", revision: 5 })
-  assert.equal(older[0].workspaceDefault, false)
+  assert.deepEqual(older.map(choice => [choice.graph.revision, choice.workspaceDefault]), [[5, true], [4, false]])
 })
 
 test("a chosen graph keeps the exact workspace default as the leading row", () => {
@@ -197,17 +277,182 @@ test("a chosen graph keeps the exact workspace default as the leading row", () =
 test("a vanished pin is never substituted with another revision of its graph", () => {
   const catalog = [revision("agent-graph", 4), revision("agent-graph", 5), revision("other", 1)]
   const choices = graphChoices(catalog, [model], { id: "agent-graph", revision: 2 }, null)
-  assert.deepEqual(choices.map(choice => choice.graph), [{ id: "other", revision: 1 }])
-  assert.deepEqual(graphChoices(catalog, [model], { id: "gone", revision: 9 }, null).map(choice => choice.graph.id), ["agent-graph", "other"])
+  // The exact missing pin stays visible as unavailable; the graph's newest is not offered.
+  assert.deepEqual(choices.map(choice => [choice.graph.id, choice.graph.revision, choice.available]), [
+    ["agent-graph", 2, false], ["other", 1, true],
+  ])
+  assert.deepEqual(graphChoices(catalog, [model], { id: "gone", revision: 9 }, null)
+    .map(choice => [choice.graph.id, choice.available]), [["agent-graph", true], ["gone", false], ["other", true]])
 })
 
-test("graphs without a startable revision are not offered, but a pin is still kept", () => {
+test("a vanished pin keeps the valid default leading and appears unavailable", () => {
+  const catalog = [revision("agent-graph", 4), revision("agent-graph", 5)]
+  const pinned = { id: "agent-graph", revision: 2 }
+  const workspaceDefault = { id: "agent-graph", revision: 5 }
+  const choices = graphChoices(catalog, [model], pinned, workspaceDefault)
+  assert.deepEqual(choices.map(choice => [choice.graph.revision, choice.available, choice.workspaceDefault]), [
+    [5, true, true], [2, false, false],
+  ])
+  // The missing pin is never replaced by revision 4 or dropped in favour of the default.
+  assert.equal(choices.some(choice => choice.graph.revision === 4), false)
+})
+
+test("the default and an older selected pin of the same graph stay distinct when hidden", () => {
+  const catalog = [revision("agent-graph", 4), revision("agent-graph", 5), revision("other", 1)]
+  const pinned = { id: "agent-graph", revision: 4 }
+  const workspaceDefault = { id: "agent-graph", revision: 5 }
+  const choices = graphChoices(catalog, [model], pinned, workspaceDefault)
+  assert.deepEqual(visibleGraphChoices(choices, ["agent-graph", "other"], pinned).map(choice => [choice.graph.revision, choice.workspaceDefault]), [[5, true], [4, false]])
+})
+
+test("an older stored pin and the transient selection remain separate rows", () => {
+  const catalog = [revision("agent-graph", 4), revision("agent-graph", 5)]
+  const stored = { id: "agent-graph", revision: 4 }
+  const transient = { id: "agent-graph", revision: 5 }
+  const workspaceDefault = { id: "agent-graph", revision: 5 }
+  const choices = graphChoices(catalog, [model], transient, workspaceDefault, [stored])
+  assert.deepEqual(choices.map(choice => [choice.graph.revision, choice.workspaceDefault, choice.retained, choice.available]), [
+    [5, true, true, true], [4, false, true, true],
+  ])
+})
+
+test("choosing another graph keeps the stored pin and the exact transient row", () => {
+  const catalog = [revision("agent-graph", 4), revision("agent-graph", 5), revision("beta", 1)]
+  const stored = { id: "agent-graph", revision: 4 }
+  const transient = { id: "beta", revision: 1 }
+  const workspaceDefault = { id: "agent-graph", revision: 5 }
+  const choices = graphChoices(catalog, [model], transient, workspaceDefault, [stored])
+  assert.deepEqual(choices.map(choice => [choice.graph.id, choice.graph.revision]), [
+    ["agent-graph", 5], ["agent-graph", 4], ["beta", 1],
+  ])
+  assert.equal(new Set(choices.map(choice => `${choice.graph.id}:${choice.graph.revision}`)).size, choices.length)
+  // Both pins survive the account hiding their graphs; only plain alternatives would leave.
+  assert.deepEqual(visibleGraphChoices(choices, ["agent-graph", "beta"], transient)
+    .map(choice => `${choice.graph.id}:${choice.graph.revision}`),
+  ["agent-graph:5", "agent-graph:4", "beta:1"])
+})
+
+test("a consumed transient leaves the stored pin and the valid default", () => {
+  const catalog = [revision("agent-graph", 4), revision("agent-graph", 5)]
+  const stored = { id: "agent-graph", revision: 4 }
+  const workspaceDefault = { id: "agent-graph", revision: 5 }
+  const choices = graphChoices(catalog, [model], stored, workspaceDefault, [stored])
+  assert.deepEqual(choices.map(choice => [choice.graph.revision, choice.workspaceDefault, choice.available]), [
+    [5, true, true], [4, false, true],
+  ])
+})
+
+test("an unavailable stored pin stays exact and never replaces the valid default", () => {
+  const catalog = [revision("agent-graph", 4), revision("agent-graph", 5)]
+  const stored = { id: "agent-graph", revision: 2 }
+  const transient = { id: "agent-graph", revision: 5 }
+  const workspaceDefault = { id: "agent-graph", revision: 5 }
+  const choices = graphChoices(catalog, [model], transient, workspaceDefault, [stored])
+  assert.deepEqual(choices.map(choice => [choice.graph.revision, choice.workspaceDefault, choice.available]), [
+    [5, true, true], [2, false, false],
+  ])
+  assert.equal(choices.some(choice => choice.graph.revision === 4), false)
+})
+
+test("an unavailable transient selection is retained beside the stored pin", () => {
+  const catalog = [revision("agent-graph", 4), revision("agent-graph", 5)]
+  const stored = { id: "agent-graph", revision: 4 }
+  const transient = { id: "agent-graph", revision: 9 }
+  const workspaceDefault = { id: "agent-graph", revision: 5 }
+  const choices = graphChoices(catalog, [model], transient, workspaceDefault, [stored])
+  assert.deepEqual(choices.map(choice => [choice.graph.revision, choice.available]), [
+    [5, true], [4, true], [9, false],
+  ])
+})
+
+test("the configure recovery appears only when no usable process row remains", () => {
+  const published = revision("agent-graph", 5)
+  const missing = { id: "agent-graph", revision: 2 }
+  const only = graphChoices([published], [model], missing, null)
+  assert.deepEqual(only.map(choice => [choice.graph.revision, choice.available]), [[2, false]])
+  assert.equal(graphRecoveryNeeded(missing, undefined, only), true)
+  // The valid workspace default remains a usable row.
+  const withDefault = graphChoices([published], [model], missing, { id: "agent-graph", revision: 5 })
+  assert.equal(withDefault.some(choice => choice.available), true)
+  assert.equal(graphRecoveryNeeded(missing, undefined, withDefault), false)
+  // Another published graph remains a usable row.
+  const withOther = graphChoices([published, revision("other", 1)], [model], missing, null)
+  assert.equal(graphRecoveryNeeded(missing, undefined, withOther), false)
+  // No selected reference or a present publication never asks for setup.
+  assert.equal(graphRecoveryNeeded(null, undefined, []), false)
+  assert.equal(graphRecoveryNeeded(published.graph, published, only), false)
+})
+
+test("hidden plain alternatives do not hide the configure recovery for a missing pin", () => {
+  const catalog = [revision("agent-graph", 5), revision("other", 1)]
+  const missing = { id: "agent-graph", revision: 2 }
+  const choices = graphChoices(catalog, [model], missing, null)
+  // The plain 'other' row keeps setup away while it is visible.
+  assert.equal(graphRecoveryNeeded(missing, undefined, choices), false)
+  const visible = visibleGraphChoices(choices, ["other"], missing)
+  assert.deepEqual(visible.map(choice => [choice.graph.id, choice.available]), [["agent-graph", false]])
+  assert.equal(graphRecoveryNeeded(missing, undefined, visible), true)
+  // Hiding the missing graph's own id still keeps the retained pin row.
+  const hiddenKeep = visibleGraphChoices(choices, ["agent-graph", "other"], missing)
+  assert.deepEqual(hiddenKeep.map(choice => choice.graph.id), ["agent-graph"])
+  assert.equal(graphRecoveryNeeded(missing, undefined, hiddenKeep), true)
+})
+
+test("a conversation keeps its stored pin across transient choices and consumption", () => {
+  const catalog = [revision("agent-graph", 4), revision("agent-graph", 5), revision("beta", 1)]
+  const stored = { id: "agent-graph", revision: 4 }
+  const workspaceDefault = { id: "agent-graph", revision: 5 }
+  const retained = [stored]
+  const revisions = (pinned: { id: string; revision: number }) =>
+    graphChoices(catalog, [model], pinned, workspaceDefault, retained)
+      .map(choice => `${choice.graph.id}:${choice.graph.revision}`)
+  // Select A@5 (the default) in a conversation pinned to A@4.
+  assert.deepEqual(revisions(workspaceDefault), ["agent-graph:5", "agent-graph:4", "beta:1"])
+  // Then choose another graph; the stored A@4 stays available.
+  assert.deepEqual(revisions({ id: "beta", revision: 1 }), ["agent-graph:5", "agent-graph:4", "beta:1"])
+  // The transient draft is consumed: A@4 is selected and still offered.
+  assert.deepEqual(revisions(stored), ["agent-graph:5", "agent-graph:4", "beta:1"])
+})
+
+test("the newest published revision is not replaced when it cannot start", () => {
   const catalog = [revision("agent-graph", 3), revision("agent-graph", 4, entry("subworkflow"))]
   const [choice] = graphChoices(catalog, [model], null, null)
-  assert.deepEqual(choice.graph, { id: "agent-graph", revision: 3 })
+  assert.deepEqual(choice.graph, { id: "agent-graph", revision: 4 })
   assert.equal(choice.latestRevision, 4)
   assert.deepEqual(graphChoices(catalog, [model], { id: "agent-graph", revision: 4 }, null)[0].graph, { id: "agent-graph", revision: 4 })
-  assert.deepEqual(graphChoices(catalog, [], null, null), [])
+  assert.deepEqual(graphChoices(catalog, [], null, null)[0].graph, { id: "agent-graph", revision: 4 })
+})
+
+test("two graphs keep their own catalog model and missing models block admission", () => {
+  const secondModel = { ...model, alias: "second", label: "Second" }
+  const secondEntry = entry("agent")
+  if (secondEntry.kind !== "agent") throw new Error("expected agent")
+  secondEntry.selection = { model: secondModel.alias, effort: null }
+  const graphs = [revision("first", 1), revision("second", 1, secondEntry)]
+  assert.deepEqual(graphChoices(graphs, [model, secondModel], null, null).map(row => row.graph.id), ["first", "second"])
+  assert.equal(selectGraphEntry(graphs[0], [model, secondModel], null).effective?.model, model.alias)
+  assert.equal(selectGraphEntry(graphs[1], [model, secondModel], null).effective?.model, secondModel.alias)
+  assert.equal(selectGraphEntry(graphs[1], [model], null).configuration, null)
+  assert.equal(selectGraphEntry(graphs[1], [model], null).effective?.model, secondModel.alias)
+})
+
+test("dialog resolves only entry_node_id, never another source's target", () => {
+  const dialog = entry("agent")
+  const other = entry("agent")
+  if (dialog.kind !== "agent" || other.kind !== "agent") throw new Error("expected agents")
+  other.id = "support"
+  other.label = "Support"
+  other.selection = { model: "support-model", effort: null }
+  const graph = publication(dialog)
+  graph.definition.nodes.push(other)
+  const supportModel = { ...model, alias: "support-model", label: "Support model" }
+  const selected = selectGraphEntry(graph, [model, supportModel], null)
+  assert.equal(selected.entry?.id, "entry")
+  assert.equal(selected.effective?.model, model.alias)
+  assert.deepEqual(selected.configuration, { graph: graph.graph, selection: null })
+  const persisted = selectGraphEntry(graph, [model, supportModel], { model: supportModel.alias, effort: null })
+  assert.equal(persisted.entry?.id, "entry")
+  assert.equal(persisted.effective?.model, supportModel.alias)
 })
 
 test("a hidden graph leaves the chooser without touching the other rows", () => {
@@ -222,7 +467,9 @@ test("a hidden graph stays listed and exact while it is the current choice", () 
   const pinned = { id: "agent-graph", revision: 4 }
   const choices = graphChoices(catalog, [model], pinned, null)
   assert.deepEqual(visibleGraphChoices(choices, ["agent-graph"], pinned).map(choice => choice.graph), [pinned, { id: "other", revision: 2 }])
-  assert.deepEqual(visibleGraphChoices(choices, ["agent-graph"], { id: "other", revision: 2 }).map(choice => choice.graph.id), ["other"])
+  // A plain newest alternative still hides; a stored/transient pin does not.
+  const newest = graphChoices(catalog, [model], null, null)
+  assert.deepEqual(visibleGraphChoices(newest, ["agent-graph"], { id: "other", revision: 2 }).map(choice => choice.graph.id), ["other"])
   // Presentation never changes admission of the hidden, still selected revision.
   assert.deepEqual(selectGraphEntry(catalog[0], [model], null).configuration, { graph: pinned, selection: null })
 })
@@ -234,6 +481,23 @@ test("the workspace default is never hidden and hiding selects nothing", () => {
   const visible = visibleGraphChoices(choices, ["default-graph", "unused-graph"], null)
   assert.deepEqual(visible.map(choice => choice.graph.id), ["default-graph", "other"])
   assert.deepEqual(visible.filter(choice => choice.workspaceDefault).map(choice => choice.graph), [workspaceDefault])
+})
+
+test("the process library leads with the exact workspace default and keeps unknown rows", () => {
+  const catalog = [revision("alpha", 1), revision("default-graph", 3), revision("zeta", 1)]
+  const workspaceDefault = { id: "default-graph", revision: 3 }
+  const choices = graphChoices(catalog, [model], null, workspaceDefault)
+  const rows = [{ id: "alpha" }, { id: "unavailable" }, { id: "default-graph" }, { id: "zeta" }]
+  assert.deepEqual(graphLibraryOrder(rows, choices).map(row => row.id), ["default-graph", "alpha", "zeta", "unavailable"])
+  assert.deepEqual(graphLibraryOrder(rows, choices, "default-graph").map(row => row.id),
+    ["default-graph", "alpha", "zeta", "unavailable"])
+  // A default whose route is unavailable still leads instead of vanishing.
+  assert.deepEqual(graphLibraryOrder(rows, choices, "unavailable").map(row => row.id),
+    ["unavailable", "default-graph", "alpha", "zeta"])
+  // An empty catalog leaves the authored order untouched.
+  assert.deepEqual(graphLibraryOrder(rows, []), rows)
+  assert.deepEqual(graphLibraryOrder(rows, [], "unavailable").map(row => row.id),
+    ["unavailable", "alpha", "default-graph", "zeta"])
 })
 
 function memoryStorage(): DraftStorage & { values: Map<string, string> } {
@@ -275,18 +539,13 @@ test("only a versioned draft with a real graph and model decodes", () => {
   assert.equal(decodeGraphDraft(JSON.stringify({ version: 1, graph: { id: "agent-graph", revision: 1 }, selection: { model: 7 } })), null)
 })
 
-test("a stored graph or model that is no longer available is not restored", () => {
-  const graph = publication(entry("agent"))
-  assert.deepEqual(availableGraphDraft(homeDraft, [graph], [model]), homeDraft)
-  assert.equal(availableGraphDraft(homeDraft, [], [model]), null)
-  assert.equal(availableGraphDraft(homeDraft, [{ ...graph, graph: { ...graph.graph, revision: 2 } }], [model]), null)
-  assert.equal(availableGraphDraft(homeDraft, [graph], []), null)
-  assert.equal(availableGraphDraft({ ...homeDraft, selection: { model: model.alias, effort: "high" } }, [graph], [model]), null)
-})
-
-test("a model override is dropped for a graph that cannot take one", () => {
-  const graph = publication(entry("deterministic"))
-  assert.deepEqual(availableGraphDraft({ ...homeDraft, graph: graph.graph }, [graph], [model]), { graph: graph.graph, selection: null })
+test("a stored draft remains exact when its model is unavailable", () => {
+  const storage = memoryStorage(), key = graphDraftStorageKey("owner")
+  writeGraphDraft(storage, key, homeDraft)
+  const restored = readGraphDraft(storage, key)
+  assert.deepEqual(restored, homeDraft)
+  assert.equal(selectGraphEntry(publication(entry("agent")), [], restored!.selection).configuration, null)
+  assert.deepEqual(readGraphDraft(storage, key), homeDraft)
 })
 
 test("clearing the Home draft leaves other stored preferences alone", () => {

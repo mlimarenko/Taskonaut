@@ -42,6 +42,32 @@ export function mergeVisits(existing: readonly GraphStep[], incoming: readonly G
   return [...byOrdinal.values()].sort((left, right) => left.ordinal - right.ordinal)
 }
 
+export function visitState(step: GraphStep): "error" | "waiting" | "finished" | "unfinished" {
+  if (step.error) return "error"
+  if (step.wait && (step.wait.state === "waiting" || step.wait.state === "deferred")) return "waiting"
+  if (step.outcome !== null) return "finished"
+  return "unfinished"
+}
+
+export function traceVisits(steps: readonly GraphStep[]): GraphStep[] {
+  const recent = steps.slice(-3)
+  const unresolved = steps.filter(step => {
+    const state = visitState(step)
+    return state === "unfinished" || state === "waiting"
+  })
+  return mergeVisits(unresolved, recent)
+}
+
+export function needsFinalRefresh(
+  previous: { turnId?: string; sessionId: string; scope: string; active: boolean },
+  current: { turnId?: string; sessionId: string; scope: string; active: boolean },
+  recordedState: string | undefined,
+): boolean {
+  return Boolean(current.turnId && previous.turnId === current.turnId && previous.sessionId === current.sessionId
+    && previous.scope === current.scope && previous.active && !current.active
+    && (recordedState === undefined || recordedState === "active"))
+}
+
 /**
  * A deep-linked visit wins only inside its own turn; otherwise the run's
  * current visit or the newest durable visit is shown.
@@ -60,6 +86,20 @@ export function readVisitCursor(store: CursorStore | null, turnId: string): numb
     const value = Number(store?.getItem(visitCursorKey(turnId)))
     return Number.isSafeInteger(value) && value > 0 ? value : 0
   } catch { return 0 }
+}
+
+/**
+ * A failed visit read retries itself while the turn is active. Authorization
+ * and missing-admission failures stay manual because repeating them cannot
+ * change the answer.
+ */
+export const visitRecoveryDelays = [2000, 4000, 8000] as const
+
+export function visitRecoveryDelay(
+  attempt: number, active: boolean, loading: boolean, failed: boolean, retryable: boolean,
+): number | null {
+  if (!active || loading || !failed || !retryable || attempt < 0 || attempt >= visitRecoveryDelays.length) return null
+  return visitRecoveryDelays[attempt]
 }
 
 /** Stored paging is best effort; an unavailable store must not block reading. */

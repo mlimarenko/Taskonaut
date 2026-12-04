@@ -2,6 +2,8 @@ import hashlib
 import json
 import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from app.automation_webhook_auth import verify_webhook
@@ -20,7 +22,9 @@ from taskonaut.deployment_config import (
 )
 from taskonaut.install_config import prepare
 from taskonaut.product_config import ProductConfigurationError, load_product_config
+from taskonaut.product_start import create_application
 from taskonaut.settings import Settings
+from taskonaut.telemetry import RequestTracing
 
 
 class TaskonautInstallationTests(unittest.TestCase):
@@ -163,6 +167,34 @@ class DeploymentConfigurationTests(unittest.TestCase):
             "TEMPORAL_ADDRESS": "localhost:7233", "TEMPORAL_NAMESPACE": "taskonaut-taskonaut",
             "TASKONAUT_PUBLIC_URL": "https://example.invalid",
         }
+
+    def test_native_api_requires_explicit_mesh_origin_and_dsn_file(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "dsn"
+            path.write_text("http://fixture@receiver.fixture.svc:8000/42", encoding="ascii")
+            origin = {"TASKONAUT_ERROR_REPORTING_MESH_ORIGIN": "http://receiver.fixture.svc:8000"}
+            dsn_file = {"TASKONAUT_ERROR_REPORTING_DSN_FILE": str(path)}
+            environment = {
+                **self.existing_environment(), "DATA_DIR": directory, "TASKONAUT_RUNTIME_ROLE": "api",
+                "TASKONAUT_NATIVE_TASK_QUEUE": "taskonaut-native-v1",
+                "TASKONAUT_BUILD_SHA": "a" * 40, "TRACE_ENVIRONMENT": "dev",
+                "OTEL_SERVICE_NAME": "taskonaut-api",
+                "WORKSPACE_PASSWORD": Fernet.generate_key().decode(),
+            }
+            for options, enabled in (({}, False), (origin, False), (dsn_file, False), ({**origin, **dsn_file}, True)):
+                app = create_application(load_product_config({**environment, **options}))
+                request_tracing = next(m for m in app.user_middleware if m.cls is RequestTracing)
+                self.assertEqual(callable(request_tracing.kwargs["report_internal_error"]), enabled)
+            config = load_product_config({**environment, **origin, **dsn_file})
+            self.assertEqual(
+                (config.api_error_reporting.release, config.api_error_reporting.environment,
+                 config.api_error_reporting.service),
+                ("a" * 40, "dev", "taskonaut-api"),
+            )
+            coordinator = load_product_config({
+                **environment, **origin, **dsn_file, "TASKONAUT_RUNTIME_ROLE": "coordinator",
+            })
+            self.assertIsNone(coordinator.api_error_reporting)
 
     def test_product_queue_default_matches_canonical_fresh_queue(self):
         environment = self.existing_environment()

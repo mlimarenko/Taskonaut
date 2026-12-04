@@ -23,7 +23,15 @@ from sqlalchemy import select
 from temporalio.exceptions import ApplicationError
 from temporalio.worker import ExecuteActivityInput
 
-from taskonaut.agent import READ_TOOL_TEMPORAL, READ_TOOLS, Authority, HarnessActivityContext, make_agent
+from taskonaut.agent import (
+    READ_TOOL_TEMPORAL,
+    READ_TOOLS,
+    Authority,
+    HarnessActivityContext,
+    PinnedModelAgent,
+    make_acceptance_reviewer,
+    make_agent,
+)
 from taskonaut.agent_graph_contracts import (
     AgentEdge,
     AgentGraphDefinition,
@@ -95,6 +103,8 @@ class SyntheticRunner:
 class BuiltinAuthorityTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await test_gitlab_account_authority.AccountAuthorityTests.asyncSetUp(self)
+        if not self.database.settings.default_model:
+            self.database.settings.default_model = "synthetic"
         async with self.database.engine.begin() as connection:
             await connection.run_sync(InferenceUsage.metadata.create_all)
         self.file_tools = FileSystemToolset(id="builtin-files", allowed_patterns=[], denied_patterns=[],
@@ -239,6 +249,39 @@ class BuiltinAuthorityTests(unittest.IsolatedAsyncioTestCase):
                 self.database.graphs.builtin_snapshot(name)
         self.assertEqual(await stores.memory.list_paths("private/synthetic/", limit=10), [path])
         self.assertEqual((await stores.memory.read(path, max_chars=100)).content, "synthetic private note")
+        self.assertEqual(self.runner.calls, [])
+
+    async def test_missing_default_requires_explicit_pinned_model(self):
+        from pydantic_ai.durable_exec.temporal import AgentPlugin, TemporalDurability
+
+        stores = NativeStores(self.database.settings)
+        await stores.start()
+        self.addAsyncCleanup(stores.close)
+        objects = ObjectStore(self.database.settings, self.database.security)
+        beta = TestModel()
+        for models in ({}, {"other": beta}):
+            agent, _ = make_agent(self.database.settings, self.database, stores, objects, models=models)
+            reviewer = make_acceptance_reviewer(self.database.settings, self.database, stores, models)
+            for candidate in (agent, reviewer):
+                AgentPlugin(candidate)
+                with self.subTest(models=list(models), agent=candidate.name), self.assertRaisesRegex(
+                    PermissionError, "explicit model",
+                ):
+                    await candidate.run("synthetic", deps=self.scope, model=TestModel())
+                with self.assertRaisesRegex(PermissionError, "explicit model"):
+                    await candidate.run("synthetic", deps=self.scope)
+                if models:
+                    scope = replace(self.scope, model="other", graph=None)
+                    with self.assertRaisesRegex(PermissionError, "explicit model"):
+                        await candidate.run("synthetic", deps=scope)
+        beta = TestModel(custom_output_text="synthetic result")
+        probe = PinnedModelAgent(
+            "absent", admitted_models={"other": beta}, name="synthetic-pinned",
+            defer_model_check=True, capabilities=[TemporalDurability(models={"other": beta})],
+        )
+        AgentPlugin(probe)
+        result = await probe.run("synthetic", deps=SimpleNamespace(model="other"), model=beta)
+        self.assertEqual(result.output, "synthetic result")
         self.assertEqual(self.runner.calls, [])
 
     async def test_composed_preparation_retains_admitted_builtin_authority(self):

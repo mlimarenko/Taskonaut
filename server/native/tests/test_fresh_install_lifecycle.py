@@ -342,7 +342,6 @@ class FreshInstallLifecycleTests(unittest.TestCase):
             "LITELLM_API_BASE": f"http://127.0.0.1:{self.server.server_address[1]}/v1",
             "LITELLM_API_KEY": "fixture-key",
             "TASKONAUT_MODEL": "terra",
-            "TASKONAUT_MODELS": "terra",
             "TASKONAUT_MODEL_ROUTES": json.dumps([
                 {"alias": "terra", "model": "terra-model", "transport": "litellm"},
             ]),

@@ -12,6 +12,7 @@ import { previewFileLink, type OpenFile } from "./file-links"
 import { pollVisible } from "./polling"
 import { WorkspaceKey } from "./workspace-overlay"
 import { useI18n, t, formatDate, formatNumber, localizedError, InterfaceError } from "./i18n"
+import { closeDetailsOnEscape } from "./disclosure"
 import "./workspace.css"
 import { toolLabel } from "./tool-labels"
 
@@ -187,9 +188,9 @@ function WorkspaceContents({ id, pullRequests, onPullRequest, onSubagent, onSuba
         {!prs.length && <p className="workspace-picker-empty">{t("workspace.noPullRequests")}</p>}
       </section>
       <section aria-label={t("workspace.subagents")}>{heading(t("workspace.subagents"), data.subagents.length)}
-        {data.subagents.map(agent => <div className="workspace-picker-row" key={agent.id}><Button type="button" className="workspace-resource-action workspace-agent-action" variant="ghost" disabled={!agent.can_inspect} title={agent.can_inspect ? agent.name : t("workspace.requesterOnlyNamed", { name: agent.name })} onClick={() => onSubagent(agent)}>
+         {data.subagents.map(agent => <div className="workspace-picker-row" key={agent.id}><Button type="button" data-panel-opener={agent.session_id ? undefined : `subagent:${agent.id}`} className="workspace-resource-action workspace-agent-action" variant="ghost" disabled={!agent.can_inspect} title={agent.can_inspect ? agent.name : t("workspace.requesterOnlyNamed", { name: agent.name })} onClick={() => onSubagent(agent)}>
           <AgentAvatar avatar={agent.avatar} /><span><strong>{agent.name}</strong><small className={agent.status === "failed" ? "workspace-status-failed" : agent.status === "waiting" ? "workspace-status-input" : undefined}>{statusText(agent.status)}{agent.depth > 0 ? ` · ${t("workspace.nestedSubagent")}` : ""}{!agent.can_inspect ? ` · ${t("workspace.requesterOnly")}` : ""}</small></span><ChevronRight size={15} aria-hidden="true" />
-        </Button>{agent.can_inspect && agent.session_id && onSubagentSideChat && <Button type="button" size="icon-sm" variant="ghost" aria-label={t("workspace.openNamedSideChat", { name: agent.name })} title={t("workspace.openSideChat")} onClick={() => onSubagentSideChat(agent)}><PanelRightOpen size={16} /></Button>}</div>)}
+         </Button>{agent.can_inspect && agent.session_id && onSubagentSideChat && <Button type="button" data-panel-opener={`side-chat:${agent.session_id}`} size="icon-sm" variant="ghost" aria-label={t("workspace.openNamedSideChat", { name: agent.name })} title={t("workspace.openSideChat")} onClick={() => onSubagentSideChat(agent)}><PanelRightOpen size={16} /></Button>}</div>)}
         {!data.subagents.length && <p className="workspace-picker-empty">{t("workspace.noSubagents")}</p>}
         {data.subagents_limited && <p className="workspace-picker-empty">{t("workspace.recentSubagents")}</p>}
       </section>
@@ -268,7 +269,7 @@ function SubagentContent({ sessionId, agent, active, onOpenFile }: { sessionId: 
       : error ? <div className="workspace-picker-error" role="alert"><p>{localizedError(error)}</p><Button type="button" variant="outline" size="sm" disabled={!active || loading} onClick={() => setRevision(value => value + 1)}>{t("workspace.retry")}</Button></div>
         : !detail ? <p className="workspace-picker-empty" role="status">{active ? t("workspace.loadingSubagent") : t("workspace.detailsWhenSelected")}</p> : <>
           <div className="message-content subagent-result" onClickCapture={event => previewFileLink(event, sessionId, onOpenFile)}>{detail.output ? <Markdown remarkPlugins={[remarkGfm]}>{detail.output}</Markdown> : <p className="workspace-picker-empty">{t("workspace.noSavedResponse")}</p>}</div>
-          <details><summary>{t("workspace.recordedSteps", { number: formatNumber(detail.steps.length) })}</summary><ol className="subagent-steps">{detail.steps.map((step, index) => <li key={`${step.timestamp}:${index}`}><span>{step.kind === "run_completed" ? t("workspace.stepCompleted") : step.kind === "run_failed" ? t("workspace.stepFailed") : step.kind}{step.tool ? ` · ${toolLabel(step.tool)}` : ""}</span>{Number.isFinite(Date.parse(step.timestamp)) && <time dateTime={step.timestamp}>{formatDate(step.timestamp, { timeStyle: "medium" })}</time>}</li>)}</ol></details>
+           <details onKeyDown={closeDetailsOnEscape}><summary>{t("workspace.recordedSteps", { number: formatNumber(detail.steps.length) })}</summary><ol className="subagent-steps">{detail.steps.map((step, index) => <li key={`${step.timestamp}:${index}`}><span>{step.kind === "run_completed" ? t("workspace.stepCompleted") : step.kind === "run_failed" ? t("workspace.stepFailed") : step.kind}{step.tool ? ` · ${toolLabel(step.tool)}` : ""}</span>{Number.isFinite(Date.parse(step.timestamp)) && <time dateTime={step.timestamp}>{formatDate(step.timestamp, { timeStyle: "medium" })}</time>}</li>)}</ol></details>
         </>}
   </section>
 }

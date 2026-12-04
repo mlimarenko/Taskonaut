@@ -12,11 +12,12 @@ from taskonaut.acceptance_contracts import ResearchAcceptancePolicy
 from taskonaut.agent_graph_contracts import GraphBinding, GraphReference
 from taskonaut.contracts import Grant, RunScope
 from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
+from taskonaut.inference_routes import InferenceRoute
 from taskonaut.inference_usage import InferenceActivity
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.product_identity import ProductGrant
 from taskonaut.product_inference import InferenceAdmissionError, ProductInferenceService
-from taskonaut.product_inference_routes import _signer, _verify, broker_request
+from taskonaut.product_inference_routes import _denied, _signer, _verify, broker_request
 from taskonaut.settings import Settings
 
 DEADLINE = datetime(2026, 12, 1, 12, 30, tzinfo=UTC)
@@ -25,7 +26,13 @@ CREDENTIAL = "sealed-connector-credential"
 
 
 def service() -> ProductInferenceService:
-    settings = Settings(_env_file=None, default_model="test")
+    # Explicit synthetic route: the envelope fixtures never read a gateway and
+    # never fall back to a static or discovered catalogue.
+    settings = Settings(
+        _env_file=None, default_model="test",
+        model_routes=[InferenceRoute(alias="test", model="test", transport="litellm")],
+    )
+    settings.provision_models(("test",))
     product = SimpleNamespace(
         session_secret="broker-test-secret", litellm_api_base="https://gateway.example.test/v1",
         public_url="https://taskonaut.example.test", cloudflare_access_client_id="",
@@ -82,6 +89,15 @@ class BrokerAuthorityEnvelopeTests(unittest.TestCase):
         self.assertEqual(original.grants[0].credential, CREDENTIAL)
         self.assertEqual(URLSafeTimedSerializer("broker-test-secret", salt="taskonaut-native-inference-v1")
                          .loads(token)["scope"]["grants"][0]["credential"], "")
+
+    def test_denied_response_carries_only_typed_local_basis(self):
+        budget = _denied(InferenceAdmissionError("budget", basis="standing_budget"), 409)
+        self.assertEqual(budget.headers["x-taskonaut-inference-denied"], "1")
+        self.assertEqual(budget.headers["x-taskonaut-inference-basis"], "standing_budget")
+        incomplete = _denied(InferenceAdmissionError("coverage", basis="incomplete_coverage"), 409)
+        self.assertEqual(incomplete.headers["x-taskonaut-inference-basis"], "incomplete_coverage")
+        general = _denied(InferenceAdmissionError("other"), 409)
+        self.assertEqual(general.headers["x-taskonaut-inference-basis"], "other")
 
     def test_goal_free_scope_round_trips(self):
         owner, original = service(), scope(goal=False)

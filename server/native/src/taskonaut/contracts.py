@@ -5,20 +5,28 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
+from .acceptance_contracts import DeliveryAcceptancePolicy
 from .agent_graph_contracts import (
     ContextReceipt,
     GraphBinding,
     GraphNode,
     GraphReference,
+    LaunchParameters,
+    YouTrackIssueScope,
 )
 from .goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
 from .inbound_events import InboundEvent
 from .model_catalog import ModelSelection
 from .product_identity import ProductGrant
+
+if TYPE_CHECKING:
+    from app.automation_definitions import Timing
+    from app.automation_sources import EventTrigger
 
 # The largest output a native tool invocation can reserve; a workspace result
 # without an invocation receipt is held to the same absolute bound.
@@ -156,8 +164,13 @@ class RunScope:
     graph: GraphBinding | None = None
     # Independent of the local graph cursor. Dispatch wiring must authorize it.
     authority_id: str | None = None
+    # Set only by the server-side reviewed-delivery merge continuation. It is the
+    # saved AcceptanceSubmission id, never a model-supplied identity.
+    acceptance_continuation_id: str | None = None
     # The project context this visit admitted; it never enters the scope identity.
     context: ContextReceipt | None = None
+    # Exact Temporal parent resolved during preparation; older payloads keep None.
+    caller_workflow_id: str | None = None
 
     @property
     def root_run_id(self) -> str:
@@ -218,6 +231,8 @@ class PreparedTurn:
     checkpoint_workspace: bool = False
     checkpoint_waiting: bool = False
     graph_node: GraphNode | None = None
+    # None denotes a historical preparation without a projected edge contract.
+    contract_outcomes: tuple[str, ...] | None = None
     guidance_input_id: str | None = None
     # Admitted context receipt, retained across checkpoints and resume.
     context: ContextReceipt | None = None
@@ -252,6 +267,10 @@ class NewMessage(BaseModel):
     # Transport provenance is assigned only by verified server ingress. It is
     # deliberately not a request field, even when a client submits these names.
     _event: InboundEvent | None = PrivateAttr(default=None)
+
+    # A graph entry is a server-owned admission fact; an unknown field such as a
+    # client-chosen `entry_node_id` is refused rather than ignored.
+    model_config = ConfigDict(extra="forbid")
 
     @property
     def authored_text(self) -> str:
@@ -293,6 +312,8 @@ class NewMessage(BaseModel):
     mode: Literal["asap", "when_idle"] = "when_idle"
     graph: GraphReference | None = None
     selection: ModelSelection | None = None
+    parameters: LaunchParameters | None = None
+    youtrack_issue: YouTrackIssueScope | None = None
     connections: list[str] = Field(default_factory=list, max_length=30)
     attachments: list[str] = Field(default_factory=list, max_length=8)
     reply_to: str | None = Field(default=None, min_length=1, max_length=36)
@@ -300,14 +321,34 @@ class NewMessage(BaseModel):
     goal_generation: int | None = Field(default=None, strict=True, ge=1)
     goal_status: Literal["active", "paused", "complete", "blocked", "budget_limited"] | None = None
 
-    def request_fingerprint(self, *, goal: bool = False) -> str:
-        # Absent extensions are not a new request. Keep the original message and
-        # goal payload identities, but bind every supplied authority precondition.
-        omitted = {name for name in ("engineering_contract", "goal_generation", "goal_status", "graph", "selection")
-                   if getattr(self, name) is None}
+    def request_fingerprint(
+        self, *, goal: bool = False, entry_source: str = "chat", entry_connections: tuple[str, ...] = (),
+        entry_schedule: Timing | None = None, entry_event: EventTrigger | None = None,
+    ) -> str:
+        omitted: dict[str, Any] = {
+            name: True for name in ("engineering_contract", "goal_generation", "goal_status", "graph", "selection", "parameters", "youtrack_issue")
+            if getattr(self, name) is None
+        }
         if not goal and self.reply_to is None:
-            omitted.add("reply_to")
-        return hashlib.sha256(self.model_dump_json(exclude=omitted).encode()).hexdigest()
+            omitted["reply_to"] = True
+        policy = self.engineering_contract.acceptance_policy if self.engineering_contract else None
+        if isinstance(policy, DeliveryAcceptancePolicy):
+            # Absence never changes the identity of an older goal command. The
+            # external decision field was added after saved receipts existed, so
+            # each absent optional policy field keeps its historical omission.
+            absent = {name for name in ("stand", "external_decision") if getattr(policy, name) is None}
+            if absent:
+                omitted["engineering_contract"] = {"acceptance_policy": absent}
+        payload = self.model_dump_json(exclude=omitted)
+        if not goal:
+            # A caller's key cannot attest which ingress admitted a previous turn.
+            payload = json.dumps([
+                entry_source, sorted(entry_connections),
+                entry_schedule.model_dump(mode="json") if entry_schedule else None,
+                entry_event.model_dump(mode="json") if entry_event else None,
+                payload,
+            ], sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode()).hexdigest()
 
     @model_validator(mode="after")
     def nonblank_prompt(self) -> NewMessage:
@@ -315,6 +356,18 @@ class NewMessage(BaseModel):
             raise ValueError("Enter a message or attach a file.")
         if len(set(self.attachments)) != len(self.attachments):
             raise ValueError("A file can only be attached once per message.")
+        return self
+
+
+class MessageWithoutIssueScope(NewMessage):
+    """Swarm and history requests cannot select a YouTrack issue for a new chat."""
+
+    youtrack_issue: SkipJsonSchema[YouTrackIssueScope | None] = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def reject_issue_scope(self) -> MessageWithoutIssueScope:
+        if self.youtrack_issue is not None:
+            raise ValueError("This request does not carry one chat turn's issue scope.")
         return self
 
 

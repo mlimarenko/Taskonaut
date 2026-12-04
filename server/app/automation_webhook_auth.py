@@ -71,7 +71,7 @@ def verify_webhook(
                 valid = False
         else:
             valid = hmac.compare_digest(secret, headers.get("x-gitlab-token", "").encode())
-    elif headers.get("x-taskonaut-signature"):
+    elif provider == "planfix" or headers.get("x-taskonaut-signature"):
         timestamp, signed_id = headers.get("x-taskonaut-timestamp", ""), headers.get("x-taskonaut-event-id", "")
         fresh(timestamp)
         expected = "sha256=" + hmac.new(

@@ -21,6 +21,7 @@ from taskonaut.agent_graph_contracts import (
 from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphRevision
 from taskonaut.contracts import ExecutionContext, Grant, RunScope
 from taskonaut.database import Database
+from taskonaut.inference_routes import InferenceRoute
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.models import Base, Connection, Event, Session, Turn, User
 from taskonaut.product_automation_models import ProductAutomationOccurrence
@@ -91,17 +92,20 @@ class CapabilityAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.scope = RunnerScope(actor_id="actor", workspace_key=self.workspace_key)
 
     def settings(self, *, bindings=(), capacity=()) -> Settings:
-        return Settings(
+        settings = Settings(
             _env_file=None,
             data_dir=Path(self.directory.name),
             database_url="sqlite+aiosqlite:///:memory:",
             product_mode="standalone",
             database_schema="",
             default_model="test",
+            model_routes=[InferenceRoute(alias="test", model="test", transport="litellm")],
             runner_bindings=list(bindings),
             runner_capacity=list(capacity),
             runner_identity_token_file=self.token,
         )
+        settings.provision_models(("test",))
+        return settings
 
     async def database(self, *, bindings=(), capacity=(), workspace=None, workspace_scope=None):
         settings = self.settings(bindings=bindings, capacity=capacity)

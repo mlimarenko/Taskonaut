@@ -12,6 +12,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
 
@@ -19,7 +20,9 @@ from cryptography.fernet import Fernet
 from pydantic import SecretStr, ValidationError
 from pydantic_settings import BaseSettings, EnvSettingsSource, InitSettingsSource
 
+from .error_reporting import ApiErrorReporting
 from .identity_config_guard import LegacyConfigurationError, reject_legacy_configuration
+from .structured_logging import deployment_release, deployment_service
 
 if TYPE_CHECKING:
     from app.config import Settings as SourceSettings
@@ -110,6 +113,7 @@ class ProductConfig:
     native_object_format: str
     local_rehearsal: bool
     _source: SourceSettings | None = field(default=None, repr=False, compare=False)
+    api_error_reporting: ApiErrorReporting | None = field(default=None, repr=False)
 
     @property
     def core_identity(self) -> str:
@@ -134,7 +138,9 @@ class ProductConfig:
 
         The source Settings stays available separately for product auth, storage,
         accounting and release contracts. Object prefix/format remain explicit
-        config inputs for the product storage adapter.
+        config inputs for the product storage adapter. The model catalog is never
+        projected from the source: the native runtime reads the gateway's list and
+        selects from the declared route policy alone.
         """
         result: dict[str, Any] = {
             "product_mode": self.product_mode,
@@ -166,11 +172,8 @@ class ProductConfig:
                 gateway_key=SecretStr(source.litellm_api_key),
                 litellm_trace_endpoint=source.litellm_trace_endpoint,
                 litellm_trace_api_key=SecretStr(source.litellm_trace_api_key),
-                default_model=source.resolve_model(),
+                default_model=source.agent_model,
                 model_routes=source.model_routes,
-                model_catalog=",".join(dict.fromkeys(
-                    source.resolve_model(value) for value in source.allowed_models()
-                )) if not source.model_routes else '',
                 artifact_bucket=source.object_storage_bucket,
                 artifact_endpoint=source.object_storage_endpoint,
                 artifact_region=source.object_storage_region,
@@ -335,13 +338,23 @@ def load_product_config(environment: Mapping[str, str] | None = None) -> Product
     old_prefix = source.object_storage_prefix
     if prefix == old_prefix or prefix.startswith(old_prefix + "/") or old_prefix.startswith(prefix + "/"):
         raise ProductConfigurationError("Native and product object prefixes must be separate.")
+    reporter_origin = env.get("TASKONAUT_ERROR_REPORTING_MESH_ORIGIN")
+    reporter_file = env.get("TASKONAUT_ERROR_REPORTING_DSN_FILE")
+    reporter = (
+        ApiErrorReporting(
+            reporter_origin, Path(reporter_file),
+            release=deployment_release(env), environment=source.trace_environment,
+            service=deployment_service(env),
+        )
+        if role == "api" and reporter_origin and reporter_file else None
+    )
     return ProductConfig(
         product_mode="existing", role=role,  # type: ignore[arg-type]
         database_url=database_url, product_schema=product_schema, native_schema=native_schema,
         native_schema_mode="verify", native_encryption_key=SecretStr(native_key),
         native_task_queue=queue, native_key_format=NATIVE_KEY_FORMAT,
         native_object_prefix=prefix, native_object_format=NATIVE_OBJECT_FORMAT,
-        local_rehearsal=local_rehearsal, _source=source,
+        local_rehearsal=local_rehearsal, _source=source, api_error_reporting=reporter,
     )
 
 

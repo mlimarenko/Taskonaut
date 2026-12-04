@@ -1,15 +1,32 @@
 # Using Taskonaut
 
-[Install Taskonaut](../README.md#run-locally) · [Documentation](README.md)
+[Install Taskonaut](../deploy/docker/README.md#first-installation) · [Documentation](README.md)
+
+## Start a chat
+
+Choose **New chat** in the sidebar. Keep the workspace's default process or
+select another published revision. The settings button beside the process name
+shows its parameters and available connections. Fill in any required value
+that has no default, then send your first message. You do not need to choose
+accounts separately.
+
+The conversation keeps that revision and those values, even if an administrator
+changes the workspace default in **Processes**. Reopen its settings to inspect
+them, or start a new chat to use different values. Chat settings do not change
+schedules, API entries or external triggers.
+
+The chat shows the steps recorded for each run. The current run updates in place;
+expand an earlier turn to inspect its steps. **Step details** shows individual
+visits, including repeated visits to the same step. If a step asks a question,
+answer it in the conversation.
 
 ## Resize the session sidebar
 
 On desktop, drag the right edge of the left session sidebar to change its width.
 Focus the divider and use Left/Right arrows for 10px steps, or Shift+Left/Right
 for 40px steps. Home/End select the limits; Enter or double-click restores the
-default. Escape cancels a drag. Closing and reopening the sidebar keeps its
-width in the current view; switching conversations or choosing **New session**
-resets it. Mobile navigation remains an overlay. Right-hand panels are unchanged.
+default. Escape cancels a drag. The sidebar keeps its width when you switch
+conversations or start a new chat. Mobile navigation opens as an overlay.
 
 ## Goals
 
@@ -33,6 +50,11 @@ in the composer.
 | `/goal pause` | Pause work and automatic continuation. |
 | `/goal resume` | Resume the saved goal with its original model and accounts. |
 | `/goal clear` | Stop goal work and remove the goal; retain the conversation. |
+
+In the web composer, `/goal edit` with no objective opens the goal editor.
+In the message API, a bare `/goal` reads the current goal without starting a
+turn; `/goal edit` requires an objective. Text that is not a control is a new
+objective, so a misspelled control can replace an existing goal.
 
 The compact bar above the input shows the objective, status, elapsed turn time,
 completed turns, and token usage. Use **Pause goal** or **Resume goal** to control
@@ -71,9 +93,9 @@ when editing, pausing, resuming or clearing, through the existing session messag
 route. Missing preconditions return 422; a changed generation/status returns 409
 without changing the goal. The session path binds the command to that
 conversation, and owner authorization still applies. Retry only after reading
-and reviewing current state. The editor retains the current engineering contract
-terms when revising the objective or budget; changing those terms remains an
-explicit owner-authored API operation.
+and reviewing current state. The goal owner can change engineering terms under
+**Goal details**. Changing the objective or budget alone does not grant another
+target or effect.
 
 An optional `/goal --budget 100000 <objective>` limits automatic continuation
 using the input and output tokens reported by settled turns. This is checked
@@ -94,10 +116,10 @@ turn workflow execute every continuation.
 
 ### Engineering acceptance policy
 
-Engineering terms are owner-authored API input, not a policy inferred from the
-agent's answer. Send `engineering_contract` with the goal command through the
-existing message API. Besides allowed targets/effects, deadline and
-`acceptance_phase`, source/runtime terms specify:
+Set engineering terms in **Goal details**, or send `engineering_contract` with
+the goal command through the message API. The agent's answer cannot set these
+terms. To check a commit without merging it, use a `git` acceptance policy
+alongside the allowed targets and effects, deadline and `acceptance_phase`:
 
 ```json
 {
@@ -121,6 +143,14 @@ unstarted manual RELEASE-stage actions. The candidate SHA must still be the head
 of the owner-selected ref when observed. To intentionally accept a historical
 commit, the owner can pin `ref` to that full SHA. Agents cannot choose a convenient
 old pipeline or mark a provider-required check advisory.
+
+To authorize a [reviewed merge](reviewed-delivery.md), use `kind: "delivery"`
+in the `source` phase. Select the GitLab grant, numeric project ID, target
+branch, expected branch protection, pipeline source and any extra required
+checks. The host can merge only the independently reviewed MR head, with a
+writable grant and explicit `publish` allowance. It does not deploy. Select
+[stand verification](reviewed-delivery.md#stand-acceptance) only when this order
+also needs a check of a configured test environment.
 
 For research, use `acceptance_policy` with `kind: "research"` and a nonempty
 `coverage` list of the items the report must establish. The root agent submits a
@@ -152,7 +182,8 @@ coverage opinion and settled answer. Reads from another turn or version do not
 count. Required objects are checked again before settlement; deleted or corrupt
 material blocks completion. Retained bytes prove what was inspected, not external
 source authenticity. Research makes no GitLab or release request.
-For source/runtime, that tool submits the exact commit SHA. Submission is pending
+For a Git check, that tool submits the exact commit SHA; a reviewed merge also
+requires the MR IID. Submission is pending
 until the root answer settles; the server then assigns a read-only independent
 reviewer and, for source/runtime, collects authenticated provider evidence. A normal delegated agent
 cannot supply the review receipt. The goal API's `acceptance` field exposes the
@@ -173,10 +204,11 @@ in Files. Report previews/downloads, queued Slack report uploads and goal eviden
 share known-secret projection without rewriting immutable objects. Claimed source locators are inert
 text, not trusted provider links.
 
-Runtime terms also need `runtime_requirement` containing `target`, `artifact_id`
-and `source_sha`. No authenticated runtime observer is connected yet, so runtime
-acceptance remains blocked even after successful source review and CI. Missing
-owner policy, research coverage or provider evidence also blocks completion.
+To verify a retained artifact on `taskonaut:self`, set `runtime_requirement`
+with its `target`, `artifact_id` and `source_sha`. An operator must provide the
+[running installation evidence](runtime-verification.md); source review and CI
+alone do not verify the artifact. Missing owner policy, research coverage or
+provider evidence also blocks completion.
 Edit the goal with explicit corrected terms before resuming; model-authored
 verification prose does not replace acceptance. These rules do not change
 ordinary goals without engineering terms.
@@ -272,9 +304,9 @@ default for this signed-in user and product mode in this browser, across
 conversations and reloads. The divider also supports arrow keys, Shift for larger
 steps, and Enter to restore 65:35. Smaller viewports clamp or stack the panes
 without overwriting that preference.
-After a task creates its Modal workspace, add **Computer** and choose **Open
-computer**, or use the session menu. Background coding and sandbox creation do
-not open the panel automatically.
+For a task with a desktop-capable runner, add **Computer** and choose **Open
+computer**, or use the session menu. A shell-only slot cannot provide a desktop.
+Running a background command does not open the panel.
 
 When a website requires human sign-in, Taskonaut can call `request_browser_login`
 after opening its sign-in page. The requester sees **Browser sign-in needed**,
@@ -290,7 +322,7 @@ the page to verify access. Confirmation is not an authentication-success check.
 independent work. These requests do not time out and only the original requester
 can answer. A changed computer requires cancelling and making a fresh request.
 
-Opening the computer starts a real X desktop in the same sandbox, with Chromium open and a taskbar.
+The desktop runner provides an X desktop with Chromium and a taskbar.
 The panel shows the desktop itself. Click **Take control** on the screen to
 click, type, paste text and scroll, using Chromium's own tabs and address bar.
 Expand the panel for more space. A **Release control** button stays visible above
@@ -330,8 +362,8 @@ The sidebar separates **Participated** (another person's shared session you have
 sent a message to) from **Recent** (sessions you created, including linked Slack
 history). This personal list applies to administrators too; unrelated shared
 sessions remain accessible through search or a direct link. Participated starts collapsed; an explicit
-expansion is remembered. Session action menus contain commands for that session;
-the dedicated New session controls create a new one. Pins, folders, collapsed groups and unread
+expansion is remembered. Session action menus contain commands for that session.
+Pins, folders, collapsed groups and unread
 state are personal. Folder creation, rename and removal preserve session sharing.
 The session menu offers rename, folder placement, copy link, open computer,
 read/unread, pin, archive and delete; owner-only actions are enforced by the API.
@@ -367,17 +399,15 @@ same composer and keeps attachments; Save/Cancel restore the unsent draft.
 **Send now** promotes the existing message through the native Temporal signal
 and Pydantic `AgentRun.enqueue` path. A message already admitted cannot be edited.
 
-New tasks and their delegated agents have no fixed model-request-count limit.
-Long tasks can continue past the former 100-round parent and 50-round delegate
-caps. Stop remains available while work is running. Existing failed turns are
-not restarted automatically.
+The SDK has no fixed per-turn request count. A graph can still limit model
+steps and inference requests, and the installation's spending limits still
+apply. **Stop** remains available. Failed turns do not restart automatically.
 
 ## Settings and administration
 
-The account's Settings button opens a dedicated rail with Overview, General, Skills,
-Automations, Connections and Secrets. Administrators also see Users,
-Performance and Spend & usage. These pages use native application records,
-not the legacy application's database or APIs.
+Open **Settings** for General, Skills, Automations, Connections and Secrets.
+Administrators also see **Users**, **Sign-in**, **Performance** and **Spend &
+usage**. To edit an agent graph, use **Processes** in the sidebar.
 
 - **General:** save your message-delivery and connection preferences. **Queue next**
   waits for the current task; **Send now** delivers input as soon as the run can
@@ -535,13 +565,21 @@ own broker receipt even if retries settle out of order. Measurements appear on
 
 ## Separate API and workers (standalone installations)
 
-Configure a Temporal service, `TEMPORAL_TASK_QUEUE`, a dedicated PostgreSQL
-database, a shared `ENCRYPTION_KEY`, and shared object storage. Use the same
-configuration on every API and worker:
+For a standalone installation, set `TASKONAUT_PRODUCT_MODE=standalone` explicitly
+before supplying a database URL. Configure `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`,
+`TEMPORAL_TASK_QUEUE`, a dedicated `TASKONAUT_DATABASE_URL`, a shared
+`ENCRYPTION_KEY`, and shared object storage. The worker also needs
+`LITELLM_API_BASE` and `LITELLM_API_KEY`. From the repository root, start the
+API and worker in **separate terminals**, with the same installation settings:
 
 ```sh
-uv run taskonaut serve --host 127.0.0.1 --port 8796
-uv run taskonaut worker
+# API
+uv run --no-sync --directory server taskonaut serve --host 127.0.0.1 --port 8796
+```
+
+```sh
+# Worker
+uv run --no-sync --directory server taskonaut worker
 ```
 
 The API owns admission/dispatch and optional Slack delivery. Workers execute the
@@ -656,10 +694,11 @@ Set `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN`, `SLACK_TEAM_ID`, and an HTTPS
 `TASKONAUT_PUBLIC_URL`. Register `/hooks/slack` as the event endpoint. Configure the
 bot's mentions/messages and ordinary message-posting/history permissions.
 
-Create an application user linked to a verified Slack member ID:
+From the repository root, create an application user linked to a Slack member
+ID you have verified. Replace the example ID with that member's ID:
 
 ```sh
-uv run taskonaut user teammate --name "Teammate" --slack-user U0123456789
+uv run --no-sync --directory server taskonaut user teammate --name "Teammate" --slack-user U0123456789
 ```
 
 The command asks for the application password privately. Unlinked users cannot
@@ -668,10 +707,10 @@ linked requester steer or queue work. All Slack-origin conversations have privat
 web access for that requester. This avoids equating channel membership with
 workspace-wide sharing.
 
-Slack conversations are isolated per thread and requester. Connected accounts
-are disabled for Slack-origin conversations until destination-specific export
-policies are implemented. The web interface identifies that its replies are
-delivered to Slack.
+Slack conversations are isolated per thread and requester. The standalone bot
+does not use connected accounts for Slack-origin conversations. Existing-product
+Slack admissions use the installation's selected connections. The web interface
+identifies replies delivered to Slack.
 
 Signed events are persisted before acknowledgment and deduplicated. Outgoing
 answers have persistent send ownership across network waits. A lost send
@@ -683,6 +722,51 @@ The initial bot adapter sends a bounded answer and a link to the conversation.
 Questions and approvals are completed in the authenticated web app. Rich Slack
 cards, media uploads, OAuth onboarding and the full legacy Slack command set are
 not implemented by this adapter.
+
+### Telegram through Botron
+
+An existing-product installation can bind one Botron flow to one Telegram chat, topic
+and sender. Botron must authenticate Telegram, exclude bot messages and edits,
+and forward only the original text and provider IDs. Do not register this URL
+as a Telegram webhook or reuse a flow that handles other chats.
+
+1. Use a dedicated Botron installation and a test chat whose participants may
+   see the answers. In Taskonaut, create a dedicated private Web conversation
+   as the corresponding individual member, not an administrator or a shared
+   account. Select the published graph revision in that conversation without a
+   model override. Other Web conversations can select the same graph revision
+   without changing the workspace default.
+2. Set `TASKONAUT_BOTRON_TELEGRAM_BINDING` on the process that serves `/hooks/`:
+   the coordinator in a split installation, or the single process in an
+   existing-product rehearsal. Its JSON fields are
+   `address` (`instance_id`, numeric `bot_id`, `chat_id`, `topic_id`, `sender_id`),
+   `user_id` (canonical Taskonaut user ID), `session_id` (the dedicated
+   conversation UUID), and `graph` (`id` and `revision`). The member's
+   `GET /api/me` returns their ID. Set `topic_id` to
+   `null` only for messages outside a topic. The graph supplies its own
+   `entry_node_id`; the caller cannot override it.
+3. Generate a dedicated random URL-safe token with at least 32 bytes of entropy.
+   Store it as `TASKONAUT_BOTRON_TELEGRAM_TOKEN` on the same process and make
+   it available only to the trusted Botron flow. Send it over HTTPS in the
+   `Authorization: Bearer` header. Never put it in a published graph or
+   provider payload. Keep any [edge exceptions](cloudflare-access.md) scoped
+   to this integration's routes.
+
+The flow calls `POST /hooks/botron/telegram/messages` with
+`{"origin":{"address":{...},"message_id":54},"text":"..."}`. Reply polling uses
+`GET /hooks/botron/telegram/replies/{turn_id}` with the same credential, the turn
+ID from admission and a finite deadline. A repeat POST returns `duplicate` and
+the existing turn ID, not a second run. Wrong identities and destinations are
+not admitted.
+
+Render only the `ready` response, using the retained `origin`. The Botron
+delivery action must use the bound bot and chat, reply to `origin.message_id`,
+and preserve `origin.address.topic_id` when present. Do not use a chat-only
+send or fall back to another bot, topic or message. `pending` has no text to
+send. Questions and approvals stay in Web; a resume before the poll deadline
+can return its result to the original message. A queued input edited in Web is
+not delivered as a Telegram reply. `unavailable` is not a successful result.
+With neither setting configured, the endpoint is disabled.
 
 ## Behavior and recovery
 

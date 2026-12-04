@@ -1,18 +1,24 @@
 """Durable target claims fence one canonical target across workers."""
 
+import asyncio
 import hashlib
 import json
+import os
 import tempfile
 import time
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
-from sqlalchemy import update
+from sqlalchemy import text, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic_ai.exceptions import ToolFailed
 
 from taskonaut.connector_effects import (
     ConnectorBinding,
@@ -28,6 +34,9 @@ from taskonaut.models import Base, Connection, Effect, Session, Turn, User, now
 from taskonaut.security import Security
 from taskonaut.settings import Settings
 from taskonaut.target_claim_models import TargetClaim
+from taskonaut.target_claims import TargetClaimRefused
+from taskonaut.review_job_admission import review_job_target
+from app.project_connections import gitlab_connection
 
 
 class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
@@ -159,6 +168,105 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
                 scope, "gitlab_create_commit", {"actions": [{"action": "delete"}]}, grant_id="grant",
             )
         self.assertIsNone(await self.claim_row("grant:grant"))
+
+    async def test_remediation_reservation_is_one_shot_and_never_renews_or_expires(self):
+        scope = await self.scope("reserve-session", "reserve-turn")
+        target = "grant:gitlab/" + "a" * 64
+        first = await self.database.target_claims.reserve_once(
+            scope, target=target, effect="write", intent="gitlab_remediation_admit", digest="d" * 64,
+        )
+        self.assertEqual(first.status, "reserved")
+        async with self.database.sessions.begin() as db:
+            row = await db.get(TargetClaim, target)
+            row.expires_at = int(time.time()) - 1
+        second = await self.database.target_claims.reserve_once(
+            scope, target=target, effect="write", intent="gitlab_remediation_admit", digest="e" * 64,
+        )
+        self.assertEqual((second.status, second.epoch), ("already_reserved", first.epoch))
+        with self.assertRaises(TargetClaimRefused):
+            await self.database.target_claims.claim(
+                scope, target=target, effect="write", intent="ordinary", digest="f" * 64,
+            )
+        other_scope = await self.scope("reserve-session-b", "reserve-turn-b")
+        repeated = await self.database.target_claims.reserve_once(
+            other_scope, target=target, effect="write", intent="gitlab_remediation_admit",
+            digest="g" * 64,
+        )
+        self.assertEqual((repeated.status, repeated.epoch), ("already_reserved", first.epoch))
+        other = await self.database.target_claims.reserve_once(
+            scope, target=target + "-other", effect="write", intent="gitlab_remediation_admit",
+            digest="h" * 64,
+        )
+        self.assertEqual(other.status, "reserved")
+
+    async def review_effect(self, scope, call_id):
+        operation = "gitlab_play_review_job"
+        binding = ConnectorBinding(scope=scope, operation=operation, grant_id="grant",
+                                   run_id="run", call_id=call_id, input_id=scope.turn_id)
+        arguments = {"job_id": 12}
+        fingerprint = hashlib.sha256(
+            f"{operation}:{json.dumps(arguments, sort_keys=True, default=str)}".encode()
+        ).hexdigest()
+        evidence = ConnectorEvidence(binding=binding, requester_auth_version=1, requester_role="admin")
+        identity = binding.effect_id()
+        async with self.database.sessions.begin() as db:
+            db.add(Effect(id=identity, session_id=scope.session_id, turn_id=scope.turn_id,
+                          actor_id=scope.actor_id, tool_name=operation,
+                          arguments=self.security.seal(json.dumps(arguments)), fingerprint=fingerprint,
+                          resolution=self.security.seal(evidence.model_dump_json()), state="pending"))
+
+        async def authorize():
+            return None
+
+        effect = ConnectorEffect(self.database, identity, binding, operation, arguments, authorize)
+        config = gitlab_connection({"base_url": "https://git.example", "token": "fixture",
+                                    "account_scope": "full"})
+        effect.once_fence = (review_job_target(config, "7", 12), "write", operation, "d" * 64)
+        await effect.prepare(None, {"job_id": 12})
+        return effect
+
+    async def test_one_time_job_fence_survives_unknown_across_effects(self):
+        first = await self.scope("once-first", "once-turn-first")
+        second = await self.scope("once-second", "once-turn-second")
+        attempt = await self.review_effect(first, "visit_1")
+        other_turn = await self.review_effect(second, "visit_1")
+        await attempt.claim("POST", "/projects/7/jobs/12/play", {})
+        await attempt.observe("unknown", "insufficient_evidence", None)
+        for contender in (other_turn,):
+            with self.assertRaises(ToolFailed):
+                await contender.claim("POST", "/projects/7/jobs/12/play", {})
+            state, evidence = await contender.retained_state()
+            self.assertEqual((state, evidence.phase), ("pending", "reserved"))
+
+    async def test_failed_effect_cas_rolls_back_one_time_fence(self):
+        scope = await self.scope("once-rollback", "once-rollback-turn")
+        attempt = await self.review_effect(scope, "visit_1")
+        with patch.object(AsyncSession, "scalar", new=AsyncMock(return_value=None)):
+            with self.assertRaises(ToolFailed):
+                await attempt.claim("POST", "/projects/7/jobs/12/play", {})
+        self.assertIsNone(await self.claim_row(attempt.once_fence[0]))
+        await attempt.claim("POST", "/projects/7/jobs/12/play", {})
+        state, evidence = await attempt.retained_state()
+        self.assertEqual((state, evidence.phase), ("pending", "dispatch_claimed"))
+
+    async def test_one_time_insert_collision_refuses_before_claim(self):
+        scope = await self.scope("once-collision", "once-collision-turn")
+        attempt = await self.review_effect(scope, "visit_1")
+        with patch.object(AsyncSession, "flush", new=AsyncMock(side_effect=IntegrityError("insert", {}, Exception()))):
+            with self.assertRaises(TargetClaimRefused):
+                await attempt.claim("POST", "/projects/7/jobs/12/play", {})
+        self.assertIsNone(await self.claim_row(attempt.once_fence[0]))
+        state, evidence = await attempt.retained_state()
+        self.assertEqual((state, evidence.phase), ("pending", "reserved"))
+
+    async def test_review_job_claim_requires_one_time_fence(self):
+        scope = await self.scope("once-required", "once-required-turn")
+        attempt = await self.review_effect(scope, "visit_1")
+        attempt.once_fence = None
+        with self.assertRaises(ToolFailed):
+            await attempt.claim("POST", "/projects/7/jobs/12/play", {})
+        state, evidence = await attempt.retained_state()
+        self.assertEqual((state, evidence.phase), ("pending", "reserved"))
 
     async def test_connector_dispatch_rechecks_the_claim_before_claiming(self):
         scope = await self.scope("first", "turn-first")
@@ -529,6 +637,76 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
             self.database, "effect", binding, "gitlab_create_commit", {"actions": []}, authorize,
         )
         return await effect.retained_state()
+
+
+@unittest.skipUnless(os.environ.get("TASKONAUT_TEST_POSTGRES"), "isolated PostgreSQL fixture not configured")
+class PostgresReviewJobFenceTests(unittest.IsolatedAsyncioTestCase):
+    scope = TargetClaimTests.scope
+    review_effect = TargetClaimTests.review_effect
+    claim_row = TargetClaimTests.claim_row
+
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="review-job-fence-")
+        self.addCleanup(directory.cleanup)
+        self.security = Security(Fernet.generate_key())
+        self.schema = "taskonaut_review_job_" + uuid4().hex
+        self.settings = Settings(
+            _env_file=None, data_dir=Path(directory.name),
+            database_url=os.environ["TASKONAUT_TEST_POSTGRES"],
+            product_mode="standalone", database_schema=self.schema,
+        )
+        self.database = Database(self.settings, self.security)
+        async with self.database.engine.begin() as connection:
+            await connection.execute(text(f'CREATE SCHEMA "{self.schema}"'))
+            await connection.run_sync(Base.metadata.create_all)
+        async with self.database.sessions.begin() as db:
+            db.add(User(id="actor", username="actor", display_name="Actor", password="unused", role="admin"))
+            await db.flush()
+            db.add(Connection(id="grant", owner_id="actor", kind="gitlab", name="GitLab",
+                              credential="sealed", read_only=False, revision=1, policy="{}"))
+
+    async def asyncTearDown(self):
+        async with self.database.engine.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA "{self.schema}" CASCADE'))
+        await self.database.engine.dispose()
+
+    async def test_concurrent_distinct_effects_one_commit_and_unknown_barrier(self):
+        first = await self.scope("pg-first", "pg-first-turn")
+        second = await self.scope("pg-second", "pg-second-turn")
+        third = await self.scope("pg-third", "pg-third-turn")
+        attempts = [await self.review_effect(first, "visit_1"), await self.review_effect(second, "visit_2")]
+        self.assertNotEqual(attempts[0].identity, attempts[1].identity)
+        original_get = AsyncSession.get
+        arrived = set()
+        both_read = asyncio.Event()
+
+        async def synchronized_get(db, entity, identity, **kwargs):
+            result = await original_get(db, entity, identity, **kwargs)
+            if entity is TargetClaim and identity == attempts[0].once_fence[0]:
+                self.assertIsNone(result)
+                arrived.add(await db.scalar(text("select pg_backend_pid()")))
+                if len(arrived) == 2:
+                    both_read.set()
+                await asyncio.wait_for(both_read.wait(), timeout=10)
+            return result
+
+        with patch.object(AsyncSession, "get", new=synchronized_get):
+            results = await asyncio.wait_for(asyncio.gather(
+                *(attempt.claim("POST", "/projects/7/jobs/12/play", {}) for attempt in attempts),
+                return_exceptions=True,
+            ), timeout=20)
+        self.assertEqual(len(arrived), 2)
+        self.assertEqual(sum(result is None for result in results), 1)
+        self.assertEqual(sum(isinstance(result, TargetClaimRefused) for result in results), 1)
+        winner = attempts[results.index(None)]
+        await winner.observe("unknown", "insufficient_evidence", None)
+        third_attempt = await self.review_effect(third, "visit_3")
+        with self.assertRaises(ToolFailed):
+            await third_attempt.claim("POST", "/projects/7/jobs/12/play", {})
+        self.assertEqual((await winner.retained_state())[1].phase, "dispatch_claimed")
+        self.assertEqual((await third_attempt.retained_state())[1].phase, "reserved")
+
+    test_failed_effect_cas_rolls_back_one_time_fence = TargetClaimTests.test_failed_effect_cas_rolls_back_one_time_fence
 
 
 if __name__ == "__main__":

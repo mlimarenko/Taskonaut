@@ -12,17 +12,7 @@ from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .context_budget import ModelContextLimits
-from .model_selection import ASTRA, ASTRA_ULTRAFAST
-
-# Keep picker IDs and labels in code so a stale deployment environment cannot
-# hide models added by a release. AGENT_MODEL only chooses the default.
-MODEL_CATALOG: dict[str, str] = {
-    'openai/gpt-6-astra': 'GPT-6 Astra',
-    ASTRA_ULTRAFAST: 'GPT-6 Astra Ultrafast',
-    'openai/gpt-6.1-sol': 'GPT-6.1 Sol',
-    'anthropic/claude-opus-5-5': 'Claude Opus 5.5',
-    'fireworks_ai/glm-5p3': 'GLM-5.3',
-}
+from .model_selection import ASTRA_ULTRAFAST
 
 
 class Settings(BaseSettings):
@@ -320,8 +310,8 @@ class Settings(BaseSettings):
                 raise ValueError('Model routes require unique aliases and an explicitly routed default model.')
         return self
     agent_harness: str = 'deepagents-temporal'
-    # Exact saved model IDs; other gateway/provider combinations must opt in.
-    native_web_search_models: list[str] = Field(default_factory=lambda: [ASTRA])
+    # Exact saved model IDs must opt in; no model name is assumed to support it.
+    native_web_search_models: list[str] = Field(default_factory=list)
     sandbox_provider: Literal['runner'] = 'runner'
     runner_bindings: list[RunnerBinding] = Field(default_factory=list, max_length=256, validation_alias='TASKONAUT_RUNNER_BINDINGS')
     taskonaut_runner_capacity: list[PreparedRunnerSlot] = Field(default_factory=list, max_length=256, validation_alias='TASKONAUT_RUNNER_CAPACITY')
@@ -392,6 +382,9 @@ class Settings(BaseSettings):
     slack_session_users: str = ""
     notion_client_id: str = ""
     notion_client_secret: str = ""
+    # Public native MCP client: the exact resource ends in /mcp; no secret or DCR.
+    glitchtip_client_id: str = ""
+    glitchtip_mcp_url: str = ""
 
     @model_validator(mode='after')
     def maintenance_requires_durability(self):
@@ -546,10 +539,10 @@ class Settings(BaseSettings):
         return bool(self.oidc_issuer and self.oidc_client_id and self.oidc_client_secret)
 
     def allowed_models(self) -> list[str]:
+        """Explicit route aliases only; no catalogue entry is implied."""
         if self.model_routes:
             return [route.alias for route in self.model_routes]
-        # Preserve custom gateway defaults without replacing the shared catalog.
-        return list(dict.fromkeys(x.strip() for x in [self.agent_model, *MODEL_CATALOG] if x.strip()))
+        return [self.agent_model] if self.agent_model else []
 
     @field_validator('agent_harness')
     @classmethod
@@ -571,35 +564,17 @@ class Settings(BaseSettings):
         return model
 
     def resolve_model(self, value: str | None = None, fallback: str = '') -> str:
-        if self.model_routes:
-            selected = value if value is not None else fallback or self.agent_model
-            if selected not in self.allowed_models():
-                raise ValueError('Choose an explicitly enabled model route.')
-            return selected
-        aliases = {
-            'astra': 'openai/gpt-6-astra', '6-astra': 'openai/gpt-6-astra',
-            'openai/6-astra': 'openai/gpt-6-astra', 'gpt-6-astra': 'openai/gpt-6-astra',
-            'astra-ultrafast': ASTRA_ULTRAFAST, '6-astra-ultrafast': ASTRA_ULTRAFAST,
-            'gpt-6-astra-ultrafast': ASTRA_ULTRAFAST,
-            'astra ultrafast': ASTRA_ULTRAFAST, '6-astra ultrafast': ASTRA_ULTRAFAST,
-            'sol': 'openai/gpt-6.1-sol', '6.1-sol': 'openai/gpt-6.1-sol',
-            'openai/6.1-sol': 'openai/gpt-6.1-sol', 'gpt-6.1-sol': 'openai/gpt-6.1-sol',
-            'gpt 6.1 sol': 'openai/gpt-6.1-sol',
-            'opus': 'anthropic/claude-opus-5-5', 'opus-5-5': 'anthropic/claude-opus-5-5',
-            'claude/opus-5-5': 'anthropic/claude-opus-5-5', 'claude-opus-5-5': 'anthropic/claude-opus-5-5',
-            'glm': 'fireworks_ai/glm-5p3', 'glm-5.3': 'fireworks_ai/glm-5p3',
-            'glm-5p3': 'fireworks_ai/glm-5p3',
-            'glm 5.3': 'fireworks_ai/glm-5p3', 'glm 5p3': 'fireworks_ai/glm-5p3',
-        }
-        aliases.update({item['name'].lower(): item['id'] for item in self.model_choices()})
-        selected = value if value is not None else fallback or self.agent_model or (self.allowed_models() or [''])[0]
-        selected = aliases.get(selected.strip().lower(), selected.strip())
+        """Accept only an exact configured alias; never translate a name."""
+        selected = value if value is not None else fallback or self.agent_model
+        if not selected:
+            raise ValueError('Select an explicitly configured model route.')
         if selected not in self.allowed_models():
-            raise ValueError('Choose a model enabled for this workspace.')
+            raise ValueError('Choose an explicitly enabled model route.')
         return selected
 
     def model_choices(self) -> list[dict[str, str]]:
-        return [{'id': model, 'name': MODEL_CATALOG.get(model, model)} for model in self.allowed_models()]
+        labels = {route.alias: route.label or route.alias for route in self.model_routes}
+        return [{'id': model, 'name': labels.get(model, model)} for model in self.allowed_models()]
 
     def organization_domains(self) -> set[str]:
         return {value.strip().lower() for value in self.organization_allowed_domains.split(",") if value.strip()}

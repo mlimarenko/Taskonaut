@@ -56,7 +56,7 @@
   scrollbar-color: var(--ui-control-border) transparent;
   padding: 10px 12px;
   border: 1px solid var(--ui-border);
-  border-radius: 6px;
+  border-radius: var(--ui-radius-surface);
   background: var(--ui-glass-elevated);
   background-image: var(--ui-glass-sheen); -webkit-backdrop-filter: var(--ui-glass-blur); backdrop-filter: var(--ui-glass-blur);
   color: var(--ui-foreground);
@@ -129,7 +129,6 @@
   place-items: center;
   width: 28px;
   height: 28px;
-  border-radius: 6px;
   background: transparent;
   transition: background .15s, box-shadow .2s;
 }

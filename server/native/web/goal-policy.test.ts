@@ -20,6 +20,182 @@ test("saved git and runtime terms survive an unrelated edit", () => {
   assert.deepEqual(goalPolicyTerms(goalPolicyDraft(git), now), git)
 })
 
+type DeliveryPolicy = Extract<NonNullable<EngineeringGoalTermsOutput["acceptance_policy"]>, { kind: "delivery" }>
+const deliveryPolicy: DeliveryPolicy = {
+  kind: "delivery", grant_id: "git", project_id: "42", target_branch: "main",
+  pipeline_source: "merge_request_event", expected_target_protected: true,
+  extra_required_checks: ["test", "review"], stand: null, external_decision: null, structured_review: null,
+}
+
+const delivery: EngineeringGoalTermsOutput & { acceptance_policy: DeliveryPolicy } = {
+  version: 1, allowed_targets: ["workspace:session", "grant:git"], allowed_effects: ["read"],
+  deadline: null, acceptance_phase: "source",
+  acceptance_policy: deliveryPolicy,
+  runtime_requirement: null, deployment: null, operation: null,
+  required_deliverables: [
+    { kind: "source_commit", code: "source_commit" }, { kind: "report", code: "release-notes" },
+  ],
+}
+
+test("saved delivery terms keep the delivery kind and every owner field", () => {
+  const draft = goalPolicyDraft(delivery)
+  assert.equal(draft.policy, "delivery")
+  assert.equal(draft.expectedTargetProtected, true)
+  assert.deepEqual(goalPolicyTerms(draft, now), delivery)
+})
+
+test("an explicitly unprotected delivery target survives the round trip", () => {
+  const unprotected = {
+    ...delivery,
+    acceptance_policy: { ...delivery.acceptance_policy!, expected_target_protected: false },
+  }
+  const draft = goalPolicyDraft(unprotected)
+  assert.equal(draft.expectedTargetProtected, false)
+  assert.deepEqual(goalPolicyTerms(draft, now), unprotected)
+})
+
+test("an external human decision round-trips its marker and approvers", () => {
+  const external_decision = {
+    kind: "gitlab_review" as const, marker: "review-decision",
+    approvers: [{ user_id: 7, username: "reviewer" }, { user_id: 9, username: "lead" }],
+  }
+  const terms = {
+    ...delivery,
+    acceptance_policy: { ...delivery.acceptance_policy!, external_decision },
+  }
+  const draft = goalPolicyDraft(terms)
+  assert.equal(draft.externalDecision, true)
+  assert.equal(draft.externalMarker, "review-decision")
+  assert.equal(draft.externalApprovers, "7 reviewer\n9 lead")
+  assert.deepEqual(goalPolicyTerms(draft, now), terms)
+})
+
+test("structured review opt-in round-trips and requires the human decision", () => {
+  const external_decision = {
+    kind: "gitlab_review" as const, marker: "review-decision",
+    approvers: [{ user_id: 7, username: "reviewer" }],
+  }
+  const terms = {
+    ...delivery,
+    acceptance_policy: {
+      ...delivery.acceptance_policy!, external_decision,
+      structured_review: { kind: "technical_product" as const },
+    },
+  }
+  const draft = goalPolicyDraft(terms)
+  assert.equal(draft.structuredReview, true)
+  assert.deepEqual(goalPolicyTerms(draft, now), terms)
+  assert.throws(() => goalPolicyTerms({ ...draft, externalDecision: false, structuredReview: true }, now))
+  const without = goalPolicyTerms({ ...draft, structuredReview: false }, now)?.acceptance_policy
+  assert.equal(without?.kind === "delivery" ? without.structured_review : undefined, null)
+})
+
+test("external decision rejects bad approvers, markers and a stand combination", () => {
+  const draft = {
+    ...goalPolicyDraft({
+      ...delivery,
+      acceptance_policy: {
+        ...delivery.acceptance_policy!, external_decision: {
+          kind: "gitlab_review" as const, marker: "review-decision",
+          approvers: [{ user_id: 7, username: "reviewer" }],
+        },
+      },
+    }),
+  }
+  assert.throws(() => goalPolicyTerms({ ...draft, externalApprovers: "seven reviewer" }, now))
+  assert.throws(() => goalPolicyTerms({ ...draft, externalApprovers: "7 reviewer\n7 second" }, now))
+  assert.throws(() => goalPolicyTerms({ ...draft, externalApprovers: "" }, now))
+  assert.throws(() => goalPolicyTerms({ ...draft, externalMarker: "bad marker" }, now))
+  assert.throws(() => goalPolicyTerms({ ...draft, targets: `${draft.targets}\ngrant:stand`, verifyStand: true, standGrant: "stand", standResultSha: "a".repeat(64) }, now))
+})
+
+test("the optional stand survives an edit without adding deploy authority", () => {
+  const stand = { grant_id: "stand-api", result_sha256: "a".repeat(64) }
+  const terms = {
+    ...delivery,
+    allowed_targets: [...delivery.allowed_targets, "grant:stand-api"],
+    acceptance_policy: { ...delivery.acceptance_policy!, stand },
+  }
+  const draft = goalPolicyDraft(terms)
+  assert.equal(draft.verifyStand, true)
+  assert.deepEqual(goalPolicyTerms(draft, now), terms)
+  assert.deepEqual(goalPolicyTerms({ ...draft, verifyStand: false }, now)?.acceptance_policy, delivery.acceptance_policy)
+  assert.throws(() => goalPolicyTerms({ ...draft, standResultSha: "unknown" }, now))
+  assert.throws(() => goalPolicyTerms({ ...draft, standGrant: "not-selected" }, now))
+})
+
+test("delivery rejects phases, projects, grants, effects, checks and runtime evidence outside its bounds", () => {
+  const draft = goalPolicyDraft(delivery)
+  assert.throws(() => goalPolicyTerms({ ...draft, phase: "runtime" }, now))
+  assert.throws(() => goalPolicyTerms({ ...draft, project: "not-numeric" }, now))
+  assert.throws(() => goalPolicyTerms({ ...draft, targets: "workspace:session" }, now))
+  assert.throws(() => goalPolicyTerms({ ...draft, effects: ["publish"] }, now))
+  assert.throws(() => goalPolicyTerms({ ...draft, checks: "test\ntest" }, now))
+  assert.throws(() => goalPolicyTerms({ ...draft, ref: "" }, now))
+  assert.throws(() => goalPolicyTerms({ ...draft, pipeline: "" }, now))
+  assert.throws(() => goalPolicyTerms({ ...draft, grant: "" }, now))
+  assert.throws(() => goalPolicyTerms({
+    ...draft, runtime: true, runtimeTarget: "staging", artifact: "artifact", sha: "a".repeat(40),
+  }, now))
+})
+
+const deployment: EngineeringGoalTermsOutput = {
+  version: 1, allowed_targets: ["workspace:session"], allowed_effects: ["read", "deploy"],
+  deadline: null, acceptance_phase: "runtime", acceptance_policy: null,
+  runtime_requirement: null,
+  deployment: {
+    kind: "deployment", target: "staging", source_sha: "b".repeat(40),
+    manifest_digest: "c".repeat(64), artifact_digest: "d".repeat(64),
+    minimum_generation: 1, data_preservation: true, recovery_outcome: "rollback_ready",
+  },
+  operation: null,
+  required_deliverables: [
+    { kind: "target_observation", code: "target_observation" }, { kind: "report", code: "release-notes" },
+  ],
+}
+
+const operation: EngineeringGoalTermsOutput = {
+  version: 1, allowed_targets: ["workspace:session"], allowed_effects: ["read", "deploy"],
+  deadline: null, acceptance_phase: "operation", acceptance_policy: null,
+  runtime_requirement: null, deployment: null,
+  operation: {
+    kind: "operation", resource: "production/api", intent_digest: "e".repeat(64),
+    observed_state_digest: "f".repeat(64),
+  },
+  required_deliverables: [
+    { kind: "target_observation", code: "target_observation" }, { kind: "report", code: "release-notes" },
+  ],
+}
+
+test("unchanged deployment terms survive an objective or budget edit", () => {
+  assert.deepEqual(goalPolicyTerms(goalPolicyDraft(deployment), now), deployment)
+})
+
+const runtimeGitDeployment: EngineeringGoalTermsOutput = {
+  ...deployment,
+  allowed_targets: ["workspace:session", "grant:git"],
+  allowed_effects: ["read", "deploy"],
+  acceptance_policy: {
+    kind: "git", grant_id: "git", project_id: "42", ref: "main",
+    pipeline_source: "push", extra_required_checks: ["test"],
+  },
+}
+
+test("unchanged runtime Git deployment terms are sent as the exact received object", () => {
+  const draft = goalPolicyDraft(runtimeGitDeployment)
+  assert.equal(goalPolicyTerms(draft, now, runtimeGitDeployment), runtimeGitDeployment)
+  assert.deepEqual(draft.deliverables, runtimeGitDeployment.required_deliverables)
+})
+
+test("editing a preserved runtime Git deployment form is blocked before submission", () => {
+  const draft = goalPolicyDraft(runtimeGitDeployment)
+  assert.throws(() => goalPolicyTerms({ ...draft, deadline: "2030-01-01T12:00:00Z" }, now, runtimeGitDeployment))
+})
+
+test("unchanged operation terms survive an objective or budget edit", () => {
+  assert.deepEqual(goalPolicyTerms(goalPolicyDraft(operation), now), operation)
+})
+
 test("research policy and allowances are submitted as structured terms", () => {
   const draft = { ...goalPolicyDraft(null), enabled: true, targets: "workspace:session\ngrant:search", effects: ["read"] as const,
     phase: "research" as const, policy: "research" as const, coverage: "sources\nfindings" }

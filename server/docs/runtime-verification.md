@@ -1,7 +1,7 @@
 # Operator-verified self-installation acceptance
 
-Runtime engineering acceptance supports one target, `taskonaut:self`, and one
-scenario, `artifact_materialization_sha256_v1`. The trusted installation operator
+This guide covers the `taskonaut:self` target and its
+`artifact_materialization_sha256_v1` scenario. The trusted installation operator
 collects the running-image observation. Taskonaut then authorizes and materializes a
 configured retained artifact under the goal owner's current server-derived actor
 and computes its byte count and SHA-256.
@@ -68,7 +68,8 @@ The finite content-free input contract is `OperatorRuntimeObservation` in the
 same Python module. It includes the exact submission/candidate/input frontier,
 assigned reviewer and turn, current owner/auth version, independent configured
 observer, collection time, installation snapshot, release binding and four role
-observations. No behavior outcome or object body is accepted from the file.
+observations. For this scenario the host computes the outcome; the observation
+file supplies neither a claimed test result nor the artifact contents.
 The retained reviewer-visible record labels this basis
 `operator_attested_main_session`.
 

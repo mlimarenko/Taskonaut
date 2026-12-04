@@ -24,6 +24,21 @@ unpinned explicit tool reference cannot choose one by list order. Renaming a
 connection changes its display name, not the grant. Replacing its credentials
 requires fresh consent; it does not transfer the old grant to the replacement.
 
+Chat resolves the process's declared connections against the sender and the
+conversation's visibility. A process cannot grant access to an account. The
+settings button beside its name shows the available connections before launch.
+Subsequent messages recheck those connections; the arrival of another grant
+does not add it to the conversation.
+
+To restrict a process to one YouTrack issue, enter its readable ID in process
+settings. The first message sends `youtrack_issue` with the eligible `grant_id`
+and `issue_id`, not a list of accounts. Only a read of that issue is allowed,
+without search, linked issues or other connectors. A grant limited to numeric
+project IDs cannot establish the scope of a readable issue ID and is ineligible.
+When `require_youtrack_issue` is set, the process can still run without YouTrack
+if its YouTrack tools are optional. In that case it can use its other declared
+read operations or ask the user for an issue.
+
 The local search path is intentional. Provider-native search can still upload the
 entire deferred corpus on every inference request. Taskonaut sends the local search
 tool and the revealed definitions instead; ordinary workspace tools retain their
@@ -89,19 +104,23 @@ The default read-only graph also requires an explicit mechanical classification.
 An operation that may call a model cannot use this execution path until its
 inference is accounted for. A connected badge does not establish tool access.
 
-`app/youtrack_tools.py` defines nine YouTrack operations: `youtrack_issue_search`,
+`app/youtrack_tools.py` defines ten YouTrack operations: `youtrack_issue_search`,
 `youtrack_issue_read`, `youtrack_issue_create`, `youtrack_issue_update`,
-`youtrack_issue_comment`, `youtrack_article_search`, `youtrack_article_read`,
+`youtrack_issue_comment`, `youtrack_issue_find_or_create`,
+`youtrack_article_search`, `youtrack_article_read`,
 `youtrack_article_create` and `youtrack_article_update`; `youtrack_context_read`
-collects bounded context facets. IronRAG exposes `ironrag_search_documents` and `ironrag_read_document` for
-one allowed library. A grounded answer operation is deliberately absent because it
-needs its own execution and budget contract. An IronRAG MCP catalog must advertise
+collects bounded context facets. `ironrag_read_text_revision` reads a bounded
+Markdown excerpt from an explicitly pinned readable revision in the selected
+library. It uses stored text, not MCP `read_document`, which can call a model.
+The MCP reads `ironrag_search_documents` and `ironrag_read_document` are not
+classified as mechanical. The IronRAG MCP catalog must advertise
 `list_libraries`, `search_documents` and `read_document` in a single page, and those
 tools must carry no output schema; otherwise the connection fails closed rather
 than exposing whatever else a server lists.
 
 YouTrack writes are `youtrack_issue_create`, `youtrack_issue_update`,
-`youtrack_issue_comment`, `youtrack_article_create` and `youtrack_article_update`.
+`youtrack_issue_comment`, `youtrack_issue_find_or_create`,
+`youtrack_article_create` and `youtrack_article_update`.
 Each requires the exact canonical project in this connection's scope, an
 engineering contract that allows the effect, and the shared target claim; success
 requires exact readback of the supplied fields or comment. Article update
@@ -111,6 +130,54 @@ guarded update. The read/check/write sequences are not atomic compare-and-swap,
 so a concurrent writer can race them. Canonical
 product grants record `require_approval: false`; the engineering contract's allowed
 effects and connection policy remain the authoritative gates.
+
+The tracker find-or-create path requires a separate enrollment with exactly one
+explicit internal project ID and `write: true`; account-wide, model-chosen or
+multi-project write targets are refused for it before dispatch. Ordinary issue
+create, update and comment keep the existing account-wide `write: true` consent.
+The provider principal may be an account that can write only in that project.
+`youtrack_issue_find_or_create` resolves one issue by an exact `issue_id` locator
+or a bounded literal scan of the enrolled project: exactly one match is reused,
+several are refused as `ambiguous_match` without a write, a scan that does not
+terminate within its page bound is refused as `search_incomplete`, and only a
+complete scan proving no match creates one issue. The scan advances by the rows
+actually returned, so a smaller provider page cap cannot skip a row or turn an
+unread page into proven absence.
+Both the resolved and created result carry a top-level string `issue_id`, the
+verified `instance_id` and `project`, and `source_ref` built by the adapter from
+this enrollment's validated HTTPS base URL and the provider's own `idReadable`;
+`youtrack_issue_read` returns the same `source_ref`. The link is never taken from
+model text, and two enrollments with the same readable ID keep their own origins.
+Progress is written with `youtrack_issue_comment`: the graph node's host-owned run
+and call identity own the canonical Effect row, its single dispatch claim fences
+concurrent re-delivery, and a retry never repeats a dispatched comment. On a
+finite tracker enrollment the comment is admitted only for the issue confirmed by
+that turn's find-or-create result and the same grant; any other ID is refused
+before a provider request. A reused binding settles its Effect as confirmed
+without a synthetic POST, so a late reconcile keeps the positive evidence. A
+comment text seen in a read is not proof of this effect, so reconciliation still
+requires the comment ID acknowledged by this dispatch.
+
+### Planfix comments
+
+Enroll a separate connection for one numeric project and opt in to posting
+comments. Use a Planfix principal that can post only in that project, with
+`project_readonly`, `task_readonly`, `comment_readonly` and `comment_add`.
+Taskonaut verifies read access at enrollment. It cannot verify the principal's
+restrictions outside that project. Editing the endpoint, project or credential
+in Settings drops comment consent.
+
+A deterministic `planfix_task_comment` node takes the `task_id` output of an
+earlier `planfix_task_read` node on a read-only connection to the same account
+and project. Set a literal `intent` (for example `review-ready`) and a
+`description`. One intent can post once per task, even after a new visit or
+credential replacement. The connector sends its own `Idempotency-Key` and
+confirms the saved comment against the task, project and request marker.
+
+If the reply is lost, reconcile the original action. Reconciliation reads
+Planfix for that marker and does not send another creation request. If the
+comment cannot be confirmed, the action stays unknown. Taskonaut does not
+change the task status.
 
 ### Piping MCP
 
@@ -144,23 +211,61 @@ Piping also owns the preview, approval and run status of its playbooks.
 Taskonaut does not repeat a dispatched MCP request after a lost response.
 Check the outcome in Piping before starting another action.
 
+### GlitchTip MCP
+
+GlitchTip is a native OAuth MCP resource ending in `/mcp`. Taskonaut connects it as
+a public native client with PKCE S256 and the single `mcp:errors:read` scope; the
+authorization request carries only the S256 challenge and the exact resource, and
+the verifier is sent only to the token endpoint. Taskonaut does not use dynamic
+client registration, a client secret, the Sentry REST API or any station
+credential.
+
+The server advertises exactly one read-only tool, `list_error_groups`, returning
+aggregate `id`, `project`, `level`, `status`, `count`, `first_seen` and
+`last_seen` for error and fatal groups. Taskonaut fails closed if the catalog,
+annotations or input schema change, and never requests event payloads, logs,
+traces or writes.
+
+Enrollment stores exact `organization_slug/project_slug` refs. Each ref becomes
+its own read-only grant, and dispatch narrows the credential to that one ref; the
+tool always reads the grant's project and never accepts a caller-supplied
+organization or project. An unconfigured provider, a missing grant or a denied
+scope is reported as unavailable, never as an empty successful read. An OAuth
+authorization may complete before any project ref is saved; such a connection
+holds no grant. The server deliberately returns the same empty list for an
+unknown organization as for an organization without matching groups, so an empty
+result is not proof that the project exists.
+
 
 SonarQube uses a dedicated user token with Browse permission. Explicit
 account-wide consent creates one account grant; the grant is read-only unless
 enrollment also carries explicit `write: true` consent. `sonarqube_projects`
 lists visible projects; `sonarqube_project_status` reads the quality gate metric
 and fixed measures for one exact key on the requested or default branch.
-`sonarqube_quality_gate_select` assigns one quality gate, named exactly as the
-provider reports it, to one exact project and `sonarqube_project_exclusions_set`
-replaces one allowlisted exclusion setting (`sonar.exclusions`,
-`sonar.coverage.exclusions`, `sonar.test.exclusions`) on one exact project. Each
-write sends one POST to its fixed endpoint and confirms the result by readback.
-Exclusion patterns are sent as the provider's repeated `values` parameter and
-must read back exactly, in order, as the project's own value; an inherited value
-is a conflict. Any mismatch is a conflict and is never retried. No other
-endpoint, method or setting key is accepted, and a token without the provider's
-administration right is rejected. The connector does not claim an analysis
-timestamp or expose findings, scans or general administration.
+`sonarqube_project_findings` reads one bounded page of unresolved issues
+(OPEN, CONFIRMED or REOPENED) for one exact project, one explicit existing
+branch and the analysis of one required commit SHA. It confirms the project and
+branch, requires the latest analysis revision to equal the required SHA exactly,
+and re-reads the same analysis after the finding page; a changed, missing or
+foreign analysis fails closed. A non-main branch must also carry its exact label
+in the analysis receipt, while a confirmed main branch may omit it. A page after
+the first requires the `analysis_key` from `next_arguments`, which pins the same
+analysis. `coverage.complete` is true only when that first page already contains
+the whole total; `has_more` is reported separately, so a later page read on its
+own is never complete. `coverage.clean` is true only for a complete read with
+zero findings. Findings are untrusted metadata: the read returns only key, rule,
+type, severity, status, component, line and a link, never messages, comments,
+flows or code. `sonarqube_quality_gate_select` assigns one quality gate, named
+exactly as the provider reports it, to one exact project and
+`sonarqube_project_exclusions_set` replaces one allowlisted exclusion setting
+(`sonar.exclusions`, `sonar.coverage.exclusions`, `sonar.test.exclusions`) on
+one exact project. Each write sends one POST to its fixed endpoint and confirms
+the result by readback. Exclusion patterns are sent as the provider's repeated
+`values` parameter and must read back exactly, in order, as the project's own
+value; an inherited value is a conflict. Any mismatch is a conflict and is never
+retried. No other endpoint, method or setting key is accepted, and a token
+without the provider's administration right is rejected. The connector does not
+claim an analysis timestamp or expose scans or general administration.
 
 ## GitLab account authority
 
@@ -184,9 +289,15 @@ Explicit YouTrack project IDs and IronRAG library refs retain their separate sco
 YouTrack enrollment accepts exact internal project IDs or all projects visible
 to the connected account. An exact project grant allows reads and guarded
 creation and updates of articles in that project, subject to the read-only policy
-and provider permissions. Creating, editing or commenting on issues is available
-only with account-wide enrollment and explicit `write: true`. Without that
-consent, account-wide enrollment is read-only, including for articles.
+and provider permissions. Issue creation, editing and commenting keep the
+existing account-wide `write: true` enrollment. The tracker find-or-create path
+requires a separate exact-project enrollment with exactly one project ID and
+explicit `write: true`; account-wide or multi-project targets are refused for it,
+because the project would otherwise be chosen at call time. That write principal
+may be a provider account that can write only in the one selected project.
+Changing the selected project does not carry an earlier `write: true` without an
+explicit new consent. Without write consent the enrollment is read-only,
+including for articles.
 Search resolves one visible project at a time and checks the project ID of
 each returned issue or article. Its pages are not a project-list snapshot.
 
@@ -213,15 +324,33 @@ replaced by its redacted evidence projection.
 For a vulnerability count, resolve the project through the selected GitLab
 account and identify the image and exact pipeline job before reading its raw
 Trivy image report. Use `trivy_intake` with `include_findings: false` for the
-count; the default returns package findings as well.
+count; the default returns package findings as well. That read names an
+explicitly selected pipeline job and SHA and claims nothing about the current
+default head, so its descriptor and schema stay unchanged for existing authority
+pins.
+Use `trivy_current_default_intake` with `expected_job_name` when the report must
+back a remediation candidate: the numeric project, default branch name and head
+SHA are read before and after the artifact; the exact job must show the branch
+ref, a non-tag job (`tag` false on the job; the pipeline object carries no such
+field) and the head commit; the job must keep the canonical name; and only a
+terminal success or failed job qualifies. After the download the full latest job
+list is re-read and must still select exactly that job id under the same name,
+so a retry that replaces the job fails closed. Only that packet carries
+`project`, `default_branch`, the qualified `pipeline` and `qualification`, so an
+unqualified head is never presented as suitable for scheduled preparation. A
+failed job is recorded but never decides the result; the report does.
 `summary.unique_cves` counts distinct CVE IDs, including recorded CVE aliases.
 `summary.unique_advisories` counts primary scanner IDs. Neither is a count
 of package findings.
-Use the artifact URL, source revision, scan date and image digest to cite the
-count. Unknown or stale vulnerability database metadata does not establish
-current coverage. When a deployed digest is supplied, `target.applicability`
-distinguishes a match from a mismatch, even in the compact view. A missing
-report does not mean zero findings.
+Use the artifact URL, path, SHA-256 and size, source revision, scan date and image
+digest to cite the count, plus both default-head observations for a qualified
+packet. Commit identity and image digest are separate coordinates. Unknown or
+stale vulnerability database metadata does not establish current coverage, and a
+missing metadata timestamp stays unknown rather than clean. When a deployed
+digest is supplied, `target.applicability` distinguishes a match from a mismatch,
+even in the compact view. A missing report does not mean zero findings. The call
+asserts provider coordinates; it grants no project authority, which a host
+binding owns.
 
 API mutations use the same permanent Effect dispatch claim as specialized
 writes. A 2xx response confirms acceptance of that exact HTTP request, including
@@ -288,12 +417,7 @@ image, deployment, live branch policy or durable provider artifact retention.
 
 ## Verification
 
-From the repository root:
-
-```sh
-uv run --frozen --directory server/native ruff check src
-uv run --frozen --directory server/native pyright
-```
+Run the [native source checks](verification.md#source-validation) from the repository root.
 
 Connection behavior has product regression owners in the native suite:
 `server/native/tests/test_capability_contract.py` covers read-only mutation

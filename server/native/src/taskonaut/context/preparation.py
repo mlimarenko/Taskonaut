@@ -350,9 +350,8 @@ class ContextPreparation:
 
             definition = _persisted_manifest(admission.manifest)
             prior = await self.database.graphs.previous_outputs(db, scope.graph, definition)
-            prompt = self.database.security.unseal(turn.prompt).decode() if turn.prompt else ""
-            inputs = self.database.graphs.resolve_inputs(node, prior, prompt, definition)
             try:
+                inputs = await self.database.graphs.resolve_node_inputs(db, scope, node, prior, definition)
                 admitted = ContextRequirements.model_validate(inputs)
             except (TypeError, ValueError):
                 raise PermissionError("The admitted collection inputs are invalid.") from None

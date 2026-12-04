@@ -1,30 +1,34 @@
-# Model routes and subscription accounts
+# Model routes
 
-`TASKONAUT_MODEL_ROUTES` maps application model aliases to an explicit transport and
-account. The same route policy is used at admission and broker dispatch. A failed
-subscription route does not become a LiteLLM or API-key request.
+`TASKONAUT_MODEL_ROUTES` narrows which models of the configured LiteLLM gateway
+this installation offers. The same route policy is used at admission and broker
+dispatch. The gateway is the only configured provider transport: Taskonaut neither
+enrolls upstream providers nor selects how OpenAI, DeepSeek or another provider is
+paid for.
 
 ## Configure aliases
 
-Supply a JSON array through installation configuration. Replace the model IDs in
-this example with IDs supported by the selected account and gateway:
+The gateway's `GET /models` response, read with the installation's virtual key,
+is the only source of model suggestions. The installation's route table is an
+allowlist: it can remove a gateway model from the product's choices but never
+adds one the key cannot see. Replace the model IDs in this example with IDs the
+selected gateway returns:
 
 ```json
 [
   {
     "alias": "primary",
     "label": "Primary reasoning model",
-    "provider": "OpenAI",
-    "model": "YOUR_SUBSCRIPTION_MODEL",
-    "transport": "openai_subscription",
-    "account": "team",
+    "provider": "Gateway provider",
+    "model": "YOUR_GATEWAY_MODEL",
+    "transport": "litellm",
     "roles": ["admin", "member"]
   },
   {
     "alias": "context",
     "label": "Context model",
     "provider": "Gateway provider",
-    "model": "YOUR_GATEWAY_MODEL",
+    "model": "OTHER_GATEWAY_MODEL",
     "transport": "litellm",
     "roles": ["admin", "member"]
   }
@@ -33,17 +37,95 @@ this example with IDs supported by the selected account and gateway:
 
 Select the default alias with `AGENT_MODEL`, for example `primary`. When an
 explicit route table is supplied, its aliases define the model catalog; the
-installation must not replace them with unrelated gateway defaults.
+installation must not replace them with unrelated gateway defaults. A model that
+disappears from the gateway catalog is reported as unavailable. It is never
+silently replaced by another alias, model ID or provider.
+
+Without a route table, every model ID the key lists is offered under that ID with
+`admin` authority only: the installer administrator can reach it, and another
+role can reach it only after an administrator declares a route with the intended
+roles. A nonempty table is a strict allowlist: it offers declared routes whose
+model the gateway still lists, and it grants exactly the roles declared on each
+route. Reading the catalog never grants a role or widens authority.
 
 | Field | Meaning |
 | --- | --- |
 | `alias` | Model identity exposed by this installation |
-| `model` | Upstream model ID, not an inferred provider prefix |
-| `transport` | `litellm` or `openai_subscription` |
-| `account` | Required subscription-account reference; forbidden on gateway routes |
+| `model` | Upstream model ID exactly as the gateway lists it |
+| `transport` | `litellm`; any other transport is rejected while configuration is read |
 | `roles` | Authenticated application roles allowed to use the route |
 | `label` | Optional readable model name; presentation only |
 | `provider` | Optional provider label; does not select a transport or account |
+| `protocol` | `responses` (default) or `decisions`; an agent step accepts only `responses` |
+| `decision_bound` | Required for admitted Decisions inference; absent keeps the route visible but refused |
+
+## Decisions routes
+
+The Decisions protocol has no output-token field on the wire, so a route that
+declares `"protocol": "decisions"` is not admitted by name. It stays visible in
+the catalog, and every inference attempt is refused before a provider request
+until its `decision_bound` states a documented upper bound for one exact gateway
+and virtual key. Replace the model placeholder with a gateway ID that serves
+Decisions for this key, and the digest placeholders with the verified 64-digit
+lowercase hexadecimal hashes:
+
+```json
+{
+  "alias": "classifier",
+  "model": "YOUR_DECISIONS_MODEL",
+  "transport": "litellm",
+  "protocol": "decisions",
+  "roles": ["admin"],
+  "decision_bound": {
+    "gateway_sha256": "SHA-256 of the normalized gateway URL",
+    "key_sha256": "SHA-256 of this virtual key",
+    "model": "YOUR_DECISIONS_MODEL",
+    "max_output_tokens": 256,
+    "evidence": "Documented capability reference supplied by the gateway owner"
+  }
+}
+```
+
+`max_output_tokens` may not exceed the installation's admitted output ceiling.
+`gateway_sha256` is SHA-256 of the gateway base after removing every trailing
+slash and then a trailing `/v1`; credentials, query and fragment are not part of
+the digest. Rotating the key or changing the gateway requires a new bound; the
+old one does not transfer. Decisions requires a standing budget of at most
+10 USD. The budget reserves the bound before dispatch and limits the full JSON
+request to 131,072 bytes or the configured request limit, whichever is smaller.
+Only typed choice questions with 2–64 unique values are admitted, and
+retries, fallbacks, tools and free-form output are refused. A choice question may
+omit `instructions` or send an empty string; when present, `instructions` is
+limited to 8,192 UTF-8 bytes. A refused question is an explicit refusal, never a
+substituted choice. The default model and the inference-acceptance qualification
+remain on the `responses` protocol.
+
+In a serial root process draft, use `kind: "decision"` in the JSON editor to
+route the original request text. The node does not send results from earlier
+nodes, steering messages, or attachments. For example, a node using the
+`classifier` alias is:
+
+```json
+{
+  "id": "classify",
+  "kind": "decision",
+  "label": "Choose a support queue",
+  "selection": {"model": "classifier"},
+  "instructions": "Choose the queue that owns this request.",
+  "choices": {
+    "billing": "Invoices and payments",
+    "technical": "Product errors"
+  },
+  "outcomes": ["billing", "technical"]
+}
+```
+
+Give each choice one edge. The node makes one Decisions request per visit and
+selects only the returned choice from the declared list. It sends text, not
+attachments, and has no tools or reasoning effort. An unavailable route,
+mismatched key bound, refusal or invalid choice stops the visit without
+following an edge. A choice selects work; it does not authorize a connector
+operation, a write or a merge.
 
 Application roles such as `admin` and `member` grant route access; graph nodes
 assign task responsibilities. Naming a node or alias `reviewer` does not grant
@@ -51,11 +133,14 @@ trusted acceptance or another account's authority.
 
 Gateway routes require the installation's `LITELLM_API_BASE` and
 `LITELLM_API_KEY`. Inject credentials through the installation's secret handling;
-do not commit them in route JSON or put them in command-line arguments.
+do not commit them in route JSON or put them in command-line arguments. Whether
+the gateway reaches an API key, a paid subscription or provider credit is
+gateway configuration; a working gateway route does not prove which upstream
+billing arrangement the gateway uses.
 
 ## Agent graphs and reasoning effort
 
-Administrators configure execution at **Settings → Agent graphs**
+Administrators open **Processes** in the sidebar to configure agent graphs
 (`#settings/agent-graphs`). Create nodes, select each node's model and supported
 effort, write its instructions and choose its callable tools. The editor also
 offers connector, workspace-command, condition and wait steps. Each step has
@@ -88,20 +173,55 @@ imports and templates never mutate admitted manifests or start work.
 Graph inputs have bindings, not a separately editable input schema or default
 values. Literal bindings provide constants. Skill and knowledge attachments have
 no graph-level authoring contract. Subworkflow definitions remain visible but
-execution is refused. Financial budgets and grants are not graph fields.
+execution is refused. The subworkflow step exposes `max_attempts` and a `rework`
+switch only on a terminal mapping whose outcome is `failure`. The switch marks an
+authored substantive negative; technical failures and timeouts stay terminal.
+A section that can perform an external write (workspace command, write-capable
+deterministic step, connector write or non-read builtin) is refused rework and
+stays terminal; the updated write belongs after the confirmed segment. At the
+attempt limit the step follows its failure outcome, so editing rework adds no
+graph edge or cycle. Financial budgets and grants are not graph fields.
 Engineering goal details own target/effect bounds, deadline, acceptance policy and
 runtime evidence requirements; these narrow existing authority rather than grant
 access. Automation forms own schedules and pin a published graph revision. Output
 declarations name fields; they do not define an arbitrary JSON Schema contract.
 
-The native `TurnWorkflow` executes the graph serially. Agent nodes use Pydantic AI;
-registered connector and workspace operations and bounded conditions run as
-Temporal Activities without entering the agent iterator. Handoffs and backedges
-control real execution. Self-cycles and return-to-review
-cycles are allowed, subject to finite visit, transition, model-step, physical
-request, tool-call and deadline budgets. Parallel fork/join and arbitrary
-condition expressions are not supported. A node returns a structured declared
-outcome; prose cannot invent a destination.
+The native `TurnWorkflow` executes each admitted graph. A graph with several
+edges for one source outcome, declared `artifact_outputs` or explicit `needs` is
+a root DAG: the durable frontier activates the entry node, then every declared
+target of a completed visit's selected outcome, including several different
+targets from one source/outcome group. Ready root visits run concurrently within
+the bounded root concurrency. `needs` only gates an already activated node and
+never starts its producer; a need with no artifact IDs waits for the producer's
+confirmed completion, and an unmet need leaves the visit pending. When no visit
+is ready and a need stays unmet, the run is blocked instead of completed. A DAG
+must be acyclic, cannot run as a nested subworkflow, declares no result contract
+and uses no legacy output-reference bindings. Use a condition with a declared
+launch parameter to select an outcome without a model call. For example, a
+required `task_kind` parameter with `bug` and `feature` choices can route bugs
+through diagnosis and its evidence gate while features skip diagnosis. Only
+conditions, evidence gates and agent nodes run in the DAG. Agent nodes may call
+only explicitly pinned read-only connector operations and `graph_write_file`
+or `graph_read_file` for declared files. Connector defaults and agent context
+remain disallowed.
+
+A declared file output is written only through `graph_write_file` from bounded
+UTF-8 text (`.txt`, `.md` or validated `.json`), without workspace access. The
+consuming visit reads it only through `graph_read_file`, which accepts a file
+resolved from that visit's `needs`. The value must equal the artifact ID stored
+in the producing visit's confirmed `NodeResult` and listed in its `artifacts`,
+matched to that visit's creation receipt for the same run, visit, session, turn
+and digest. A name, a sibling visit or any other file cannot substitute. Agent
+nodes use Pydantic AI. Outside DAG execution, registered connector and workspace
+operations and bounded conditions run as Temporal Activities without entering the
+agent iterator.
+
+Published revisions authored before these fields remain strictly serial: they
+keep their cursor, handoffs and backedges, including self-cycles and
+return-to-review cycles, under the finite visit, transition, model-step,
+physical request, tool-call and deadline budgets. Arbitrary condition
+expressions remain unsupported. A node returns a structured declared outcome;
+prose cannot invent a destination.
 
 Workspace operations pin the native runner's actor/workspace scope, storage,
 image, source and helper identities, plus an exact argument vector, relative
@@ -154,12 +274,11 @@ publications affect subsequent admissions, not running tasks. The composer can
 override the entry model/effort only when the publication explicitly permits it.
 Questions, steering and history rollover retain the admitted pins and budgets.
 
-The model catalog lists configured, authorized routes, not every model an account
-might support. For known subscription models, explicit efforts are the
-intersection of the immutable OpenAI Codex catalog and the pinned SDK's wire
-type. Provider-default omission is not explicit `none`; unsupported efforts are
-rejected before dispatch. Capability metadata does not prove account entitlement.
-OpenAI models absent from the known catalog receive no invented effort choices.
+The model catalog lists configured, authorized routes that the gateway's model
+list still offers. Gateway routes expose no explicit reasoning-effort choices;
+provider default applies. Provider-default omission is not explicit `none`.
+Capability metadata does not prove account entitlement or that the gateway can
+reach the upstream provider.
 
 An empty node tool list means no callable task tools. Tool lists narrow existing
 actor/connection grants; they do not create grants or place credentials in agent
@@ -184,66 +303,40 @@ limits or rewrite recorded workflow or replay results.
 The reserved quote still covers the entire global request allowance; adding an
 eight-request turn limit is not approval of a global 80-request envelope.
 
-## Authorize a subscription account
+## Provider credentials
 
-Run the CLI with the same installation environment, data directory and
-encryption key as the server worker. The account argument must match the route's
-`account` reference:
+Taskonaut runs no provider OAuth flow, imports no browser or CLI credentials and
+has no subscription login, status or logout command. Provider access, including
+an OpenAI subscription used by the gateway, is configured only at the gateway.
+A route and its catalog listing do not prove which upstream billing arrangement
+the gateway uses; qualify that separately if it matters.
 
-```sh
-uv run --no-sync taskonaut subscription login team
-uv run --no-sync taskonaut subscription status team
-```
-
-The login uses an interactive PKCE flow and a server-side loopback callback.
-A headless deployment needs a browser and a reachable callback, normally through
-operator-managed port forwarding. Unattended device-code login is not
-implemented. Do not perform a real login in CI or a synthetic test fixture.
-
-Taskonaut owns its encrypted subscription credentials. It does not implicitly import
-or modify OpenCode, Codex or an operator's other authentication files. Refreshes
-are serialized and persisted atomically; failed authentication is reported
-without replaying the request through another account or provider.
-
-To remove the selected account's stored credentials:
-
-```sh
-uv run --no-sync taskonaut subscription logout team
-```
-
-Use the CLI status command rather than printing credential files. API keys,
-access tokens and refresh tokens must not enter conversations, browser state,
-logs or agent computers.
+Subscription credential files left by an earlier version stay on disk and are not
+read, refreshed or deleted by the product. API keys, access tokens and refresh
+tokens must not enter conversations, browser state, logs or agent computers.
 
 ## Evidence and accounting
 
-The broker retains route/account authorization and request-admission fences for
-both transports. Subscription usage is attributed to its actual provider;
-unavailable monetary cost remains unknown rather than becoming zero.
+The broker retains the configured route and request-admission fences. Usage
+recorded earlier with provider `openai_subscription` remains attributed to that
+provider; unavailable monetary cost remains unknown rather than becoming zero.
 The public billing request-source projection exposes `provider` as `litellm`,
 `openai_subscription` or `null` when unknown. An unrecognized stored provider
 value is not exported as a new transport. Known API zero remains zero; missing
-cost and token observations remain null. Subscription usage is not an API USD
-charge, and token consumption does not establish remaining subscription quota.
-No quota collector or conversion from subscription tokens to USD is implied.
+cost and token observations remain null. Recorded subscription usage is not an
+API USD charge, and token consumption does not establish remaining subscription
+quota. No quota collector or conversion from subscription tokens to USD is
+implied. Those historical rows stay readable; no new subscription route is
+configured.
+
+A route whose `transport` is not `litellm` is rejected while the configuration
+is read: `Direct subscription routes are retired; configure the provider as a
+model at the LiteLLM gateway`. No enrollment path exists, and no previously
+stored subscription credential is read.
 
 Offline SDK and mocked transport checks establish request conversion and failure
 handling, not account availability or a working paid route. Qualify a configured
 route separately with an authorized request and explicit cost limits.
-
-### Finite output ceiling on subscription routes
-
-An `openai_subscription` route is not admitted while a finite inference budget
-is configured. The pinned provider profile for this transport removes
-`max_tokens`, so the installation cannot bound cumulative visible and reasoning
-output on the request itself. The route fails closed before dispatch with
-`A subscription route cannot enforce the admitted output ceiling`; this is an
-explicit unsupported state, not a retryable outage.
-
-Enabling the transport requires a separately qualified mechanism that enforces
-the wire output ceiling and records provider/model/usage/coverage receipts
-against the same root budget. Until that qualification exists, configure and
-document the route as unavailable rather than treating it as metered API usage.
 
 IronRAG uses its own API key and library-scoped connection. It is not a model
 subscription route. Its source-read tools do not authorize grounded/billable

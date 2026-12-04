@@ -3,6 +3,7 @@
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.experimental.missing_sentinel import MISSING
 
 from .browser_policy import BrowserAssertion, origin_key
 
@@ -16,7 +17,7 @@ class AcceptanceValue(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", json_schema_serialization_defaults_required=True)
 
 
-DeliverableKind = Literal["report", "source_commit", "runnable", "artifact", "target_observation"]
+DeliverableKind = Literal["report", "source_commit", "runnable", "artifact", "target_observation", "merge_request"]
 
 
 class RequiredDeliverable(AcceptanceValue):
@@ -49,6 +50,138 @@ class GitAcceptancePolicy(AcceptanceValue):
     def unique_checks(self):
         if len(set(self.extra_required_checks)) != len(self.extra_required_checks):
             raise ValueError("Required check names must be unique.")
+        return self
+
+
+class DeliveryStandRequirement(AcceptanceValue):
+    """Run the read-only scenario on the selected API grant's exact path."""
+
+    grant_id: Identifier
+    result_sha256: Digest
+
+
+class ExternalApprover(AcceptanceValue):
+    """One human the owner authorizes to decide this merge request in GitLab.
+
+    ``user_id`` is the provider's permanent numeric identity. It is matched
+    against the provider read, never against a comment author name or text.
+    """
+
+    user_id: int = Field(gt=0, strict=True)
+    username: str = Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+class ExternalDecisionPolicy(AcceptanceValue):
+    """Accept the reviewed head by an authorized human GitLab review decision.
+
+    The decision is one exact merge request note body: ``<marker> accepted
+    <sha>``, ``<marker> changes-requested <sha>`` or ``<marker> withdrawn
+    <sha>``. The host reads the note from the provider at the exact pinned head
+    and never merges. A policy with no approvers cannot accept anything.
+    """
+
+    kind: Literal["gitlab_review"] = "gitlab_review"
+    marker: str = Field(default="taskonaut-decision", min_length=3, max_length=64,
+                        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    approvers: tuple[ExternalApprover, ...] = Field(min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def unique_approvers(self):
+        if len({approver.user_id for approver in self.approvers}) != len(self.approvers):
+            raise ValueError("External approver identities must be unique.")
+        return self
+
+
+class DeliveryCandidatePin(AcceptanceValue):
+    """The owner-selected head and CI of an existing merge request."""
+
+    iid: int = Field(gt=0, strict=True)
+    mr_id: int = Field(gt=0, strict=True)
+    sha: CommitSHA
+    pipeline_id: int = Field(gt=0, strict=True)
+
+
+ReviewJudgmentArea = Literal["technical", "product"]
+ReviewVerdict = Literal["accepted", "changes_requested"]
+REVIEW_JUDGMENT_AREAS: tuple[ReviewJudgmentArea, ...] = ("technical", "product")
+
+
+class ReviewJudgment(AcceptanceValue):
+    """One required part of a structured independent review.
+
+    The verdict is the reviewer's own judgement of that area, and the rationale
+    must say what the reviewer observed. The two areas are fixed by the owner
+    policy; an opinion that names only one cannot establish readiness.
+    """
+
+    area: ReviewJudgmentArea
+    verdict: ReviewVerdict
+    rationale: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("rationale")
+    @classmethod
+    def rationale_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("A review judgment needs a nonblank rationale.")
+        return value
+
+
+def review_outcome(judgments: tuple[ReviewJudgment, ...]) -> ReviewVerdict | None:
+    """Derive the single overall outcome from the two required judgments."""
+    if not judgments:
+        return None
+    areas = tuple(sorted(item.area for item in judgments))
+    if areas != tuple(sorted(REVIEW_JUDGMENT_AREAS)):
+        raise ValueError("A structured review requires exactly one technical and one product judgment.")
+    return "accepted" if all(item.verdict == "accepted" for item in judgments) else "changes_requested"
+
+
+class StructuredReviewPolicy(AcceptanceValue):
+    """Owner opt-in for two structured assigned-review judgments.
+
+    The assigned independent review records both parts; the owner's external
+    GitLab decision and required provider checks remain separate gates.
+    """
+
+    kind: Literal["technical_product"] = "technical_product"
+
+
+class DeliveryAcceptancePolicy(AcceptanceValue):
+    """Owner terms for one reviewed merge request delivery.
+
+    A new source branch is observed at submission. For an existing merge
+    request, the owner can bind the candidate before submission.
+    """
+
+    kind: Literal["delivery"] = "delivery"
+    grant_id: Identifier
+    project_id: Identifier
+    target_branch: Identifier
+    pipeline_source: Identifier = "merge_request_event"
+    expected_target_protected: bool = True
+    extra_required_checks: tuple[Identifier, ...] = ()
+    pinned_candidate: DeliveryCandidatePin | MISSING = Field(
+        default=MISSING, exclude_if=lambda value: value is MISSING,
+    )
+    stand: DeliveryStandRequirement | None = None
+    # Absent keeps the host merge contract. An external decision replaces the
+    # merge requirement; it never weakens the host-merge policy of other orders.
+    external_decision: ExternalDecisionPolicy | None = None
+    # Explicit owner opt-in. Absence is omitted at the field boundary so stored
+    # dicts written before this field existed keep their exact bytes.
+    structured_review: StructuredReviewPolicy | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+
+    @model_validator(mode="after")
+    def unique_checks(self):
+        if len(set(self.extra_required_checks)) != len(self.extra_required_checks):
+            raise ValueError("Required check names must be unique.")
+        if self.external_decision is not None and self.stand is not None:
+            raise ValueError("An external decision cannot require a post-merge stand.")
+        if self.structured_review is not None and self.external_decision is None:
+            raise ValueError("Structured review judgments require the external decision path.")
         return self
 
 
@@ -163,7 +296,7 @@ class BrowserAcceptancePolicy(AcceptanceValue):
 
 
 OwnerAcceptancePolicy = Annotated[
-    GitAcceptancePolicy | ResearchAcceptancePolicy | BrowserAcceptancePolicy,
+    GitAcceptancePolicy | DeliveryAcceptancePolicy | ResearchAcceptancePolicy | BrowserAcceptancePolicy,
     Field(discriminator="kind"),
 ]
 
@@ -230,6 +363,45 @@ class OperationSubject(AcceptanceValue):
     resource: Identifier
     intent_digest: Digest
     observed_state_digest: Digest
+
+
+class DeliverySubject(AcceptanceValue):
+    """Provider-confirmed merge request identity for one reviewed delivery.
+
+    Every field is read from GitLab at submission: the selected account grant,
+    instance origin, project, merge request IID and permanent ID, source and
+    target branch, exact head SHA, head pipeline and the observed target
+    protection. A caller cannot supply or edit these claims.
+    """
+
+    kind: Literal["delivery"] = "delivery"
+    grant_id: Identifier
+    origin: Identifier
+    project_id: Identifier
+    iid: int = Field(gt=0, strict=True)
+    mr_id: int = Field(gt=0, strict=True)
+    source_branch: Identifier
+    target_branch: Identifier
+    sha: CommitSHA
+    pipeline_id: int = Field(gt=0, strict=True)
+    pipeline_source: Identifier
+    target_protected: bool
+    web_url: str | None = Field(
+        default=None, min_length=1, max_length=2048, exclude_if=lambda value: value is None,
+    )
+
+    @field_validator("web_url")
+    @classmethod
+    def provider_web_url(cls, value: str | None) -> str | None:
+        if value is not None and origin_key(value) is None:
+            raise ValueError("The provider merge request URL must be an absolute HTTP(S) URL.")
+        return value
+
+    @model_validator(mode="after")
+    def web_url_matches_origin(self) -> Self:
+        if self.web_url is not None and origin_key(self.web_url) != origin_key(self.origin):
+            raise ValueError("The provider merge request URL must belong to the admitted GitLab origin.")
+        return self
 
 
 class ResearchSubject(AcceptanceValue):
@@ -325,5 +497,6 @@ class ResearchReport(AcceptanceValue):
 
 
 AcceptanceSubject = Annotated[
-    GitSubject | DeploymentSubject | OperationSubject | ResearchSubject, Field(discriminator="kind"),
+    GitSubject | DeliverySubject | DeploymentSubject | OperationSubject | ResearchSubject,
+    Field(discriminator="kind"),
 ]

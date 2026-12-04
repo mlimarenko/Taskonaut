@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import mimetypes
 from pathlib import PurePosixPath
@@ -60,6 +61,23 @@ def retained_artifact(*, artifact_id: str, session_id: str, turn_id: str,
 
 
 def artifact_capability(database: Database, objects: ObjectStore) -> Capability[RunScope]:
+    async def graph_write_file(ctx: RunContext[RunScope], output_id: str, content: str) -> dict[str, str | int]:
+        """Create a declared graph file from bounded UTF-8 text, without workspace access."""
+        from .agent_graph_artifacts import write_declared_file
+
+        artifact = await write_declared_file(database, objects, ctx.deps, output_id, content)
+        return {"id": artifact.id, "name": artifact.name, "bytes": artifact.size}
+
+    async def graph_read_file(ctx: RunContext[RunScope], artifact_id: str) -> dict[str, str | int]:
+        """Read a file explicitly needed by the current graph visit as base64."""
+        from .agent_graph_artifacts import read_scoped_file
+
+        content, artifact = await read_scoped_file(database, objects, ctx.deps, artifact_id)
+        return {
+            "id": artifact.id, "name": artifact.name, "media_type": artifact.media_type,
+            "bytes": len(content), "base64": base64.b64encode(content).decode("ascii"),
+        }
+
     async def save_artifact(ctx: RunContext[RunScope], path: str, name: str = "") -> dict[str, str | int]:
         """Save a workspace file for the user to download after this computer expires.
 
@@ -102,6 +120,9 @@ def artifact_capability(database: Database, objects: ObjectStore) -> Capability[
                     artifact = retained_artifact(artifact_id=new_id(), session_id=ctx.deps.session_id,
                                                  turn_id=ctx.deps.turn_id, name=name, digest=digest, content=content)
                     db.add(artifact)
+                    from .agent_graph_artifacts import record_artifact_creation
+
+                    record_artifact_creation(db, database, ctx.deps, artifact)
                     created = True
         except IntegrityError:
             created = False
@@ -137,4 +158,4 @@ def artifact_capability(database: Database, objects: ObjectStore) -> Capability[
         row = await save_link(database, actor, ctx.deps.session_id, body, origin_trusted=False)
         return {"id": row.id, "url": row.url, "title": row.title}
 
-    return Capability(id="taskonaut_artifacts", tools=[save_artifact, attach_link])
+    return Capability(id="taskonaut_artifacts", tools=[save_artifact, attach_link, graph_write_file, graph_read_file])

@@ -1,17 +1,19 @@
 import React, { useEffect, useId, useRef, useState } from "react"
-import { Maximize2, Pause, Play, Target, Trash2, X } from "lucide-react"
-import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Textarea } from "@piping-space/ui"
+import { Target, X } from "lucide-react"
+import { ActionGroup, Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Textarea } from "@piping-space/ui"
 import { Badge } from "@/components/ui/badge"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Alert, AlertDescription } from "@/components/ui/alert"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ApiError, csrfToken } from "./api"
-import { getGoalAcceptanceEvidence, type AcceptanceEvidence, type AcceptanceEvidenceItem, type SessionDetail } from "./generated/api"
+import { getDeliveryReturnOptions, getGoalAcceptanceEvidence, startDeliveryReturn, type AcceptanceEvidence, type AcceptanceEvidenceItem, type DeliveryReturnOptions, type SessionDetail } from "./generated/api"
 import { useI18n, t, formatDate, formatNumber } from "./i18n"
 import { WorkflowErrors } from "./workflow-errors"
 import { GoalPolicyFields } from "./goal-policy-fields"
 import { goalPolicyDraft, goalPolicyTerms } from "./goal-policy"
 import { WorkStatusStrip, type StatusView } from "./work-status"
 import type { PlanStepView } from "./work-status-model"
+import { closeDetailsOnEscape } from "./disclosure"
 import "./goal.css"
 
 import type { EngineeringGoalTermsInput, GoalView } from "./generated/api"
@@ -53,10 +55,11 @@ export function StopControl({ onStop, disabled }: { onStop: () => void; disabled
     </DialogContent></Dialog></>
 }
 
-export function GoalEditor({ goal, canControl, busy, onSubmit, sessionId, active = true, onDenied }: {
+export function GoalEditor({ goal, canControl, busy, onSubmit, onCommand, sessionId, active = true, onDenied }: {
   goal: Goal; canControl: boolean; busy: boolean
   sessionId: string; active?: boolean; onDenied: () => void
   onSubmit: (command: string, onSaved: (goal: Goal) => void, expected: Goal, terms: EngineeringGoalTermsInput | null) => Promise<void>
+  onCommand: (command: string, expected: Goal) => void
 }) {
   const { t } = useI18n()
   const id = useId()
@@ -72,7 +75,7 @@ export function GoalEditor({ goal, canControl, busy, onSubmit, sessionId, active
     event.preventDefault()
     if (!canControl || busy || saving || stale || conflict) return
     let terms: EngineeringGoalTermsInput | null
-    try { terms = goalPolicyTerms(policy, Date.now()) } catch (reason) { setError(reason); return }
+    try { terms = goalPolicyTerms(policy, Date.now(), saved.contract?.terms) } catch (reason) { setError(reason); return }
     setSaving(true); setError("")
     const command = `/goal edit --budget ${budget || "none"} ${objective.trim()}`
     void onSubmit(command, updated => {
@@ -87,21 +90,31 @@ export function GoalEditor({ goal, canControl, busy, onSubmit, sessionId, active
     {stale && <p className="notice" role="alert">{t("goals.changed")} <Button type="button" variant="ghost" size="sm" onClick={reset}>{t("goals.loadCurrent")}</Button></p>}
     {conflict && <p className="notice" role="alert">{t("goals.conflict")} {goal.objective} {t("goalPolicy.conflictHelp")}<Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => { if (JSON.stringify(policy) === JSON.stringify(goalPolicyDraft(saved.contract?.terms))) setPolicy(goalPolicyDraft(goal.contract?.terms)); setSaved(goal); setConflict(false); setError("") }}>{t("goals.retryBasis")}</Button></p>}
     <WorkflowErrors error={error} />
-    <label className="visually-hidden" htmlFor={`${id}-objective`}>{t("goals.objective")}</label>
-    <Textarea id={`${id}-objective`} className="goal-editor-objective" value={objective} onChange={event => setObjective(event.target.value)} maxLength={4000} required readOnly={!canControl} disabled={saving} placeholder={t("goals.objectivePlaceholder")} />
-    <details className="goal-editor-options"><summary>{t("goals.details")}</summary>
-      <p>{goalLabel(goal.status)} · {t("goals.tokens", { count: goal.tokens_used })} · {t("goals.turns", { count: goal.turns })}</p>
-      {goal.reason && <p>{goal.reason}</p>}
+    <div className="goal-editor-fields">
+      <label htmlFor={`${id}-objective`}>{t("goals.objective")}</label>
+      <Textarea id={`${id}-objective`} className="goal-editor-objective" value={objective} onChange={event => setObjective(event.target.value)} maxLength={4000} required readOnly={!canControl} disabled={saving} placeholder={t("goals.objectivePlaceholder")} />
       <label htmlFor={`${id}-budget`}>{t("goals.tokenBudget")}</label>
       <Input id={`${id}-budget`} type="number" min={1} max={999999999} step={1} value={budget} onChange={event => setBudget(event.target.value)} readOnly={!canControl} disabled={saving} placeholder={t("goals.noTokenLimit")} />
-      <p className="muted">{goal.status === "active" ? t("goals.saveActive") : t("goals.savePaused")}</p>
+      {canControl && (goal.status === "active" || goal.status === "paused") && <p className="muted">{t(goal.status === "active" ? "goals.saveActive" : "goals.savePaused")}</p>}
+    </div>
+    <details className="goal-editor-options" onKeyDown={closeDetailsOnEscape}><summary>{t("goals.details")}</summary>
+      <p>{goalLabel(goal.status)}</p>
+      <dl className="goal-editor-metrics">
+        <div><dt>{t("goals.timeSpent")}</dt><dd>{duration(goal.elapsed_seconds)}</dd></div>
+        <div><dt>{t("goals.resourceUse")}</dt><dd>
+          {goal.token_budget ? t("goals.tokenBudgetUsage", { used: formatNumber(goal.tokens_used), budget: formatNumber(goal.token_budget) }) : t("goals.tokens", { count: goal.tokens_used })}
+          {" · "}{t("goals.turns", { count: goal.turns })}
+        </dd></div>
+      </dl>
+      {goal.reason && <p>{goal.reason}</p>}
       <GoalPolicyFields draft={policy} onChange={setPolicy} disabled={!canControl || saving} existing={Boolean(saved.contract)} />
     </details>
-    <GoalEvidence key={`${sessionId}:${goal.generation}:${goal.acceptance?.submission_id ?? ""}:${csrfToken()}:${active}`} goal={goal} sessionId={sessionId} active={active} onDenied={onDenied} />
+    <GoalEvidence key={`${sessionId}:${goal.generation}:${goal.acceptance?.submission_id ?? ""}:${csrfToken()}:${active}`} goal={goal} sessionId={sessionId} active={active} canControl={canControl} onDenied={onDenied} />
+    {canControl && active && <GoalManagement goal={goal} busy={busy || saving} onCommand={onCommand} />}
   </form>
 }
 
-function GoalEvidence({ goal, sessionId, active, onDenied }: { goal: Goal; sessionId: string; active: boolean; onDenied: () => void }) {
+function GoalEvidence({ goal, sessionId, active, canControl, onDenied }: { goal: Goal; sessionId: string; active: boolean; canControl: boolean; onDenied: () => void }) {
   const { t } = useI18n()
   const summary = goal.acceptance
   const contract = goal.contract
@@ -143,6 +156,9 @@ function GoalEvidence({ goal, sessionId, active, onDenied }: { goal: Goal; sessi
   if (!active || (!contract && !summary)) return null
   if (stale) return <Alert><AlertDescription>{t("goals.evidenceStale")}</AlertDescription></Alert>
   const subject = summary?.candidate.subject
+  const acceptance = contract?.terms.acceptance_policy
+  const stand = acceptance?.kind === "delivery" ? acceptance.stand : null
+  const awaitingStand = summary?.pending && summary.gaps.some(gap => gap.code === "delivery_stand_pending")
   const report = summary?.research_report
   const reportUrl = summary?.report_artifact_id && summary.report_download_url === `/api/files/${encodeURIComponent(summary.report_artifact_id)}` ? summary.report_download_url : null
   return <section className="goal-evidence" aria-label={t("goals.evidence")}>
@@ -150,14 +166,21 @@ function GoalEvidence({ goal, sessionId, active, onDenied }: { goal: Goal; sessi
     <dl><dt>{t("goals.owner")}</dt><dd>{goal.owner_id}</dd><dt>{t("goals.generation")}</dt><dd>{formatNumber(goal.generation)}</dd>
       {contract && <><dt>{t("goals.acceptancePhase")}</dt><dd>{contract.terms.acceptance_phase}</dd><dt>{t("goals.requiredDeliverables")}</dt><dd>{contract.terms.required_deliverables.map(item => item.code).join(", ") || t("goals.none")}</dd><dt>{t("goals.allowedTargets")}</dt><dd>{contract.terms.allowed_targets.join(", ") || t("goals.none")}</dd><dt>{t("goals.allowedEffects")}</dt><dd>{contract.terms.allowed_effects.join(", ") || t("goals.none")}</dd><dt>{t("goals.deadline")}</dt><dd>{contract.terms.deadline ? formatDate(contract.terms.deadline, { dateStyle: "short", timeStyle: "short" }) : t("goals.none")}</dd>
         {contract.terms.acceptance_policy?.kind === "git" && <><dt>{t("goalPolicy.grant")}</dt><dd>{contract.terms.acceptance_policy.grant_id}</dd><dt>{t("goalPolicy.project")}</dt><dd>{contract.terms.acceptance_policy.project_id}</dd><dt>{t("goals.requiredRef")}</dt><dd>{contract.terms.acceptance_policy.ref}</dd><dt>{t("goals.pipelineSource")}</dt><dd>{contract.terms.acceptance_policy.pipeline_source}</dd><dt>{t("goals.additionalChecks")}</dt><dd>{contract.terms.acceptance_policy.extra_required_checks.join(", ") || t("goals.none")}</dd></>}
+        {contract.terms.acceptance_policy?.kind === "delivery" && <><dt>{t("goalPolicy.grant")}</dt><dd>{contract.terms.acceptance_policy.grant_id}</dd><dt>{t("goalPolicy.project")}</dt><dd>{contract.terms.acceptance_policy.project_id}</dd><dt>{t("goals.targetBranch")}</dt><dd>{contract.terms.acceptance_policy.target_branch}</dd><dt>{t("goals.pipelineSource")}</dt><dd>{contract.terms.acceptance_policy.pipeline_source}</dd><dt>{t("goals.additionalChecks")}</dt><dd>{contract.terms.acceptance_policy.extra_required_checks.join(", ") || t("goals.none")}</dd><dt>{t("goals.expectedProtection")}</dt><dd>{contract.terms.acceptance_policy.expected_target_protected ? t("goals.protected") : t("goals.notProtected")}</dd></>}
+        {stand && <><dt>{t("goalPolicy.standGrant")}</dt><dd>{stand.grant_id}</dd><dt>{t("goalPolicy.standResultSha")}</dt><dd>{stand.result_sha256}</dd></>}
         {contract.terms.acceptance_policy?.kind === "research" && <><dt>{t("goals.requiredCoverage")}</dt><dd>{contract.terms.acceptance_policy.coverage.join(", ")}</dd></>}
         {contract.terms.runtime_requirement && <><dt>{t("goals.runtimeTarget")}</dt><dd>{contract.terms.runtime_requirement.target}</dd><dt>{t("goals.runtimeArtifact")}</dt><dd>{contract.terms.runtime_requirement.artifact_id} / {contract.terms.runtime_requirement.source_sha}</dd></>}
       </>}
     </dl>
-    <Badge variant="outline">{!summary ? t("goals.noSubmission") : summary.pending ? t("goals.acceptancePending") : summary.outcome === "accepted" ? t("goals.accepted") : summary.outcome === "failed" ? t("goals.acceptanceFailed") : summary.outcome === "cancelled" ? t("goals.acceptanceCancelled") : summary.outcome === "blocked" ? t("goals.acceptanceBlocked") : t("goals.acceptanceUnsettled")}</Badge>
-    {summary && <><dl><dt>{t("goals.submission")}</dt><dd>{summary.submission_id}</dd><dt>{t("goals.candidatePhase")}</dt><dd>{summary.candidate.phase}</dd><dt>{t("goals.settlementDecision")}</dt><dd>{summary.decision_id ?? t("goals.none")}</dd>
-      {subject?.kind === "git" ? <><dt>{t("goals.repository")}</dt><dd>{subject.origin} · {subject.project_id}</dd><dt>{t("goals.exactSha")}</dt><dd>{subject.sha}</dd></> : subject?.kind === "research" ? <><dt>{t("goals.reportReference")}</dt><dd>{subject.report_object}</dd><dt>{t("goals.evidenceReferences")}</dt><dd>{subject.evidence_objects.join(", ")}</dd></> : null}
-    </dl>{summary.gaps.map(gap => <p key={gap.code} className="error">{t("goals.gap")}: {gap.code} · {t("goals.nextAction")}: {gap.next_action}</p>)}{summary.advisories.map((text, i) => <p key={`a${i}`}>{t("goals.advisory")}: {text}</p>)}</>}
+    <Badge variant="outline">{!summary ? t("goals.noSubmission") : awaitingStand ? t("goalPolicy.awaitingStand") : summary.pending ? t("goals.acceptancePending") : summary.outcome === "accepted" ? t("goals.accepted") : summary.outcome === "failed" ? t("goals.acceptanceFailed") : summary.outcome === "cancelled" ? t("goals.acceptanceCancelled") : summary.outcome === "blocked" ? t("goals.acceptanceBlocked") : t("goals.acceptanceUnsettled")}</Badge>
+    {summary && <><dl><dt>{t("goals.submission")}</dt><dd>{summary.submission_id}</dd><dt>{t("goals.candidatePhase")}</dt><dd>{summary.candidate.phase}</dd><dt>{t("goals.settlementDecision")}</dt><dd>{summary.decision_id ?? t("goals.none")}</dd><dt>{t("goals.requiredCheckResults")}</dt><dd>{summary.required_checks.length ? summary.required_checks.map(item => `${item.name}: ${item.state}`).join(", ") : t("goals.none")}</dd>
+      {subject?.kind === "git" ? <><dt>{t("goals.repository")}</dt><dd>{subject.origin} · {subject.project_id}</dd><dt>{t("goals.exactSha")}</dt><dd>{subject.sha}</dd></> : subject?.kind === "delivery" ? <><dt>{t("goals.repository")}</dt><dd>{subject.origin} · {subject.project_id}</dd><dt>{t("goals.mergeRequest")}</dt><dd>{subject.web_url ? <a href={subject.web_url} target="_blank" rel="noreferrer">{t("goals.openMergeRequest")}</a> : <>!{subject.iid} · {subject.mr_id}</>}</dd><dt>{t("goals.sourceBranch")}</dt><dd>{subject.source_branch}</dd><dt>{t("goals.targetBranch")}</dt><dd>{subject.target_branch}</dd><dt>{t("goals.exactSha")}</dt><dd>{subject.sha}</dd><dt>{t("goals.pipeline")}</dt><dd>#{subject.pipeline_id} · {subject.pipeline_source}</dd><dt>{t("goals.observedProtection")}</dt><dd>{subject.target_protected ? t("goals.protected") : t("goals.notProtected")}</dd></> : subject?.kind === "research" ? <><dt>{t("goals.reportReference")}</dt><dd>{subject.report_object}</dd><dt>{t("goals.evidenceReferences")}</dt><dd>{subject.evidence_objects.join(", ")}</dd></> : null}
+    </dl>{summary.review_judgments.length > 0 && <dl aria-label={t("goals.reviewJudgments")}><dt>{t("goals.reviewJudgments")}</dt><dd>
+      {summary.review_judgments.map(item => <p key={item.area}><strong>{item.area === "technical" ? t("goals.reviewTechnical") : t("goals.reviewProduct")}</strong>: {item.verdict === "accepted" ? t("goals.reviewAccepted") : t("goals.reviewChangesRequested")} · {item.rationale}</p>)}
+    </dd></dl>}{summary.gaps.map(gap => <p key={gap.code} className="error">{t("goals.gap")}: {gap.code} · {t("goals.nextAction")}: {gap.next_action}</p>)}{summary.advisories.map((text, i) => <p key={`a${i}`}>{t("goals.advisory")}: {text}</p>)}</>}
+    {canControl && goal.status === "blocked" && subject?.kind === "delivery" && summary && !summary.pending && summary.gaps.some(
+      gap => gap.code === "review_changes_requested" || gap.code === "external_decision_changes_requested",
+    ) && <DeliveryReturn sessionId={sessionId} submission={summary.submission_id} head={subject.sha} />}
     {report && <Collapsible><CollapsibleTrigger asChild><Button type="button" variant="outline" size="sm">{t("goals.researchReport")}</Button></CollapsibleTrigger><CollapsibleContent>
       <p>{report.summary}</p><h3>{t("goals.facts")}</h3>{report.facts.map((fact, i) => <p key={i}>{fact.statement} <small>{t("goals.sources")}: {fact.source_ids.join(", ")} · {t("goals.coverage")}: {fact.coverage_items.join(", ")}</small></p>)}
       <h3>{t("goals.hypotheses")}</h3>{report.hypotheses.map((item, i) => <p key={i}>{item.statement} <small>{t("goals.uncertainty")}: {item.uncertainty}</small></p>)}
@@ -183,13 +206,76 @@ function GoalEvidence({ goal, sessionId, active, onDenied }: { goal: Goal; sessi
   </section>
 }
 
+function DeliveryReturn({ sessionId, submission, head }: { sessionId: string; submission: string; head: string }) {
+  const { t } = useI18n()
+  const id = useId()
+  const [open, setOpen] = useState(false)
+  const [options, setOptions] = useState<DeliveryReturnOptions | null>(null)
+  const [step, setStep] = useState("")
+  const [reason, setReason] = useState("")
+  const [error, setError] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [returned, setReturned] = useState("")
+  const request = useRef<AbortController | null>(null)
+  useEffect(() => () => request.current?.abort(), [])
+  useEffect(() => {
+    if (!open) return
+    const controller = new AbortController()
+    setError(false)
+    setOptions(null)
+    void getDeliveryReturnOptions({ path: { session_id: sessionId }, query: { submission_id: submission }, signal: controller.signal })
+      .then(({ data }) => {
+        if (controller.signal.aborted) return
+        if (data.head === head) setOptions(data)
+        else setError(true)
+      }, () => { if (!controller.signal.aborted) setError(true) })
+    return () => controller.abort()
+  }, [open, sessionId, submission, head])
+  const start = () => {
+    if (sending || !options?.steps.includes(step) || !reason.trim()) return
+    const controller = new AbortController()
+    request.current = controller
+    setSending(true)
+    setError(false)
+    void startDeliveryReturn({ path: { session_id: sessionId },
+      body: { submission_id: submission, head, step, reason: reason.trim() }, signal: controller.signal })
+      .then(({ data }) => { if (!controller.signal.aborted) setReturned(data.session_id) },
+        () => { if (!controller.signal.aborted) setError(true) })
+      .finally(() => { if (!controller.signal.aborted) setSending(false) })
+  }
+  return <Collapsible open={open} onOpenChange={setOpen}>
+    <CollapsibleTrigger asChild><Button type="button" variant="secondary" size="sm">{t("goals.returnForChanges")}</Button></CollapsibleTrigger>
+    <CollapsibleContent>
+      {error && <Alert variant="destructive"><AlertDescription>{t("goals.returnUnavailable")}</AlertDescription></Alert>}
+      {!error && !options && <p role="status">{t("goals.loadingEvidence")}</p>}
+      {returned ? <Button asChild variant="outline" size="sm"><a href={`#${encodeURIComponent(returned)}`}>{t("goals.openReturn")}</a></Button> : options && <>
+        <p>{t("goals.returnHelp")}</p>
+        <div className="ns-field">
+          <label htmlFor={`${id}-step`}>{t("goals.returnStep")}</label>
+          <Select value={step} onValueChange={setStep} disabled={sending}>
+            <SelectTrigger id={`${id}-step`}><SelectValue placeholder={t("goals.returnChoose")} /></SelectTrigger>
+            <SelectContent>{options.steps.map(item => <SelectItem key={item} value={item}>{item}</SelectItem>)}</SelectContent>
+          </Select>
+        </div>
+        <div className="ns-field">
+          <label htmlFor={`${id}-reason`}>{t("goals.returnReason")}</label>
+          <Textarea id={`${id}-reason`} value={reason} onChange={event => setReason(event.target.value)} maxLength={4000} disabled={sending} rows={3} />
+        </div>
+        <Button type="button" size="sm" onClick={start} disabled={sending || !step || !reason.trim()}>
+          {t(sending ? "goals.returnStarting" : "goals.startReturn")}
+        </Button>
+      </>}
+    </CollapsibleContent>
+  </Collapsible>
+}
+
 function duration(seconds: number) {
   const value = Math.max(0, Math.floor(seconds))
   const unit = (number: number, name: "second" | "minute" | "hour") => formatNumber(number, { style: "unit", unit: name, unitDisplay: "narrow" })
   return value < 60 ? unit(value, "second") : value < 3600 ? `${unit(Math.floor(value / 60), "minute")} ${unit(value % 60, "second")}` : `${unit(Math.floor(value / 3600), "hour")} ${unit(Math.floor(value % 3600 / 60), "minute")}`
 }
 
-export function ConversationLifecycle({ view, plan, onPending, onEditBudget, onResume, stopControl, onChanged, onActivity, runDetail, failureOwned }: {
+export function ConversationLifecycle({ view, plan, onPending, onEditBudget, onResume, stopControl, onChanged, onActivity, runDetail, failureOwned, busy, requestsSubmitted }: {
   view: StatusView
   plan?: readonly PlanStepView[]
   onPending?: () => void
@@ -203,47 +289,48 @@ export function ConversationLifecycle({ view, plan, onPending, onEditBudget, onR
   runDetail?: string
   /** The failed turn's inline state already states the run failure. */
   failureOwned?: boolean
+  busy?: boolean
+  requestsSubmitted?: boolean
 }) {
   return <WorkStatusStrip view={view} plan={plan} onRequests={onPending} onEditBudget={onEditBudget}
     onResume={onResume} stopControl={stopControl} onChanged={onChanged} onActivity={onActivity}
-    runDetail={runDetail} failureOwned={failureOwned} />
+    runDetail={runDetail} failureOwned={failureOwned} busy={busy} requestsSubmitted={requestsSubmitted} />
 }
 
-export function GoalPanel({ goal, canControl, busy, onCommand, onEdit, lifecycle }: {
-  goal: Goal; canControl: boolean; busy: boolean
-  onCommand: (command: string, expected: Goal) => void; onEdit: () => void; lifecycle?: React.ReactNode
+export function GoalPanel({ goal, onEdit, lifecycle }: {
+  goal: Goal; onEdit: () => void; lifecycle: React.ReactNode
+}) {
+  const { t } = useI18n()
+  return <section className="goal-panel" aria-label={t("goals.conversationGoal")}>
+    <div className="goal-bar">
+      <Button type="button" variant="ghost" className="goal-summary" onClick={onEdit} aria-label={`${t("goals.viewDetails")}: ${goalLabel(goal.status)}. ${goal.objective}`} title={goal.objective}>
+        <Target size={16} aria-hidden="true" />
+        <span className="goal-summary-text">
+          <strong role="status">{goalLabel(goal.status)}</strong>
+          <span className="goal-objective">{goal.objective}</span>
+        </span>
+      </Button>
+    </div>
+    {lifecycle}
+  </section>
+}
+
+function GoalManagement({ goal, busy, onCommand }: {
+  goal: Goal; busy: boolean; onCommand: (command: string, expected: Goal) => void
 }) {
   const { t } = useI18n()
   const [clearing, setClearing] = useState<Goal | null>(null)
   const clearTrigger = useRef<HTMLButtonElement>(null)
-  useEffect(() => { if (!canControl) setClearing(null) }, [canControl])
-  const usage = goal.token_budget ? t("goals.tokenBudgetUsage", { used: formatNumber(goal.tokens_used), budget: formatNumber(goal.token_budget) }) : t("goals.tokens", { count: goal.tokens_used })
-  const usageSummary = `${usage} · ${t("goals.turns", { count: goal.turns })}`
-  return <section className="goal-panel" aria-label={t("goals.conversationGoal")}>
-    <div className="goal-bar">
-      <Target size={14} aria-hidden="true" />
-      <button type="button" className="goal-summary" onClick={onEdit} title={`${goal.objective}\n${usageSummary}`} aria-label={t("goals.viewDetails")}>
-        <span role="status">{goalLabel(goal.status)}</span><span className="goal-objective">{goal.objective}</span>
-      </button>
-      <span className="goal-elapsed" title={t("goals.timeSpent")}>{duration(goal.elapsed_seconds)}</span>
-      <span className="goal-usage" title={usageSummary}>{usageSummary}</span>
-      <div className="goal-actions">
-        {canControl && <>
-          <Button ref={clearTrigger} type="button" size="icon-sm" variant="ghost" disabled={busy} aria-label={t("goals.clear")} title={t("goals.clearAndStop")} onClick={() => setClearing(goal)}><Trash2 size={14} /></Button>
-          {goal.status !== "complete" && <Button type="button" size="icon-sm" variant="ghost" disabled={busy} aria-label={goal.status === "active" ? t("goals.pause") : goal.status === "budget_limited" ? t("goals.editBudget") : t("goals.resume")}
-            title={goal.status === "active" ? t("goals.pause") : goal.status === "budget_limited" ? t("goals.increaseBudget") : t("goals.resume")}
-            onClick={() => goal.status === "budget_limited" ? onEdit() : onCommand(goal.status === "active" ? "/goal pause" : "/goal resume", goal)}>
-            {goal.status === "active" ? <Pause size={14} /> : <Play size={14} />}
-          </Button>}
-        </>}
-        <Button type="button" size="icon-sm" variant="ghost" aria-label={t("goals.expand")} title={canControl ? t("goals.editGoal") : t("goals.viewGoal")} onClick={onEdit}><Maximize2 size={14} /></Button>
-      </div>
-    </div>
-    {lifecycle ?? (goal.reason && <p className="goal-reason" role="status">{goal.reason}</p>)}
-    <Dialog open={Boolean(clearing) && canControl} onOpenChange={open => { if (!open) setClearing(null) }}><DialogContent onCloseAutoFocus={event => { event.preventDefault(); clearTrigger.current?.focus() }}>
+  return <>
+    <ActionGroup className="goal-management" align="start">
+      {goal.status === "active" && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => onCommand("/goal pause", goal)}>{t("goals.pause")}</Button>}
+      {goal.status === "blocked" && <Button type="button" size="sm" disabled={busy} onClick={() => onCommand("/goal resume", goal)}>{t("goals.resume")}</Button>}
+      <Button ref={clearTrigger} type="button" variant="ghost" size="sm" disabled={busy} onClick={() => setClearing(goal)}>{t("goals.clear")}</Button>
+    </ActionGroup>
+    <Dialog open={Boolean(clearing)} onOpenChange={open => { if (!open) setClearing(null) }}><DialogContent closeLabel={t("common.close")} onCloseAutoFocus={event => { event.preventDefault(); clearTrigger.current?.focus() }}>
       <DialogHeader><DialogTitle>{t("goals.clearConfirm")}</DialogTitle><DialogDescription>{t("goals.clearDescription")}</DialogDescription></DialogHeader>
       <p className="goal-confirm-objective">{clearing?.objective}</p>
       <div className="goal-confirm-actions"><Button type="button" variant="outline" onClick={() => setClearing(null)}>{t("goals.cancel")}</Button><Button type="button" variant="destructive" disabled={busy} onClick={() => { if (clearing) onCommand("/goal clear", clearing); setClearing(null) }}>{t("goals.clearAndStop")}</Button></div>
     </DialogContent></Dialog>
-  </section>
+  </>
 }

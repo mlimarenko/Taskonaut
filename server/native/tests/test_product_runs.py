@@ -378,15 +378,15 @@ class RunAdmissionTests(RunFixture):
         async with self.database.sessions.begin() as db:
             db.add(Turn(
                 id="existing", session_id="session-a", actor_id="owner",
-                request_key="api:same", request_fingerprint=message.request_fingerprint(),
+                request_key="api:same", request_fingerprint=message.request_fingerprint(entry_source="api"),
                 prompt="fixture", model="test", status="queued",
                 workflow_id="workflow-existing",
             ))
-        repeated = await self.database.submit(self.owner, "session-a", message)
+        repeated = await self.database.submit(self.owner, "session-a", message, entry_source="api")
         self.assertEqual(repeated.id, "existing")
         with self.assertRaises(HTTPException) as error:
             await self.database.submit(
-                self.owner, "session-a", message.model_copy(update={"prompt": "different"}),
+                self.owner, "session-a", message.model_copy(update={"prompt": "different"}), entry_source="api",
             )
         self.assertEqual(error.exception.status_code, 409)
         async with self.database.sessions() as db:
@@ -394,4 +394,3 @@ class RunAdmissionTests(RunFixture):
                 select(func.count()).select_from(Turn).where(Turn.request_key == "api:same")
             )
         self.assertEqual(count, 1)
-

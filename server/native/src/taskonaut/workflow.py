@@ -23,16 +23,17 @@ with workflow.unsafe.imports_passed_through():
     # Connector descriptors are host-owned metadata. Load them before workflow
     # activation so lazy policy lookups do not reload adapters in the sandbox.
     import app.capabilities
-    import app.connectors  # noqa: F401
+    import app.connectors
+
     # The Piping adapter decrypts its selected credential and owns an HTTP
     # client. Load its dependencies in the worker process before workflow
     # activation so the sandbox never imports the Rust cryptography binding.
     import app.piping_mcp  # noqa: F401
-    from cryptography.fernet import Fernet  # noqa: F401
 
     # Modal's import-time client setup belongs to the worker process. Workspace
     # I/O still runs in the native SDK's activities, never in workflow code.
     import modal  # noqa: F401
+    from cryptography.fernet import Fernet  # noqa: F401
     from pydantic import TypeAdapter
     from pydantic_ai import (
         Conversation,
@@ -55,7 +56,9 @@ with workflow.unsafe.imports_passed_through():
     from .agent_graph_contracts import (
         AgentNode,
         ConditionNode,
+        DecisionNode,
         DeterministicNode,
+        EvidenceGateNode,
         NodeResult,
         SubworkflowJoin,
         SubworkflowNode,
@@ -63,6 +66,9 @@ with workflow.unsafe.imports_passed_through():
         WaitDecision,
         WaitNode,
         WorkspaceNode,
+        graph_result_instruction,
+        graph_result_output,
+        subworkflow_workflow_id,
     )
     from .agent_messages import (
         AgentMail,
@@ -75,13 +81,14 @@ with workflow.unsafe.imports_passed_through():
     from .computer_keepalive import Keepalive
     from .contracts import CompletedTurn, PreparedTurn, RunScope, SteeringInput
     from .deployment_handoff import DeploymentHandoff
-    from .failure_diagnostics import capture_failure
+    from .failure_diagnostics import capture_failure, missing_output_notice
+    from .graph_frontier import GraphFrontier, GraphTerminalReceipt
     from .history_handoff import AgentCheckpoint, CheckpointSave, HistoryHandoff, HistoryLimits
     from .images import prompt_content
     from .input_identity import identified_prompt
     from .live_events import public_event_sink
     from .maintenance_workspace import MaintenanceResume, wait_reason
-    from .product_continuation_errors import public_preparation_message
+    from .product_continuation_errors import public_inference_message, public_preparation_message
     from .product_drain import DrainDecision
     from .runtime import current
 
@@ -103,6 +110,12 @@ DETERMINISTIC = {
     # separate recovery activity can only read its canonical settled receipt.
     "retry_policy": RetryPolicy(maximum_attempts=1),
 }
+DECISION = {
+    # A paid Decisions answer is never retried by Temporal.
+    "start_to_close_timeout": timedelta(minutes=10),
+    "schedule_to_close_timeout": timedelta(minutes=10),
+    "retry_policy": RetryPolicy(maximum_attempts=1),
+}
 MAINTENANCE_FILES = {
     "start_to_close_timeout": timedelta(minutes=17),
     "schedule_to_close_timeout": timedelta(minutes=20),
@@ -115,16 +128,95 @@ MAINTENANCE_RESTORE = {
     "schedule_to_close_timeout": timedelta(minutes=30),
     "retry_policy": RetryPolicy(maximum_attempts=1),
 }
+# Readiness is a pure projection of durable visits. A refusal is the serial
+# admission contract, never an uncertain effect, so it is not retried.
+FRONTIER = {
+    **CONTROL,
+    "retry_policy": RetryPolicy(maximum_attempts=1),
+}
+# Bounded like the authored subworkflow fan-out. The frontier still owns which
+# visits are ready; this only caps one dispatch wave.
+MAX_CONCURRENT_ROOT_VISITS = 16
+ROOT_VISIT_PATCH = "taskonaut-root-visits-v1"
+SUBWORKFLOW_CHILD_FAILURE_PATCH = "taskonaut-subworkflow-child-failure-v1"
+
+
+def _decode_history_handoff(value: HistoryHandoff | None) -> HistoryHandoff | None:
+    # Temporal drops all hints when the recorded argument count omits a default.
+    if isinstance(value, dict):
+        return TypeAdapter(HistoryHandoff).validate_python(value)
+    return value
 
 
 @workflow.defn(name="TaskonautPydanticTurnV1")
 class TurnWorkflow(PydanticAIWorkflow):
     __pydantic_ai_agents__: Sequence[AbstractAgent[Any, Any]] = ()
 
+    @staticmethod
+    def turn_workflow_id(turn_id: str) -> str:
+        """The canonical top-level workflow identity assigned at admission."""
+        return f"taskonaut-turn-{turn_id}"
+
+    @staticmethod
+    def root_visit_workflow_id(turn_id: str, ordinal: int) -> str:
+        """The canonical child identity for one admitted root visit."""
+        return f"taskonaut-root-visit:{turn_id}:{ordinal}"
+
+    def require_root_visit_identity(self, turn_id: str, ordinal: int) -> None:
+        """Only the canonical turn parent may run one canonical visit child."""
+        info = workflow.info()
+        parent = info.parent
+        if (
+            parent is None
+            or parent.workflow_id != self.turn_workflow_id(turn_id)
+            or info.workflow_id != self.root_visit_workflow_id(turn_id, ordinal)
+        ):
+            raise ApplicationError(
+                "A root visit requires its canonical turn parent and child identity.",
+                type="TaskonautRootVisitUnauthorized", non_retryable=True,
+            )
+
+    def require_subworkflow_identity(self, turn_id: str, invocation_id: str) -> None:
+        """Bind a subworkflow child to its canonical persisted invocation identity."""
+        if workflow.info().workflow_id != subworkflow_workflow_id(turn_id, invocation_id):
+            raise ApplicationError(
+                "A subworkflow child requires its canonical invocation identity.",
+                type="TaskonautSubworkflowUnauthorized", non_retryable=True,
+            )
+
+    def require_caller_scope(self, prepared: PreparedTurn) -> None:
+        """The prepared scope names the exact Temporal parent and invocation."""
+        if self.invocation_id is not None and (
+            prepared.scope.graph is None
+            or prepared.scope.graph.invocation_id != self.invocation_id
+        ):
+            raise ApplicationError(
+                "The prepared scope belongs to another subworkflow invocation.",
+                type="TaskonautCallerUnauthorized", non_retryable=True,
+            )
+        expected = prepared.scope.caller_workflow_id
+        if expected is not None:
+            parent = workflow.info().parent
+            if parent is None or parent.workflow_id != expected:
+                raise ApplicationError(
+                    "The prepared scope belongs to another Temporal caller.",
+                    type="TaskonautCallerUnauthorized", non_retryable=True,
+                )
+        self.caller_authorized = True
+
     @workflow.init
-    def __init__(self, turn_id: str, handoff: HistoryHandoff | None = None, invocation: str | None = None):
+    def __init__(
+        self, turn_id: str, handoff: HistoryHandoff | None = None,
+        invocation: str | None = None, root_visit: int | None = None,
+    ):
+        handoff = _decode_history_handoff(handoff)
         self.turn_id = turn_id
         self.invocation_id = invocation
+        self.caller_authorized = False
+        # A root visit child owns exactly one immutable visit ordinal.
+        self.root_visit = root_visit
+        # One probe per execution decides whether the admission is a DAG.
+        self.root_dag: bool | None = None
         self.events = AgentEventStream(
             prior_state=handoff.stream_state if handoff else None,
             drain_timeout=timedelta(seconds=1),
@@ -187,6 +279,14 @@ class TurnWorkflow(PydanticAIWorkflow):
                 result_type=DrainDecision, **CONTROL,
             )
             if not decision.paused:
+                return
+            if decision.generation < 0:
+                raise ApplicationError("The maintenance control row is missing.", non_retryable=True)
+            if self.invocation_id is not None or self.root_visit is not None:
+                # An already admitted bounded child or dispatched root visit may
+                # finish its current work under a running/unparked root. Neither
+                # parks the root or writes a root snapshot; a stopped, parked or
+                # foreign owner is already refused by checkpoint_owner.
                 return
             await workflow.wait_condition(lambda notice=notice: self.maintenance_notice != notice)
 
@@ -380,17 +480,44 @@ class TurnWorkflow(PydanticAIWorkflow):
         self.pending_steering.remove(turn_id)
 
     @workflow.run
-    async def run(self, turn_id: str, handoff: HistoryHandoff | None = None, invocation: str | None = None) -> dict:
+    async def run(
+        self, turn_id: str, handoff: HistoryHandoff | None = None,
+        invocation: str | None = None, root_visit: int | None = None,
+    ) -> dict:
+        handoff = _decode_history_handoff(handoff)
+        if root_visit is None:
+            root_visit = self.root_visit
+        if root_visit is not None:
+            # One isolated root visit per child workflow. Only the canonical
+            # turn parent may start its canonical ordinal child; a direct
+            # top-level start or a foreign parent fails before any work.
+            self.require_root_visit_identity(turn_id, root_visit)
+            self.root_visit = root_visit
+            self.finished = False
+            return await self.run_visit(turn_id, handoff, root_visit=root_visit)
+        if invocation is not None:
+            self.require_subworkflow_identity(turn_id, invocation)
         # Each visit uses the same native iterator and lifecycle below. Only a
         # committed structured handoff may advance this serial coordinator.
         while True:
             self.finished = False
-            result = await self.run_visit(turn_id, handoff)
+            # The patch marker keeps every recorded serial history on its exact
+            # original command path. Only a new execution may probe readiness.
+            result = await self.run_visit(
+                turn_id, handoff,
+                coordinate=handoff is None and workflow.patched(ROOT_VISIT_PATCH),
+            )
             if result.get("status") != "graph_continue":
                 return result
             handoff = None
 
-    async def run_visit(self, turn_id: str, handoff: HistoryHandoff | None = None) -> dict:
+    async def run_visit(
+        self, turn_id: str, handoff: HistoryHandoff | None = None, *,
+        root_visit: int | None = None, coordinate: bool = False,
+    ) -> dict:
+        self.root_visit = root_visit
+        parent = workflow.info().parent if workflow.in_workflow() else None
+        parent_workflow_id = parent.workflow_id if parent is not None else None
         prepared: PreparedTurn | None = None
         keepalive: asyncio.Task[None] | None = None
         try:
@@ -406,23 +533,61 @@ class TurnWorkflow(PydanticAIWorkflow):
                 prepared = resumed.prepared
             elif handoff is not None:
                 resumed = await workflow.execute_activity(
-                    "taskonaut_load_history_checkpoint_v1", args=[turn_id, handoff.checkpoint],
+                    "taskonaut_load_history_checkpoint_v1",
+                    args=[turn_id, handoff.checkpoint, parent_workflow_id, True],
                     result_type=AgentCheckpoint, **CONTROL,
                 )
                 assert resumed is not None
                 prepared = resumed.prepared
             else:
-                prepare_args: list[Any] = [turn_id, True]
-                if self.invocation_id is not None:
-                    prepare_args = [turn_id, False, self.invocation_id]
+                if root_visit is not None:
+                    # The root visit scope binds one explicit ready ordinal.
+                    prepare_args = [
+                        turn_id, False, self.invocation_id, root_visit, parent_workflow_id, True,
+                    ]
+                elif self.invocation_id is not None:
+                    prepare_args = [
+                        turn_id, False, self.invocation_id, None, parent_workflow_id, True,
+                    ]
+                else:
+                    prepare_args = [turn_id, True, None, None, parent_workflow_id, True]
                 prepared = await workflow.execute_activity(
                     "taskonaut_prepare_turn_v1",
                     args=prepare_args, result_type=PreparedTurn, **PREPARE,
                 )
             if prepared is None:
                 raise ValueError("Turn preparation returned no authorized input.")
+            self.require_caller_scope(prepared)
             if prepared.scope.acceptance_review_id is None and prepared.scope.graph is None:
                 raise PermissionError("This task has no published graph admission. Submit a newly authorized root turn.")
+            if root_visit is not None:
+                # A resumed root visit owns exactly the binding saved in its
+                # checkpoint. A different ordinal, run or child invocation must
+                # fail instead of falling into the serial coordinator.
+                binding = prepared.scope.graph
+                if (
+                    binding is None
+                    or binding.visit != root_visit
+                    or binding.run_id != turn_id
+                    or binding.invocation_id is not None
+                ):
+                    raise ApplicationError(
+                        "The resumed root visit does not match its saved binding.",
+                        type="TaskonautRootVisitBindingChanged", non_retryable=True,
+                    )
+            if (
+                coordinate and self.invocation_id is None and handoff is None and resumed is None
+                and prepared.scope.acceptance_review_id is None
+                and prepared.scope.graph is not None
+                and self.root_dag is None
+            ):
+                # The shipped frontier is the only scheduling source. A serial
+                # admission answers its own typed status and keeps the recorded
+                # cursor path; any authority failure stays an error.
+                frontier = await self.root_frontier(turn_id)
+                self.root_dag = frontier.status != "serial"
+                if self.root_dag:
+                    return await self.coordinate_root_visits(turn_id, frontier, prepared)
             if prepared.scope.acceptance_review_id is None and resumed is None:
                 prepared = await workflow.execute_activity(
                     "taskonaut_begin_graph_visit_v1", prepared, result_type=PreparedTurn, **CONTROL,
@@ -433,6 +598,7 @@ class TurnWorkflow(PydanticAIWorkflow):
                     "taskonaut_resume_graph_context_v1", prepared, result_type=PreparedTurn, **CONTROL,
                 )
                 assert prepared is not None
+            self.require_caller_scope(prepared)
             if (prepared.graph_node is None or isinstance(prepared.graph_node, AgentNode)) and (
                 prepared.scope.graph is None or prepared.scope.graph.invocation_id is None
                 or prepared.workspace is not None
@@ -461,67 +627,12 @@ class TurnWorkflow(PydanticAIWorkflow):
             checkpoint_release: DeploymentHandoff | None = None
             checkpoint_maintenance = False
             if prepared.graph_node is not None and not isinstance(prepared.graph_node, AgentNode):
-                self.scope = prepared.scope
-                if isinstance(prepared.graph_node, SubworkflowNode):
-                    output = await self.drive_subworkflow(prepared)
-                elif isinstance(prepared.graph_node, (DeterministicNode, WorkspaceNode)):
-                    invocation = [prepared.scope, prepared.guidance_input_id or prepared.scope.turn_id]
-                    execution_policy = DETERMINISTIC
-                    if isinstance(prepared.graph_node, WorkspaceNode):
-                        execution_policy = {
-                            **DETERMINISTIC,
-                            "start_to_close_timeout": timedelta(seconds=prepared.graph_node.command.timeout_seconds + 30),
-                            "schedule_to_close_timeout": timedelta(seconds=prepared.graph_node.command.timeout_seconds + 30),
-                        }
-                    try:
-                        output = await workflow.execute_activity(
-                            "taskonaut_execute_deterministic_node_v1",
-                            args=invocation, result_type=NodeResult, **execution_policy,
-                        )
-                    except ActivityError:
-                        output = await workflow.execute_activity(
-                            "taskonaut_recover_deterministic_node_v1",
-                            args=invocation, result_type=NodeResult, **CONTROL,
-                        )
-                elif isinstance(prepared.graph_node, ConditionNode):
-                    output = await workflow.execute_activity(
-                        "taskonaut_execute_condition_node_v1",
-                        args=[prepared.scope, prepared.guidance_input_id or prepared.scope.turn_id],
-                        result_type=NodeResult,
-                        **CONTROL,
-                    )
-                elif isinstance(prepared.graph_node, WaitNode):
-                    output, conversation = await self.drive_graph_wait(prepared, conversation)
-                    if isinstance(output, DeferredToolRequests):
-                        return await self.settle_visit(
-                            prepared, output, conversation, workspace_value,
-                            asdict(conversation.usage), verify_workspace=False,
-                        )
-                else:
-                    raise ValueError(f"Unsupported non-agent node kind: {type(prepared.graph_node).__name__}")
+                return await self.run_non_agent_node(prepared, conversation, workspace_value)
 
-                conversation = replace(
-                    conversation,
-                    messages=[
-                        *conversation.messages,
-                        ModelRequest(parts=[UserPromptPart(prepared.prompt, timestamp=workflow.now())]),
-                        ModelResponse(
-                            parts=[TextPart(output.summary)], timestamp=workflow.now(),
-                            conversation_id=conversation.conversation_id,
-                            metadata={
-                                "taskonaut_graph_node": prepared.graph_node.id,
-                                "taskonaut_execution_kind": prepared.graph_node.kind,
-                            },
-                        ),
-                    ],
-                )
-                return await self.settle_visit(
-                    prepared, output, conversation, workspace_value,
-                    asdict(conversation.usage), verify_workspace=False,
-                )
 
             output_spec: OutputSpec[str | NodeResult | DeferredToolRequests] = (
-                [NodeResult, DeferredToolRequests] if prepared.scope.graph else [str, DeferredToolRequests]
+                [graph_result_output(prepared.graph_node, prepared.contract_outcomes), DeferredToolRequests]
+                if prepared.scope.graph else [str, DeferredToolRequests]
             )
             node_prompt = None if resumed else prompt_content(prepared.prompt, prepared.images)
             if node_prompt is not None and prepared.guidance_input_id:
@@ -536,8 +647,9 @@ class TurnWorkflow(PydanticAIWorkflow):
                     run_id=prepared.scope.root_run_id,
                     model=runtime.models[prepared.scope.model],
                     output_type=output_spec,
-                    instructions=(getattr(prepared.graph_node, "instructions", "") + "\nDeclared outcomes: "
-                                  + ", ".join(prepared.graph_node.outcomes)) if prepared.graph_node else None,
+                    instructions=((getattr(prepared.graph_node, "instructions", "")
+                                    + graph_result_instruction(prepared.graph_node, prepared.contract_outcomes))
+                                  if prepared.graph_node else None),
                     deps=prepared.scope,
                     deferred_tool_results=deferred_results,
                     # Capability hooks write the native tool receipt here; the SDK
@@ -580,10 +692,18 @@ class TurnWorkflow(PydanticAIWorkflow):
                     ):
                         decision = await workflow.execute_activity(
                             "taskonaut_maintenance_boundary_v1",
-                            args=[turn_id, f"native_node:{boundary}"],
+                            args=(
+                                [turn_id, f"native_node:{boundary}", prepared.scope]
+                                if self.root_visit is not None else [turn_id, f"native_node:{boundary}"]
+                            ),
                             result_type=DrainDecision, **CONTROL,
                         )
-                        if decision.paused:
+                        if (
+                            decision.paused and self.root_visit is None
+                            and self.invocation_id is None
+                        ):
+                            # An invoked child may finish under the running root;
+                            # it never enters the root workspace snapshot path.
                             maintenance_generation = decision.generation
                     if (
                         limits is not None and isinstance(node, ModelRequestNode)
@@ -660,25 +780,30 @@ class TurnWorkflow(PydanticAIWorkflow):
                     keepalive = None
                 self.events.stream.detach_pollers()
                 await workflow.wait_condition(workflow.all_handlers_finished)
-                workflow.continue_as_new(
-                    args=[
-                        turn_id, HistoryHandoff(
-                            checkpoint=checkpoint_ref, stream_state=self.events.stream.get_state(),
-                            steered=sorted(self.steered), pending_steering=list(self.pending_steering),
-                            pending_agent_mail=list(self.pending_agent_mail),
-                            deployment_handoff=checkpoint_release or self.previous_deployment_handoff,
-                            # A signal can arrive while the snapshot is being
-                            # saved. Carry the latest unconsumed intent after
-                            # handlers settle; do not grant it an unchecked
-                            # version change on that already-saved snapshot.
-                            pending_deployment_handoff=(
-                                self.deployment_handoff
-                                if self.deployment_handoff != checkpoint_release else None
-                            ),
-                            maintenance_workspace=checkpoint_maintenance,
+                continue_args: list[Any] = [
+                    turn_id, HistoryHandoff(
+                        checkpoint=checkpoint_ref, stream_state=self.events.stream.get_state(),
+                        steered=sorted(self.steered), pending_steering=list(self.pending_steering),
+                        pending_agent_mail=list(self.pending_agent_mail),
+                        deployment_handoff=checkpoint_release or self.previous_deployment_handoff,
+                        # A signal can arrive while the snapshot is being
+                        # saved. Carry the latest unconsumed intent after
+                        # handlers settle; do not grant it an unchecked
+                        # version change on that already-saved snapshot.
+                        pending_deployment_handoff=(
+                            self.deployment_handoff
+                            if self.deployment_handoff != checkpoint_release else None
                         ),
-                        self.invocation_id,
-                    ],
+                        maintenance_workspace=checkpoint_maintenance,
+                    ),
+                    self.invocation_id,
+                ]
+                if self.root_visit is not None:
+                    # Preserve the ordinal only for root-visit children; serial
+                    # and invocation runs keep their recorded three-argument wire.
+                    continue_args.append(self.root_visit)
+                workflow.continue_as_new(
+                    args=continue_args,
                     # Ordinary history rollover retains its pinned version.
                     # Only an explicit request may select the deployment's
                     # reviewed current/ramping destination at this boundary.
@@ -698,12 +823,19 @@ class TurnWorkflow(PydanticAIWorkflow):
             )
         except RunCancelled as error:
             self.finished = True
+            if self.root_visit is not None:
+                # A branch never settles the shared turn; its failure is the
+                # parent's single terminal decision.
+                raise ApplicationError(
+                    "The root visit was cancelled.", type="RunCancelled", non_retryable=True,
+                ) from error
             if self.invocation_id is not None:
-                with suppress(ActivityError):
-                    await workflow.execute_activity(
-                        "taskonaut_cancel_graph_invocation_v1",
-                        args=[self.turn_id, self.invocation_id, "cancelled"], **CONTROL,
-                    )
+                if self.caller_authorized:
+                    with suppress(ActivityError):
+                        await workflow.execute_activity(
+                            "taskonaut_cancel_graph_invocation_v1",
+                            args=[self.turn_id, self.invocation_id, "cancelled"], **CONTROL,
+                        )
                 raise ApplicationError(
                     "The child invocation was cancelled.", type="RunCancelled", non_retryable=True,
                 ) from error
@@ -717,12 +849,15 @@ class TurnWorkflow(PydanticAIWorkflow):
             return {"turn_id": turn_id, "status": "stopped"}
         except asyncio.CancelledError as error:
             self.finished = True
+            if self.root_visit is not None:
+                raise
             if self.invocation_id is not None:
-                with suppress(ActivityError):
-                    await asyncio.shield(workflow.execute_activity(
-                        "taskonaut_cancel_graph_invocation_v1",
-                        args=[self.turn_id, self.invocation_id, "cancelled"], **CONTROL,
-                    ))
+                if self.caller_authorized:
+                    with suppress(ActivityError):
+                        await asyncio.shield(workflow.execute_activity(
+                            "taskonaut_cancel_graph_invocation_v1",
+                            args=[self.turn_id, self.invocation_id, "cancelled"], **CONTROL,
+                        ))
                 raise
             cancelled = RunCancelled.from_cancellation(error)
             conversation = None
@@ -738,11 +873,28 @@ class TurnWorkflow(PydanticAIWorkflow):
             raise
         except Exception as error:
             self.finished = True
+            if self.root_visit is not None:
+                # The parent fails the run once, after every owned child settles.
+                if isinstance(error, ApplicationError):
+                    raise
+                raise ApplicationError(
+                    "The root visit failed; inspect its durable receipt.",
+                    type=type(error).__name__, non_retryable=True,
+                ) from error
             if self.invocation_id is not None:
+                if not self.caller_authorized:
+                    # A rejected/foreign caller must not settle the invocation it
+                    # merely names. Identity refusal stays a workflow failure.
+                    if isinstance(error, ApplicationError):
+                        raise
+                    raise ApplicationError(
+                        "The child invocation caller was not authorized; no receipt was changed.",
+                        type="TaskonautCallerUnauthorized", non_retryable=True,
+                    ) from error
                 with suppress(ActivityError):
                     await workflow.execute_activity(
                         "taskonaut_fail_graph_invocation_v1",
-                        args=[self.turn_id, self.invocation_id, type(error).__name__], **CONTROL,
+                        args=[self.turn_id, self.invocation_id, self.invocation_error_code(error)], **CONTROL,
                     )
                 if isinstance(error, ApplicationError):
                     raise
@@ -757,7 +909,8 @@ class TurnWorkflow(PydanticAIWorkflow):
                 "The agent could not complete this turn. "
                 "Inspect the saved activity before repeating a possibly completed action."
             )
-            message = public_preparation_message(error) or message
+            message = missing_output_notice(error) or public_preparation_message(error) or message
+            message = public_inference_message(error) or message
             if prepared is not None:
                 # Capture before failure settlement clears active ownership. A
                 # capture failure must never prevent the original error settling.
@@ -787,6 +940,264 @@ class TurnWorkflow(PydanticAIWorkflow):
                 keepalive.cancel()
                 with suppress(asyncio.CancelledError):
                     await keepalive
+
+    async def root_frontier(self, turn_id: str) -> GraphFrontier:
+        """Read the typed durable frontier; a serial admission answers 'serial'."""
+        return await workflow.execute_activity(
+            "taskonaut_graph_frontier_v1", turn_id, result_type=GraphFrontier, **FRONTIER,
+        )
+
+    async def coordinate_root_visits(
+        self, turn_id: str, frontier: GraphFrontier, prepared: PreparedTurn,
+    ) -> dict:
+        """Ready visits run as children; durable receipts, not local timing, settle."""
+        dispatched: set[int] = set()
+        active: dict[int, Any] = {}
+        failures: dict[int, str] = {}
+        while True:
+            if frontier.status == "completed":
+                if active:
+                    # A durable visit may already hold its output while its
+                    # handle is still delivering the result. Never settle or
+                    # cancel from this partial local view.
+                    await self.drain_root_visits(turn_id, active, failures)
+                    frontier = await self.active_frontier(turn_id)
+                    continue
+                return await self.settle_root_run(turn_id, prepared)
+            if frontier.status == "blocked":
+                if active:
+                    await self.drain_root_visits(turn_id, active, failures)
+                    frontier = await self.active_frontier(turn_id)
+                    continue
+                return await self.fail_root_run(
+                    turn_id, "The graph is blocked: " + (frontier.reason or "no ready visit."),
+                    status="blocked",
+                )
+            if (failed := next((ordinal for ordinal in frontier.ready_visits if ordinal in failures), None)) is not None:
+                await self.cancel_root_visits(active)
+                return await self.fail_root_run(turn_id, failures[failed], status="failed")
+            ready = [ordinal for ordinal in frontier.ready_visits if ordinal not in dispatched]
+            if ready or active:
+                if not active and dispatched.isdisjoint(frontier.ready_visits):
+                    # The prior children settled their individual results. No live SDK
+                    # or mutable child workspace has to cross the worker shutdown.
+                    await self.maintenance_checkpoint(turn_id, "root_frontier")
+                else:
+                    # An AlreadyStarted visit without a local handle also owns work.
+                    intent = await workflow.execute_activity(
+                        "taskonaut_product_drain_checkpoint_v1", args=[turn_id, "root_frontier", True],
+                        result_type=DrainDecision, **CONTROL,
+                    )
+                    if intent.paused:
+                        if active:
+                            await self.drain_root_visits(turn_id, active, failures)
+                        else:
+                            await workflow.sleep(timedelta(seconds=1))
+                        frontier = await self.active_frontier(turn_id)
+                        continue
+            for ordinal in ready[: max(0, MAX_CONCURRENT_ROOT_VISITS - len(active))]:
+                dispatched.add(ordinal)
+                handle = await self.start_root_visit(turn_id, ordinal)
+                if handle is not None:
+                    active[ordinal] = handle
+            if not active:
+                if any(ordinal in frontier.ready_visits for ordinal in dispatched):
+                    # A duplicate identity owns this visit elsewhere. Wait for
+                    # the durable settlement; a second start would repeat it.
+                    await workflow.sleep(timedelta(seconds=1))
+                    frontier = await self.active_frontier(turn_id)
+                    continue
+                raise ApplicationError(
+                    "A ready graph visit has no dispatchable identity.", non_retryable=True,
+                )
+            done, _ = await workflow.wait(
+                list(active.values()), return_when=asyncio.FIRST_COMPLETED,
+            )
+            for ordinal in sorted(
+                ordinal for ordinal, handle in active.items() if handle in done
+            ):
+                await self.record_root_visit(turn_id, ordinal, active.pop(ordinal), failures)
+            frontier = await self.active_frontier(turn_id)
+
+    async def drain_root_visits(
+        self, turn_id: str, active: dict[int, Any], failures: dict[int, str],
+    ) -> None:
+        """Wait for every expected handle before any terminal decision."""
+        if not active:
+            return
+        await workflow.wait(list(active.values()), return_when=asyncio.ALL_COMPLETED)
+        for ordinal in sorted(active):
+            await self.record_root_visit(turn_id, ordinal, active.pop(ordinal), failures)
+
+    @staticmethod
+    async def record_root_visit(
+        turn_id: str, ordinal: int, handle: Any, failures: dict[int, str],
+    ) -> None:
+        try:
+            result = await handle
+        except (ChildWorkflowError, asyncio.CancelledError) as error:
+            failures[ordinal] = (
+                missing_output_notice(error) or public_preparation_message(error)
+                or public_inference_message(error)
+                or "A root visit ended before its durable result."
+            )
+            return
+        outcome = TurnWorkflow.root_visit_outcome(result)
+        graph = outcome.get("scope", {}).get("graph") if outcome is not None else None
+        if outcome is None or outcome.get("ordinal") != ordinal or (
+            not isinstance(graph, dict) or graph.get("run_id") != turn_id
+        ):
+            failures[ordinal] = "A root visit child returned another receipt."
+
+    @staticmethod
+    async def cancel_root_visits(active: dict[int, Any]) -> None:
+        """``ChildWorkflowHandle`` is an ``asyncio.Task``: cancel is synchronous."""
+        handles = list(active.values())
+        for handle in handles:
+            handle.cancel()
+        for handle in handles:
+            try:
+                await handle
+            except (ChildWorkflowError, asyncio.CancelledError):
+                pass
+        active.clear()
+
+    async def active_frontier(self, turn_id: str) -> GraphFrontier:
+        frontier = await self.root_frontier(turn_id)
+        if frontier.status == "serial":
+            raise ApplicationError(
+                "The active graph admission is no longer a DAG.", non_retryable=True,
+            )
+        return frontier
+
+    async def start_root_visit(self, turn_id: str, ordinal: int):
+        """Start one visit under its durable root+ordinal identity."""
+        try:
+            return await workflow.start_child_workflow(
+                TurnWorkflow.run,
+                args=[turn_id, None, None, ordinal],
+                id=self.root_visit_workflow_id(turn_id, ordinal),
+                task_queue=workflow.info().task_queue,
+                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+                cancellation_type=workflow.ChildWorkflowCancellationType.WAIT_CANCELLATION_COMPLETED,
+                parent_close_policy=workflow.ParentClosePolicy.REQUEST_CANCEL,
+            )
+        except WorkflowAlreadyStartedError:
+            # The deterministic identity already owns this visit; the durable
+            # frontier and its receipt, not a local handle, remain authoritative.
+            return None
+
+    @staticmethod
+    def root_visit_outcome(result: Any) -> dict[str, Any] | None:
+        """Accept only a child's complete visit receipt, never a shared answer."""
+        if not isinstance(result, dict) or result.get("status") != "visit_complete":
+            return None
+        if not isinstance(result.get("scope"), dict) or not isinstance(result.get("output"), dict):
+            return None
+        if not isinstance(result.get("conversation"), str):
+            return None
+        return result
+
+    async def settle_root_run(self, turn_id: str, prepared: PreparedTurn) -> dict:
+        """One public answer, read from the canonical terminal receipts."""
+        receipts = await workflow.execute_activity(
+            "taskonaut_graph_terminal_v1", turn_id,
+            result_type=tuple[GraphTerminalReceipt, ...], **CONTROL,
+        )
+        if not receipts:
+            return await self.fail_root_run(
+                turn_id, "The graph completed without a settled terminal visit.", status="failed",
+            )
+        # The service returns declaration order (then ordinal); an explicit join
+        # is the only terminal, so its own answer is unchanged.
+        primary = receipts[0]
+        binding = primary.binding
+        scope = replace(
+            prepared.scope, graph=binding,
+            model=binding.selection.model if binding.selection is not None else prepared.scope.model,
+        )
+        if len(receipts) == 1:
+            output_text = primary.summary
+            serialized = (
+                primary.conversation if primary.feedback is None
+                else self.terminal_conversation(prepared, output_text)
+            )
+        else:
+            output_text = self.terminal_summary(receipts)
+            serialized = self.terminal_conversation(prepared, output_text)
+        reference = prepared.workspace
+        self.finished = True
+        await workflow.wait_condition(lambda: workflow.all_handlers_finished())
+        usage = await workflow.execute_activity(
+            "taskonaut_graph_usage_v1", args=[scope, primary.conversation],
+            result_type=dict, **CONTROL,
+        )
+        accepted = await workflow.execute_activity(
+            "taskonaut_save_answer_v1",
+            CompletedTurn(
+                scope=scope, conversation=serialized, output=output_text,
+                workspace=reference, usage=usage, deferred=False,
+                checkpoint_workspace=True,
+            ),
+            result_type=bool, **CONTROL,
+        )
+        if not accepted:
+            await workflow.execute_activity(
+                "taskonaut_stopped_turn_v1", args=[turn_id, serialized], **CONTROL,
+            )
+            return {"turn_id": turn_id, "status": "stopped"}
+        if workflow.patched("terminal-delivery-after-accepted-answer-v1"):
+            await workflow.execute_activity(
+                "taskonaut_terminal_delivery_v1", turn_id, result_type=str | None, **CONTROL,
+            )
+        try:
+            await workflow.execute_activity(
+                "taskonaut_save_computer_v1", args=[turn_id, reference],
+                start_to_close_timeout=timedelta(
+                    minutes=17 if reference and reference.get("provider") == "lambda" else 3,
+                ),
+                retry_policy=RetryPolicy(maximum_attempts=1),
+            )
+        except ActivityError:
+            await workflow.execute_activity("taskonaut_settle_answer_v1", turn_id, **CONTROL)
+        return {"turn_id": turn_id, "status": "completed"}
+
+    @staticmethod
+    def terminal_summary(receipts: Sequence[GraphTerminalReceipt]) -> str:
+        """Summarize only the terminal receipts."""
+        lines = [
+            f"- {receipt.label} ({receipt.binding.node_id}): {receipt.summary}"
+            for receipt in receipts
+        ]
+        return "The graph completed these terminal branches:\n" + "\n".join(lines)
+
+    @staticmethod
+    def terminal_conversation(prepared: PreparedTurn, output_text: str) -> str:
+        """Append the aggregate answer to the root's public conversation only."""
+        base = (
+            ConversationTypeAdapter.validate_json(prepared.conversation)
+            if prepared.conversation
+            else Conversation(conversation_id=prepared.scope.conversation_id)
+        )
+        return ConversationTypeAdapter.dump_json(Conversation(
+            messages=[
+                *base.messages,
+                ModelResponse(
+                    parts=[TextPart(output_text)], timestamp=workflow.now(),
+                    conversation_id=prepared.scope.conversation_id,
+                ),
+            ],
+            conversation_id=prepared.scope.conversation_id,
+        )).decode()
+
+    async def fail_root_run(self, turn_id: str, message: str, *, status: str) -> dict:
+        """The coordinator's single terminal failure settlement."""
+        self.finished = True
+        await workflow.wait_condition(lambda: workflow.all_handlers_finished())
+        await workflow.execute_activity(
+            "taskonaut_fail_turn_v1", args=[turn_id, message, None], **CONTROL,
+        )
+        return {"turn_id": turn_id, "status": status}
 
     async def drive_graph_wait(
         self, prepared: PreparedTurn, conversation: Conversation,
@@ -883,8 +1294,13 @@ class TurnWorkflow(PydanticAIWorkflow):
             return join
         # Only durable pending rows are dispatched; completed receipts from an
         # earlier attempt restore the same identities instead of rerunning.
-        pending = [item for item in plan.items if item.invocation_id in set(join.pending)]
-        active: dict[int, Any] = {}
+        # A rework attempt arrives as a new durable id after a later join.
+        pending = list(join.pending)
+        active: dict[str, Any] = {}
+        # A recovered dispatcher has no local handle for a child that already
+        # owns this durable identity. Pin that fact for this dispatcher so the
+        # next join cannot feed it back into a start loop.
+        already_started: set[str] = set()
         cancelled = False
         while True:
             if join.cancel_requested and not cancelled:
@@ -894,17 +1310,19 @@ class TurnWorkflow(PydanticAIWorkflow):
                     "taskonaut_cancel_undispatched_subworkflow_v1", scope, result_type=int, **CONTROL,
                 )
                 for handle in list(active.values()):
+                    handle.cancel()
+                for handle in list(active.values()):
                     try:
-                        await handle.cancel()
-                    except ChildWorkflowError:
+                        await handle
+                    except (ChildWorkflowError, asyncio.CancelledError):
                         workflow.logger.warning("A subworkflow child was already terminal at cancellation.")
             while pending and len(active) < plan.max_concurrency and not cancelled:
-                item = pending.pop(0)
+                invocation_id = pending.pop(0)
                 try:
                     handle = await workflow.start_child_workflow(
                         TurnWorkflow.run,
-                        args=[scope.turn_id, None, item.invocation_id],
-                        id=f"taskonaut-subworkflow:{root_run_id}:{item.invocation_id}",
+                        args=[scope.turn_id, None, invocation_id],
+                        id=subworkflow_workflow_id(root_run_id, invocation_id),
                         task_queue=workflow.info().task_queue,
                         id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
                         cancellation_type=workflow.ChildWorkflowCancellationType.WAIT_CANCELLATION_COMPLETED,
@@ -912,28 +1330,53 @@ class TurnWorkflow(PydanticAIWorkflow):
                     )
                 except WorkflowAlreadyStartedError:
                     # The deterministic identity already owns a child workflow;
-                    # the durable join below remains authoritative.
+                    # the durable join below remains authoritative. Never start
+                    # this same identity again from this dispatcher.
+                    already_started.add(invocation_id)
                     continue
-                active[item.ordinal] = handle
+                active[invocation_id] = handle
             if active:
                 done, _ = await workflow.wait(
                     list(active.values()), return_when=asyncio.FIRST_COMPLETED,
                 )
                 for handle in sorted(
-                    done, key=lambda value: next(key for key, item in active.items() if item is value),
+                    done, key=lambda value: next(
+                        index for index, item in enumerate(active.values()) if item is value
+                    ),
                 ):
-                    ordinal = next(key for key, value in active.items() if value is handle)
-                    active.pop(ordinal)
+                    invocation_id = next(key for key, value in active.items() if value is handle)
+                    active.pop(invocation_id)
                     try:
                         await handle
-                    except (ChildWorkflowError, asyncio.CancelledError):
-                        # The child retains its own typed failure receipt.
+                    except (ChildWorkflowError, asyncio.CancelledError) as error:
+                        if (
+                            isinstance(error, ChildWorkflowError)
+                            and error.workflow_id == subworkflow_workflow_id(root_run_id, invocation_id)
+                            and workflow.patched(SUBWORKFLOW_CHILD_FAILURE_PATCH)
+                        ):
+                            # A child can fail before preparation binds its caller.
+                            # Its dispatcher's handle proves which receipt to settle.
+                            cancelled_child = is_cancelled_exception(error)
+                            await workflow.execute_activity(
+                                "taskonaut_cancel_graph_invocation_v1" if cancelled_child
+                                else "taskonaut_fail_graph_invocation_v1",
+                                args=[
+                                    root_run_id, invocation_id,
+                                    "cancelled" if cancelled_child else self.invocation_error_code(error),
+                                ],
+                                **CONTROL,
+                            )
                         workflow.logger.warning("A subworkflow child settled without success.")
             join = await workflow.execute_activity(
                 "taskonaut_join_subworkflow_v1", scope, result_type=SubworkflowJoin, **CONTROL,
             )
             if join.complete:
                 return join
+            known = set(active) | set(pending) | already_started
+            for invocation_id in join.pending:
+                if invocation_id not in known:
+                    pending.append(invocation_id)
+                    known.add(invocation_id)
             if not pending and not active:
                 if not join.pending:
                     raise ApplicationError(
@@ -948,6 +1391,65 @@ class TurnWorkflow(PydanticAIWorkflow):
                 # durable receipt still governs the join.
                 await workflow.sleep(min(5.0, remaining))
 
+    async def run_non_agent_node(
+        self, prepared: PreparedTurn, conversation: Conversation, workspace: dict[str, Any] | None,
+    ) -> dict:
+        node = prepared.graph_node
+        self.scope = prepared.scope
+        arguments = [prepared.scope, prepared.guidance_input_id or prepared.scope.turn_id]
+        if isinstance(node, SubworkflowNode):
+            output = await self.drive_subworkflow(prepared)
+        elif isinstance(node, (DeterministicNode, WorkspaceNode)):
+            execution_policy = DETERMINISTIC
+            if isinstance(node, WorkspaceNode):
+                timeout = timedelta(seconds=node.command.timeout_seconds + 30)
+                execution_policy = {
+                    **DETERMINISTIC, "start_to_close_timeout": timeout, "schedule_to_close_timeout": timeout,
+                }
+            try:
+                output = await workflow.execute_activity(
+                    "taskonaut_execute_deterministic_node_v1",
+                    args=arguments, result_type=NodeResult, **execution_policy,
+                )
+            except ActivityError:
+                output = await workflow.execute_activity(
+                    "taskonaut_recover_deterministic_node_v1",
+                    args=arguments, result_type=NodeResult, **CONTROL,
+                )
+        elif isinstance(node, (ConditionNode, EvidenceGateNode)):
+            output = await workflow.execute_activity(
+                "taskonaut_execute_condition_node_v1" if isinstance(node, ConditionNode)
+                else "taskonaut_execute_evidence_gate_v1",
+                args=arguments, result_type=NodeResult, **CONTROL,
+            )
+        elif isinstance(node, DecisionNode):
+            output = await workflow.execute_activity(
+                "taskonaut_execute_decision_node_v1",
+                args=[*arguments, prepared.prompt], result_type=NodeResult, **DECISION,
+            )
+        elif isinstance(node, WaitNode):
+            output, conversation = await self.drive_graph_wait(prepared, conversation)
+            if isinstance(output, DeferredToolRequests):
+                return await self.settle_visit(
+                    prepared, output, conversation, workspace, asdict(conversation.usage), verify_workspace=False,
+                )
+        else:
+            raise TypeError(f"Unsupported non-agent node kind: {type(node).__name__}")
+
+        conversation = replace(conversation, messages=[
+            *conversation.messages,
+            ModelRequest(parts=[UserPromptPart(prepared.prompt, timestamp=workflow.now())]),
+            ModelResponse(
+                parts=[TextPart(output.summary)], timestamp=workflow.now(),
+                conversation_id=conversation.conversation_id,
+                metadata={"taskonaut_graph_node": node.id, "taskonaut_execution_kind": node.kind},
+            ),
+        ])
+        return await self.settle_visit(
+            prepared, output, conversation, workspace, asdict(conversation.usage), verify_workspace=False,
+        )
+
+
     async def settle_visit(
         self, prepared: PreparedTurn, output: str | NodeResult | DeferredToolRequests,
         conversation: Conversation, reference: dict[str, Any] | None,
@@ -956,11 +1458,29 @@ class TurnWorkflow(PydanticAIWorkflow):
         """Use one terminal lifecycle for agent and host-authored node results."""
         turn_id = prepared.scope.turn_id
         serialized = ConversationTypeAdapter.dump_json(conversation).decode()
+        if self.root_visit is not None and (
+            prepared.scope.graph is None or not isinstance(output, NodeResult)
+        ):
+            # A branch cannot defer to the shared turn or write its answer;
+            # publication must refuse incompatible waits in a parallel graph.
+            raise ApplicationError(
+                "A parallel root visit cannot settle the shared turn.", non_retryable=True,
+            )
         if prepared.scope.graph is not None and isinstance(output, NodeResult):
             terminal = await workflow.execute_activity(
                 "taskonaut_complete_graph_visit_v1",
                 args=[prepared.scope, output, serialized], result_type=bool, **CONTROL,
             )
+            if self.root_visit is not None:
+                # The child settles only its immutable visit. The coordinator
+                # owns the run's single public answer.
+                self.finished = True
+                await workflow.wait_condition(lambda: workflow.all_handlers_finished())
+                return {
+                    "status": "visit_complete", "ordinal": self.root_visit,
+                    "scope": prepared.scope, "conversation": serialized,
+                    "output": output, "workspace": reference,
+                }
             if not terminal:
                 return {"turn_id": turn_id, "status": "graph_continue"}
             if prepared.scope.graph.invocation_id is not None:
@@ -1003,6 +1523,24 @@ class TurnWorkflow(PydanticAIWorkflow):
         except ActivityError:
             await workflow.execute_activity("taskonaut_settle_answer_v1", turn_id, **CONTROL)
         return {"turn_id": turn_id, "status": "waiting" if waiting else "completed"}
+
+    @staticmethod
+    def invocation_error_code(error: BaseException) -> str:
+        """Keep a known standing-budget refusal explicit through the activity chain."""
+        current: BaseException | None = error
+        seen: set[int] = set()
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            if getattr(current, "type", None) == "TaskonautInferenceBudgetExhausted":
+                return "budget_exhausted"
+            if type(current).__name__ == "InferenceAdmissionError":
+                return (
+                    "budget_exhausted"
+                    if getattr(current, "basis", None) == "standing_budget"
+                    else "inference_admission_denied"
+                )
+            current = getattr(current, "cause", None) or current.__cause__
+        return type(error).__name__
 
     @staticmethod
     def history_full(limits: HistoryLimits) -> bool:

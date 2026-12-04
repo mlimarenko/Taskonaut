@@ -27,14 +27,17 @@ from taskonaut.agent_graph_contracts import (
     GraphAuthorityPolicy,
     ModelSelection,
     NodeResult,
+    PredicateWait,
+    WaitNode,
     WorkspaceCommandSpec,
     WorkspaceNode,
 )
 from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphReservation, AgentGraphRevision
 from taskonaut.agent_graph_runtime import permits, permits_wire_tool
-from taskonaut.agent_graph_service import GraphBudgetExceeded
+from taskonaut.agent_graph_service import AgentGraphs, GraphBudgetExceeded
 from taskonaut.contracts import Grant, NativeToolInvocation, RunScope
 from taskonaut.database import Database
+from taskonaut.inference_routes import InferenceRoute
 from taskonaut.models import Connection, Session, Turn, User
 from taskonaut.product_inference import ProductInferenceRequest
 from taskonaut.runner_contracts import RunnerIdentity, RunnerScope
@@ -53,6 +56,51 @@ def _gitlab_product_policy(project_id: str = "1", excluded: tuple[str, ...] = ()
             "project_id": project_id,
         },
     })
+
+
+SYNTHETIC_MODEL = "synthetic-graph-model"
+
+
+class YouTrackIssueAuthorityTests(unittest.TestCase):
+    def test_child_cannot_drop_or_replace_issue_scope(self):
+        policy = GraphAuthorityPolicy(
+            models=(), tools=(), capability_pins=(), grants=("grant-a",),
+            youtrack_issue={"grant_id": "grant-a", "issue_id": "ABC-123"},
+            deadline=datetime.now(UTC) + timedelta(hours=1),
+            visits=1, transitions=1, model_steps=0, inference_requests=0,
+            tool_calls=0, output_bytes=1,
+        )
+        child = AgentGraphs._narrowed_policy(None, policy, (set(), set(), set()), policy.deadline)
+        self.assertEqual(child.youtrack_issue, policy.youtrack_issue)
+        self.assertTrue(AgentGraphs._authority_narrows(policy, child))
+        self.assertFalse(AgentGraphs._authority_narrows(
+            policy, child.model_copy(update={"youtrack_issue": None}),
+        ))
+        other = policy.youtrack_issue.model_copy(update={"issue_id": "ABC-124"})
+        self.assertFalse(AgentGraphs._authority_narrows(
+            policy, child.model_copy(update={"youtrack_issue": other}),
+        ))
+        self.assertEqual(GraphAuthorityPolicy.model_validate_json(child.model_dump_json()), child)
+
+    def test_scope_accepts_only_canonical_issue_ids(self):
+        from taskonaut.agent_graph_contracts import YouTrackIssueScope
+
+        for issue_id in ("ABC-123", "PROJECT_1-2"):
+            self.assertEqual(YouTrackIssueScope(grant_id="grant-a", issue_id=issue_id).issue_id, issue_id)
+        for issue_id in ("1-2", "ABC-A-2", "abc-123", "ABC-0", "https://example.test/ABC-123"):
+            with self.subTest(issue_id=issue_id), self.assertRaises(ValidationError):
+                YouTrackIssueScope(grant_id="grant-a", issue_id=issue_id)
+
+
+def authority_settings(directory: tempfile.TemporaryDirectory) -> Settings:
+    """One explicit synthetic model, provisioned before any graph admission."""
+    settings = Settings(
+        _env_file=None, data_dir=Path(directory.name), database_url="sqlite+aiosqlite:///:memory:",
+        product_mode="standalone", database_schema="", default_model=SYNTHETIC_MODEL,
+        model_routes=[InferenceRoute(alias=SYNTHETIC_MODEL, model=SYNTHETIC_MODEL, transport="litellm")],
+    )
+    settings.provision_models((SYNTHETIC_MODEL,))
+    return settings
 
 
 class NativeToolContractTests(unittest.TestCase):
@@ -123,8 +171,7 @@ class GraphAuthorityTests(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory(prefix="graph-authority-")
         self.addCleanup(directory.cleanup)
         self.security = Security(Fernet.generate_key())
-        settings = Settings(_env_file=None, data_dir=Path(directory.name), database_url="sqlite+aiosqlite:///:memory:",
-                            product_mode="standalone", database_schema="")
+        settings = authority_settings(directory)
         self.database = Database(settings, self.security)
         async with self.database.engine.begin() as connection:
             await connection.run_sync(ProductInferenceRequest.metadata.create_all)
@@ -370,8 +417,7 @@ class _ReadOnlyCatalogAuthority(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory(prefix="read-only-catalog-")
         self.addCleanup(directory.cleanup)
         self.security = Security(Fernet.generate_key())
-        settings = Settings(_env_file=None, data_dir=Path(directory.name), database_url="sqlite+aiosqlite:///:memory:",
-                            product_mode="standalone", database_schema="")
+        settings = authority_settings(directory)
         self.database = Database(settings, self.security)
         async with self.database.engine.begin() as connection:
             await connection.run_sync(ProductInferenceRequest.metadata.create_all)
@@ -479,6 +525,42 @@ class ReadOnlyCatalogAuthorityTests(_ReadOnlyCatalogAuthority):
                 )
 
 
+class RemediationAdmissionGraphTests(_ReadOnlyCatalogAuthority):
+    @staticmethod
+    def definition(node):
+        return AgentGraphDefinition(
+            id="remediation", name="Remediation", entry_node_id=node.id, nodes=(node,),
+            edges=tuple(AgentEdge(id=f"end-{outcome}", source_node_id=node.id,
+                                  on_outcome=outcome, target_node_id=None)
+                        for outcome in node.outcomes),
+        )
+
+    async def test_predicate_wait_and_model_tool_are_refused(self):
+        async with self.database.sessions() as db:
+            actor = await db.get(User, "actor")
+        wait = WaitNode(
+            id="wait", label="Wait", outcomes=("satisfied", "timeout", "unavailable"),
+            wait=PredicateWait(operation="gitlab_remediation_admit", grant_id="grant",
+                               predicate="len(item) > 0", interval_seconds=1, max_attempts=1),
+            timeout_seconds=10, reason="bounded",
+        )
+        with self.assertRaises(HTTPException) as caught:
+            self.database.graphs._validate_node_policies(
+                self.definition(wait), actor, retained_draft_models={},
+            )
+        self.assertIn("predicate wait", str(caught.exception))
+        agent = AgentNode(
+            id="agent", label="Agent", outcomes=("done",),
+            selection=ModelSelection(model=self.database.settings.default_model),
+            tools=(ConnectorToolRef(operation="gitlab_remediation_admit", grant_id="grant"),),
+        )
+        with self.assertRaises(HTTPException) as caught:
+            self.database.graphs._validate_node_policies(
+                self.definition(agent), actor, retained_draft_models={},
+            )
+        self.assertIn("model tool", str(caught.exception))
+
+
 class _DefaultAllWireAuthority(unittest.IsolatedAsyncioTestCase):
     """One default-all node over a writable, a read-only and an unretained grant."""
 
@@ -501,8 +583,7 @@ class _DefaultAllWireAuthority(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory(prefix="wire-admission-")
         self.addCleanup(directory.cleanup)
         self.security = Security(Fernet.generate_key())
-        settings = Settings(_env_file=None, data_dir=Path(directory.name), database_url="sqlite+aiosqlite:///:memory:",
-                            product_mode="standalone", database_schema="")
+        settings = authority_settings(directory)
         self.database = Database(settings, self.security)
         async with self.database.engine.begin() as connection:
             await connection.run_sync(ProductInferenceRequest.metadata.create_all)

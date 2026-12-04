@@ -22,6 +22,7 @@ from taskonaut.agent_graph_models import (
     AgentGraphRun,
 )
 from taskonaut.agent_graph_service import AgentGraphs
+from taskonaut.inference_routes import InferenceRoute
 from taskonaut.models import Base, Turn, User
 from taskonaut.product_automation_models import ProductAutomationOccurrence
 
@@ -75,7 +76,7 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
             await connection.run_sync(Base.metadata.create_all)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         self.actor = User(id="actor", username="actor", display_name="Actor", password="unused", role="admin", enabled=True)
-        route = SimpleNamespace(alias="test", authority_identity="route", authorize=lambda role: None)
+        route = InferenceRoute(alias="test", model="test", transport="litellm")
         settings = SimpleNamespace(model_request_limit=100, route_for=lambda alias: route)
         database = SimpleNamespace(sessions=self.sessions, settings=settings)
         database.graphs = AgentGraphs(database)
@@ -171,7 +172,7 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((json.loads(latest.definition), latest.author_id), (OLD_GRAPH, "actor"))
             self.assertEqual((original.digest, before, after), (historical_digest(OLD_GRAPH), before, before))
             self.assertEqual((await self.graphs.selected(db)).revision, 2)
-            admitted, _ = await self.graphs.resolve(db, self.actor, "other-session", None, None)
+            admitted, _, _entry = await self.graphs.resolve(db, self.actor, "other-session", None, None)
             self.assertEqual(admitted.revision, 2)
         async with self.sessions.begin() as db:
             await self.graphs.select(db, GraphReference(id="example", revision=1))
@@ -179,7 +180,7 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
             after_rollback, _ = await self.graphs.binding(db, "turn")
             self.assertEqual(after_rollback, before)
             self.assertEqual((await self.graphs.selected(db)).revision, 1)
-            admitted, _ = await self.graphs.resolve(db, self.actor, "other-session", None, None)
+            admitted, _, _entry = await self.graphs.resolve(db, self.actor, "other-session", None, None)
             self.assertEqual(admitted.revision, 1)
 
     async def test_unpublish_preserves_history_and_blocks_new_selection(self):

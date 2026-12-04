@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { catalogs, currentLocale, formatDate, formatNumber, formatRelativeTime, i18n, InterfaceError, localizedError, localizedTurnError, setLocale, t } from "./i18n.ts"
+import { catalogs, currentLocale, formatDate, formatNumber, formatRelativeTime, i18n, inferenceOverloadMessage, inferenceRateLimitMessage, InterfaceError, localizedError, localizedTurnError, setLocale, t } from "./i18n.ts"
 import { browserLocale, isLocale, localeStorageKey, readPublicLocale, resolveLocale, writePublicLocale } from "./locale-preference.ts"
 import { toolIdentity, toolLabel } from "./tool-labels.ts"
 import { ApiError } from "./api.ts"
@@ -111,6 +111,8 @@ test("known application-owned turn failure localizes without rewriting unknown d
   for (const locale of ["ru", "en"] as const) {
     setLocale(locale)
     assert.equal(localizedTurnError(generic), t("workspace.turnFailureGeneric"))
+    assert.equal(localizedTurnError(inferenceRateLimitMessage), t("workspace.turnFailureRateLimit"))
+    assert.equal(localizedTurnError(inferenceOverloadMessage), t("workspace.turnFailureOverload"))
   }
   setLocale("ru")
   assert.equal(localizedTurnError(generic), "Агент не смог завершить этот запуск. Проверьте сохраненную активность, прежде чем повторять действие, которое, возможно, уже выполнено.")

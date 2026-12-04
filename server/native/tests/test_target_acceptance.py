@@ -35,6 +35,7 @@ from taskonaut.contracts import RunScope
 from taskonaut.database import Database
 from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
 from taskonaut.goal_models import Goal
+from taskonaut.inference_routes import InferenceRoute
 from taskonaut.models import Base, Session, Turn, User
 from taskonaut.runtime_verification_contracts import SelfRuntimeBinding
 from taskonaut.security import Security
@@ -80,7 +81,12 @@ class TargetHarness(unittest.IsolatedAsyncioTestCase):
             expected_bytes=len(probe), expected_sha256=hashlib.sha256(probe).hexdigest(),
         )
         settings = Settings(_env_file=None, data_dir=Path(directory.name), product_mode="standalone",
+                            default_model="openai/gpt-6-astra",
+                            model_routes=[InferenceRoute(
+                                alias="openai/gpt-6-astra", model="openai/gpt-6-astra", transport="litellm",
+                            )],
                             self_runtime_binding=self.binding)
+        settings.provision_models(("openai/gpt-6-astra",))
         self.database = Database(settings, Security(Fernet.generate_key()))
         self.addAsyncCleanup(self.database.engine.dispose)
         self.service = AcceptanceService(self.database)

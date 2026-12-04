@@ -100,6 +100,8 @@ class GraphWaitDeferred:
                         "policy_digest": scope.graph.policy_digest, "goal_generation": scope.goal_generation,
                         "authority": "no effect authority"}
             if node.wait.kind == "question":
+                # The pinned native protocol requires two options. A graph
+                # question authors none; the web form presents only free text.
                 call = ToolCallPart("ask_user_question", {"questions": [{
                     "header": "Question", "question": node.wait.question,
                     "options": [{"label": "Yes"}, {"label": "No"}], "multi_select": False,

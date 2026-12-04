@@ -3,7 +3,7 @@ export const automationDefaultSchedule = () => ({frequency:'weekdays',time:'09:0
 export function automationTriggers(d) {
   return d.triggers || [{id:'default',...(d.event?{event:d.event}:{schedule:d.timing||automationDefaultSchedule()})}];
 }
-export const automationSources = {schedule:'Schedule',session:'Taskonaut sessions',slack:'Slack',github:'GitHub',gitlab:'GitLab',linear:'Linear',jira:'Jira',pylon:'Pylon',pagerduty:'PagerDuty',webhook:'Generic webhook'};
+export const automationSources = {schedule:'Schedule',session:'Taskonaut sessions',slack:'Slack',github:'GitHub',gitlab:'GitLab',planfix:'Planfix',youtrack:'YouTrack',linear:'Linear',jira:'Jira',pylon:'Pylon',pagerduty:'PagerDuty',webhook:'Generic webhook'};
 export function automationSourceLabel(source) {
   if(source==='schedule')return tTranslate('automation.sourceSchedule');
   if(source==='session')return tTranslate('automation.sourceSessions');
@@ -13,7 +13,9 @@ export function automationSourceLabel(source) {
 export const automationEventFields = {
   session:[['session_id','Session ID (optional)','Leave blank for all shared sessions'],['text_contains','Message contains (optional)','error'],['text_starts_with','Message starts with (optional)','bug:']],
   github:[['repository','Repository','BerriAI/litellm',true],['action','Action (optional)','opened, labeled, closed…'],['label','Label (optional)','bug'],['branch','Branch (optional)','main'],['conclusion','CI conclusion (optional)','failure'],['text_contains','Text contains (optional)','investigate']],
-  gitlab:[['repository','Project path','group/project',true],['action','Action (optional)','open, update, merge…'],['status','Status (optional)','failed'],['branch','Branch (optional)','main'],['text_contains','Text contains (optional)','investigate']],
+  gitlab:[['repository','Project path','group/project',true],['repository_id','GitLab project ID','123',true],['mention','Mention (optional)','@agent'],['action','Action (optional)','open, update, merge…'],['status','Status (optional)','failed'],['branch','Branch (optional)','main'],['text_contains','Text contains (optional)','investigate']],
+  planfix:[['account','Planfix account','https://acme.planfix.com/rest',true],['project','Project number','7',true]],
+  youtrack:[['project','Project','0-1',true],['text_contains','Text contains (optional)','investigate']],
   linear:[['team_id','Team ID','Linear team UUID',true],['assignee_id','Assignee ID (optional)','Linear user UUID'],['label_id','Label ID (optional)','Linear label UUID'],['status','Status ID (optional)','Linear state UUID'],['priority','Priority (optional)','0–4']],
   jira:[['project','Project key (optional)','ENG'],['assignee_id','Assignee account ID (optional)','Account ID'],['label','Label (optional)','taskonaut'],['status','Status (optional)','In Progress'],['epic','Epic / parent key (optional)','ENG-123'],['text_contains','Text contains (optional)','investigate']],
   pylon:[['label','Tag (optional)','bug'],['status','Status (optional)','open']],
@@ -25,7 +27,10 @@ export function automationFieldLabel(label) {
   const labels={
     'Session ID (optional)':tTranslate('automation.fieldSessionId'), 'Message contains (optional)':tTranslate('automation.fieldMessageContains'),
     'Message starts with (optional)':tTranslate('automation.fieldMessageStarts'), 'Repository':tTranslate('automation.repository'),
-    'Project path':tTranslate('automation.fieldProjectPath'), 'Action (optional)':tTranslate('automation.fieldAction'),
+    'Project':tTranslate('automation.fieldProject'),
+    'Project path':tTranslate('automation.fieldProjectPath'), 'GitLab project ID':tTranslate('automation.fieldGitlabProjectId'),
+    'Planfix account':tTranslate('automation.fieldPlanfixAccount'), 'Project number':tTranslate('automation.fieldPlanfixProject'),
+    'Mention (optional)':tTranslate('automation.fieldMention'), 'Action (optional)':tTranslate('automation.fieldAction'),
     'Label (optional)':tTranslate('automation.fieldLabel'), 'Branch (optional)':tTranslate('automation.fieldBranch'),
     'CI conclusion (optional)':tTranslate('automation.fieldConclusion'), 'Text contains (optional)':tTranslate('automation.fieldTextContains'),
     'Status (optional)':tTranslate('automation.fieldStatus'), 'Team ID':tTranslate('automation.fieldTeamId'),
@@ -58,6 +63,7 @@ export function automationSetupNote(provider) {
   switch(provider) {
     case 'github': return tTranslate('automation.setupGithub');
     case 'gitlab': return tTranslate('automation.setupGitlab');
+    case 'planfix': return tTranslate('automation.setupPlanfix');
     case 'linear': return tTranslate('automation.setupLinear');
     case 'jira': return tTranslate('automation.setupJira');
     case 'pagerduty': return tTranslate('automation.setupPagerduty');

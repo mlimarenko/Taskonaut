@@ -6,6 +6,7 @@ import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 from cryptography.fernet import Fernet
 from pydantic import TypeAdapter
@@ -16,6 +17,7 @@ from taskonaut.agent_graph_contracts import (
     AgentEdge,
     AgentGraphDefinition,
     AgentNode,
+    DecisionNode,
     GraphAuthorityPolicy,
     ModelSelection,
     NodeLimits,
@@ -82,6 +84,7 @@ class GraphVisitPreparationTests(unittest.IsolatedAsyncioTestCase):
                 InferenceRoute(alias=OVERRIDE_MODEL, model=OVERRIDE_MODEL, transport="litellm"),
             ],
         )
+        self.settings.provision_models((ENTRY_MODEL, ANSWER_MODEL, OVERRIDE_MODEL))
         self.database = Database(self.settings, self.security)
         self.graphs = self.database.graphs
         self.objects = ObjectStore(self.settings, self.security)
@@ -121,11 +124,11 @@ class GraphVisitPreparationTests(unittest.IsolatedAsyncioTestCase):
             session = await db.get(Session, "session")
             session.active_turn = turn_id
             actor = await db.get(User, "actor")
-            revision, effective = await self.graphs.resolve(
+            revision, effective, entry = await self.graphs.resolve(
                 db, actor, "session", publication.graph,
                 ModelSelection(model=entry_override),
             )
-            await self.graphs.admit(db, turn, revision, effective)
+            await self.graphs.admit(db, turn, revision, effective, entry_node_id=entry)
             binding, _ = await self.graphs.binding(db, turn_id)
             scope = RunScope("session", turn_id, "actor", entry_override,
                              visibility="private", surface="web", graph=binding)
@@ -210,6 +213,34 @@ class GraphVisitPreparationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(again, first)
         self.assertEqual(await self.stored_preparation(), stored)
         self.assertEqual(await self.event_count(), events)
+
+    async def test_decision_visit_sends_only_the_original_request_after_an_agent_handoff(self):
+        self.settings.model_routes = [
+            InferenceRoute(alias=alias, model=alias, transport="litellm",
+                           protocol="decisions" if alias == ANSWER_MODEL else "responses")
+            for alias in (ENTRY_MODEL, ANSWER_MODEL, OVERRIDE_MODEL)
+        ]
+        self.settings.provision_models((ENTRY_MODEL, ANSWER_MODEL, OVERRIDE_MODEL))
+        self.database.product_inference = SimpleNamespace(decision_bound=lambda route: route.decision_bound)
+        first = two_node_graph()
+        choice = DecisionNode(
+            id="answer", label="Classify", selection=ModelSelection(model=ANSWER_MODEL),
+            choices={"billing": "Invoices", "technical": "Failures"}, outcomes=("billing", "technical"),
+            limits=first.node("answer").limits,
+        )
+        definition = AgentGraphDefinition.model_validate({
+            **first.model_dump(), "nodes": (first.node("triage"), choice),
+            "edges": (
+                first.edges[0],
+                *(AgentEdge(id=outcome, source_node_id=choice.id, on_outcome=outcome, target_node_id=None)
+                  for outcome in choice.outcomes),
+            ),
+        })
+        await self.admit(definition)
+        self.assertFalse(await self.settle(await self.prepare()))
+        prepared = await self.graphs.begin(await self.prepare(), self.objects)
+        self.assertEqual(prepared.graph_node, choice)
+        self.assertEqual(prepared.prompt, "root prompt sentinel")
 
     async def test_transitioned_visit_preparation_is_replayed_unchanged(self):
         await self.admit(two_node_graph())

@@ -1,4 +1,9 @@
-import type { GraphConfigurationOutput, GraphPublication, GraphReference, ModelDescriptor, ModelSelectionInput } from "./generated/api"
+import type { GraphConfigurationInput, GraphConfigurationOutput, GraphPublication, GraphReference, ModelDescriptor, ModelSelectionInput } from "./generated/api"
+
+export function visibleGraphReference(instance: boolean, selected: GraphReference | null | undefined,
+  chosen: GraphReference | null | undefined, initial: GraphReference | null | undefined): GraphReference | null {
+  return instance ? selected ?? null : chosen ?? initial ?? selected ?? null
+}
 
 /** Model selection belongs to agent entries, never to model-free execution. */
 export function selectGraphEntry(publication: GraphPublication | undefined, models: readonly ModelDescriptor[], requested: ModelSelectionInput | null) {
@@ -6,12 +11,14 @@ export function selectGraphEntry(publication: GraphPublication | undefined, mode
   const canOverride = entry?.kind === "agent" && Boolean(publication?.definition.allow_entry_override)
   const override = canOverride ? requested : null
   const effective = entry?.kind === "agent" ? override ?? entry.selection : null
-  const descriptor = models.find(model => model.alias === effective?.model)
+  const descriptor = models.find(model => model.alias === (entry?.kind === "decision" ? entry.selection.model : effective?.model))
   const supportedEffort = effective?.effort == null || descriptor?.supported_efforts.includes(effective.effort)
   const supportedEntry = entry?.kind === "agent" || entry?.kind === "deterministic"
-    || entry?.kind === "condition" || entry?.kind === "workspace" || entry?.kind === "wait"
+    || entry?.kind === "condition" || entry?.kind === "workspace" || entry?.kind === "wait" || entry?.kind === "decision"
   // Keep the two agent blockers apart so the request notice can name the real one.
-  const modelAvailable = entry?.kind !== "agent" || Boolean(descriptor)
+  const modelAvailable = entry?.kind === "agent" ? Boolean(descriptor && descriptor.protocol !== "decisions")
+    : entry?.kind === "decision" ? Boolean(descriptor && descriptor.protocol === "decisions" && (descriptor.decision_output_tokens ?? 0) > 0)
+    : true
   const ready = Boolean(publication && supportedEntry && modelAvailable && supportedEffort)
   const configuration: GraphConfigurationOutput | null = ready && publication ? {
     graph: publication.graph,
@@ -20,14 +27,70 @@ export function selectGraphEntry(publication: GraphPublication | undefined, mode
   return { entry, canOverride, override, effective, supportedEntry, modelAvailable, effortSupported: supportedEffort, configuration }
 }
 
-/** A local draft wins, then the session's stored choice, then the graph entry default. */
-export function resolveEntryChoice<T>(draft: T | null, hasDraft: boolean, persisted: T | null | undefined, entryDefault: T | null | undefined): T | null {
-  if (hasDraft) return draft
-  if (persisted) return persisted
-  return entryDefault ?? null
+/**
+ * The outgoing configuration: the validated graph plus only an authored model.
+ * A graph-only request sends `selection: null`, so the backend resolves the
+ * stored override against the current pin instead of re-pinning it here.
+ */
+export function graphSubmission(
+  configuration: GraphConfigurationOutput | null,
+  canOverride: boolean,
+  authored: ModelSelectionInput | null,
+): GraphConfigurationOutput | null {
+  if (!configuration) return null
+  return {
+    graph: configuration.graph,
+    selection: canOverride && authored ? { model: authored.model, effort: authored.effort ?? null } : null,
+  }
 }
 
-/** One row of the shared graph chooser: the pinned revision, or the newest one that can start. */
+/** Two references name the same exact published revision. */
+function sameGraph(left: GraphReference | null | undefined, right: GraphReference | null | undefined): boolean {
+  return Boolean(left && right && left.id === right.id && left.revision === right.revision)
+}
+
+/**
+ * The model/effort the chooser displays and validates for the reference graph.
+ * Mirrors server admission: an explicit draft selection wins; a stored session
+ * or automation choice belongs to its own exact graph, so an alternate graph
+ * never inherits it, and an absent stored pin (a plain workspace default) is
+ * not a pin. Switching away and back to the stored graph restores its exact
+ * saved override instead of the publication's model. This is display state;
+ * the outgoing payload never re-sends an inherited stored model.
+ */
+export function resolveGraphSelection(
+  reference: GraphReference | null,
+  draft: { graph: GraphReference; selection: ModelSelectionInput | null } | null,
+  storedGraph: GraphReference | null,
+  storedSelection: ModelSelectionInput | null | undefined,
+  initial: GraphConfigurationInput | null | undefined,
+): ModelSelectionInput | null {
+  if (!reference) return null
+  if (draft?.selection) return draft.selection
+  if (storedSelection && sameGraph(reference, storedGraph)) return storedSelection
+  if (initial?.selection && sameGraph(reference, initial.graph)) return initial.selection
+  return null
+}
+
+/**
+ * The model/effort the user actually authored for this request. A stored
+ * session choice is resolved by the backend against the current pin and must
+ * not be re-sent as a new explicit model: that would re-pin a session whose
+ * stored revision moved on the server since load. Draft models and a matching
+ * automation configuration remain explicit.
+ */
+export function resolveAuthoredSelection(
+  reference: GraphReference | null,
+  draft: { graph: GraphReference; selection: ModelSelectionInput | null } | null,
+  initial: GraphConfigurationInput | null | undefined,
+): ModelSelectionInput | null {
+  if (!reference) return null
+  if (draft?.selection) return draft.selection
+  if (initial?.selection && sameGraph(reference, initial.graph)) return initial.selection
+  return null
+}
+
+/** One row of the shared graph chooser: the exact default, a stored or transient pin, or another graph's newest revision. */
 export type GraphChoice = {
   graph: GraphReference
   name: string
@@ -35,54 +98,123 @@ export type GraphChoice = {
   latestRevision: number
   /** The exact workspace default reference; only known when the catalog fetched it. */
   workspaceDefault: boolean
-}
-
-function admissible(publication: GraphPublication, models: readonly ModelDescriptor[]): boolean {
-  return selectGraphEntry(publication, models, null).configuration !== null
+  /** The default, a stored pin or the transient selection: kept even when hidden. */
+  retained: boolean
+  /** The publication exists; an explicit older or missing reference stays visible as unavailable. */
+  available: boolean
 }
 
 /**
- * The published catalog holds every revision, so the chooser keeps one row per
- * graph. A pinned reference wins for its own graph and is shown exactly as
- * stored, even when it is older; a vanished pin never becomes another revision.
- * The workspace default answers for its graph only when that graph has no pin,
- * and choosing another graph never rewrites it. Every other graph offers its
- * newest admissible revision. The exact default row leads; the rest follow
- * graph-ID order.
+ * The published catalog holds every revision, so the chooser keeps every exact
+ * row that matters: the workspace default, the stored session/automation pin
+ * and the transient selection, plus one newest row per other graph. The valid
+ * default leads; an older pin of the same graph stays a distinct row. A missing
+ * explicit reference is added as an unavailable row and is never replaced by
+ * another revision or dropped in favour of the default.
  */
 export function graphChoices(
   publications: readonly GraphPublication[],
-  models: readonly ModelDescriptor[],
+  _models: readonly ModelDescriptor[],
   pinned: GraphReference | null,
   workspaceDefault: GraphReference | null,
+  retainedGraphs: readonly GraphReference[] = [],
 ): GraphChoice[] {
   const groups = new Map<string, { latest: number; newest: GraphPublication | null }>()
   for (const publication of publications) {
     const { id, revision } = publication.graph
     const group = groups.get(id) ?? { latest: 0, newest: null }
     if (revision > group.latest) group.latest = revision
-    if (admissible(publication, models) && (!group.newest || group.newest.graph.revision < revision)) group.newest = publication
+    if (!group.newest || group.newest.graph.revision < revision) group.newest = publication
     groups.set(id, group)
   }
   const choices: GraphChoice[] = []
-  for (const id of [...groups.keys()].sort()) {
-    const group = groups.get(id)!
-    // An explicit choice wins for its graph; otherwise the exact default pins its own ID.
-    const fixed = pinned?.id === id ? pinned : workspaceDefault?.id === id ? workspaceDefault : null
-    const publication = fixed
-      ? publications.find(item => item.graph.id === id && item.graph.revision === fixed.revision) ?? null
-      : group.newest
-    if (!publication) continue
-    choices.push({
+  const byKey = new Map<string, GraphChoice>()
+  const add = (reference: GraphReference | null, defaultRow = false, retained = false) => {
+    if (!reference) return
+    const key = `${reference.id}:${reference.revision}`
+    const existing = byKey.get(key)
+    if (existing) {
+      existing.workspaceDefault ||= defaultRow
+      existing.retained ||= defaultRow || retained
+      return
+    }
+    const publication = publications.find(item =>
+      item.graph.id === reference.id && item.graph.revision === reference.revision)
+    const choice: GraphChoice = publication ? {
       graph: publication.graph,
       name: publication.definition.name,
-      latestRevision: group.latest,
-      workspaceDefault: workspaceDefault?.id === id && workspaceDefault.revision === publication.graph.revision,
-    })
+      latestRevision: groups.get(reference.id)?.latest ?? reference.revision,
+      workspaceDefault: defaultRow,
+      retained: defaultRow || retained,
+      available: true,
+    } : {
+      graph: reference,
+      name: reference.id,
+      latestRevision: reference.revision,
+      workspaceDefault: defaultRow,
+      retained: defaultRow || retained,
+      available: false,
+    }
+    choices.push(choice)
+    byKey.set(key, choice)
   }
-  const exactDefault = choices.findIndex(choice => choice.workspaceDefault)
-  if (exactDefault > 0) choices.unshift(...choices.splice(exactDefault, 1))
-  return choices
+  // The valid workspace default leads even when the stored or transient pin is older.
+  const isDefault = (reference: GraphReference) => Boolean(workspaceDefault
+    && workspaceDefault.id === reference.id && workspaceDefault.revision === reference.revision)
+  if (workspaceDefault && publications.some(item =>
+    item.graph.id === workspaceDefault.id && item.graph.revision === workspaceDefault.revision)) {
+    add(workspaceDefault, true, true)
+  }
+  for (const reference of retainedGraphs) add(reference, isDefault(reference), true)
+  add(pinned, Boolean(pinned && isDefault(pinned)), true)
+  const explicitIds = new Set(choices.map(choice => choice.graph.id))
+  // A missing default is not replaced either: its graph id is not offered another revision.
+  if (workspaceDefault) explicitIds.add(workspaceDefault.id)
+  for (const id of [...groups.keys()].sort()) {
+    if (explicitIds.has(id)) continue
+    add(groups.get(id)!.newest?.graph ?? null)
+  }
+  // The exact default (even an unavailable one) leads; every other exact row
+  // keeps graph-ID order, with the stored pin before the transient selection.
+  return [
+    ...choices.filter(choice => choice.workspaceDefault),
+    ...choices.filter(choice => !choice.workspaceDefault)
+      .sort((left, right) => left.graph.id.localeCompare(right.graph.id)),
+  ]
+}
+
+/**
+ * The process library follows the chooser's canonical order: the exact
+ * workspace default process leads, the rest keep graph-ID order. `leadingId`
+ * keeps a default whose route is unavailable at the top instead of dropping it.
+ * A row whose graph is absent from the offered catalog keeps its authored order
+ * at the end, so no process is replaced.
+ */
+export function graphLibraryOrder<T extends { id: string }>(
+  rows: readonly T[],
+  choices: readonly GraphChoice[],
+  leadingId?: string | null,
+): T[] {
+  const rank = new Map(choices.map((choice, index) => [choice.graph.id, index]))
+  const missing = choices.length
+  const lead = (row: T) => leadingId && row.id === leadingId ? 0 : 1
+  return [...rows].sort((left, right) => {
+    if (lead(left) !== lead(right)) return lead(left) - lead(right)
+    return (rank.get(left.id) ?? missing) - (rank.get(right.id) ?? missing)
+  })
+}
+
+/**
+ * The admin setup path is useful only when no published row can start. A
+ * missing pin is itself listed as an unavailable row, so counting rows would
+ * hide the recovery action when that row is the only one.
+ */
+export function graphRecoveryNeeded(
+  reference: GraphReference | null,
+  publication: GraphPublication | undefined,
+  choices: readonly GraphChoice[],
+): boolean {
+  return Boolean(reference && !publication && !choices.some(choice => choice.available))
 }
 
 /**
@@ -98,7 +230,9 @@ export function visibleGraphChoices(
 ): GraphChoice[] {
   if (!hidden.length) return [...choices]
   const hiddenIds = new Set(hidden)
-  return choices.filter(choice => !hiddenIds.has(choice.graph.id) || choice.workspaceDefault || keep?.id === choice.graph.id)
+  // Default, stored and transient rows stay; only plain newest alternatives hide.
+  return choices.filter(choice => !hiddenIds.has(choice.graph.id)
+    || choice.retained || choice.workspaceDefault || keep?.id === choice.graph.id)
 }
 
 /** Browser draft of a Home graph choice, before any session stores it. */
@@ -158,20 +292,4 @@ export function writeGraphDraft(storage: DraftStorage | undefined, key: string |
 export function clearGraphDraft(storage: DraftStorage | undefined, key: string | null): void {
   if (!storage || !key) return
   try { storage.removeItem(key) } catch { /* A blocked browser store leaves no draft to clear. */ }
-}
-
-/**
- * A draft is restored only while its published graph and its allowed entry
- * model are still offered to this account; anything else falls back to the
- * normal default instead of showing or submitting a stale choice.
- */
-export function availableGraphDraft(draft: GraphDraft, publications: readonly GraphPublication[], models: readonly ModelDescriptor[]): GraphDraft | null {
-  const publication = publications.find(item => item.graph.id === draft.graph.id && item.graph.revision === draft.graph.revision)
-  if (!publication) return null
-  if (!draft.selection) return draft
-  const entry = publication.definition.nodes.find(node => node.id === publication.definition.entry_node_id)
-  if (!(publication.definition.allow_entry_override && entry?.kind === "agent")) return { graph: draft.graph, selection: null }
-  const descriptor = models.find(model => model.alias === draft.selection!.model)
-  if (!descriptor) return null
-  return draft.selection.effort == null || descriptor.supported_efforts.includes(draft.selection.effort) ? draft : null
 }

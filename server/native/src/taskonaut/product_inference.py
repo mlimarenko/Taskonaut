@@ -16,7 +16,7 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 import anyio
@@ -26,8 +26,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .analytics import actual_cost
 from .contracts import RunScope
-from .inference_budget import InferenceBudget, StandingInferenceBudget
-from .inference_routes import SUBSCRIPTION_GATEWAY_SCOPE, InferenceRoute
+from .inference_budget import MAX_OPERATING_COST_USD, InferenceBudget, StandingInferenceBudget
+from .inference_routes import (
+    SUBSCRIPTION_GATEWAY_SCOPE,
+    DecisionOutputBound,
+    InferenceRoute,
+    verified_decision_bound,
+)
 from .inference_usage import InferenceUsage
 from .inference_wire import validate_wire_user
 from .models import Base, Session, Turn, User, now
@@ -43,8 +48,15 @@ log = logging.getLogger(__name__)
 UNSENT_CLEANUP_TIMEOUT_SECONDS = 10.0
 
 
+InferenceDenialBasis = Literal["standing_budget", "incomplete_coverage", "other"]
+
+
 class InferenceAdmissionError(RuntimeError):
     """Fixed, safe message; no request bodies, SQL values or credentials."""
+
+    def __init__(self, message: str, *, basis: InferenceDenialBasis = "other") -> None:
+        super().__init__(message)
+        self.basis = basis
 
 
 class ProductInferenceRequest(Base):
@@ -218,6 +230,30 @@ class ProductInferenceService:
             digest(self.settings.litellm_api_key) if self.settings.litellm_api_key else "",
         )
 
+    def decision_bound(self, route: InferenceRoute) -> DecisionOutputBound:
+        settings = self.database.settings
+        budget = settings.inference_budget
+        if budget is None or settings.inference_acceptance is not None:
+            raise InferenceAdmissionError("Decisions requires a standing budget without a Responses-only qualification.")
+        if budget.max_cost_usd > MAX_OPERATING_COST_USD:
+            raise InferenceAdmissionError("The standing budget exceeds the Decisions cost ceiling.")
+        claimed = route.decision_bound
+        gateway, key_hash = self.scope()
+        try:
+            if self.remote and not key_hash:
+                # Only the broker has the virtual key in a split installation.
+                # Its admission verifies the key before forwarding this request.
+                if route.protocol != "decisions" or claimed is None or not hmac.compare_digest(claimed.gateway_sha256, gateway):
+                    raise ValueError
+                bound = claimed
+            else:
+                bound = verified_decision_bound(route, gateway_sha256=gateway, key_sha256=key_hash)
+        except ValueError:
+            raise InferenceAdmissionError("The Decisions route has no verified output bound for this gateway key.") from None
+        if budget.tariff(route.alias) is None or bound.max_output_tokens > budget.output_limit:
+            raise InferenceAdmissionError("The Decisions route has no tariff or exceeds the admitted output ceiling.")
+        return bound
+
     async def start(self, *, recovery: bool = True) -> None:
         from app.model_slots import PostgresModelSlots
 
@@ -263,24 +299,37 @@ class ProductInferenceService:
             raise InferenceAdmissionError("Product inference admission is not running.")
         return self.upstream.client(self.database.settings.model_timeout_seconds)
 
+    async def verify_gateway_model(self, scope: RunScope) -> None:
+        from pydantic import SecretStr
+
+        from .gateway_catalog import GatewayCatalogError, fetch_gateway_models
+
+        route = self.model_route(scope)
+        try:
+            models = await fetch_gateway_models(
+                self.settings.litellm_api_base, SecretStr(self.settings.litellm_api_key),
+            )
+        except GatewayCatalogError:
+            raise InferenceAdmissionError("The gateway model availability could not be verified.") from None
+        if route.model not in models:
+            raise InferenceAdmissionError("The model is no longer available to the gateway key.")
+
     def model_route(self, scope: RunScope) -> InferenceRoute:
         try:
-            return self.database.settings.route_for(scope.model)
+            route = self.database.settings.route_for(scope.model)
         except ValueError:
             raise InferenceAdmissionError("The model/account route is not configured.") from None
+        if route.transport != "litellm":
+            raise InferenceAdmissionError("Native subscription routes cannot be used as gateway routes.")
+        return route
 
     def upstream_request(
         self, client: httpx.AsyncClient, route: str, content: bytes, scope: RunScope,
     ) -> httpx.Request:
-        from .inference_routes import SUBSCRIPTION_BASE
         selected = self.model_route(scope)
-        subscription = selected.transport == "openai_subscription"
-        if subscription and route != "responses":
-            raise InferenceAdmissionError("Unsupported subscription operation.")
-        base = SUBSCRIPTION_BASE if subscription else self.settings.litellm_api_base.rstrip("/")
-        headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
-        if not subscription:
-            headers["Authorization"] = "Bearer " + self.settings.litellm_api_key
+        base = self.settings.litellm_api_base.rstrip("/")
+        headers = {"Content-Type": "application/json", "Accept-Encoding": "identity",
+                   "Authorization": "Bearer " + self.settings.litellm_api_key}
         from .inference_usage import INFERENCE_ACTIVITY
         activity = INFERENCE_ACTIVITY.get()
         extensions: dict[str, Any] = {"taskonaut_route": selected}
@@ -316,20 +365,22 @@ class ProductInferenceService:
             raise InferenceAdmissionError("Product inference admission is not running.")
         if not self.remote and self.slots.capacity != self.settings.max_concurrent_model_requests:
             raise InferenceAdmissionError("Model capacity policy changed; restart this broker before admitting work.")
-        from .inference_routes import SUBSCRIPTION_BASE
         selected_route = self.model_route(capture.activity.scope)
+        protocol = selected_route.protocol
         if request.extensions.get("taskonaut_route", selected_route).authority_identity != selected_route.authority_identity:
             raise InferenceAdmissionError("The model/account route changed before admission.")
-        subscription = selected_route.transport == "openai_subscription"
-        base = SUBSCRIPTION_BASE if subscription else self.settings.litellm_api_base.rstrip("/")
+        base = self.settings.litellm_api_base.rstrip("/")
         expected = httpx.URL(base + "/")
         target = request.url
-        operations = ("responses",) if subscription else ("responses", "responses/compact", "chat/completions")
+        operations = (
+            ("decisions",) if protocol == "decisions"
+            else ("responses", "responses/compact", "chat/completions")
+        )
         routes = {expected.path + part for part in operations}
         if (
             (target.scheme, target.host, target.port) != (expected.scheme, expected.host, expected.port)
             or target.path not in routes or target.query
-            or (not subscription and not self.remote and (
+            or (not self.remote and (
                 not self.settings.litellm_api_key
                 or not hmac.compare_digest(
                     request.headers.get("authorization", ""),
@@ -338,8 +389,8 @@ class ProductInferenceService:
             ))
         ):
             raise InferenceAdmissionError("The inference gateway or credential scope changed before admission.")
-        allowed = (set(self.database.settings.models) if self.database.settings.model_routes else
-                   {self.settings.resolve_model(name) for name in self.settings.allowed_models()})
+        decision_bound = self.decision_bound(selected_route) if protocol == "decisions" else None
+        allowed = set(self.database.settings.models)
         try:
             body = json.loads(request.content)
             selected = body.get("model") if isinstance(body, dict) else None
@@ -357,13 +408,18 @@ class ProductInferenceService:
                 raise InferenceAdmissionError(
                     "The native request user does not match the admitted actor."
                 ) from None
-        if selected_route.transport == "openai_subscription":
-            # The pinned Codex profile drops max_tokens, so this route cannot
-            # prove the admitted output ceiling on the wire.
-            raise InferenceAdmissionError(
-                "A subscription route cannot enforce the admitted output ceiling."
-            )
-        if budget is not None:
+        if protocol == "decisions":
+            assert decision_bound is not None and budget is not None
+            try:
+                budget.validate_decision_wire(
+                    selected_route.alias, body, len(request.content),
+                    output_tokens=decision_bound.max_output_tokens,
+                )
+            except (ValueError, TypeError, RecursionError):
+                raise InferenceAdmissionError(
+                    "The native request does not meet the Decisions inference contract."
+                ) from None
+        elif budget is not None:
             try:
                 budget.validate_wire(selected_route.alias, body, len(request.content))
             except (ValueError, TypeError, RecursionError):
@@ -372,18 +428,20 @@ class ProductInferenceService:
                 ) from None
         if policy := self.database.settings.inference_acceptance:
             try:
-                if subscription or target.path != expected.path + "responses":
+                if protocol != "responses" or target.path != expected.path + "responses":
                     raise ValueError("Acceptance requires its selected Responses route.")
                 policy.validate_wire(selected_route.alias, body, len(request.content), capture.values["created_at"])
             except (ValueError, TypeError, RecursionError):
                 raise InferenceAdmissionError("The native request does not meet the active acceptance limits.") from None
-        return selected_route.subscription_scope if subscription else self.scope()
+        return self.scope()
 
     async def admit(self, request: httpx.Request, capture: UsageCapture) -> Admission:
         if self.remote:
             raise InferenceAdmissionError("Only the product broker can admit inference.")
         gateway, key_hash = self.validate_request(request, capture)
         activity, scope = capture.activity, capture.activity.scope
+        selected_route = self.model_route(scope)
+        protocol = selected_route.protocol
         budget = self.database.settings.inference_budget
         if budget is not None and budget.since is not None:
             try:
@@ -394,8 +452,14 @@ class ProductInferenceService:
                 raise InferenceAdmissionError("The inference capture predates the standing budget.") from None
         if not activity.logical_identity or scope.product_grant is None:
             raise InferenceAdmissionError("A native activity and original product authority are required.")
+        logical_identity = activity.logical_identity
+        if protocol == "decisions" and scope.graph is not None:
+            if activity.requests != 1:
+                raise InferenceAdmissionError("A Decisions visit can dispatch only one request.")
+            # A different worker attempt cannot pay again for the same graph visit.
+            logical_identity = f"decisions/{scope.graph.run_id}/{scope.graph.visit}"
         logical_key = hashlib.sha256(
-            f"{activity.logical_identity}/{activity.requests}".encode()
+            f"{logical_identity}/{activity.requests}".encode()
         ).hexdigest()
         request_id = str(uuid4())  # Allocated before any cancellable admission I/O.
         graph_remaining: float | None = None
@@ -462,7 +526,7 @@ class ProductInferenceService:
                     try:
                         capture.graph_output = await self.database.graphs.admit_inference(
                             db, scope, json.loads(request.content), capture.values,
-                            logical_identity=activity.logical_identity,
+                            logical_identity=logical_identity,
                             fingerprint=hashlib.sha256(request.content).hexdigest(),
                         )
                         node = await self.database.graphs.authorize(db, scope)
@@ -483,7 +547,11 @@ class ProductInferenceService:
                     raise InferenceAdmissionError(
                         "This model activity already dispatched a request. Its paid outcome cannot be replayed."
                     )
-                reservation = budget.reservation(capture.values["model"]) if budget is not None else None
+                decision_output = self.decision_bound(selected_route).max_output_tokens if protocol == "decisions" else None
+                reservation = (
+                    budget.reservation(capture.values["model"], output_tokens=decision_output)
+                    if budget is not None else None
+                )
                 if policy := self.database.settings.inference_acceptance:
                     await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope,0))"), {
                         "scope": f"taskonaut-inference-acceptance/{gateway}/{key_hash}",
@@ -515,9 +583,14 @@ class ProductInferenceService:
                     })
                     standing = await read_standing_budget(db, budget)
                     if standing.coverage == "incomplete":
-                        raise InferenceAdmissionError("The standing inference budget has incomplete coverage.")
+                        raise InferenceAdmissionError(
+                            "The standing inference budget has incomplete coverage.",
+                            basis="incomplete_coverage",
+                        )
                     if standing.remaining_usd is None or reservation > standing.remaining_usd:
-                        raise InferenceAdmissionError("The standing inference budget is exhausted.")
+                        raise InferenceAdmissionError(
+                            "The standing inference budget is exhausted.", basis="standing_budget",
+                        )
                 lineage = select(AgentGraphAdmission.turn_id).where(
                     AgentGraphAdmission.root_turn_id == scope.graph.run_id,
                 ) if scope.graph is not None else select(Turn.id).where(Turn.id == turn.id)

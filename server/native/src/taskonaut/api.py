@@ -66,6 +66,7 @@ from .connection_policy import ConnectionPolicy
 from .connector_effects import EffectReconcileResult, reconcile_effect, retired_piping_launch_unknown
 from .contracts import ApprovalReply, EffectResolution, NewMessage, NewSession, QueuedEdit, SessionEdit
 from .debug_trace import debug_trace
+from .error_reporting import ApiErrorReporter
 from .failed_action_attempts import failed_action_attempt
 from .failure_diagnostics import failure_details
 from .file_preview import routes as file_preview_routes
@@ -178,6 +179,12 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     owned = runtime is None
     runtime = runtime or Runtime(Settings())
     work_progress = runtime.work_progress
+    role = runtime_role(runtime)
+    config = runtime.product_config
+    reporter = (
+        ApiErrorReporter.from_settings(config.api_error_reporting)
+        if role == "api" and config is not None and config.api_error_reporting is not None else None
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -187,6 +194,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             asyncio.create_task(dispatcher(runtime)),
             asyncio.create_task(reconcile_workflows(runtime)),
         ] if run_dispatcher else []
+        if reporter is not None:
+            tasks.append(asyncio.create_task(reporter.run(), name="taskonaut-api-error-reporter"))
         if run_dispatcher and runtime.product is None and runtime.settings.slack_bot_token.get_secret_value():
             tasks.append(asyncio.create_task(slack_dispatcher(runtime)))
             tasks.append(asyncio.create_task(runtime.slack_activity.watch()))
@@ -203,11 +212,21 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
 
     app = FastAPI(title="Taskonaut", lifespan=lifespan)
     app.state.runtime = runtime
-    app.add_middleware(RequestTracing, owned_tracer=runtime.database.tracer, role=runtime_role(runtime))
+    app.add_middleware(
+        RequestTracing,
+        owned_tracer=runtime.database.tracer,
+        role=role,
+        report_internal_error=reporter.record if reporter is not None else None,
+    )
     if runtime.product_slack is not None:
         app.include_router(runtime.product_slack.routes())
     else:
         app.include_router(slack_routes(runtime))
+    if runtime.product_identity is not None and runtime_role(runtime) in {"coordinator", "standalone"}:
+        from .product_botron_telegram import BotronTelegramSettings
+        from .product_botron_telegram import routes as botron_telegram_routes
+
+        app.include_router(botron_telegram_routes(runtime, BotronTelegramSettings()))
 
     @app.exception_handler(RequestValidationError)
     async def safe_validation(_request: Request, error: RequestValidationError):
@@ -477,8 +496,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 id=user.id, name=user.display_name, role=user.role,
                 individual=principal.individual if principal is not None else True,
             ),
-            csrf=csrf, models=runtime.settings.models,
-            default_model=runtime.settings.default_model,
+            csrf=csrf,
             preferences=GeneralPreferences.model_validate(general_preferences(user.preferences)),
             product_mode="existing" if runtime.product_identity is not None else "standalone",
         )
@@ -860,8 +878,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     ) -> GoalStartedResult | TurnView | GoalCommandResult:
         from .goals import is_goal_command
         from .skill_invocations import has_invocations
-        if is_goal_command(body.prompt):
-            result = await runtime.database.goals.command(user, session_id, body)
+        if body.reply_to is None and is_goal_command(body.prompt):
+            result = await runtime.database.goals.command(user, session_id, body, chat_launch=True)
             async with runtime.database.sessions() as db:
                 stopped_workflow = await db.scalar(select(Turn.workflow_id).join(
                     Session, Session.active_turn == Turn.id,
@@ -888,7 +906,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 session = await runtime.database.allowed_session(db, session_id, user)
             body = body.model_copy(update={"prompt": await runtime.skill_invocations.normalize(body.prompt, user, session)})
         return TurnView.model_validate(turn_view(await runtime.database.submit(
-            user, session_id, body, received_at=request.state.taskonaut_received_at,
+            user, session_id, body, received_at=request.state.taskonaut_received_at, chat_launch=True,
         )))
 
     @app.patch("/api/turns/{turn_id}", operation_id="updateQueuedTurn")

@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from .agent_graph_contracts import GraphReference
+from .agent_graph_contracts import GraphReference, LaunchParameters
 from .artifacts import SOURCE_CAPTURE_PREFIX
 from .contracts import NewMessage
 from .model_catalog import ModelSelection
@@ -38,11 +38,14 @@ _RESUME_BYTES = 262_144
 class ProductRunCreate(BaseModel):
     """One explicit API admission; a repeated key returns the same native run."""
 
+    model_config = ConfigDict(extra="forbid")
+
     session_id: str = Field(min_length=1, max_length=36)
     request_key: str = Field(min_length=1, max_length=160)
     prompt: str = Field(default="", max_length=500_000)
     graph: GraphReference
     selection: ModelSelection | None = None
+    parameters: LaunchParameters | None = None
     connections: list[str] = Field(default_factory=list, max_length=30)
 
 
@@ -195,19 +198,20 @@ def routes(runtime: Runtime, actor) -> APIRouter:
     ) -> ProductRunReceipt:
         async with database.sessions() as db:
             await database.allowed_session(db, body.session_id, user)
-        # The operation prefix binds this key to API admission; a chat message
-        # with the same caller key is a different operation and a different run.
+        # Keep the stored API key stable; submit binds the receipt to this ingress.
         message = NewMessage(
             prompt=body.prompt,
             request_key=f"api:{body.request_key}",
             graph=body.graph,
             selection=body.selection,
+            parameters=body.parameters,
             connections=body.connections,
             mode="when_idle",
         )
         turn = await database.submit(
             user, body.session_id, message,
             received_at=getattr(request.state, "taskonaut_received_at", None),
+            entry_source="api",
         )
         async with database.sessions() as db:
             _, root = await _root(db, turn.id)

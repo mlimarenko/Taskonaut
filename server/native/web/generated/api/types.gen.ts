@@ -77,7 +77,7 @@ export type AcceptanceEvidenceItem = {
     /**
      * Kind
      */
-    kind: 'origin' | 'review' | 'opinion' | 'opinion_conflict' | 'material_read' | 'check' | 'research' | 'provider' | 'decision' | 'operator_runtime' | 'runtime';
+    kind: 'origin' | 'review' | 'opinion' | 'opinion_conflict' | 'material_read' | 'check' | 'research' | 'provider' | 'decision' | 'operator_runtime' | 'runtime' | 'merge' | 'delivery_stand' | 'external_decision';
     /**
      * Next Offset
      */
@@ -170,7 +170,15 @@ export type AcceptanceSummary = {
      * Report Download Url
      */
     report_download_url: string | null;
+    /**
+     * Required Checks
+     */
+    required_checks: Array<RequiredCheckResult>;
     research_report: ResearchReport | null;
+    /**
+     * Review Judgments
+     */
+    review_judgments: Array<ReviewJudgment>;
     /**
      * Settled At
      */
@@ -265,9 +273,17 @@ export type AgentGraphDefinitionInput = {
      */
     allow_entry_override?: boolean;
     /**
+     * Artifact Outputs
+     */
+    artifact_outputs?: Array<GraphArtifactOutput>;
+    /**
      * Edges
      */
     edges: Array<AgentEdge>;
+    /**
+     * Entries
+     */
+    entries?: Array<GraphEntryInput>;
     /**
      * Entry Node Id
      */
@@ -282,9 +298,21 @@ export type AgentGraphDefinitionInput = {
      */
     name: string;
     /**
+     * Needs
+     */
+    needs?: Array<GraphNeedInput>;
+    /**
      * Nodes
      */
-    nodes: Array<AgentNodeInput | DeterministicNodeInput | WorkspaceNodeInput | ConditionNodeInput | WaitNodeInput | SubworkflowNodeInput>;
+    nodes: Array<AgentNodeInput | DecisionNodeInput | DeterministicNodeInput | WorkspaceNodeInput | ConditionNodeInput | WaitNodeInput | SubworkflowNodeInput | EvidenceGateNodeInput>;
+    /**
+     * Parameters
+     */
+    parameters?: Array<GraphParameterInput>;
+    /**
+     * Require Youtrack Issue
+     */
+    require_youtrack_issue?: boolean;
     result_contract?: ResultContractInput | null;
     /**
      * System Policy
@@ -301,9 +329,17 @@ export type AgentGraphDefinitionOutput = {
      */
     allow_entry_override: boolean;
     /**
+     * Artifact Outputs
+     */
+    artifact_outputs: Array<GraphArtifactOutput>;
+    /**
      * Edges
      */
     edges: Array<AgentEdge>;
+    /**
+     * Entries
+     */
+    entries: Array<GraphEntryOutput>;
     /**
      * Entry Node Id
      */
@@ -318,9 +354,21 @@ export type AgentGraphDefinitionOutput = {
      */
     name: string;
     /**
+     * Needs
+     */
+    needs: Array<GraphNeedOutput>;
+    /**
      * Nodes
      */
-    nodes: Array<AgentNodeOutput | DeterministicNodeOutput | WorkspaceNodeOutput | ConditionNodeOutput | WaitNodeOutput | SubworkflowNodeOutput>;
+    nodes: Array<AgentNodeOutput | DecisionNodeOutput | DeterministicNodeOutput | WorkspaceNodeOutput | ConditionNodeOutput | WaitNodeOutput | SubworkflowNodeOutput | EvidenceGateNodeOutput>;
+    /**
+     * Parameters
+     */
+    parameters: Array<GraphParameterOutput>;
+    /**
+     * Require Youtrack Issue
+     */
+    require_youtrack_issue: boolean;
     result_contract: ResultContractOutput | null;
     /**
      * System Policy
@@ -3502,7 +3550,7 @@ export type BuiltinToolRefInput = {
     /**
      * Name
      */
-    name: 'shell' | 'read_file' | 'write_file' | 'edit_file' | 'list_files' | 'grep' | 'ask_user_question' | 'search_tools' | 'read_plan' | 'write_plan' | 'add_task' | 'update_task_status' | 'update_task_statuses' | 'remove_task' | 'add_subtask' | 'set_dependency' | 'get_available_tasks' | 'read_memory' | 'search_memory' | 'search_conversation_history' | 'attachment_copy' | 'submit_acceptance_candidate' | 'get_goal' | 'update_goal' | 'save_artifact' | 'attach_link' | 'browser_open' | 'browser_read' | 'browser_action' | 'browser_assert' | 'desktop_read' | 'desktop_action';
+    name: 'shell' | 'read_file' | 'write_file' | 'edit_file' | 'list_files' | 'grep' | 'ask_user_question' | 'search_tools' | 'read_plan' | 'write_plan' | 'add_task' | 'update_task_status' | 'update_task_statuses' | 'remove_task' | 'add_subtask' | 'set_dependency' | 'get_available_tasks' | 'read_memory' | 'search_memory' | 'search_conversation_history' | 'attachment_copy' | 'submit_acceptance_candidate' | 'get_goal' | 'update_goal' | 'save_artifact' | 'graph_write_file' | 'graph_read_file' | 'attach_link' | 'browser_open' | 'browser_read' | 'browser_action' | 'browser_assert' | 'desktop_read' | 'desktop_action';
     /**
      * Required
      */
@@ -3520,7 +3568,7 @@ export type BuiltinToolRefOutput = {
     /**
      * Name
      */
-    name: 'shell' | 'read_file' | 'write_file' | 'edit_file' | 'list_files' | 'grep' | 'ask_user_question' | 'search_tools' | 'read_plan' | 'write_plan' | 'add_task' | 'update_task_status' | 'update_task_statuses' | 'remove_task' | 'add_subtask' | 'set_dependency' | 'get_available_tasks' | 'read_memory' | 'search_memory' | 'search_conversation_history' | 'attachment_copy' | 'submit_acceptance_candidate' | 'get_goal' | 'update_goal' | 'save_artifact' | 'attach_link' | 'browser_open' | 'browser_read' | 'browser_action' | 'browser_assert' | 'desktop_read' | 'desktop_action';
+    name: 'shell' | 'read_file' | 'write_file' | 'edit_file' | 'list_files' | 'grep' | 'ask_user_question' | 'search_tools' | 'read_plan' | 'write_plan' | 'add_task' | 'update_task_status' | 'update_task_statuses' | 'remove_task' | 'add_subtask' | 'set_dependency' | 'get_available_tasks' | 'read_memory' | 'search_memory' | 'search_conversation_history' | 'attachment_copy' | 'submit_acceptance_candidate' | 'get_goal' | 'update_goal' | 'save_artifact' | 'graph_write_file' | 'graph_read_file' | 'attach_link' | 'browser_open' | 'browser_read' | 'browser_action' | 'browser_assert' | 'desktop_read' | 'desktop_action';
     /**
      * Required
      */
@@ -3579,6 +3627,8 @@ export type Candidate = {
     subject: ({
         kind: 'git';
     } & GitSubject) | ({
+        kind: 'delivery';
+    } & DeliverySubject) | ({
         kind: 'deployment';
     } & DeploymentSubject) | ({
         kind: 'operation';
@@ -4055,6 +4105,14 @@ export type ConnectionSettings = {
      */
     project_ids: Array<string> | null;
     /**
+     * Project Numbers
+     */
+    project_numbers: Array<number> | null;
+    /**
+     * Project Refs
+     */
+    project_refs: Array<string> | null;
+    /**
      * Read Units
      */
     read_units: Array<string> | null;
@@ -4127,6 +4185,14 @@ export type ConnectionSettingsChange = {
      */
     project_ids?: Array<string> | null;
     /**
+     * Project Numbers
+     */
+    project_numbers?: Array<number> | null;
+    /**
+     * Project Refs
+     */
+    project_refs?: Array<string> | null;
+    /**
      * Read Units
      */
     read_units?: Array<string> | null;
@@ -4169,7 +4235,7 @@ export type ConnectionType = {
     /**
      * Provider
      */
-    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube';
+    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix';
     /**
      * Token
      */
@@ -4231,6 +4297,10 @@ export type ConnectionView = {
      * Source
      */
     source: 'product' | null;
+    /**
+     * Supports Youtrack Issue Scope
+     */
+    readonly supports_youtrack_issue_scope: boolean;
 };
 
 /**
@@ -4532,6 +4602,12 @@ export type ContinuationRequest = {
      */
     model?: null;
     /**
+     * Parameters
+     */
+    parameters?: {
+        [key: string]: unknown | string | number | boolean;
+    } | null;
+    /**
      * Prompt
      */
     prompt?: string;
@@ -4557,7 +4633,7 @@ export type CreateConnectionInstance = {
     /**
      * Provider
      */
-    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube';
+    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix';
 };
 
 /**
@@ -4944,6 +5020,106 @@ export type CredentialSecretMetadata = {
 };
 
 /**
+ * DecisionNode
+ */
+export type DecisionNodeInput = {
+    /**
+     * Choices
+     */
+    choices: {
+        [key: string]: string;
+    };
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Inputs
+     */
+    inputs?: {
+        [key: string]: ({
+            kind: 'literal';
+        } & LiteralBindingInput) | ({
+            kind: 'reference';
+        } & ReferenceBindingInput) | ({
+            kind: 'input';
+        } & InputBindingInput);
+    };
+    /**
+     * Instructions
+     */
+    instructions?: string;
+    /**
+     * Kind
+     */
+    kind?: 'decision';
+    /**
+     * Label
+     */
+    label: string;
+    limits?: NodeLimitsInput;
+    /**
+     * Outcomes
+     */
+    outcomes: Array<string>;
+    /**
+     * Outputs
+     */
+    outputs?: Array<string>;
+    selection: ModelSelectionInput;
+};
+
+/**
+ * DecisionNode
+ */
+export type DecisionNodeOutput = {
+    /**
+     * Choices
+     */
+    choices: {
+        [key: string]: string;
+    };
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Inputs
+     */
+    inputs: {
+        [key: string]: ({
+            kind: 'literal';
+        } & LiteralBindingOutput) | ({
+            kind: 'reference';
+        } & ReferenceBindingOutput) | ({
+            kind: 'input';
+        } & InputBindingOutput);
+    };
+    /**
+     * Instructions
+     */
+    instructions: string;
+    /**
+     * Kind
+     */
+    kind: 'decision';
+    /**
+     * Label
+     */
+    label: string;
+    limits: NodeLimitsOutput;
+    /**
+     * Outcomes
+     */
+    outcomes: Array<string>;
+    /**
+     * Outputs
+     */
+    outputs: Array<string>;
+    selection: ModelSelectionOutput;
+};
+
+/**
  * DelegationCreate
  */
 export type DelegationCreate = {
@@ -5077,6 +5253,116 @@ export type Deliverable = {
 };
 
 /**
+ * DeliveryAcceptancePolicy
+ *
+ * Owner terms for one reviewed merge request delivery.
+ *
+ * A new source branch is observed at submission. For an existing merge
+ * request, the owner can bind the candidate before submission.
+ */
+export type DeliveryAcceptancePolicyInput = {
+    /**
+     * Expected Target Protected
+     */
+    expected_target_protected?: boolean;
+    external_decision?: ExternalDecisionPolicyInput | null;
+    /**
+     * Extra Required Checks
+     */
+    extra_required_checks?: Array<string>;
+    /**
+     * Grant Id
+     */
+    grant_id: string;
+    /**
+     * Kind
+     */
+    kind?: 'delivery';
+    pinned_candidate?: DeliveryCandidatePin;
+    /**
+     * Pipeline Source
+     */
+    pipeline_source?: string;
+    /**
+     * Project Id
+     */
+    project_id: string;
+    stand?: DeliveryStandRequirement | null;
+    structured_review?: StructuredReviewPolicyInput | null;
+    /**
+     * Target Branch
+     */
+    target_branch: string;
+};
+
+/**
+ * DeliveryAcceptancePolicy
+ *
+ * Owner terms for one reviewed merge request delivery.
+ *
+ * A new source branch is observed at submission. For an existing merge
+ * request, the owner can bind the candidate before submission.
+ */
+export type DeliveryAcceptancePolicyOutput = {
+    /**
+     * Expected Target Protected
+     */
+    expected_target_protected: boolean;
+    external_decision: ExternalDecisionPolicyOutput | null;
+    /**
+     * Extra Required Checks
+     */
+    extra_required_checks: Array<string>;
+    /**
+     * Grant Id
+     */
+    grant_id: string;
+    /**
+     * Kind
+     */
+    kind: 'delivery';
+    pinned_candidate?: DeliveryCandidatePin;
+    /**
+     * Pipeline Source
+     */
+    pipeline_source: string;
+    /**
+     * Project Id
+     */
+    project_id: string;
+    stand: DeliveryStandRequirement | null;
+    structured_review?: StructuredReviewPolicyOutput | null;
+    /**
+     * Target Branch
+     */
+    target_branch: string;
+};
+
+/**
+ * DeliveryCandidatePin
+ *
+ * The owner-selected head and CI of an existing merge request.
+ */
+export type DeliveryCandidatePin = {
+    /**
+     * Iid
+     */
+    iid: number;
+    /**
+     * Mr Id
+     */
+    mr_id: number;
+    /**
+     * Pipeline Id
+     */
+    pipeline_id: number;
+    /**
+     * Sha
+     */
+    sha: string;
+};
+
+/**
  * DeliveryFailure
  */
 export type DeliveryFailure = {
@@ -5084,6 +5370,56 @@ export type DeliveryFailure = {
      * Exception Chain
      */
     exception_chain: Array<FailureCauseView>;
+};
+
+/**
+ * DeliveryReturnOptions
+ */
+export type DeliveryReturnOptions = {
+    /**
+     * Head
+     */
+    head: string;
+    /**
+     * Steps
+     */
+    steps: Array<string>;
+};
+
+/**
+ * DeliveryReturnReceipt
+ */
+export type DeliveryReturnReceipt = {
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * DeliveryReturnRequest
+ */
+export type DeliveryReturnRequest = {
+    /**
+     * Head
+     */
+    head: string;
+    /**
+     * Reason
+     */
+    reason: string;
+    /**
+     * Step
+     */
+    step: string;
+    /**
+     * Submission Id
+     */
+    submission_id: string;
 };
 
 /**
@@ -5113,6 +5449,22 @@ export type DeliveryStage = {
 };
 
 /**
+ * DeliveryStandRequirement
+ *
+ * Run the read-only scenario on the selected API grant's exact path.
+ */
+export type DeliveryStandRequirement = {
+    /**
+     * Grant Id
+     */
+    grant_id: string;
+    /**
+     * Result Sha256
+     */
+    result_sha256: string;
+};
+
+/**
  * DeliveryStep
  */
 export type DeliveryStep = {
@@ -5124,6 +5476,71 @@ export type DeliveryStep = {
      * Tool Call Id
      */
     tool_call_id: string;
+};
+
+/**
+ * DeliverySubject
+ *
+ * Provider-confirmed merge request identity for one reviewed delivery.
+ *
+ * Every field is read from GitLab at submission: the selected account grant,
+ * instance origin, project, merge request IID and permanent ID, source and
+ * target branch, exact head SHA, head pipeline and the observed target
+ * protection. A caller cannot supply or edit these claims.
+ */
+export type DeliverySubject = {
+    /**
+     * Grant Id
+     */
+    grant_id: string;
+    /**
+     * Iid
+     */
+    iid: number;
+    /**
+     * Kind
+     */
+    kind: 'delivery';
+    /**
+     * Mr Id
+     */
+    mr_id: number;
+    /**
+     * Origin
+     */
+    origin: string;
+    /**
+     * Pipeline Id
+     */
+    pipeline_id: number;
+    /**
+     * Pipeline Source
+     */
+    pipeline_source: string;
+    /**
+     * Project Id
+     */
+    project_id: string;
+    /**
+     * Sha
+     */
+    sha: string;
+    /**
+     * Source Branch
+     */
+    source_branch: string;
+    /**
+     * Target Branch
+     */
+    target_branch: string;
+    /**
+     * Target Protected
+     */
+    target_protected: boolean;
+    /**
+     * Web Url
+     */
+    web_url?: string | null;
 };
 
 /**
@@ -5425,6 +5842,8 @@ export type EngineeringGoalTermsInput = {
     acceptance_policy?: ({
         kind: 'git';
     } & GitAcceptancePolicyInput) | ({
+        kind: 'delivery';
+    } & DeliveryAcceptancePolicyInput) | ({
         kind: 'research';
     } & ResearchAcceptancePolicyInput) | ({
         kind: 'browser';
@@ -5468,6 +5887,8 @@ export type EngineeringGoalTermsOutput = {
     acceptance_policy: ({
         kind: 'git';
     } & GitAcceptancePolicyOutput) | ({
+        kind: 'delivery';
+    } & DeliveryAcceptancePolicyOutput) | ({
         kind: 'research';
     } & ResearchAcceptancePolicyOutput) | ({
         kind: 'browser';
@@ -5501,6 +5922,10 @@ export type EngineeringGoalTermsOutput = {
  * EventTrigger
  */
 export type EventTriggerInput = {
+    /**
+     * Account
+     */
+    account?: string;
     /**
      * Action
      */
@@ -5542,6 +5967,10 @@ export type EventTriggerInput = {
      */
     label_id?: string;
     /**
+     * Mention
+     */
+    mention?: string;
+    /**
      * Payload Pattern
      */
     payload_pattern?: string;
@@ -5556,7 +5985,7 @@ export type EventTriggerInput = {
     /**
      * Provider
      */
-    provider: 'session' | 'slack' | 'github' | 'gitlab' | 'linear' | 'jira' | 'pylon' | 'pagerduty' | 'webhook';
+    provider: 'session' | 'slack' | 'github' | 'gitlab' | 'planfix' | 'linear' | 'jira' | 'pylon' | 'pagerduty' | 'youtrack' | 'webhook';
     /**
      * Reaction
      */
@@ -5601,12 +6030,17 @@ export type EventTriggerInput = {
      * Urgency
      */
     urgency?: string;
+    webhook_mapping?: WebhookMappingInput | null;
 };
 
 /**
  * EventTrigger
  */
 export type EventTriggerOutput = {
+    /**
+     * Account
+     */
+    account?: string;
     /**
      * Action
      */
@@ -5648,6 +6082,10 @@ export type EventTriggerOutput = {
      */
     label_id: string;
     /**
+     * Mention
+     */
+    mention?: string;
+    /**
      * Payload Pattern
      */
     payload_pattern: string;
@@ -5662,7 +6100,7 @@ export type EventTriggerOutput = {
     /**
      * Provider
      */
-    provider: 'session' | 'slack' | 'github' | 'gitlab' | 'linear' | 'jira' | 'pylon' | 'pagerduty' | 'webhook';
+    provider: 'session' | 'slack' | 'github' | 'gitlab' | 'planfix' | 'linear' | 'jira' | 'pylon' | 'pagerduty' | 'youtrack' | 'webhook';
     /**
      * Reaction
      */
@@ -5707,6 +6145,239 @@ export type EventTriggerOutput = {
      * Urgency
      */
     urgency: string;
+    webhook_mapping?: WebhookMappingOutput | null;
+};
+
+/**
+ * EvidenceGateNode
+ *
+ * Independent evidence decisions bound to one exact version of a handoff.
+ *
+ * ``subject`` names artifact declarations whose retained versions are reviewed;
+ * ``inputs`` carries the authored criteria under review. Each decider is an
+ * ordinary agent visit that receives exactly those declared materials through
+ * its own needs and records its decision through ``submit_evidence_decision``.
+ * The gate never approves its own subject, and a changed artifact, criterion
+ * or SHA changes the version digest so earlier decisions stop applying.
+ */
+export type EvidenceGateNodeInput = {
+    /**
+     * Blocked Outcome
+     */
+    blocked_outcome?: string;
+    /**
+     * Deciders
+     */
+    deciders: Array<string>;
+    delivery?: TerminalGateDeliveryInput | null;
+    /**
+     * Distinct Model
+     */
+    distinct_model?: boolean;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Inputs
+     */
+    inputs?: {
+        [key: string]: ({
+            kind: 'literal';
+        } & LiteralBindingInput) | ({
+            kind: 'reference';
+        } & ReferenceBindingInput) | ({
+            kind: 'input';
+        } & InputBindingInput);
+    };
+    /**
+     * Kind
+     */
+    kind?: 'evidence_gate';
+    /**
+     * Label
+     */
+    label: string;
+    limits?: NodeLimitsInput;
+    /**
+     * Outcomes
+     */
+    outcomes: Array<string>;
+    /**
+     * Outputs
+     */
+    outputs?: Array<string>;
+    /**
+     * Required Decisions
+     */
+    required_decisions?: number;
+    rework?: EvidenceReworkPolicy | null;
+    /**
+     * Subject
+     */
+    subject?: Array<string>;
+    /**
+     * Success Outcome
+     */
+    success_outcome?: string;
+};
+
+/**
+ * EvidenceGateNode
+ *
+ * Independent evidence decisions bound to one exact version of a handoff.
+ *
+ * ``subject`` names artifact declarations whose retained versions are reviewed;
+ * ``inputs`` carries the authored criteria under review. Each decider is an
+ * ordinary agent visit that receives exactly those declared materials through
+ * its own needs and records its decision through ``submit_evidence_decision``.
+ * The gate never approves its own subject, and a changed artifact, criterion
+ * or SHA changes the version digest so earlier decisions stop applying.
+ */
+export type EvidenceGateNodeOutput = {
+    /**
+     * Blocked Outcome
+     */
+    blocked_outcome: string;
+    /**
+     * Deciders
+     */
+    deciders: Array<string>;
+    delivery?: TerminalGateDeliveryOutput | null;
+    /**
+     * Distinct Model
+     */
+    distinct_model: boolean;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Inputs
+     */
+    inputs: {
+        [key: string]: ({
+            kind: 'literal';
+        } & LiteralBindingOutput) | ({
+            kind: 'reference';
+        } & ReferenceBindingOutput) | ({
+            kind: 'input';
+        } & InputBindingOutput);
+    };
+    /**
+     * Kind
+     */
+    kind: 'evidence_gate';
+    /**
+     * Label
+     */
+    label: string;
+    limits: NodeLimitsOutput;
+    /**
+     * Outcomes
+     */
+    outcomes: Array<string>;
+    /**
+     * Outputs
+     */
+    outputs: Array<string>;
+    /**
+     * Required Decisions
+     */
+    required_decisions: number;
+    rework?: EvidenceReworkPolicy | null;
+    /**
+     * Subject
+     */
+    subject: Array<string>;
+    /**
+     * Success Outcome
+     */
+    success_outcome: string;
+};
+
+/**
+ * EvidenceReworkPolicy
+ */
+export type EvidenceReworkPolicy = {
+    /**
+     * From Nodes
+     */
+    from_nodes: Array<string>;
+    /**
+     * Max Attempts
+     */
+    max_attempts: number;
+    return_process?: GraphReference | null;
+};
+
+/**
+ * ExternalApprover
+ *
+ * One human the owner authorizes to decide this merge request in GitLab.
+ *
+ * ``user_id`` is the provider's permanent numeric identity. It is matched
+ * against the provider read, never against a comment author name or text.
+ */
+export type ExternalApprover = {
+    /**
+     * User Id
+     */
+    user_id: number;
+    /**
+     * Username
+     */
+    username: string;
+};
+
+/**
+ * ExternalDecisionPolicy
+ *
+ * Accept the reviewed head by an authorized human GitLab review decision.
+ *
+ * The decision is one exact merge request note body: ``<marker> accepted
+ * <sha>``, ``<marker> changes-requested <sha>`` or ``<marker> withdrawn
+ * <sha>``. The host reads the note from the provider at the exact pinned head
+ * and never merges. A policy with no approvers cannot accept anything.
+ */
+export type ExternalDecisionPolicyInput = {
+    /**
+     * Approvers
+     */
+    approvers: Array<ExternalApprover>;
+    /**
+     * Kind
+     */
+    kind?: 'gitlab_review';
+    /**
+     * Marker
+     */
+    marker?: string;
+};
+
+/**
+ * ExternalDecisionPolicy
+ *
+ * Accept the reviewed head by an authorized human GitLab review decision.
+ *
+ * The decision is one exact merge request note body: ``<marker> accepted
+ * <sha>``, ``<marker> changes-requested <sha>`` or ``<marker> withdrawn
+ * <sha>``. The host reads the note from the provider at the exact pinned head
+ * and never merges. A policy with no approvers cannot accept anything.
+ */
+export type ExternalDecisionPolicyOutput = {
+    /**
+     * Approvers
+     */
+    approvers: Array<ExternalApprover>;
+    /**
+     * Kind
+     */
+    kind: 'gitlab_review';
+    /**
+     * Marker
+     */
+    marker: string;
 };
 
 /**
@@ -6907,6 +7578,34 @@ export type GoalView = {
 };
 
 /**
+ * GraphArtifactOutput
+ *
+ * One authored file, JSON value or text a node may hand to another node.
+ *
+ * ``id`` is the handoff key for every artifact type, never ``name``. A
+ * producing visit writes the actual session artifact ID into
+ * ``NodeResult.data[id]`` and also lists it in ``NodeResult.artifacts``.
+ */
+export type GraphArtifactOutput = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Node Id
+     */
+    node_id: string;
+    /**
+     * Type
+     */
+    type: 'file' | 'json' | 'text';
+};
+
+/**
  * GraphCapabilityState
  *
  * One authored capability and its mechanical admissibility at admission.
@@ -6979,6 +7678,29 @@ export type GraphConfigurationOutput = {
 };
 
 /**
+ * GraphConnectionsPreview
+ */
+export type GraphConnectionsPreview = {
+    /**
+     * Connections
+     */
+    connections: Array<GraphProcessConnection>;
+    graph: GraphReference;
+    /**
+     * Issue Required
+     */
+    issue_required: boolean;
+    /**
+     * Missing Optional
+     */
+    missing_optional: number;
+    /**
+     * Missing Required
+     */
+    missing_required: number;
+};
+
+/**
  * GraphDefault
  */
 export type GraphDefault = {
@@ -6999,6 +7721,78 @@ export type GraphDraft = {
      * Version
      */
     version: number;
+};
+
+/**
+ * GraphEntry
+ *
+ * One authored source that may start a published revision.
+ *
+ * The dialog entry is ``entry_node_id``; a schedule, external API call or
+ * connection event is declared here with the node it starts. An entry never
+ * fires anything by itself: schedules, receivers and event matching stay in
+ * the existing automations system, and only a published revision can be
+ * triggered.
+ */
+export type GraphEntryInput = {
+    /**
+     * Connection Id
+     */
+    connection_id?: string;
+    /**
+     * Enabled
+     */
+    enabled?: boolean;
+    event?: EventTriggerInput | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: 'schedule' | 'api' | 'event';
+    schedule?: TimingInput | null;
+    /**
+     * Target Node Id
+     */
+    target_node_id: string;
+};
+
+/**
+ * GraphEntry
+ *
+ * One authored source that may start a published revision.
+ *
+ * The dialog entry is ``entry_node_id``; a schedule, external API call or
+ * connection event is declared here with the node it starts. An entry never
+ * fires anything by itself: schedules, receivers and event matching stay in
+ * the existing automations system, and only a published revision can be
+ * triggered.
+ */
+export type GraphEntryOutput = {
+    /**
+     * Connection Id
+     */
+    connection_id: string;
+    /**
+     * Enabled
+     */
+    enabled: boolean;
+    event: EventTriggerOutput | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: 'schedule' | 'api' | 'event';
+    schedule: TimingOutput | null;
+    /**
+     * Target Node Id
+     */
+    target_node_id: string;
 };
 
 /**
@@ -7073,6 +7867,257 @@ export type GraphLimitsOutput = {
 };
 
 /**
+ * GraphNeed
+ *
+ * An explicit dependency on a source node and the artifact IDs it hands over.
+ *
+ * ``artifact_ids`` names declarations from ``artifact_outputs``, not file
+ * names. The consumer resolves each one to ``NodeResult.data[id]`` of the
+ * confirmed result owned by the producing visit.
+ */
+export type GraphNeedInput = {
+    /**
+     * Artifact Ids
+     */
+    artifact_ids?: Array<string>;
+    /**
+     * Node Id
+     */
+    node_id: string;
+    /**
+     * Source Node Id
+     */
+    source_node_id: string;
+};
+
+/**
+ * GraphNeed
+ *
+ * An explicit dependency on a source node and the artifact IDs it hands over.
+ *
+ * ``artifact_ids`` names declarations from ``artifact_outputs``, not file
+ * names. The consumer resolves each one to ``NodeResult.data[id]`` of the
+ * confirmed result owned by the producing visit.
+ */
+export type GraphNeedOutput = {
+    /**
+     * Artifact Ids
+     */
+    artifact_ids: Array<string>;
+    /**
+     * Node Id
+     */
+    node_id: string;
+    /**
+     * Source Node Id
+     */
+    source_node_id: string;
+};
+
+/**
+ * GraphParameter
+ *
+ * One typed, non-secret scalar a launch may supply once per admission.
+ *
+ * ``default`` is absent when null: every scalar type is non-null, so null is
+ * never a value. ``required`` means a value must resolve: a declared default
+ * (including false, zero or an empty string) satisfies it, while absence
+ * without a default is refused.
+ */
+export type GraphParameterInput = {
+    /**
+     * Choices
+     */
+    choices?: Array<string | number | boolean>;
+    /**
+     * Default
+     */
+    default?: string | number | boolean | null;
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Label
+     */
+    label: string;
+    /**
+     * Required
+     */
+    required?: boolean;
+    /**
+     * Type
+     */
+    type: 'string' | 'integer' | 'boolean';
+};
+
+/**
+ * GraphParameter
+ *
+ * One typed, non-secret scalar a launch may supply once per admission.
+ *
+ * ``default`` is absent when null: every scalar type is non-null, so null is
+ * never a value. ``required`` means a value must resolve: a declared default
+ * (including false, zero or an empty string) satisfies it, while absence
+ * without a default is refused.
+ */
+export type GraphParameterOutput = {
+    /**
+     * Choices
+     */
+    choices: Array<string | number | boolean>;
+    /**
+     * Default
+     */
+    default: string | number | boolean | null;
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Label
+     */
+    label: string;
+    /**
+     * Required
+     */
+    required: boolean;
+    /**
+     * Type
+     */
+    type: 'string' | 'integer' | 'boolean';
+};
+
+/**
+ * GraphPlan
+ */
+export type GraphPlan = {
+    /**
+     * Entry Node Id
+     */
+    entry_node_id: string;
+    /**
+     * Nodes
+     */
+    nodes: Array<GraphPlanNode>;
+};
+
+/**
+ * GraphPlanArtifact
+ *
+ * One artifact ID a planned consumer receives from an explicit dependency.
+ *
+ * ``artifact_id`` is the declared handoff key. A consumer resolves it through
+ * ``NodeResult.data[artifact_id]`` of the confirmed producing visit, which
+ * yields the actual session artifact ID also listed in ``NodeResult.artifacts``.
+ */
+export type GraphPlanArtifact = {
+    /**
+     * Artifact Id
+     */
+    artifact_id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Node Id
+     */
+    node_id: string;
+};
+
+/**
+ * GraphPlanNode
+ *
+ * One node's placement in a checked plan, never a dispatched visit.
+ */
+export type GraphPlanNode = {
+    /**
+     * Node Id
+     */
+    node_id: string;
+    /**
+     * Reason
+     */
+    reason: string;
+    /**
+     * Received
+     */
+    received: Array<GraphPlanArtifact>;
+    /**
+     * State
+     */
+    state: 'planned' | 'blocked' | 'skipped';
+    /**
+     * Tool Gaps
+     */
+    tool_gaps: Array<GraphPlanToolGap>;
+    /**
+     * Waits
+     */
+    waits: Array<GraphPlanWait>;
+    /**
+     * Wave
+     */
+    wave: number | null;
+};
+
+/**
+ * GraphPlanRequest
+ *
+ * Check one saved or edited definition without publishing or running it.
+ */
+export type GraphPlanRequest = {
+    definition: AgentGraphDefinitionInput;
+    /**
+     * Entry Node Id
+     */
+    entry_node_id: string;
+    /**
+     * Outcomes
+     */
+    outcomes?: {
+        [key: string]: unknown | string;
+    };
+};
+
+/**
+ * GraphPlanToolGap
+ *
+ * One explicit operation that needs a builtin discovery step on the node.
+ */
+export type GraphPlanToolGap = {
+    /**
+     * Operation
+     */
+    operation: string;
+    /**
+     * Requires
+     */
+    requires: 'search_tools';
+};
+
+/**
+ * GraphPlanWait
+ *
+ * One factual unmet explicit dependency of a blocked node.
+ *
+ * ``artifact_ids`` names authored declarations from ``artifact_outputs``;
+ * an empty tuple is a hold for source completion without a file. Names stay
+ * out of the plan so the UI resolves them from the definition.
+ */
+export type GraphPlanWait = {
+    /**
+     * Artifact Ids
+     */
+    artifact_ids: Array<string>;
+    /**
+     * Source Node Id
+     */
+    source_node_id: string;
+};
+
+/**
  * GraphPortable
  */
 export type GraphPortable = {
@@ -7086,6 +8131,28 @@ export type GraphPortable = {
      * Digest
      */
     digest: string;
+};
+
+/**
+ * GraphProcessConnection
+ */
+export type GraphProcessConnection = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Supports Youtrack Issue Scope
+     */
+    supports_youtrack_issue_scope: boolean;
 };
 
 /**
@@ -7315,6 +8382,25 @@ export type GraphSelectionRequest = {
 };
 
 /**
+ * GraphSessionConfiguration
+ */
+export type GraphSessionConfiguration = {
+    graph: GraphReference | null;
+    /**
+     * Instance
+     */
+    instance: boolean;
+    /**
+     * Parameters
+     */
+    parameters: {
+        [key: string]: unknown | string | number | boolean;
+    };
+    selection: ModelSelectionOutput | null;
+    youtrack_issue: YouTrackIssueScope | null;
+};
+
+/**
  * GraphStep
  *
  * One durable agent visit with the counts and usage already recorded for it.
@@ -7383,7 +8469,7 @@ export type GraphStep = {
     /**
      * Node Kind
      */
-    node_kind: 'agent' | 'deterministic' | 'condition' | 'workspace' | 'wait' | 'subworkflow';
+    node_kind: 'agent' | 'decision' | 'deterministic' | 'condition' | 'workspace' | 'wait' | 'subworkflow' | 'evidence_gate';
     /**
      * Operation
      */
@@ -8963,14 +10049,6 @@ export type Me = {
      * Csrf
      */
     csrf: string;
-    /**
-     * Default Model
-     */
-    default_model: string;
-    /**
-     * Models
-     */
-    models: Array<string>;
     preferences: GeneralPreferencesOutput;
     /**
      * Product Mode
@@ -9154,6 +10232,10 @@ export type ModelDescriptor = {
      * Capability Source
      */
     capability_source: string | null;
+    /**
+     * Decision Output Tokens
+     */
+    decision_output_tokens: number | null;
     default_effort: ReasoningEffort | null;
     /**
      * Label
@@ -9163,6 +10245,10 @@ export type ModelDescriptor = {
      * Model Id
      */
     model_id: string;
+    /**
+     * Protocol
+     */
+    protocol: 'responses' | 'decisions';
     /**
      * Provider
      */
@@ -9246,6 +10332,12 @@ export type NewMessage = {
      */
     model?: null;
     /**
+     * Parameters
+     */
+    parameters?: {
+        [key: string]: unknown | string | number | boolean;
+    } | null;
+    /**
      * Prompt
      */
     prompt?: string;
@@ -9258,6 +10350,7 @@ export type NewMessage = {
      */
     request_key: string;
     selection?: ModelSelectionInput | null;
+    youtrack_issue?: YouTrackIssueScope | null;
 };
 
 /**
@@ -9324,6 +10417,12 @@ export type NewSwarm = {
      * Task model-only selection is forbidden. Null preserves stored request identity; use graph and selection.
      */
     model?: null;
+    /**
+     * Parameters
+     */
+    parameters?: {
+        [key: string]: unknown | string | number | boolean;
+    } | null;
     /**
      * Prompt
      */
@@ -9664,7 +10763,7 @@ export type OrganizationConnection = {
     /**
      * Provider
      */
-    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube';
+    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix';
     /**
      * Read Only
      */
@@ -10073,6 +11172,26 @@ export type PlanStep = {
      * Status
      */
     status: 'pending' | 'in_progress' | 'completed' | 'cancelled' | 'blocked';
+};
+
+/**
+ * PlanfixTokenConnection
+ */
+export type PlanfixTokenConnection = {
+    /**
+     * Base Url
+     */
+    base_url: string;
+    /**
+     * Project Numbers
+     */
+    project_numbers: Array<number>;
+    /**
+     * Write
+     *
+     * Consent to add comments in one project.
+     */
+    write?: boolean;
 };
 
 /**
@@ -11520,6 +12639,12 @@ export type ProductRunCreate = {
     connections?: Array<string>;
     graph: GraphReference;
     /**
+     * Parameters
+     */
+    parameters?: {
+        [key: string]: unknown | string | number | boolean;
+    } | null;
+    /**
      * Prompt
      */
     prompt?: string;
@@ -12072,6 +13197,16 @@ export type ProductUserRoleResult = {
      * Role
      */
     role: 'admin' | 'member';
+};
+
+/**
+ * ProductWebhookReceipt
+ */
+export type ProductWebhookReceipt = {
+    /**
+     * Status
+     */
+    status: 'accepted' | 'duplicate' | 'ignored' | 'resumed' | 'rejected';
 };
 
 /**
@@ -13171,6 +14306,22 @@ export type Repository = {
 };
 
 /**
+ * RequiredCheckResult
+ *
+ * One owner-required provider check and its current observed state.
+ */
+export type RequiredCheckResult = {
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * State
+     */
+    state: 'pending' | 'running' | 'success' | 'failed' | 'cancelled' | 'skipped' | 'missing';
+};
+
+/**
  * RequiredDeliverable
  *
  * One owner-named result the accepted settlement must establish.
@@ -13186,7 +14337,7 @@ export type RequiredDeliverableInput = {
     /**
      * Kind
      */
-    kind: 'report' | 'source_commit' | 'runnable' | 'artifact' | 'target_observation';
+    kind: 'report' | 'source_commit' | 'runnable' | 'artifact' | 'target_observation' | 'merge_request';
 };
 
 /**
@@ -13205,7 +14356,7 @@ export type RequiredDeliverableOutput = {
     /**
      * Kind
      */
-    kind: 'report' | 'source_commit' | 'runnable' | 'artifact' | 'target_observation';
+    kind: 'report' | 'source_commit' | 'runnable' | 'artifact' | 'target_observation' | 'merge_request';
 };
 
 /**
@@ -13612,6 +14763,30 @@ export type ResultReason = {
      * Requirement
      */
     requirement: 'input' | 'output' | 'artifact' | 'evidence' | 'predicate';
+};
+
+/**
+ * ReviewJudgment
+ *
+ * One required part of a structured independent review.
+ *
+ * The verdict is the reviewer's own judgement of that area, and the rationale
+ * must say what the reviewer observed. The two areas are fixed by the owner
+ * policy; an opinion that names only one cannot establish readiness.
+ */
+export type ReviewJudgment = {
+    /**
+     * Area
+     */
+    area: 'technical' | 'product';
+    /**
+     * Rationale
+     */
+    rationale: string;
+    /**
+     * Verdict
+     */
+    verdict: 'accepted' | 'changes_requested';
 };
 
 /**
@@ -15539,6 +16714,36 @@ export type StandingInferenceBudget = {
 };
 
 /**
+ * StructuredReviewPolicy
+ *
+ * Owner opt-in for two structured assigned-review judgments.
+ *
+ * The assigned independent review records both parts; the owner's external
+ * GitLab decision and required provider checks remain separate gates.
+ */
+export type StructuredReviewPolicyInput = {
+    /**
+     * Kind
+     */
+    kind?: 'technical_product';
+};
+
+/**
+ * StructuredReviewPolicy
+ *
+ * Owner opt-in for two structured assigned-review judgments.
+ *
+ * The assigned independent review records both parts; the owner's external
+ * GitLab decision and required provider checks remain separate gates.
+ */
+export type StructuredReviewPolicyOutput = {
+    /**
+     * Kind
+     */
+    kind: 'technical_product';
+};
+
+/**
  * SubagentDetail
  */
 export type SubagentDetail = {
@@ -15685,6 +16890,10 @@ export type SubworkflowNodeInput = {
     label: string;
     limits?: NodeLimitsInput;
     /**
+     * Max Attempts
+     */
+    max_attempts?: number;
+    /**
      * On Error
      */
     on_error?: 'collect' | 'cancel_remaining';
@@ -15755,6 +16964,10 @@ export type SubworkflowNodeOutput = {
     label: string;
     limits: NodeLimitsOutput;
     /**
+     * Max Attempts
+     */
+    max_attempts: number;
+    /**
      * On Error
      */
     on_error: 'collect' | 'cancel_remaining';
@@ -15800,6 +17013,10 @@ export type SubworkflowTerminalMapInput = {
      * Outputs
      */
     outputs?: Array<string>;
+    /**
+     * Rework
+     */
+    rework?: boolean;
 };
 
 /**
@@ -15816,6 +17033,10 @@ export type SubworkflowTerminalMapOutput = {
      * Outputs
      */
     outputs: Array<string>;
+    /**
+     * Rework
+     */
+    rework: boolean;
 };
 
 /**
@@ -16048,6 +17269,80 @@ export type SwarmSession = {
 export type SwarmStarted = {
     session: SwarmSession;
     turn: TurnView;
+};
+
+/**
+ * TerminalGateDelivery
+ *
+ * Explicit delivery terms; authority is still checked at launch and dispatch.
+ */
+export type TerminalGateDeliveryInput = {
+    /**
+     * Artifact Id
+     */
+    artifact_id: string;
+    /**
+     * Deadline
+     */
+    deadline: string;
+    external_decision: ExternalDecisionPolicyInput;
+    /**
+     * Grant Id
+     */
+    grant_id: string;
+    /**
+     * Process Id
+     */
+    process_id: string;
+    /**
+     * Process Revision
+     */
+    process_revision: number;
+    /**
+     * Project Id
+     */
+    project_id: string;
+    /**
+     * Target Ref
+     */
+    target_ref: string;
+};
+
+/**
+ * TerminalGateDelivery
+ *
+ * Explicit delivery terms; authority is still checked at launch and dispatch.
+ */
+export type TerminalGateDeliveryOutput = {
+    /**
+     * Artifact Id
+     */
+    artifact_id: string;
+    /**
+     * Deadline
+     */
+    deadline: string;
+    external_decision: ExternalDecisionPolicyOutput;
+    /**
+     * Grant Id
+     */
+    grant_id: string;
+    /**
+     * Process Id
+     */
+    process_id: string;
+    /**
+     * Process Revision
+     */
+    process_revision: number;
+    /**
+     * Project Id
+     */
+    project_id: string;
+    /**
+     * Target Ref
+     */
+    target_ref: string;
 };
 
 /**
@@ -16707,6 +18002,80 @@ export type WaitNodeOutput = {
     } & ApprovalWaitOutput) | ({
         kind: 'external_event';
     } & ExternalWaitOutput);
+};
+
+/**
+ * WebhookInput
+ */
+export type WebhookInput = {
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Path
+     */
+    path: Array<string>;
+    /**
+     * Type
+     */
+    type: 'string' | 'integer' | 'boolean';
+};
+
+/**
+ * WebhookMapping
+ *
+ * Map JSON properties to named graph inputs, without running expressions.
+ */
+export type WebhookMappingInput = {
+    /**
+     * Event Path
+     */
+    event_path?: Array<string>;
+    /**
+     * Inputs
+     */
+    inputs: Array<WebhookInput>;
+    /**
+     * Resource Path
+     */
+    resource_path: Array<string>;
+    /**
+     * Success Status
+     */
+    success_status?: 200 | 202;
+    /**
+     * Version Path
+     */
+    version_path: Array<string>;
+};
+
+/**
+ * WebhookMapping
+ *
+ * Map JSON properties to named graph inputs, without running expressions.
+ */
+export type WebhookMappingOutput = {
+    /**
+     * Event Path
+     */
+    event_path: Array<string>;
+    /**
+     * Inputs
+     */
+    inputs: Array<WebhookInput>;
+    /**
+     * Resource Path
+     */
+    resource_path: Array<string>;
+    /**
+     * Success Status
+     */
+    success_status: 200 | 202;
+    /**
+     * Version Path
+     */
+    version_path: Array<string>;
 };
 
 /**
@@ -17516,6 +18885,20 @@ export type YouTrackIssue = {
 };
 
 /**
+ * YouTrackIssueScope
+ */
+export type YouTrackIssueScope = {
+    /**
+     * Grant Id
+     */
+    grant_id: string;
+    /**
+     * Issue Id
+     */
+    issue_id: string;
+};
+
+/**
  * YouTrackIssueSearch
  */
 export type YouTrackIssueSearch = {
@@ -17749,6 +19132,14 @@ export type ConnectionSettingsChangeWritable = {
      */
     project_ids?: Array<string> | null;
     /**
+     * Project Numbers
+     */
+    project_numbers?: Array<number> | null;
+    /**
+     * Project Refs
+     */
+    project_refs?: Array<string> | null;
+    /**
      * Read Units
      */
     read_units?: Array<string> | null;
@@ -17885,6 +19276,30 @@ export type PipingTokenConnectionWritable = {
      * Token
      */
     token: string;
+};
+
+/**
+ * PlanfixTokenConnection
+ */
+export type PlanfixTokenConnectionWritable = {
+    /**
+     * Base Url
+     */
+    base_url: string;
+    /**
+     * Project Numbers
+     */
+    project_numbers: Array<number>;
+    /**
+     * Token
+     */
+    token: string;
+    /**
+     * Write
+     *
+     * Consent to add comments in one project.
+     */
+    write?: boolean;
 };
 
 /**
@@ -18442,6 +19857,49 @@ export type ListAgentGraphToolsResponses = {
 };
 
 export type ListAgentGraphToolsResponse = ListAgentGraphToolsResponses[keyof ListAgentGraphToolsResponses];
+
+export type GetAgentGraphConnectionsData = {
+    body?: never;
+    path: {
+        /**
+         * Graph Id
+         */
+        graph_id: string;
+        /**
+         * Revision
+         */
+        revision: number;
+    };
+    query?: {
+        /**
+         * Session Id
+         */
+        session_id?: string | null;
+        /**
+         * Visibility
+         */
+        visibility?: 'private' | 'shared' | null;
+    };
+    url: '/api/agent-graphs/{graph_id}/revisions/{revision}/connections';
+};
+
+export type GetAgentGraphConnectionsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetAgentGraphConnectionsError = GetAgentGraphConnectionsErrors[keyof GetAgentGraphConnectionsErrors];
+
+export type GetAgentGraphConnectionsResponses = {
+    /**
+     * Successful Response
+     */
+    200: GraphConnectionsPreview;
+};
+
+export type GetAgentGraphConnectionsResponse = GetAgentGraphConnectionsResponses[keyof GetAgentGraphConnectionsResponses];
 
 export type GetAuthConfigData = {
     body?: never;
@@ -19286,6 +20744,10 @@ export type ListProductAutomationsData = {
          * Offset
          */
         offset?: number;
+        /**
+         * Instance Events
+         */
+        instance_events?: boolean;
     };
     url: '/api/product/automations';
 };
@@ -19776,7 +21238,7 @@ export type ConnectOrganizationConnectionData = {
     /**
      * Body
      */
-    body: AccountWriteConnectionWritable | AccountTokenConnectionWritable | PipingTokenConnectionWritable | YouTrackTokenConnectionWritable | IronRagTokenConnectionWritable | SshConnectionBody | KubernetesConnectionBody | ApiConnectionBody | TokenConnection;
+    body: AccountWriteConnectionWritable | AccountTokenConnectionWritable | PipingTokenConnectionWritable | YouTrackTokenConnectionWritable | IronRagTokenConnectionWritable | PlanfixTokenConnectionWritable | SshConnectionBody | KubernetesConnectionBody | ApiConnectionBody | TokenConnection;
     path: {
         /**
          * Instance Id
@@ -21352,7 +22814,7 @@ export type GetSessionAgentGraphResponses = {
     /**
      * Successful Response
      */
-    200: GraphDefault;
+    200: GraphSessionConfiguration;
 };
 
 export type GetSessionAgentGraphResponse = GetSessionAgentGraphResponses[keyof GetSessionAgentGraphResponses];
@@ -21925,6 +23387,71 @@ export type GetGoalAcceptanceEvidenceResponses = {
 };
 
 export type GetGoalAcceptanceEvidenceResponse = GetGoalAcceptanceEvidenceResponses[keyof GetGoalAcceptanceEvidenceResponses];
+
+export type GetDeliveryReturnOptionsData = {
+    body?: never;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query: {
+        /**
+         * Submission Id
+         */
+        submission_id: string;
+    };
+    url: '/api/sessions/{session_id}/goal/acceptance-return';
+};
+
+export type GetDeliveryReturnOptionsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetDeliveryReturnOptionsError = GetDeliveryReturnOptionsErrors[keyof GetDeliveryReturnOptionsErrors];
+
+export type GetDeliveryReturnOptionsResponses = {
+    /**
+     * Successful Response
+     */
+    200: DeliveryReturnOptions;
+};
+
+export type GetDeliveryReturnOptionsResponse = GetDeliveryReturnOptionsResponses[keyof GetDeliveryReturnOptionsResponses];
+
+export type StartDeliveryReturnData = {
+    body: DeliveryReturnRequest;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/goal/acceptance-return';
+};
+
+export type StartDeliveryReturnErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type StartDeliveryReturnError = StartDeliveryReturnErrors[keyof StartDeliveryReturnErrors];
+
+export type StartDeliveryReturnResponses = {
+    /**
+     * Successful Response
+     */
+    200: DeliveryReturnReceipt;
+};
+
+export type StartDeliveryReturnResponse = StartDeliveryReturnResponses[keyof StartDeliveryReturnResponses];
 
 export type AttachSessionLinkData = {
     body: LinkInput;
@@ -22602,6 +24129,31 @@ export type ImportAgentGraphResponses = {
 };
 
 export type ImportAgentGraphResponse = ImportAgentGraphResponses[keyof ImportAgentGraphResponses];
+
+export type PreviewAgentGraphPlanData = {
+    body: GraphPlanRequest;
+    path?: never;
+    query?: never;
+    url: '/api/settings/agent-graphs/plan';
+};
+
+export type PreviewAgentGraphPlanErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PreviewAgentGraphPlanError = PreviewAgentGraphPlanErrors[keyof PreviewAgentGraphPlanErrors];
+
+export type PreviewAgentGraphPlanResponses = {
+    /**
+     * Successful Response
+     */
+    200: GraphPlan;
+};
+
+export type PreviewAgentGraphPlanResponse = PreviewAgentGraphPlanResponses[keyof PreviewAgentGraphPlanResponses];
 
 export type ValidateAgentGraphData = {
     body: AgentGraphDefinitionInput;
@@ -24125,7 +25677,7 @@ export type GetHealthResponses = {
 
 export type GetHealthResponse = GetHealthResponses[keyof GetHealthResponses];
 
-export type DefaultWebhookHooksAutomationsIdentityPostData = {
+export type ReceiveDefaultProductAutomationWebhookData = {
     body?: never;
     path: {
         /**
@@ -24137,23 +25689,29 @@ export type DefaultWebhookHooksAutomationsIdentityPostData = {
     url: '/hooks/automations/{identity}';
 };
 
-export type DefaultWebhookHooksAutomationsIdentityPostErrors = {
+export type ReceiveDefaultProductAutomationWebhookErrors = {
     /**
      * Validation Error
      */
     422: HttpValidationError;
 };
 
-export type DefaultWebhookHooksAutomationsIdentityPostError = DefaultWebhookHooksAutomationsIdentityPostErrors[keyof DefaultWebhookHooksAutomationsIdentityPostErrors];
+export type ReceiveDefaultProductAutomationWebhookError = ReceiveDefaultProductAutomationWebhookErrors[keyof ReceiveDefaultProductAutomationWebhookErrors];
 
-export type DefaultWebhookHooksAutomationsIdentityPostResponses = {
+export type ReceiveDefaultProductAutomationWebhookResponses = {
+    /**
+     * OK
+     */
+    200: ProductWebhookReceipt;
     /**
      * Successful Response
      */
-    202: unknown;
+    202: ProductWebhookReceipt;
 };
 
-export type WebhookHooksAutomationsIdentityProviderPostData = {
+export type ReceiveDefaultProductAutomationWebhookResponse = ReceiveDefaultProductAutomationWebhookResponses[keyof ReceiveDefaultProductAutomationWebhookResponses];
+
+export type ReceiveProductAutomationWebhookData = {
     body?: never;
     path: {
         /**
@@ -24169,21 +25727,27 @@ export type WebhookHooksAutomationsIdentityProviderPostData = {
     url: '/hooks/automations/{identity}/{provider}';
 };
 
-export type WebhookHooksAutomationsIdentityProviderPostErrors = {
+export type ReceiveProductAutomationWebhookErrors = {
     /**
      * Validation Error
      */
     422: HttpValidationError;
 };
 
-export type WebhookHooksAutomationsIdentityProviderPostError = WebhookHooksAutomationsIdentityProviderPostErrors[keyof WebhookHooksAutomationsIdentityProviderPostErrors];
+export type ReceiveProductAutomationWebhookError = ReceiveProductAutomationWebhookErrors[keyof ReceiveProductAutomationWebhookErrors];
 
-export type WebhookHooksAutomationsIdentityProviderPostResponses = {
+export type ReceiveProductAutomationWebhookResponses = {
+    /**
+     * OK
+     */
+    200: ProductWebhookReceipt;
     /**
      * Successful Response
      */
-    202: unknown;
+    202: ProductWebhookReceipt;
 };
+
+export type ReceiveProductAutomationWebhookResponse = ReceiveProductAutomationWebhookResponses[keyof ReceiveProductAutomationWebhookResponses];
 
 export type EventHooksSlackPostData = {
     body?: never;
@@ -24301,7 +25865,7 @@ export type CallbackOauthProviderCallbackGetData = {
         /**
          * Provider
          */
-        provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube';
+        provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix';
     };
     query?: {
         /**

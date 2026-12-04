@@ -1,0 +1,26 @@
+.shell-sections { display: grid; gap: 2px; margin-block-end: 6px; }
+.shell-sections .rail-button {
+  justify-content: flex-start;
+  gap: 9px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: var(--ui-radius-row);
+  color: var(--ui-foreground);
+  font-weight: 400;
+}
+.shell-sections .rail-button svg { width: 15px; height: 15px; flex: none; color: var(--ui-muted); }
+.shell-sections .new-chat { border-radius: var(--ui-radius-field); }
+.shell-sections .new-chat svg { color: var(--ui-primary); }
+.shell-sections .rail-button[aria-current="page"] { background: var(--ui-secondary); color: var(--ui-foreground); font-weight: 500; box-shadow: inset 2px 0 var(--ui-primary); }
+.shell-sections .rail-button:is([aria-current="page"], :hover, :focus-visible) svg { color: var(--ui-foreground); }
+.shell-sections .rail-button:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
+
+@media (min-width: 601px) {
+  .app.sidebar-collapsed .shell-sections { justify-items: center; gap: 4px; }
+  .app.sidebar-collapsed .shell-sections .rail-button { justify-content: center; width: 36px; height: 36px; min-height: 36px; padding: 0; border-radius: var(--ui-radius-action); }
+}
+
+@media (hover: none), (pointer: coarse), (max-width: 600px) {
+  .shell-sections .rail-button { min-height: 44px; }
+}

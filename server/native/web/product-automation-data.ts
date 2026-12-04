@@ -1,5 +1,6 @@
 import type {
   ConnectionView, EventTriggerInput, ProductAutomationDefinition, ProductAutomationHistoryEntry, ProductAutomationPreview,
+  WebhookMappingOutput,
   ProductAutomationSummary, TimingOutput, ProductAutomationTrigger,
 } from "./generated/api"
 import { InterfaceError, t } from "./i18n"
@@ -65,6 +66,11 @@ export function automationActions(preview: AutomationPreview) {
 export function eventFieldVisible(event: AutomationEvent, name: string): boolean {
   if (event.provider === "slack") return event.event === "reaction.added"
     ? !["text_contains", "text_starts_with", "sender_type", "include_thread_replies"].includes(name) : name !== "reaction"
+  if (event.provider === "gitlab") {
+    if (name === "mention") return event.event === "note.merge_request"
+    if (name === "action" || name === "status") return event.event !== "note.merge_request"
+    if (name === "sender_type") return !event.mention
+  }
   if (event.provider === "github") {
     const kind = event.event.split(".")[0]
     if (name === "conclusion") return kind === "check_run"
@@ -80,7 +86,7 @@ export function isAutomationProvider(value: string, choices: Record<string, unkn
 /** Changing event type clears only fields that the existing editor disables. */
 export function changeAutomationEvent(event: AutomationEvent, name: string): AutomationEvent {
   const result: AutomationEvent = { ...event, event: name }
-  for (const field of ["text_contains", "text_starts_with", "reaction", "conclusion", "label", "branch"]) {
+  for (const field of ["text_contains", "text_starts_with", "reaction", "conclusion", "label", "branch", "mention", "action", "status"]) {
     if (!eventFieldVisible(result, field)) result[field] = ""
   }
   if (result.provider === "slack" && name === "reaction.added") {
@@ -90,7 +96,18 @@ export function changeAutomationEvent(event: AutomationEvent, name: string): Aut
 }
 /** A renamed repository must be resolved again instead of retaining an unrelated numeric ID. */
 export function changeAutomationEventField(event: AutomationEvent, field: string, value: unknown): AutomationEvent {
-  return { ...event, [field]: value, ...(field === "repository" && value !== event.repository ? { repository_id: null } : {}) }
+  return {
+    ...event,
+    [field]: value,
+    ...(field === "repository" && value !== event.repository ? { repository_id: null } : {}),
+    ...(field === "mention" && value ? { sender_type: "human", action: "" } : {}),
+  }
+}
+export function initialWebhookMapping(): WebhookMappingOutput {
+  return {
+    event_path: ["event"], resource_path: ["id"], version_path: ["version"],
+    inputs: [{ name: "item", path: ["id"], type: "string" }], success_status: 202,
+  }
 }
 export function changeAutomationRepository(definition: AutomationDefinition, repoUrl: string): AutomationDefinition {
   return { ...definition, repo_url: repoUrl, github_repository_id: repoUrl === definition.repo_url ? definition.github_repository_id : null }
@@ -121,6 +138,7 @@ const blockerMessages = (): Record<string, string> => ({
 })
 export function automationBlocker(code: string): string {
   if (code.startsWith("webhook_receiver_not_configured:")) return t("automation.blockerWebhook", { name: code.slice("webhook_receiver_not_configured:".length) })
+  if (code === "webhook_connection_required:gitlab") return t("automation.blockerGitlabWebhookConnection")
   if (code.startsWith("once_already_consumed:")) return t("automation.blockerOnceConsumed", { name: code.slice("once_already_consumed:".length) })
   if (code.startsWith("once_requires_future_time:")) return t("automation.blockerOnceFuture", { name: code.slice("once_requires_future_time:".length) })
   const messages = blockerMessages()

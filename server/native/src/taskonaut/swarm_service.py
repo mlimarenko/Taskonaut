@@ -16,6 +16,7 @@ from sqlalchemy import exists, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .agent_graph_instance import ChatInstance, LaunchInputs
 from .contracts import NewMessage, NewSession, RunScope
 from .dispatch_wakeups import notify_dispatch
 from .models import Session, Turn, Upload, User, new_id, now
@@ -43,6 +44,16 @@ class SwarmService:
 
     async def member(self, db: AsyncSession, session_id: str) -> SwarmMember | None:
         return await db.get(SwarmMember, session_id)
+
+    async def launch_instance(self, db: AsyncSession, member: SwarmMember) -> ChatInstance:
+        mission = await db.get(SwarmMission, member.mission_id)
+        if mission is None:
+            raise HTTPException(409, "The original swarm mission is unavailable.")
+        graph, selection, parameters = await self.database.graphs.inherited(db, mission.source_turn_id, model=member.model)
+        return ChatInstance(
+            graph=graph, selection=selection, inputs=LaunchInputs(parameters=parameters),
+            connection_ids=tuple(json.loads(mission.connections)), mission_id=mission.id,
+        )
 
     async def lock(
         self, db: AsyncSession, mission_id: str, actor: User | None = None,
@@ -207,16 +218,17 @@ class SwarmService:
         self, db: AsyncSession, mission: SwarmMission, member: SwarmMember, actor: User,
         identity: str, prompt: str, *, attachments: list[str] | None = None,
     ) -> Turn:
-        graph, selection = await self.database.graphs.inherited(db, mission.source_turn_id, model=member.model)
+        instance = await self.launch_instance(db, member)
         return await self.database.submit(actor, member.session_id, NewMessage(
             prompt="Host-generated swarm wake (not a new human instruction).\n" + prompt,
             request_key=f"swarm:{mission.generation}:{identity}",
-            graph=graph, selection=selection, connections=json.loads(mission.connections), attachments=attachments or [],
+            graph=instance.graph, selection=instance.selection, parameters=instance.inputs.parameters or None,
+            connections=list(instance.connection_ids), attachments=attachments or [],
         ), db=db, swarm_generated=True)
 
     async def admit(
         self, db: AsyncSession, actor: User, session_id: str, body: NewMessage,
-        *, generated: bool = False,
+        *, generated: bool = False, chat_launch: bool = False,
     ) -> SwarmMission | None:
         member = await self.member(db, session_id)
         if member is None:
@@ -239,7 +251,9 @@ class SwarmService:
         selected_model = body.selection.model if body.selection else body.model
         if selected_model and selected_model != member.model:
             raise HTTPException(409, "Swarm members retain their selected model. Start a new mission to change it.")
-        if set(body.connections) != set(json.loads(mission.connections)):
+        if (not chat_launch or "connections" in body.model_fields_set) and (
+            set(body.connections) != set(json.loads(mission.connections))
+        ):
             raise HTTPException(409, "Swarm members retain the mission's original account selection.")
         return mission
 

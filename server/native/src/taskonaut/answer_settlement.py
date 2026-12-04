@@ -359,6 +359,9 @@ class AnswerSettlement:
             turn.status = "failed"
             turn.error = message
             turn.finished_at = now()
+            from .agent_graph_evidence_session import close_evidence_children
+
+            await close_evidence_children(db, turn.id, "failed")
             details = safe_failure_metadata(diagnostics)
             identity = f"failure-diagnostics:{turn.id}"
             if details and not await db.scalar(select(Event.id).where(Event.identity == identity)):
@@ -404,6 +407,9 @@ class AnswerSettlement:
                     session.last_grants = prepared.scope.grants_key
             turn.status = "stopped"
             turn.finished_at = now()
+            from .agent_graph_evidence_session import close_evidence_children
+
+            await close_evidence_children(db, turn.id, "stopped")
             session.active_turn = None
             session.status = "stopped"
             session.updated_at = turn.finished_at or now()

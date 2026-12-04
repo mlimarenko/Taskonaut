@@ -37,11 +37,11 @@ def encoded(value: Any) -> bytes:
 
 
 def source_owners():
-    from app import github, gitlab, ironrag, sonarqube, youtrack_tools
+    from app import github, gitlab, glitchtip, ironrag, planfix, sonarqube, youtrack_tools
 
     return {
         "gitlab": gitlab, "github": github, "youtrack": youtrack_tools, "ironrag": ironrag,
-        "sonarqube": sonarqube,
+        "sonarqube": sonarqube, "glitchtip": glitchtip, "planfix": planfix,
     }
 
 

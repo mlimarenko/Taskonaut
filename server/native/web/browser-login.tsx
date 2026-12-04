@@ -1,3 +1,4 @@
+import { useId } from "react"
 import { Monitor } from "lucide-react"
 import { Button } from "@piping-space/ui"
 import { useI18n } from "./i18n"
@@ -10,8 +11,9 @@ export function BrowserLoginCard({ metadata, outcome, disabled, onOpen, onAnswer
   onOpen: () => void; onAnswer: (outcome: LoginOutcome) => void
 }) {
   const { t } = useI18n()
-  return <section className="browser-login-request" aria-label={t('chat.browserSignIn')}>
-    <h3><Monitor size={16} aria-hidden="true" />{t('chat.browserSignIn')}</h3>
+  const titleId = useId()
+  return <section className="browser-login-request" aria-labelledby={titleId} tabIndex={-1}>
+    <h3 id={titleId}><Monitor size={16} aria-hidden="true" />{t('chat.browserSignIn')}</h3>
     {metadata?.site && <p className="browser-login-site">{metadata.site}</p>}
     <p>{metadata?.reason || t('chat.browserSignInReason')}</p>
     <p>{t('chat.browserSignInInstructions')}</p>

@@ -66,6 +66,23 @@ class GitLabJobReadTests(unittest.IsolatedAsyncioTestCase):
                     job["commit"]["id"] = "z" * 40
                 elif self.job_mode == "sha_mismatch":
                     pipeline["sha"] = "b" * 40
+                elif self.job_mode == "missing_pipeline_sha":
+                    pipeline.pop("sha")
+                elif self.job_mode == "ref_mismatch":
+                    pipeline["ref"] = "other"
+                elif self.job_mode == "missing_pipeline_ref":
+                    pipeline.pop("ref")
+                elif self.job_mode == "bad_name":
+                    job["name"] = " \n"
+                elif self.job_mode == "missing_name":
+                    job.pop("name")
+                elif self.job_mode == "bad_ref":
+                    job["ref"] = ""
+                    pipeline["ref"] = ""
+                elif self.job_mode == "bad_pipeline_id":
+                    pipeline["id"] = True
+                elif self.job_mode == "missing_pipeline_id":
+                    pipeline.pop("id")
                 elif self.job_mode == "other_origin":
                     job["web_url"] = LINK.replace("git.example.test", "evil.example.test")
                 elif self.job_mode == "credentials":
@@ -108,6 +125,7 @@ class GitLabJobReadTests(unittest.IsolatedAsyncioTestCase):
         result = await self.service.connectors.gitlab.call(
             "gitlab_job", {"project_id": str(PROJECT), "job_id": JOB}, instance_id=self.gitlab)
         self.assertEqual(result, {"id": JOB, "project_id": PROJECT, "status": "success",
+                                  "name": "pytest", "pipeline_id": 9, "ref": "main",
                                   "sha": SHA, "web_url": LINK})
         self.assertEqual(self.job_calls(), [
             ("GET", f"/installation/api/v4/projects/{PROJECT}/jobs/{JOB}", {}),
@@ -116,7 +134,9 @@ class GitLabJobReadTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_job_records_are_refused_before_the_result(self):
         for mode in ("wrong_job", "wrong_project", "string_project", "missing_pipeline",
-                     "bad_status", "bad_sha", "sha_mismatch", "other_origin",
+                     "bad_status", "bad_sha", "sha_mismatch", "missing_pipeline_sha",
+                     "ref_mismatch", "missing_pipeline_ref", "bad_name", "missing_name",
+                     "bad_ref", "bad_pipeline_id", "missing_pipeline_id", "other_origin",
                      "credentials", "fragment"):
             with self.subTest(mode=mode):
                 self.job_mode = mode
@@ -138,6 +158,7 @@ class GitLabJobReadTests(unittest.IsolatedAsyncioTestCase):
         result = await self.service.connectors.gitlab.call(
             "gitlab_job", {"project_id": str(PROJECT), "job_id": JOB}, instance_id=self.gitlab)
         self.assertEqual(result, {"id": JOB, "project_id": PROJECT, "status": "success",
+                                  "name": "pytest", "pipeline_id": 9, "ref": "main",
                                   "sha": SHA, "web_url": LINK})
         self.assertEqual(len(self.job_calls()), 1)
 
@@ -183,7 +204,8 @@ class GitLabJobReadTests(unittest.IsolatedAsyncioTestCase):
             value = returned[0].content
             payload = value if isinstance(value, dict) else json.loads(value)
             return ModelResponse(parts=[TextPart(
-                f"Job {payload['id']} is {payload['status']} at {payload['sha']}.")])
+                f"Job {payload['id']} ({payload['name']}) in pipeline {payload['pipeline_id']} "
+                f"on {payload['ref']} is {payload['status']} at {payload['sha']}.")])
 
         agent = Agent(FunctionModel(driver), deps_type=RunScope,
                       toolsets=[self.service.toolset(self.scope, self.grant)])
@@ -192,6 +214,8 @@ class GitLabJobReadTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("success", result.output)
         self.assertIn(SHA, result.output)
+        self.assertIn("pytest", result.output)
+        self.assertIn("pipeline 9 on main", result.output)
         self.assertIn("job", requests[0])
         self.assertNotIn("context_read", requests[0])
         self.assertEqual(self.job_calls(), [

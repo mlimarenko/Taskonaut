@@ -30,6 +30,7 @@ from .acceptance import (
 )
 from .acceptance_contracts import DeploymentSubject, GitSubject, OperationSubject
 from .acceptance_models import AcceptanceDispatch, AcceptanceRecord
+from .goal_contracts import OPERATOR_VERIFICATION_PHASES
 from .models import Session, Turn
 from .runtime_verification_contracts import (
     DeploymentObservation,
@@ -298,6 +299,8 @@ async def material(service: AcceptanceService, scope) -> str:
         if dispatch is None:
             raise PermissionError("Only the assigned reviewer may consume runtime verification.")
         row, value = await service.load(db, dispatch.submission_id)
+        if value.candidate.phase not in OPERATOR_VERIFICATION_PHASES:
+            raise PermissionError("The assigned review phase does not require runtime verification.")
         selected = await retained(service, db, row, value)
         if selected is None:
             raise PermissionError("Independent operator runtime verification is still missing.")

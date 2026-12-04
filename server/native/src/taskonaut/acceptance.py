@@ -17,9 +17,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .acceptance_contracts import (
     AcceptanceSubject,
     CommitSHA,
+    DeliveryAcceptancePolicy,
+    DeliverySubject,
     DeploymentAcceptancePolicy,
     DeploymentSubject,
     Digest,
+    ExternalDecisionPolicy,
     GitSubject,
     Identifier,
     OperationAcceptancePolicy,
@@ -27,7 +30,9 @@ from .acceptance_contracts import (
     RecoveryOutcome,
     RequiredDeliverable,
     ResearchSubject,
+    ReviewJudgment,
     RuntimeRequirement,
+    review_outcome,
 )
 from .goal_contracts import AcceptancePhase
 
@@ -51,6 +56,13 @@ class AcceptanceGap(AcceptanceValue):
     next_action: str = Field(min_length=1, max_length=1000)
 
 
+class RequiredCheckResult(AcceptanceValue):
+    """One owner-required provider check and its current observed state."""
+
+    name: Identifier
+    state: CheckState | Literal["missing"]
+
+
 class Candidate(AcceptanceValue):
     """One goal generation and phase, with a discriminated immutable subject."""
 
@@ -64,7 +76,7 @@ class Candidate(AcceptanceValue):
         expected = {
             "research": ResearchSubject,
             "operation": OperationSubject,
-            "source": GitSubject,
+            "source": (GitSubject, DeliverySubject),
         }.get(self.phase)
         if expected is not None and not isinstance(self.subject, expected):
             raise ValueError("This acceptance phase requires its own subject identity.")
@@ -91,6 +103,8 @@ class AcceptancePolicy(AcceptanceValue):
     advisory_checks: tuple[Identifier, ...] = ()
     runtime_requirement: RuntimeRequirement | None = None
     deployment: DeploymentAcceptancePolicy | None = None
+    delivery: DeliveryAcceptancePolicy | None = None
+    external_decision: ExternalDecisionPolicy | None = None
     operation: OperationAcceptancePolicy | None = None
     research_coverage: tuple[Identifier, ...] = ()
     required_deliverables: tuple[RequiredDeliverable, ...] = ()
@@ -106,12 +120,30 @@ class AcceptancePolicy(AcceptanceValue):
             raise ValueError("Required deliverable codes must be unique.")
         if set(self.required_checks) & set(self.advisory_checks):
             raise ValueError("A check cannot be both required and advisory.")
-        if self.candidate.phase in {"source", "runtime", "runnable"} and not self.required_checks:
+        if self.candidate.phase in {"source", "runtime", "runnable"} and not self.required_checks and (
+            self.external_decision is None
+        ):
             raise ValueError("Source and target acceptance require explicit required checks.")
         if self.candidate.phase not in {"runtime", "runnable"} and (
             self.runtime_requirement is not None or self.deployment is not None
         ):
             raise ValueError("Only target acceptance requires a runtime or deployment identity.")
+        if self.delivery is not None and (
+            self.candidate.phase != "source"
+            or not isinstance(self.candidate.subject, DeliverySubject)
+            or self.runtime_requirement is not None or self.deployment is not None
+            or (self.delivery.project_id, self.delivery.target_branch) != (
+                self.candidate.subject.project_id, self.candidate.subject.target_branch,
+            )
+            or self.delivery.grant_id != self.candidate.subject.grant_id
+        ):
+            raise ValueError("Delivery terms and the candidate subject must name one exact merge request.")
+        if self.candidate.phase == "source" and isinstance(self.candidate.subject, DeliverySubject) and self.delivery is None:
+            raise ValueError("A delivery candidate requires owner delivery terms.")
+        if self.external_decision is not None and (
+            self.delivery is None or self.delivery.external_decision != self.external_decision
+        ):
+            raise ValueError("An external decision requires its matching delivery terms.")
         if (self.candidate.phase == "operation") != (self.operation is not None):
             raise ValueError("Exactly the operation phase requires authenticated resource terms.")
         if self.candidate.phase in {"runtime", "runnable"} and (
@@ -155,6 +187,13 @@ class ReviewReceipt(Receipt):
     kind: Literal["review"] = "review"
     reviewer: ReviewerIdentity
     outcome: Literal["accepted", "changes_requested"]
+    judgments: tuple[ReviewJudgment, ...] = Field(default=(), exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def outcome_follows_judgments(self):
+        if self.judgments and review_outcome(self.judgments) != self.outcome:
+            raise ValueError("The review outcome must follow its technical and product judgments.")
+        return self
 
 
 class CheckReceipt(Receipt):
@@ -191,6 +230,95 @@ class OperationReceipt(Receipt):
     outcome: Literal["passed", "failed"]
 
 
+class MergeReceipt(Receipt):
+    """Proof that one reviewed merge request was merged by the host.
+
+    The receipt carries the provider-confirmed merge request identity, so a
+    later head, branch or project cannot claim an earlier merge.
+    """
+
+    kind: Literal["merge"] = "merge"
+    grant_id: Identifier
+    project_id: Identifier
+    iid: int = Field(gt=0, strict=True)
+    mr_id: int = Field(gt=0, strict=True)
+    source_branch: Identifier
+    target_branch: Identifier
+    source_sha: CommitSHA
+    merge_commit_sha: CommitSHA | None = None
+    outcome: Literal["merged", "failed", "foreign", "unknown"]
+
+    @model_validator(mode="after")
+    def merged_commit(self):
+        if (self.outcome == "merged") != (self.merge_commit_sha is not None):
+            raise ValueError("A merged receipt requires exactly one merge commit SHA.")
+        return self
+
+    def matches(self, subject: DeliverySubject) -> bool:
+        return (self.grant_id, self.project_id, self.iid, self.mr_id, self.source_branch,
+                self.target_branch, self.source_sha) == (
+            subject.grant_id, subject.project_id, subject.iid, subject.mr_id,
+            subject.source_branch, subject.target_branch, subject.sha,
+        )
+
+
+class ExternalIdentity(AcceptanceValue):
+    """One provider-confirmed human identity that made the external decision."""
+
+    provider: Literal["gitlab"] = "gitlab"
+    user_id: int = Field(gt=0, strict=True)
+    username: Identifier
+
+
+class ExternalDecisionReceipt(Receipt):
+    """An authorized human decision note for one exact merge request head.
+
+    It proves the provider-confirmed human decision, not a merge or a generic
+    comment. The head, pipeline, note identity and author are read from GitLab,
+    so a later head, another note or a foreign author cannot reuse this receipt.
+    """
+
+    kind: Literal["external_decision"] = "external_decision"
+    provider: Literal["gitlab"] = "gitlab"
+    grant_id: Identifier
+    project_id: Identifier
+    iid: int = Field(gt=0, strict=True)
+    mr_id: int = Field(gt=0, strict=True)
+    source_branch: Identifier
+    target_branch: Identifier
+    source_sha: CommitSHA
+    pipeline_id: int = Field(gt=0, strict=True)
+    decision: Literal["accepted", "changes_requested"]
+    note_id: int = Field(gt=0, strict=True)
+    note_url: str = Field(min_length=1, max_length=2048)
+    approvers: tuple[ExternalIdentity, ...] = ()
+    reviewers: tuple[ExternalIdentity, ...] = ()
+
+    @model_validator(mode="after")
+    def decision_has_human(self):
+        if self.decision == "accepted" and not self.approvers:
+            raise ValueError("An accepted external decision requires its approved human identity.")
+        if self.decision == "changes_requested" and not self.reviewers:
+            raise ValueError("A changes-requested external decision requires its reviewer identity.")
+        return self
+
+    def matches(self, subject: DeliverySubject) -> bool:
+        return (self.grant_id, self.project_id, self.iid, self.mr_id, self.source_branch,
+                self.target_branch, self.source_sha, self.pipeline_id) == (
+            subject.grant_id, subject.project_id, subject.iid, subject.mr_id,
+            subject.source_branch, subject.target_branch, subject.sha, subject.pipeline_id,
+        )
+
+
+class DeliveryStandReceipt(Receipt):
+    kind: Literal["delivery_stand"] = "delivery_stand"
+    grant_id: Identifier
+    target_sha256: Digest
+    merge_commit_sha: CommitSHA
+    source_sha: CommitSHA | None
+    result_sha256: Digest | None
+
+
 class ExecutionReceipt(Receipt):
     """Proof that the accepted target actually ran, not only that it was installed."""
 
@@ -208,7 +336,8 @@ class ResearchReceipt(Receipt):
 
 AcceptanceReceipt = (
     ReviewReceipt | CheckReceipt | RuntimeReceipt | DeploymentReceipt | OperationReceipt
-    | ExecutionReceipt | ResearchReceipt
+    | ExecutionReceipt | ResearchReceipt | MergeReceipt | DeliveryStandReceipt
+    | ExternalDecisionReceipt
 )
 
 
@@ -219,6 +348,7 @@ class AcceptanceDecision(AcceptanceValue):
     gaps: tuple[AcceptanceGap, ...]
     advisories: tuple[str, ...]
     receipt_ids: tuple[str, ...]
+    required_checks: tuple[RequiredCheckResult, ...] = ()
 
     @property
     def accepted(self) -> bool:
@@ -288,6 +418,70 @@ GAP_RULES: dict[str, tuple[GapCategory, str]] = {
         "evidence_failed",
         "Repair the failed target deployment or its recovery outcome and submit a fresh candidate.",
     ),
+    "delivery_merge_missing": (
+        "evidence_missing",
+        "Wait for the host to merge the accepted merge request head, then read the settlement.",
+    ),
+    "delivery_merge_failed": (
+        "evidence_failed",
+        "Repair the failed reviewed merge and submit a fresh candidate.",
+    ),
+    "delivery_identity_mismatch": (
+        "identity_mismatch",
+        "Discard the foreign merge receipt and verify the admitted merge request identity.",
+    ),
+    "delivery_merge_foreign": (
+        "identity_mismatch",
+        "The merge request was already merged without this delivery attempt; start a fresh review target.",
+    ),
+    "delivery_merge_unknown": (
+        "evidence_pending",
+        "The merge outcome is not proven by this attempt's saved result; owner reconciliation is required.",
+    ),
+    "external_decision_pending": (
+        "evidence_pending",
+        "Wait for an authorized GitLab reviewer to decide the exact current head, then read the settlement.",
+    ),
+    "external_decision_changes_requested": (
+        "evidence_failed",
+        "Address the authorized reviewer's changes and submit a fresh candidate for the same merge request.",
+    ),
+    "external_decision_expired": (
+        "evidence_missing",
+        "The owner review deadline expired before an authorized decision; the owner must reauthorize the review.",
+    ),
+    "external_decision_unverifiable": (
+        "evidence_missing",
+        "GitLab cannot prove the approval is bound to the current head; owner reconciliation is required.",
+    ),
+    "external_decision_machine_authority": (
+        "identity_mismatch",
+        "A writable GitLab grant uses an authorized approver account; remove that write authority before review.",
+    ),
+    "external_decision_pipeline_mismatch": (
+        "identity_mismatch",
+        "The newest pipeline is not the pinned reviewed pipeline; submit the decision for the exact pinned head pipeline.",
+    ),
+    "external_decision_identity_mismatch": (
+        "identity_mismatch",
+        "Discard the foreign external decision and verify the admitted merge request identity.",
+    ),
+    "delivery_stand_pending": (
+        "evidence_pending",
+        "Wait for the selected stand to serve the accepted merge commit.",
+    ),
+    "delivery_stand_unconfirmed": (
+        "evidence_missing",
+        "The selected stand did not serve the accepted merge commit within the observation window.",
+    ),
+    "delivery_stand_behavior_failed": (
+        "evidence_failed",
+        "Compare the selected API scenario's result with its sealed expected digest.",
+    ),
+    "delivery_stand_identity_mismatch": (
+        "identity_mismatch",
+        "The stand receipt does not identify this delivery's selected grant and accepted merge.",
+    ),
     "execution_evidence_missing": (
         "evidence_missing",
         "Observe a live entrypoint of the admitted artifact on the configured target.",
@@ -331,6 +525,10 @@ GAP_RULES: dict[str, tuple[GapCategory, str]] = {
     "review_changes_requested": (
         "evidence_failed",
         "Address the requested changes and submit a fresh candidate.",
+    ),
+    "review_judgment_missing": (
+        "evidence_missing",
+        "Wait for the assigned reviewer to record both the technical and product judgments for this exact candidate.",
     ),
     "reviewer_not_independent": (
         "evidence_missing",
@@ -381,12 +579,25 @@ def satisfied_deliverables(policy: AcceptancePolicy, selected: Sequence[Acceptan
     """Decide each deliverable from the candidate subject and trusted receipts only."""
     requirement = policy.runtime_requirement
     deployment = policy.deployment
+    delivery = policy.delivery
     target_receipts = [
         receipt for receipt in selected
         if isinstance(receipt, RuntimeReceipt | DeploymentReceipt | OperationReceipt)
     ]
+    subject = policy.candidate.subject
+    merged = [
+        receipt for receipt in selected
+        if isinstance(receipt, MergeReceipt) and receipt.outcome == "merged"
+        and isinstance(subject, DeliverySubject) and receipt.matches(subject)
+    ]
+    external_accepted = [
+        receipt for receipt in selected
+        if isinstance(receipt, ExternalDecisionReceipt) and receipt.decision == "accepted"
+        and isinstance(subject, DeliverySubject) and receipt.matches(subject)
+    ]
     evidence = {
-        "source_commit": isinstance(policy.candidate.subject, GitSubject | DeploymentSubject),
+        "source_commit": isinstance(subject, GitSubject | DeliverySubject | DeploymentSubject),
+        "merge_request": delivery is not None and (bool(merged) or bool(external_accepted)),
         "report": any(
             isinstance(receipt, ResearchReceipt) and receipt.outcome == "passed"
             and set(policy.research_coverage) <= set(receipt.covered_items)
@@ -454,25 +665,82 @@ def evaluate_acceptance(
             gaps.append(f"reviewer_not_independent:{review.receipt_id}")
         else:
             independent_reviews.append(review)
-    if policy.candidate.phase in {"runtime", "runnable", "operation"} and not any(
-        review.outcome == "accepted" for review in independent_reviews
-    ):
+    if (
+        policy.candidate.phase in {"runtime", "runnable", "operation"} or policy.delivery is not None
+    ) and not any(review.outcome == "accepted" for review in independent_reviews):
         gaps.append("independent_review_missing")
     if any(review.outcome == "changes_requested" for review in independent_reviews):
         gaps.append("review_changes_requested")
+    if policy.delivery is not None and policy.delivery.structured_review is not None:
+        accepted = [review for review in independent_reviews if review.outcome == "accepted"]
+        if accepted and not any(
+            review_outcome(review.judgments) == "accepted" for review in accepted
+        ):
+            gaps.append("review_judgment_missing")
 
+    required_results: list[RequiredCheckResult] = []
     for required, names in ((True, policy.required_checks), (False, policy.advisory_checks)):
         destination = gaps if required else advisories
         for name in sorted(names):
             checks = [receipt for receipt in selected if isinstance(receipt, CheckReceipt) and receipt.check == name]
+            state: CheckState | Literal["missing"]
             if not checks:
                 destination.append(f"check_missing:{name}")
-            elif any(check.state != "success" for check in checks):
+                state = "missing"
+            else:
                 states = sorted({check.state for check in checks if check.state != "success"})
-                if required and set(states) <= {"pending", "running"}:
+                if not states:
+                    state = "success"
+                elif required and set(states) <= {"pending", "running"}:
                     destination.append(f"check_pending:{name}")
+                    state = "pending" if "pending" in states else "running"
                 else:
                     destination.append(f"check_not_successful:{name}:{','.join(states)}")
+                    state = states[0] if len(states) == 1 else "failed"
+            if required:
+                required_results.append(RequiredCheckResult(name=name, state=state))
+
+    if policy.delivery is not None:
+        expected = policy.candidate.subject
+        assert isinstance(expected, DeliverySubject)
+        if policy.external_decision is not None:
+            decisions = [receipt for receipt in selected if isinstance(receipt, ExternalDecisionReceipt)]
+            matching = [receipt for receipt in decisions if receipt.matches(expected)]
+            accepted = any(receipt.decision == "accepted" for receipt in matching)
+            if not accepted and any(receipt.decision == "changes_requested" for receipt in matching):
+                gaps.append("external_decision_changes_requested")
+            for receipt in decisions:
+                if receipt not in matching:
+                    gaps.append(f"external_decision_identity_mismatch:{receipt.receipt_id}")
+        else:
+            merges = [receipt for receipt in selected if isinstance(receipt, MergeReceipt)]
+            matching = [receipt for receipt in merges if receipt.matches(expected)]
+            outcomes = {receipt.outcome for receipt in matching}
+            if "merged" not in outcomes:
+                if "foreign" in outcomes:
+                    gaps.append("delivery_merge_foreign")
+                elif "unknown" in outcomes:
+                    gaps.append("delivery_merge_unknown")
+                else:
+                    gaps.append("delivery_merge_missing")
+            if "failed" in outcomes:
+                gaps.append("delivery_merge_failed")
+            for receipt in merges:
+                if receipt not in matching:
+                    gaps.append(f"delivery_identity_mismatch:{receipt.receipt_id}")
+            stand = policy.delivery.stand
+            if stand is not None and "merged" in outcomes:
+                merge_shas = {receipt.merge_commit_sha for receipt in matching if receipt.outcome == "merged"}
+                observations = [receipt for receipt in selected if isinstance(receipt, DeliveryStandReceipt)]
+                if not observations:
+                    gaps.append("delivery_stand_pending")
+                for receipt in observations:
+                    if receipt.grant_id != stand.grant_id or merge_shas != {receipt.merge_commit_sha}:
+                        gaps.append(f"delivery_stand_identity_mismatch:{receipt.receipt_id}")
+                    elif receipt.source_sha != receipt.merge_commit_sha:
+                        gaps.append("delivery_stand_unconfirmed")
+                    elif receipt.result_sha256 != stand.result_sha256:
+                        gaps.append("delivery_stand_behavior_failed")
 
     if policy.candidate.phase in {"runtime", "runnable"}:
         if policy.deployment is not None:
@@ -564,4 +832,5 @@ def evaluate_acceptance(
         gaps=settlement,
         advisories=tuple(sorted(set(advisories))),
         receipt_ids=identities,
+        required_checks=tuple(required_results),
     )

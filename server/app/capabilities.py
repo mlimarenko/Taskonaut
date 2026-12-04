@@ -23,8 +23,10 @@ ApprovalRequirement = Literal["always", "never", "connection"]
 # Specific effect classifications for mutations. Reads always have effect="read".
 KNOWN_EFFECTS: dict[str, GoalEffect] = {
     "gitlab_create_commit": "write",
+    "gitlab_remediation_commit": "write",
     "gitlab_api_write": "write",
     "gitlab_create_merge_request": "publish",
+    "gitlab_remediation_merge_request": "publish",
     "gitlab_update_merge_request": "write",
     "gitlab_comment_merge_request": "publish",
     "gitlab_merge_merge_request": "publish",
@@ -34,6 +36,7 @@ KNOWN_EFFECTS: dict[str, GoalEffect] = {
     "youtrack_issue_create": "write",
     "youtrack_issue_update": "write",
     "youtrack_issue_comment": "publish",
+    "youtrack_issue_find_or_create": "write",
     "slack_send": "publish",
     "slack_reply": "publish",
     "slack_edit_message": "write",
@@ -56,8 +59,11 @@ KNOWN_EFFECTS: dict[str, GoalEffect] = {
 }
 
 RECONCILIATION_OPERATIONS = frozenset({
+    "gitlab_play_review_job",
     "gitlab_create_commit",
+    "gitlab_remediation_commit",
     "gitlab_create_merge_request",
+    "gitlab_remediation_merge_request",
     "gitlab_update_merge_request",
     "gitlab_comment_merge_request",
     "gitlab_merge_merge_request",
@@ -68,6 +74,7 @@ RECONCILIATION_OPERATIONS = frozenset({
     "youtrack_issue_create",
     "youtrack_issue_update",
     "youtrack_issue_comment",
+    "youtrack_issue_find_or_create",
     "ssh_file_write",
     "ssh_service_restart",
     "kubernetes_patch",

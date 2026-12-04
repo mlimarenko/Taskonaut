@@ -205,7 +205,7 @@ class UsageCapture:
         # Hash only the gateway endpoint, never a key, user-info, or query string.
         base = request.url.path.rstrip("/")
         operation = "inference"
-        for suffix in ("/responses/compact", "/responses", "/chat/completions"):
+        for suffix in ("/responses/compact", "/responses", "/chat/completions", "/decisions"):
             if base.endswith(suffix):
                 # Provider-side conversation compaction is real inference, not a
                 # free mechanical preparation step; record it by name.
@@ -242,8 +242,6 @@ class UsageCapture:
         if route := request.extensions.get("taskonaut_route"):
             self.values["provider"] = route.transport
             self.values["model"] = route.alias
-            if route.transport == "openai_subscription":
-                self.values["provider_scope"] = route.subscription_scope[0]
         self.streaming = False
         self.buffer = b""
         self.event = b""
@@ -278,7 +276,7 @@ class UsageCapture:
             attributes.update({
                 "taskonaut.model.alias": route.alias, "taskonaut.model.name": route.model,
                 "taskonaut.transport": route.transport,
-                "taskonaut.billing.basis": "subscription_usage" if route.transport == "openai_subscription" else "provider_reported",
+                "taskonaut.billing.basis": "provider_reported",
             })
         self.span = self.activity.database.tracer.start_span("taskonaut.inference.attempt", attributes=attributes)
 
@@ -690,22 +688,21 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
         settings = self.settings or (context.database.settings if context is not None else None)
         route = self.route or request.extensions.get("taskonaut_route")
         if route is not None:
+            if route.transport != "litellm":
+                raise PermissionError("Native subscription routes cannot be used as gateway routes.")
             if settings is None or settings.route_for(route.alias).authority_identity != route.authority_identity or (
                 context is not None and context.scope.model != route.alias
             ):
                 raise PermissionError("The model/account route changed before dispatch.")
             request.extensions["taskonaut_route"] = route
-        if route is not None and route.transport == "openai_subscription":
-            from .inference_routes import SUBSCRIPTION_BASE
-            if str(request.url) != SUBSCRIPTION_BASE + "/responses" or request.method != "POST":
-                raise PermissionError("Unsupported subscription operation.")
+        if route is not None:
             body = json.loads(request.content)
             if not isinstance(body, dict) or body.get("model") != route.model:
-                raise PermissionError("The subscription model route changed.")
+                raise PermissionError("The model route changed.")
         generation = request.method == "POST" and request.url.path.rstrip("/").endswith(
-            ("/responses", "/responses/compact", "/chat/completions")
+            ("/responses", "/responses/compact", "/chat/completions", "/decisions")
         )
-        required = self.require_admission or (
+        required = self.require_admission or (route is not None and route.protocol == "decisions") or (
             context is not None and context.database.settings.product_mode == "existing"
         )
         if not generation:
@@ -742,7 +739,12 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                 response = await self.transport.handle_async_request(proxied)
                 if response.headers.get("x-taskonaut-inference-denied") == "1":
                     from .product_inference import InferenceAdmissionError
-                    context.admission_error = InferenceAdmissionError("Product broker admission refused.")
+                    basis = response.headers.get("x-taskonaut-inference-basis", "other")
+                    if basis not in {"standing_budget", "incomplete_coverage"}:
+                        basis = "other"
+                    context.admission_error = InferenceAdmissionError(
+                        "Product broker admission refused.", basis=basis,
+                    )
                 return response
             try:
                 await service.admit(request, capture)
@@ -797,11 +799,12 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
             ))
         dispatched = False
         try:
-            if route is not None and route.transport == "openai_subscription":
-                if settings is None or route.account is None:
-                    raise PermissionError("Subscription account authority is unavailable.")
-                request.headers.pop("authorization", None)
-                request.headers.update(await settings.subscription_store(route.account).headers())
+            if service is not None and not service.remote:
+                try:
+                    await service.verify_gateway_model(context.scope)
+                except Exception as error:
+                    context.admission_error = error
+                    raise
             # Trace context is internal correlation, never a provider header.
             for header in ("traceparent", "tracestate", "baggage"):
                 request.headers.pop(header, None)

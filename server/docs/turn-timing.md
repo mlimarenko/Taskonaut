@@ -10,7 +10,7 @@ Temporal, ingress, and delivery measurements.
 
 ## Capture and inspect
 
-From the repository root, use the project's installed Python environment and an
+From `server/`, use the project's installed Python environment and an
 authorized Temporal connection. Obtain the **turn ID** from the session's
 `/api/sessions/{session_id}` response or the Performance report. A session can
 contain several turns; its URL alone is not a turn ID.
@@ -23,7 +23,7 @@ them through your existing secret manager or an authorized production shell.
 ```sh
 # Replace this example UUID with the slow turn's ID.
 TURN_ID=11111111-1111-4111-8111-111111111111
-uv run python scripts/trace_turn.py --turn-id "$TURN_ID" \
+uv run --no-sync python scripts/trace_turn.py --turn-id "$TURN_ID" \
   --output ".data/turn-traces/$TURN_ID"
 ```
 

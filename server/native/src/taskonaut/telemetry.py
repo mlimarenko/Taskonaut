@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
 from opentelemetry import context, trace
 from opentelemetry.context import Context
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from starlette.requests import ClientDisconnect
 from temporalio import workflow
 from temporalio.contrib.opentelemetry import TracingInterceptor, TracingWorkflowInboundInterceptor
 from temporalio.contrib.opentelemetry.workflow import completed_span
@@ -285,10 +286,13 @@ class RequestTracing:
     access record; a failed request adds one `exception` record next to it.
     """
 
-    def __init__(self, app, owned_tracer: SafeTracer, *, role: str = ""):
+    def __init__(
+        self, app, owned_tracer: SafeTracer, *, role: str = "", report_internal_error: Callable[[], None] | None = None,
+    ):
         self.app = app
         self.tracer = owned_tracer
         self.role = role
+        self.report_internal_error = report_internal_error
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
@@ -303,13 +307,15 @@ class RequestTracing:
         method = scope.get("method", "")
         started = time.monotonic()
         status = 500
+        response_started = False
         with self.tracer.start_as_current_span(
             "taskonaut.http.request", context=parent, kind=trace.SpanKind.SERVER,
             attributes={"http.request.method": method},
         ) as span:
             async def traced_send(message):
-                nonlocal status
+                nonlocal status, response_started
                 if message["type"] == "http.response.start":
+                    response_started = True
                     status = int(message["status"])
                     span.set_attributes({
                         "http.route": _route(scope), "http.response.status_code": status,
@@ -333,7 +339,16 @@ class RequestTracing:
                     deduplicate=True, route=route, method=method, **exception_fields(error),
                 )
                 self._access(method, route, 500, started, level="error")
+                if (
+                    self.report_internal_error is not None
+                    and not response_started
+                    and isinstance(error, Exception)
+                    and not isinstance(error, ClientDisconnect)
+                ):
+                    _safe_call(self.report_internal_error)
                 raise
+            if self.report_internal_error is not None and response_started and status == 500:
+                _safe_call(self.report_internal_error)
             if status >= 500:
                 span.set_status(trace.StatusCode.ERROR)
                 message = f"HTTP {status}"

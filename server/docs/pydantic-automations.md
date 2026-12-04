@@ -136,6 +136,49 @@ The receiver URLs remain `/hooks/automations/{id}/{provider}` and
 `app.automation_webhook_auth.verify_webhook`; both engines use the same pure
 signature, timestamp, body-limit and delivery-deduplication contract.
 
+### GitLab project events
+
+On the graph's **Inputs** tab, choose the organization GitLab connection, the
+event, the project path and its numeric GitLab project ID. Use the same event
+filters in the automation. An automation's GitLab receiver is bound to one
+connection; use different automations for separate GitLab installations.
+Configure its receiver, add the URL and signing credential to that GitLab
+project's Webhooks settings, and enable the required event types. An existing
+GitLab receiver without a connection binding needs explicit reauthorization;
+enrolling a connection alone does not activate anything.
+
+To start on a request in a comment, select **MR comment** and enter the exact
+`@username`. The mention must be in the prose of a new comment on an open MR,
+not in code, a quote or a link. Edits, system notes, bot comments and comments
+authored by the mentioned account do not match that filter. GitLab deliveries
+from a different installation or project are ignored.
+Repeated deliveries of the same note in the receiver's retention window do not
+start another run, even if the delivery IDs differ. The graph receives the MR
+ID, IID, head SHA and note ID; none of them authorize a tool or a write.
+
+### Mapped webhook input
+
+Declare a generic webhook on the graph's **Inputs** tab. In the corresponding
+automation use the same event, paths and types, then configure its receiver and
+enable it. The published graph pins the entry and model; the receiver secret
+authenticates the source. A field in an incoming request cannot select a graph,
+entry or connection.
+
+The mapping names paths in the incoming JSON object, not expressions. For
+example, `item/version` addresses `["item", "version"]`. Configure one path each
+for the event, object ID and version; the event must exactly match the configured
+event name. Use stable object IDs and versions. Each projected value has an
+input name and a type (`string`, `integer` or `boolean`); the graph can reference
+it as an input binding. Missing values and type mismatches are rejected rather
+than coerced. Unselected body fields are not forwarded.
+
+The receiver acknowledges after recording the event. Choose `200` for senders
+that require it or `202` for asynchronous acknowledgement. Sending the same
+object version with the same mapped values returns `duplicate` without a new
+turn; a change to those values under the same object and version returns `409`.
+A new version is subject to the automation's overlap and rate policy. An
+acknowledgement records delivery, not completion of the run.
+
 ## Migration and admission
 
 Migration captures the owner's authenticated original grant, increments the
@@ -176,6 +219,64 @@ captured connection IDs, never provider names or a fresh owner grant. Explicit
 owner enable/migrate can authorize new selections. Native session/turn creation
 and canonical occurrence receipts share one transaction.
 
+### Declared graph entry steps
+
+A published revision may declare external starts beside its dialog entry. Each
+declaration names one exact source: `schedule` carries the trusted `Timing`,
+`event` carries the exact connection/grant ID and the authorized `EventTrigger`,
+and `api` names only itself. A revision without declarations keeps the
+historical dialog entry for every source, so existing serial automations are
+unchanged.
+
+Admission selects the step from the trusted source, never from a request field:
+
+- The dialog always starts at `entry_node_id`.
+- A scheduled occurrence matches the declaration with the automation's own
+  trigger `Timing`; the editor does not promise a schedule the automation does
+  not use. A caller without an authorized `Timing` — the interval settings
+  automation — is refused when the revision declares schedule entries; it does
+  not select a declaration by being the only one.
+- A stored dialog model override belongs to the dialog source only. A declared
+  external source keeps its published step model even when it starts at the
+  same node, and an explicit selection for that source is refused.
+- A connected event matches one declaration whose `connection_id` is the
+  connection confirmed by verified ingress and whose event equals the authorized
+  trigger. A mapped webhook matches its exact authored event without a
+  connection. It cannot reach an instance-bound entry. A payload field, a
+  sibling account, a full grant list or an API call never selects another
+  source's step.
+- The API run (`/api/product/runs`) starts only at an `api` declaration; its
+  body rejects an entry field. A retry returns the original turn only when
+  the payload and the server-verified source match. A conflicting key or a
+  receipt that predates source binding returns `409` without starting another
+  turn. Look up the original run rather than submitting it with a new key.
+
+The immutable revision keeps its own `entry_node_id` and declarations. Only the
+admitted entry is stored, in the run and its first visit, and the admitted
+manifest is checked against the publication digest on reload. A stored
+selection whose route is no longer authorized fails with `409` instead of
+silently becoming the publication's model.
+
+### Remediation review
+
+The pilot prepares MRs only for GitLab project `68`,
+`piping-space/products/taskonaut`. Use a dedicated project write connection.
+The host derives the isolated branch from the finding identity and rechecks
+the current default SHA before either GitLab write. The process cannot merge
+or deploy.
+
+Use the saved current-default Trivy report or a separate read-only SonarQube
+connection. For SonarQube select `piping-space_products_taskonaut`, the main
+branch, the exact revision and one issue key in the published graph. The pilot
+accepts Python `S1192` and `S3776` maintainability issues. An approved update
+can touch only the reported file and must fit the normal graph input bounds.
+Both write steps recheck the saved analysis and issue. The MR includes the
+canonical issue link.
+
+Another run cannot acquire the same finding reservation. An unresolved write
+never dispatches again. Keep schedules paused until the selected project and
+one review MR have been accepted.
+
 Repository selections are resolved to permanent GitHub IDs during explicit
 create/update/migrate/enable, outside the canonical writer transaction. Public
 lookup is anonymous; selected GitHub lookup must retain the original exact
@@ -212,15 +313,17 @@ FunctionToolset execution, replay, canonical encrypted connection rows, and
 synthetic principals. These checks supplement deployed-application proof with
 the configured real provider; they do not replace it.
 
-The workspace adapter supports validated environment images and bare repository
-checkout through `ProductConnections.prepare_repository`. Missing preparation
-support is an explicit blocker. Public checkout does not borrow credentials;
-private checkout and private environments require the selected current GitHub
-repository grant. The prepared-image path passed an actual Temporal/model/Modal
-automation with an exported marker and exact Git HEAD from a real validated
-snapshot. Its canonical environment inputs were seeded after the real image
-verification; the environment creation/build UI was not part of that proof.
-`mode=demo` is explicitly unsupported by this Modal execution adapter.
+`SANDBOX_PROVIDER` accepts only `runner`. For a task that does not need a
+computer, select `environment_id="none"` and no repository. A repository
+checkout requires an assigned prepared runner. Public checkout does not borrow
+credentials; private checkout requires the selected GitHub repository grant.
+The runner cannot restore a retained environment image, even if the build is
+marked `ready` and has a snapshot ID. Selecting that image does not provision a
+computer.
+
+The stored definition accepts `mode="modal"` or `mode="demo"`. Only `modal` is
+admitted for execution; `demo` returns `execution_mode_not_supported`. Neither
+value selects the workspace provider.
 
 `automation_webhook_setup` accepts only an opaque native
 `credential_request_id`. The current request must resolve to a non-expiring,
@@ -231,51 +334,13 @@ revision, ownership and persisted surface are rechecked in the same transaction.
 The canonical receiver write and effect confirmation commit together. Neither
 the tool result nor the operation/effect receipt contains the secret.
 
-The tool is exposed when `product_secrets.execution` is configured. The assembled
-agent also needs `product_credential_tools.capability(execution)` and the native
-request-resolution UI/API to obtain a handle. A real PostgreSQL and Temporal
-regression exercises request, defer, resolve, native resume, receiver
-configuration and replay without a second mutation. This is supplementary to a
-deployed agent credential proof. The actual CUA form subsequently passed
-organization/persistent selection, native resume, real-model receiver setup,
-confirmed receipt, encrypted storage and no secret in chat/activity. The
-receiver remained paused; invalid signatures were refused and repeated valid
-delivery was deduplicated.
-
-An isolated actual-app rehearsal used baseline
-`2f6823623d8eaec6eb9afdb7009fa3c13f377ee5` and a source snapshot of the candidate.
-The baseline created an active canonical/Temporal schedule. The baseline process
-was stopped before native migration. Native activation acknowledged the old
-schedule's pause, retained the same definition/owner, and created no legacy
-execution rows. A real Temporal once trigger and signed local webhook each
-completed on the configured real gateway/model and Modal; duplicate delivery
-created no second occurrence. Downloaded artifacts contained the independently
-checked results `15` and `5040`. Both shell receipts were confirmed, and all six
-inference responses had explicitly recorded actual costs. This proof covers
-base-tool automations; it does not claim a live remote-provider webhook, mapped
-Slack delivery, or remote provider write was exercised. A subsequent native
-session-message trigger also completed with an exported `81`; retrying the
-source message created no additional occurrence.
-An actual public-repository automation also resolved and saved the permanent
-repository ID, ran from a Temporal once schedule without a selected GitHub
-credential, and exported the independently checked README and Git HEAD.
-
-After refreshing the isolated backend snapshot with the final authorization
-changes, a real model turn for an explicitly synthetic, locally enrolled
-individual listed, created and previewed a paused automation. The canonical
-owner was preserved and `automation_create` had a confirmed receipt. The same
-request under shared-password authentication was refused without creating a
-definition or leaving a pending effect. This checks the actual product identity
-adapter and tool policy; it is not evidence of a real Google SSO login.
+The tool is exposed when `product_secrets.execution` is configured. The
+assembled agent also needs `product_credential_tools.capability(execution)` and
+the native request-resolution UI/API to obtain a handle. Setup does not register
+a remote provider webhook, leaves the receiver paused, refuses invalid
+signatures and deduplicates repeated valid delivery.
 
 The tests use isolated local resources. Passing them does not by itself qualify
-a production cutover.
-
-An actual credential approval after a roughly thirty-minute wait exposed a
-separate core recovery gap: the Modal computer had expired, and the resumed
-turn failed before receiver setup. The workflow currently skips computer
-snapshot settlement for deferred results and does not restore `Session.snapshot`
-when the old reference is unavailable. The normal credential proof used a fresh
-task within the existing idle lifetime; it does **not** qualify long human waits.
-The workflow/runtime owner must close that checkpoint/recovery gap before full
-durable approval readiness is claimed. No idle timeout was increased.
+a production cutover. Source tests also do not prove a live remote-provider
+webhook, mapped Slack delivery, a remote provider write, or recovery after a long
+human wait; those remain deployment checks.

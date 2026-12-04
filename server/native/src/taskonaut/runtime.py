@@ -13,6 +13,8 @@ from temporalio.client import Client
 from .agent import inference_models, make_agent
 from .contracts import RunScope
 from .database import Database
+from .gateway_catalog import GatewayCatalogError, fetch_gateway_models
+from .inference_routes import InferenceRoute
 from .security import Security
 from .settings import Settings
 from .storage import ObjectStore, encrypted_converter
@@ -54,6 +56,7 @@ class Runtime:
         self.security = Security(settings.master_key)
         self.objects = ObjectStore(settings, self.security)
         self.database = Database(settings, self.security)
+        self.database.graphs.live_model_routes = self.visible_model_routes
         from .artifact_materialization import ArtifactMaterialization
         self.artifact_materialization = ArtifactMaterialization(self)
         self.database.artifact_materialization = self.artifact_materialization
@@ -123,9 +126,38 @@ class Runtime:
         self.durability: TemporalDurability[RunScope]
         self.models: dict[str, Model] = {}
         self._models_owned = False
+        self._catalog_injected = False
+        self._catalog_unavailable = False
         from .lens import Lens
         self.lens = Lens(settings)
         self.database.tracer = self.lens.tracer
+
+    async def _gateway_model_ids(self) -> tuple[str, ...]:
+        if (
+            self.product_config is not None and self.product_config.role == "worker"
+            and self.product_inference is not None and self.product_inference.remote
+            and not self.settings.gateway_key
+        ):
+            from .catalog_provisioning import read_provisioned_models
+            return read_provisioned_models(self.settings)
+        if not self.settings.gateway_url and not self.settings.gateway_key:
+            return ()
+        return await fetch_gateway_models(self.settings.gateway_url, self.settings.gateway_key)
+
+    async def provision_gateway_catalog(self) -> None:
+        """Bind this role's public model IDs without starting services or admitting inference."""
+        self.settings.provision_models(await self._gateway_model_ids())
+
+    async def visible_model_routes(self, role: str) -> list[InferenceRoute]:
+        """Only offer models registered by this runtime and still visible to its gateway key."""
+        if self._catalog_unavailable:
+            raise GatewayCatalogError("This runtime could not provision its model catalog.")
+        routes = [self.settings.route_for(alias) for alias in self.settings.models]
+        authorized = [route for route in routes if role in route.roles]
+        if self._catalog_injected or not authorized:
+            return authorized
+        current = set(await self._gateway_model_ids())
+        return [route for route in authorized if route.model in current]
 
     async def start(
         self, *, models: dict[str, Model] | None = None,
@@ -155,8 +187,24 @@ class Runtime:
                 await self.product_inference.start(
                     recovery=bool(self.product_config and self.product_config.role == "standalone"),
                 )
-            self.models = models or inference_models(self.settings)
-            self._models_owned = not models
+            self._catalog_injected = models is not None
+            self._catalog_unavailable = False
+            if models is None:
+                try:
+                    await self.provision_gateway_catalog()
+                except GatewayCatalogError:
+                    if self.product_config is not None and self.product_config.role in {"worker", "broker"}:
+                        raise
+                    # The editor and saved conversations stay available during
+                    # a gateway outage, without admitting unregistered models.
+                    self.settings.provision_models(())
+                    self._catalog_unavailable = True
+            else:
+                ids = (tuple(route.model for route in self.settings.model_routes if route.alias in models)
+                       if self.settings.model_routes else tuple(models))
+                self.settings.provision_models(ids)
+            self.models = inference_models(self.settings) if models is None else models
+            self._models_owned = models is None
             product_capabilities: list[AbstractCapability[RunScope]] = []
             if self.product_automations is not None:
                 from .product_automation_tools import capability

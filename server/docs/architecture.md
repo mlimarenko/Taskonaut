@@ -33,9 +33,10 @@ flowchart LR
 4. Activities recheck authority. An approved tool cannot restore a revoked grant.
    Unknown external effects retain durable receipts; automatic retry cannot silently
    repeat an uncertain write. Credentials remain on trusted host services.
-5. Accepted answers and deferred questions are saved before the computer snapshot
-   settles. The UI receives events and reads durable state. Saved outputs survive
-   the live computer; eligible cold continuations restore verified filesystem images.
+5. Accepted answers and deferred questions are saved before workspace settlement.
+   Runner settlement checks the existing scoped workspace and warns if availability
+   cannot be verified. Saved downloads remain separate from runner storage; no
+   filesystem snapshot or replacement is created by settlement.
 
 `native/src/taskonaut/agent.py` composes the agent; `workflow.py` owns the workflow
 adapter, and `worker.py` registers it. `product_*` modules adapt canonical product
@@ -120,13 +121,12 @@ read is not another execution attempt. Conditional evidence updates preserve
 dispatch, acknowledgement and manual annotations. Reconciliation never retries
 a mutation or guesses a missing creation identity from matching content.
 
-`answer_settlement.py` owns result acceptance, checkpoint capture/publication and
-completion after failure or Stop. Its snapshot adapter keeps Modal calls outside
-database transactions and lets tests control capture through the same interface.
-Publication checks current authority and the exact checkpoint source under the
-existing locks. `Database` and Temporal activities forward settlement calls;
-`workspace_recovery.py` owns checkpoint formats, validation and cold restoration.
-Activity identities, ordering and historical snapshot formats remain compatible.
+`answer_settlement.py` owns result acceptance and completion after failure or Stop.
+Runner settlement checks current authority and the workspace binding around an
+availability observation. `Database` and Temporal activities forward settlement
+calls; `workspace_recovery.py` validates retained workspace identity on recovery
+preparation. Historical computer capture and automatic restoration are disabled.
+See [prepared runner workspace continuity](pydantic-workspace-recovery.md).
 
 ## Engineering acceptance
 
@@ -231,10 +231,10 @@ An accepted coverage opinion alone cannot substitute for reads. Object I/O stays
 before the final Goals authority lock. Superseded inputs and versions cannot reuse
 the old receipts. Research needs no Git SHA, provider request, MR or deployment.
 
-Runtime policy must pin the expected target,
-artifact identity and source SHA; there is no authenticated runtime observation
-producer yet, so runtime candidates remain blocked. Ordinary goals retain their
-existing completion behavior. The typed goal API exposes the bound candidate,
+For `taskonaut:self`, runtime policy pins the target, artifact and source SHA.
+The [operator verification command](runtime-verification.md) admits a private
+observation; the host checks the retained artifact's size and digest.
+Ordinary goals retain their existing completion behavior. The typed goal API exposes the bound candidate,
 pending state, blockers, advisories and immutable receipt references.
 
 ## Roles and data
@@ -248,8 +248,8 @@ The worker also owns authenticated computer and browser commands and the shared
 display stream. The split proxy routes `/api/sessions/{id}/computer`,
 `/api/sessions/{id}/browser` and `/api/sessions/{id}/computer/stream` to that
 existing role; the API role rejects those same route families. Other session
-routes, including browser-login answers, remain on API. This keeps Docker daemon
-access on the workspace owner rather than mounting its socket into API or broker.
+routes, including browser-login answers, remain on API. The worker uses the
+assigned runner; API and broker do not need a Docker socket.
 HTTP identity/CSRF checks and WebSocket origin, authority and human-control fences
 remain on their original endpoints. Streams close on the worker's existing
 quiescence signal before retirement. Standalone uses the same handlers in process.

@@ -12,6 +12,8 @@ from typing import Any, Literal
 from app.connector_errors import ConnectorError
 from app.connector_outcomes import Basis, ConnectorObservation, Outcome
 from app.piping_mcp import MCP_OPERATION
+from app.planfix import COMMENT_OPERATION
+from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
 from pydantic_ai.exceptions import ToolFailed
@@ -22,18 +24,26 @@ from .contracts import RunScope
 from .database import Database
 from .models import Effect, Turn, User, now
 
-OPERATIONS = frozenset({"gitlab_create_commit", "gitlab_create_merge_request", "gitlab_update_merge_request",
+OPERATIONS = frozenset({"gitlab_create_commit", "gitlab_remediation_commit",
+                        "gitlab_play_review_job",
+                        "gitlab_create_merge_request", "gitlab_remediation_merge_request",
+                        "gitlab_update_merge_request",
                         "gitlab_comment_merge_request", "gitlab_merge_merge_request",
                         "gitlab_create_release", "gitlab_api_write", "youtrack_article_create",
                         "youtrack_article_update",
-                        "youtrack_issue_create", "youtrack_issue_update", "youtrack_issue_comment",
+                         "youtrack_issue_create", "youtrack_issue_update", "youtrack_issue_comment",
+                         "youtrack_issue_find_or_create",
+                         COMMENT_OPERATION,
                         "sonarqube_quality_gate_select", "sonarqube_project_exclusions_set",
                          "ssh_file_write", "ssh_service_restart", "kubernetes_patch", "api_write",
                           MCP_OPERATION})
 # Reconcile reauthorizes a read of the same admitted grant, never the original write.
 RECONCILIATION_READS: dict[str, str] = {
+    "gitlab_play_review_job": "gitlab_job",
     "gitlab_create_commit": "gitlab_repository_branch",
+    "gitlab_remediation_commit": "gitlab_repository_branch",
     "gitlab_create_merge_request": "gitlab_merge_request",
+    "gitlab_remediation_merge_request": "gitlab_merge_request",
     "gitlab_update_merge_request": "gitlab_merge_request",
     "gitlab_comment_merge_request": "gitlab_merge_request",
     "gitlab_merge_merge_request": "gitlab_merge_request",
@@ -44,6 +54,8 @@ RECONCILIATION_READS: dict[str, str] = {
     "youtrack_issue_create": "youtrack_issue_read",
     "youtrack_issue_update": "youtrack_issue_read",
     "youtrack_issue_comment": "youtrack_issue_read",
+    "youtrack_issue_find_or_create": "youtrack_issue_read",
+    COMMENT_OPERATION: "planfix_task_comments",
     "sonarqube_quality_gate_select": "sonarqube_project_status",
     "sonarqube_project_exclusions_set": "sonarqube_project_status",
     "ssh_file_write": "ssh_identity",
@@ -72,6 +84,9 @@ class ConnectorBinding(BaseModel):
     run_id: str
     call_id: str
     input_id: str | None
+    # The host continuation binds the one origin frontier explicitly. Ordinary
+    # model/graph receipts leave it empty and keep their prior identity.
+    input_turn_id: str = ""
 
     def effect_id(self) -> str:
         return hashlib.sha256(f"{self.scope.turn_id}:{self.run_id}:{self.call_id}".encode()).hexdigest()
@@ -94,7 +109,7 @@ class ConnectorEvidence(BaseModel):
     binding: ConnectorBinding
     requester_auth_version: int
     requester_role: str
-    phase: Literal["reserved", "dispatch_claimed"] = "reserved"
+    phase: Literal["reserved", "dispatch_claimed", "confirmed"] = "reserved"
     dispatch: ConnectorDispatch | None = None
     acknowledgement: dict[str, Any] | None = None
     observations: list[ConnectorObservation] = []
@@ -148,7 +163,7 @@ async def _require_retired_launches_clear(database: Database, db: AsyncSession) 
                     or (scope.session_id, scope.turn_id, scope.actor_id)
                     != (row.session_id, row.turn_id, row.actor_id)):
                 raise ValueError("Unexpected retired launch binding.")
-        except Exception:
+        except (ToolFailed, InvalidToken, ValueError):
             raise ConnectorError(
                 "A retired Piping launch has unreadable retained authority.",
                 code="retired_launch_hold", dispatched=False,
@@ -174,6 +189,8 @@ class ConnectorEffect:
         # The pre-dispatch authorization records the exact canonical target,
         # effect and inputs digest of this dispatch for an in-transaction recheck.
         self.claim_fence: tuple[str, str, str] | None = None
+        self.once_fence: tuple[str, str, str, str] | None = None
+        self.delivery_constraint: dict[str, Any] | None = None
         self.loop = asyncio.get_running_loop()
         self.before: dict[str, Any] | None = None
         self.desired: dict[str, Any] | None = None
@@ -211,9 +228,10 @@ class ConnectorEffect:
         actor = await self.database.user(self.binding.scope.actor_id)
         if actor.auth_version != value.requester_auth_version or actor.role != value.requester_role:
             raise PermissionError("The connector requester's original role authority changed.")
+        authority_turn = self.binding.input_turn_id or self.binding.scope.turn_id
         async with self.database.sessions() as db:
-            current_input = await self.database.goals.acceptance_input_frontier(db, self.binding.scope.turn_id)
-        if current_input != (self.binding.input_id or self.binding.scope.turn_id):
+            current_input = await self.database.goals.acceptance_input_frontier(db, authority_turn)
+        if current_input != (self.binding.input_id or authority_turn):
             raise PermissionError("New guidance superseded this connector operation's input.")
 
     async def prepare(self, before: dict[str, Any] | None, desired: dict[str, Any]) -> None:
@@ -225,6 +243,12 @@ class ConnectorEffect:
     async def _claim(self, method: str, path: str, payload: dict[str, Any], *, params: dict[str, Any] | None = None) -> None:
         if method not in {"POST", "PUT", "PATCH", "DELETE"}:
             raise ToolFailed("Invalid connector dispatch method.")
+        from .review_job_admission import REVIEW_JOB_OPERATION
+
+        if self.binding.operation == REVIEW_JOB_OPERATION and self.once_fence is None:
+            raise ToolFailed("A review job dispatch requires its permanent physical-job fence.")
+        if self.binding.operation == COMMENT_OPERATION and self.once_fence is None:
+            raise ToolFailed("A Planfix comment requires its permanent publication fence.")
         await self.authorize()
         if self.claim_fence is not None:
             target, effect, digest = self.claim_fence
@@ -244,6 +268,18 @@ class ConnectorEffect:
             value = self.validate(row)
             if row.state != "pending" or value.phase != "reserved" or self.desired is None:
                 raise ToolFailed("This connector call was already claimed or settled. It will never be resent.")
+            if self.once_fence is not None:
+                target, effect, intent, digest = self.once_fence
+                reservation = await self.database.target_claims.reserve_once(
+                    self.binding.scope, target=target, effect=effect, intent=intent, digest=digest, db=db,
+                )
+                if reservation.status != "reserved":
+                    if self.binding.operation == COMMENT_OPERATION:
+                        raise ConnectorError(
+                            "This Planfix comment intent is already reserved. No comment was resent.",
+                            code="already_reserved", dispatched=False,
+                        )
+                    raise ToolFailed("This target was already reserved for a dispatch. It will never be resent.")
             value.phase = "dispatch_claimed"
             value.dispatch = ConnectorDispatch.model_validate({
                 "method": method, "path": path, "payload": payload, "params": params,
@@ -258,10 +294,11 @@ class ConnectorEffect:
     async def acknowledge(self, value: dict[str, Any]) -> None:
         await self.native(self._record(ack=value))
 
-    async def observe(self, outcome: Outcome, basis: Basis, value: dict[str, Any] | None) -> None:
+    async def observe(self, outcome: Outcome, basis: Basis, value: dict[str, Any] | None,
+                      *, host_result: dict[str, Any] | None = None) -> None:
         await self.native(self._record(observation=ConnectorObservation(
             outcome=outcome, basis=basis, observed_at=now(),
-        ), readback=value))
+        ), readback=value, host_result=host_result))
 
     async def retain_host_result(self, result: Any) -> None:
         await self._record(host_result={"value": result})
@@ -287,11 +324,25 @@ class ConnectorEffect:
                         return  # A refusal cannot settle a previously claimed unknown operation.
                     value.observations.append(observation)
                     value.readbacks.append(readback)
+                    if observation.outcome == "confirmed" and value.phase == "reserved":
+                        # A write that resolved by reading an existing resource never
+                        # dispatched a mutation; settle the phase so a late reconcile
+                        # cannot overwrite the positive evidence with not_dispatched.
+                        value.phase = "confirmed"
                 if host_result is not None:
-                    if (row.state != "confirmed" or not value.observations
-                            or value.observations[-1].outcome != "confirmed"
-                            or value.host_result not in (None, host_result)):
+                    newly_confirmed = (
+                        observation is not None and observation.outcome == "confirmed"
+                        and value.phase in {"dispatch_claimed", "confirmed"}
+                        and row.state in {"pending", "failed"}
+                    )
+                    already_confirmed = (
+                        row.state == "confirmed"
+                        and any(item.outcome == "confirmed" for item in value.observations)
+                    )
+                    if not (newly_confirmed or already_confirmed):
                         raise ToolFailed("The confirmed connector result cannot be retained safely.")
+                    if value.host_result not in (None, host_result):
+                        raise ToolFailed("The confirmed connector result cannot be replaced.")
                     value.host_result = host_result
                 changes: dict[str, Any] = {"resolution": self.database.security.seal(value.model_dump_json())}
                 if (observation is not None and row.state in {"pending", "failed"}
@@ -377,6 +428,8 @@ async def reconcile_effect(database: Database, service: Any, user: User, identit
     effect = ConnectorEffect(database, identity, binding, name, arguments, authorize,
                              retained_fingerprint=fingerprint)
     value = await effect.retained()
+    if value.phase == "confirmed" and value.observations and value.observations[-1].outcome == "confirmed":
+        return EffectReconcileResult(effect_id=identity, observation=value.observations[-1])
     if value.phase != "dispatch_claimed" or value.dispatch is None:
         await effect.observe("not_dispatched", "refused", None)
     else:

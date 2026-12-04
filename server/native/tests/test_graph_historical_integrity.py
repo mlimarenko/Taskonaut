@@ -71,7 +71,7 @@ class HistoricalIntegrityTests(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
         self.sessions = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
-        self.route = SimpleNamespace(authority_identity="route", authorize=lambda role: None)
+        self.route = SimpleNamespace(authority_identity="route", protocol="responses", decision_bound=None, authorize=lambda role: None)
         self.database = SimpleNamespace(
             sessions=self.sessions,
             settings=SimpleNamespace(route_for=lambda alias: self.route),
@@ -176,8 +176,8 @@ class HistoricalIntegrityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(identity[:3], ("example", 1, revision.digest))
             self.assertTrue(await self.graphs.matches_request(db, "turn", revision, manifest))
             self.assertTrue(await self.graphs.compatible_steering(db, "turn", "turn"))
-            reference, selection = await self.graphs.inherited(db, "turn")
-            self.assertEqual((reference.id, reference.revision, selection), ("example", 1, None))
+            reference, selection, parameters = await self.graphs.inherited(db, "turn")
+            self.assertEqual((reference.id, reference.revision, selection, parameters), ("example", 1, None, {}))
             receipt = await self.graphs.launch(db, "turn")
             self.assertEqual(receipt.policy_digest, historical_digest(BASE_NODE if base else OLD_NODE))
             self.assertEqual(receipt.manifest_digest, identity[3])

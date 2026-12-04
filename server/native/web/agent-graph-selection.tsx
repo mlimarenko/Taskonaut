@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from "react"
-import { Button } from "@/components/ui/button"
+import { Button } from "@piping-space/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
-  getDefaultAgentGraph, getSessionAgentGraph, listModelCatalog, listPublishedAgentGraphs, selectSessionAgentGraph,
+  getDefaultAgentGraph, getSessionAgentGraph, listModelCatalog, listPublishedAgentGraphs,
   type GraphConfigurationInput, type GraphConfigurationOutput, type GraphReference, type ModelSelectionInput,
 } from "./generated/api"
-import { FixedModelLabel, ModelSelectionControl } from "./model-selection"
+import { FixedModelLabel } from "./model-selection"
 import {
-  availableGraphDraft, clearGraphDraft, graphChoices, readGraphDraft, resolveEntryChoice, selectGraphEntry, visibleGraphChoices,
+  clearGraphDraft, graphChoices, graphDraftStorageKey, graphRecoveryNeeded, graphSubmission, readGraphDraft, resolveAuthoredSelection,
+  resolveGraphSelection, selectGraphEntry, visibleGraphChoices, visibleGraphReference,
   writeGraphDraft, type DraftStorage, type GraphChoice, type GraphDraft,
 } from "./agent-graph-selection-state"
 import { useResource } from "./settings-state"
@@ -15,6 +16,15 @@ import { useI18n, InterfaceError, formatNumber } from "./i18n"
 
 function browserStorage(): DraftStorage | undefined {
   try { return typeof window === "undefined" ? undefined : window.localStorage } catch { return undefined }
+}
+
+/**
+ * An explicit new chat starts from the live workspace default. Drop the browser
+ * draft a previous Home visit left behind; incidental navigation and theme
+ * changes keep it so an in-progress Home selection survives.
+ */
+export function resetHomeGraphDraft(userId: string): void {
+  clearGraphDraft(browserStorage(), graphDraftStorageKey(userId))
 }
 
 /**
@@ -28,7 +38,8 @@ export async function loadGraphCatalog(sessionId: string | null, signal: AbortSi
   const selected = session?.data ?? workspace.data
   return {
     models: models.data, publications: publications.data, selected: selected.graph, persisted: selected.selection,
-    workspaceDefault: workspace.data.graph,
+    workspaceDefault: workspace.data.graph, instance: session?.data.instance ?? false,
+    parameters: session?.data.parameters ?? {}, youtrackIssue: session?.data.youtrack_issue ?? null,
   }
 }
 
@@ -58,21 +69,26 @@ export function useAgentGraphSelection(scope: string, sessionId?: string, enable
   })
   const [draft, setDraft] = useState<{ key: string; graph: GraphReference; selection: ModelSelectionInput | null } | null>(null)
   const [stored, setStored] = useState<{ key: string; value: GraphDraft | null }>(() => ({ key, value: readGraphDraft(browserStorage(), storageKey) }))
-  const [saveFailure, setSaveFailure] = useState<{ key: string; reason: unknown } | null>(null)
-  const [saving, setSaving] = useState(false)
   const saved = stored.key === key ? stored.value : null
-  // The catalog is per-account; an unavailable graph or model is not restored.
-  const restored = catalog.data && saved ? availableGraphDraft(saved, catalog.data.publications, catalog.data.models) : null
-  const chosen = draft?.key === key ? draft : restored ? { key, graph: restored.graph, selection: restored.selection } : null
-  const reference = chosen?.graph ?? initial?.graph ?? catalog.data?.selected ?? null
+  // Keep the exact draft even when its graph or model has disappeared.
+  const restored = saved
+  const chosen = catalog.data?.instance ? null : draft?.key === key ? draft : restored ? { key, graph: restored.graph, selection: restored.selection } : null
+  const reference = visibleGraphReference(Boolean(catalog.data?.instance), catalog.data?.selected, chosen?.graph, initial?.graph)
   const publication = catalog.data?.publications.find(item => item.graph.id === reference?.id && item.graph.revision === reference.revision)
-  const choices = catalog.data ? graphChoices(catalog.data.publications, catalog.data.models, reference, catalog.data.workspaceDefault) : []
-  // Precedence: a local draft, then the session's stored choice, then the graph's entry default.
-  const requested = resolveEntryChoice(chosen ? chosen.selection : null, Boolean(chosen),
-    catalog.data?.persisted, initial?.selection)
+  const retained = catalog.data
+    ? [catalog.data.selected, initial?.graph].filter((graph): graph is GraphReference => Boolean(graph))
+    : []
+  const choices = catalog.data ? graphChoices(catalog.data.publications, catalog.data.models, reference, catalog.data.workspaceDefault, retained) : []
+  // Precedence: an explicit draft selection, then the stored choice for its own
+  // exact graph, then the graph's entry default. A default is not a stored pin.
+  const requested = catalog.data?.instance ? catalog.data.persisted : resolveGraphSelection(reference, chosen, catalog.data?.selected ?? null, catalog.data?.persisted, initial)
+  const authored = catalog.data?.instance ? null : resolveAuthoredSelection(reference, chosen, initial)
   const selection = selectGraphEntry(publication, catalog.data?.models ?? [], requested)
   const { entry, canOverride, override, effective, supportedEntry, modelAvailable, effortSupported } = selection
-  const ready = Boolean(!catalog.loading && !catalog.error && selection.configuration)
+  // A graph-only conversation request sends no explicit model; the backend keeps
+  // the stored pin's override and does not re-pin the session.
+  const submission = graphSubmission(selection.configuration, selection.canOverride, authored)
+  const ready = Boolean(!catalog.loading && !catalog.error && submission)
   const remember = (value: GraphDraft | null) => {
     setDraft(value ? { key, ...value } : null)
     setStored({ key, value })
@@ -81,77 +97,38 @@ export function useAgentGraphSelection(scope: string, sessionId?: string, enable
     else clearGraphDraft(browserStorage(), storageKey)
   }
   const choose = (graph: GraphReference) => remember({ graph, selection: null })
-  /** A session keeps its own choice; a new session only carries the draft into admission. */
-  const persist = async (graph: GraphReference, next: ModelSelectionInput | null) => {
-    if (!sessionId) return
-    setSaving(true)
-    try {
-      await selectSessionAgentGraph({ path: { session_id: sessionId }, body: { graph, selection: next } })
-      if (draft?.key !== key) return
-      setSaveFailure(null)
-      catalog.refresh()
-    } catch (reason) {
-      // A rejected save keeps the visible draft so the failure is not a quiet reset.
-      setSaveFailure({ key, reason })
-    } finally {
-      setSaving(false)
-    }
-  }
-  const selectModel = (next: ModelSelectionInput) => {
-    if (!reference || !canOverride) return
-    remember({ graph: reference, selection: next })
-    void persist(reference, next)
-  }
-  const clearOverride = () => {
-    if (!reference) return
-    remember({ graph: reference, selection: null })
-    void persist(reference, null)
-  }
-  /** The started session now owns the choice; the Home draft must not outlive it. */
+  const chooseModel = (selection: ModelSelectionInput) => { if (reference) remember({ graph: reference, selection }) }
   const consumeDraft = () => remember(null)
   const admission = (): GraphConfigurationOutput => {
-    if (!ready || !reference || !selection.configuration) {
+    if (!ready || !reference || !submission) {
       const failure = catalog.error && catalogFailure.current?.key === key ? catalogFailure.current.reason : null
       if (failure instanceof Error) throw failure
       if (typeof failure === "string" && failure) throw new Error(failure)
       throw new InterfaceError("graphs.chooseBeforeSending")
     }
-    return selection.configuration
+    return submission
   }
   // A changed actor/session cannot leave another scope's graph choices rendered.
   useEffect(() => {
     setDraft(previous => previous?.key === key ? previous : null)
-    setSaveFailure(previous => previous?.key === key ? previous : null)
     setStored(previous => previous.key === key ? previous : { key, value: readGraphDraft(browserStorage(), storageKey) })
   }, [key, storageKey])
-  // Drop a stored choice the current catalog no longer offers, so it cannot return later.
-  useEffect(() => {
-    if (!storageKey || !saved || draft?.key === key || !catalog.data) return
-    if (availableGraphDraft(saved, catalog.data.publications, catalog.data.models)) return
-    setStored({ key, value: null })
-    clearGraphDraft(browserStorage(), storageKey)
-  }, [storageKey, key, draft, saved, catalog.data])
-  const saveError = saveFailure?.key === key ? saveFailure.reason : null
-  return { catalog, reference, publication, choices, entry, effective, override, canOverride, supportedEntry, modelAvailable, effortSupported, ready, choose, selectModel, admission,
-    saving, saveError, clearOverride, consumeDraft, dismissSaveError: () => setSaveFailure(null) }
+  return { catalog, reference, publication, choices, entry, effective, override, canOverride, supportedEntry, modelAvailable, effortSupported, ready, choose, chooseModel, admission, dialogEntry: Boolean(sessionId || draftKey),
+    consumeDraft }
 }
 
 type GraphReadiness = { tone: "status" | "alert"; text: string; action?: React.ReactNode }
 
-/**
- * Why the next graph-admitted request cannot start, with the one recovery it
- * needs: a catalog retry, or the setup path for an empty catalog. The composer
- * renders it once outside the collapsed parameters, so a hidden chooser cannot
- * hide a blocked send; the chooser itself renders inputs only. Server detail is
- * never repeated here.
- */
-export function AgentGraphSelectionNotice({ state, admin = false }: {
-  state: ReturnType<typeof useAgentGraphSelection>; admin?: boolean
+export function AgentGraphSelectionNotice({ state, admin = false, hiddenGraphIds = [] }: {
+  state: ReturnType<typeof useAgentGraphSelection>; admin?: boolean; hiddenGraphIds?: readonly string[]
 }) {
   const { t } = useI18n()
   const { catalog, reference, publication, choices, supportedEntry, modelAvailable, effortSupported } = state
+  // The notice and the selector must judge the same visible rows, so hidden
+  // plain alternatives cannot hide the admin recovery action.
+  const offered = visibleGraphChoices(choices, hiddenGraphIds, reference)
   const retry = <Button type="button" size="sm" variant="outline" onClick={catalog.refresh}>{t("graphs.retry")}</Button>
-  const setup = admin ? <Button type="button" size="sm" variant="outline" asChild>
+  const setup = admin ? <Button type="button" size="sm" asChild>
     <a href="#settings/agent-graphs" title={t("graphs.nonePublished")}>{t("graphs.configure")}</a>
   </Button> : undefined
   let readiness: GraphReadiness | null = null
@@ -161,70 +138,76 @@ export function AgentGraphSelectionNotice({ state, admin = false }: {
   else if (!data) return null
   else if (reference && !publication) readiness = {
     tone: "alert", text: `${t("graphs.selectedUnavailable")} · ${reference.id} · ${t("graphs.revision", { number: formatNumber(reference.revision) })}`,
-    action: choices.length ? undefined : setup,
+    action: graphRecoveryNeeded(reference, publication, offered) ? setup : undefined,
   }
-  else if (!choices.length) readiness = data.publications.length
+  else if (!offered.length) readiness = data.publications.length
     ? { tone: "alert", text: t("graphs.entryUnavailable"), action: setup }
     : { tone: "alert", text: admin ? t("graphs.nonePublished") : `${t("graphs.nonePublished")} ${t("graphs.askAdmin")}`, action: setup }
   else if (!reference) readiness = { tone: "alert", text: t("graphs.chooseBeforeSending") }
   else if (!supportedEntry) readiness = { tone: "alert", text: t("graphs.entryUnavailable") }
   else if (!modelAvailable) readiness = { tone: "alert", text: t("chat.modelUnavailable") }
   else if (!effortSupported) readiness = { tone: "alert", text: t("chat.effortUnavailableError") }
-  if (!readiness && !state.saveError) return null
-  return <>
-    {readiness ? <div role={readiness.tone} data-tone={readiness.tone} className="graph-selection-notice">
-      <span>{readiness.text}</span>{readiness.action}
-    </div> : null}
-    {state.saveError ? <div role="alert" data-tone="alert" className="graph-selection-notice">
-      <span>{t("graphs.saveSelectionFailed")}</span>
-      <Button type="button" size="sm" variant="ghost" onClick={state.dismissSaveError}>{t("graphs.dismiss")}</Button>
-    </div> : null}
-  </>
+  return readiness ? <div role={readiness.tone} data-tone={readiness.tone} className="graph-selection-notice">
+    <span>{readiness.text}</span>{readiness.action}
+  </div> : null
 }
 
-export function AgentGraphSelectionSummary({ state }: { state: ReturnType<typeof useAgentGraphSelection> }) {
-  const { t } = useI18n()
-  const { publication, reference, catalog } = state
-  if (catalog.error || !publication || !reference) return <span>{t("chat.requestOptionsShort")}</span>
-  return <span className="model-selection-graph-value model-selection-graph-summary">
-    <span className="model-selection-graph-name">{publication.definition.name}</span>
-    <small>{t("graphs.revision", { number: formatNumber(reference.revision) })}</small>
-  </span>
-}
-
-export function AgentGraphSelectionControl({ state, disabled = false, hiddenGraphIds = [] }: {
-  state: ReturnType<typeof useAgentGraphSelection>; disabled?: boolean; hiddenGraphIds?: readonly string[]
+export function AgentGraphSelectionControl({ state, disabled = false, hiddenGraphIds = [], compact = false }: {
+  state: ReturnType<typeof useAgentGraphSelection>; disabled?: boolean; hiddenGraphIds?: readonly string[]; compact?: boolean
 }) {
   const { t } = useI18n()
-  const { catalog, reference, publication, choices, effective } = state
-  if (catalog.error || !catalog.data || !choices.length) return null
+  const { catalog, reference, publication, choices, entry, effective } = state
+  if (catalog.error || !catalog.data) return null
+  if (!reference && !choices.length) return null
   const hidden = new Set(hiddenGraphIds)
   // The account's own hidden graphs leave this list; its exact current choice
   // and the workspace default stay, so a live selection is never replaced.
   const offered = visibleGraphChoices(choices, hiddenGraphIds, reference)
-  const revision = reference ? t("graphs.revision", { number: formatNumber(reference.revision) }) : null
-  const chosen = reference ? choices.find(choice => choice.graph.id === reference.id && choice.graph.revision === reference.revision) : undefined
-  const name = publication?.definition.name ?? (reference ? `${t("graphs.selectedUnavailable")} · ${reference.id}` : undefined)
-  const version = [revision, chosen?.workspaceDefault ? t("graphs.optionDefault") : null].filter(Boolean).join(" · ")
+  const current = reference
+    ? offered.find(choice => choice.graph.id === reference.id && choice.graph.revision === reference.revision)
+    : undefined
+  const selectable = offered.some(choice => choice.available)
+  const revision = reference ? `r${reference.revision}` : ""
+  const name = publication?.definition.name ?? reference?.id
+  const title = reference ? [name, revision, current?.workspaceDefault ? t("graphs.optionDefault") : null, publication ? null : t("graphs.unavailableShort")].filter(Boolean).join(" · ") : undefined
   return <div className="model-selection model-selection-graph">
-    <Select value={reference ? `${reference.id}:${reference.revision}` : "__none__"} disabled={disabled || catalog.loading} onValueChange={value => {
+    <Select value={reference ? `${reference.id}:${reference.revision}` : "__none__"} disabled={disabled || catalog.loading || !selectable} onValueChange={value => {
       const next = offered.find(choice => `${choice.graph.id}:${choice.graph.revision}` === value)
       if (next) state.choose(next.graph)
     }}>
-      <SelectTrigger className="model-selection-graph-trigger" aria-label={t("graphs.agentGraph")} title={name ? `${name} · ${version}` : undefined}>
-        <SelectValue placeholder={t("graphs.choose")}>{name && <span className="model-selection-graph-value">
-          <span className="model-selection-graph-name">{name}</span>
-          <small>{version}</small>
+      <SelectTrigger className="model-selection-graph-trigger"
+        aria-label={title ? `${t("graphs.process")}: ${title}` : t("graphs.process")}
+        title={title}>
+        <SelectValue placeholder={t("graphs.choose")}>{reference && <span className="model-selection-graph-value">
+          <span className="model-selection-graph-name">{compact ? name : `${t("graphs.process")}: ${name}`}</span>
+          <small>{revision}
+            {!compact && current?.workspaceDefault ? <span className="model-selection-default">
+              {t("graphs.optionDefault")}
+            </span> : null}
+            {publication ? null : <span className="model-selection-unavailable">{t("graphs.unavailableShort")}</span>}
+          </small>
         </span>}</SelectValue>
       </SelectTrigger>
-      <SelectContent className="model-selection-graph-menu">{!publication && <SelectItem value={reference ? `${reference.id}:${reference.revision}` : "__none__"} disabled>{reference ? t("graphs.selectedUnavailable") : t("graphs.choose")}</SelectItem>}
-        {offered.map(choice => <SelectItem key={`${choice.graph.id}:${choice.graph.revision}`} value={`${choice.graph.id}:${choice.graph.revision}`}>
-           {choice.name} · {t("graphs.revision", { number: formatNumber(choice.graph.revision) })}{choice.workspaceDefault ? ` · ${t("graphs.optionDefault")}` : hidden.has(choice.graph.id) ? ` · ${t("graphs.optionHidden")}` : ""}
-        </SelectItem>)}</SelectContent>
+      <SelectContent className="model-selection-graph-menu">
+        {offered.map(choice => <SelectItem key={`${choice.graph.id}:${choice.graph.revision}`} value={`${choice.graph.id}:${choice.graph.revision}`} disabled={!choice.available}>
+          <span className="model-selection-graph-option">
+            <span>{choice.name}</span>
+            <span className="model-selection-graph-option-meta">
+              {t("graphs.revision", { number: formatNumber(choice.graph.revision) })}
+              {choice.workspaceDefault
+                ? <span className="model-selection-default">{t("graphs.optionDefault")}</span>
+                : null}
+              {choice.available ? null : <span className="model-selection-unavailable">{t("graphs.unavailableShort")}</span>}
+              {choice.available && hidden.has(choice.graph.id) ? <span>{t("graphs.optionHidden")}</span> : null}
+            </span>
+          </span>
+        </SelectItem>)}
+      </SelectContent>
     </Select>
-    {state.canOverride && effective ? <>
-      <ModelSelectionControl models={catalog.data.models} value={effective} onChange={state.selectModel} disabled={disabled || state.saving} compact />
-      {state.override && <Button type="button" size="sm" variant="ghost" disabled={disabled || state.saving} onClick={state.clearOverride}>{t("graphs.useModel")}</Button>}
-    </> : effective ? <FixedModelLabel models={catalog.data.models} value={effective} /> : null}
+    {!compact && state.dialogEntry && entry ? <span className="model-selection-fixed" title={entry.id}>
+      {t("graphs.entryNode")}: {entry.label || entry.id}
+    </span> : null}
+    {!compact && entry?.kind === "decision" ? <span className="model-selection-fixed">{t("graphFields.decisionAlias")} · {entry.selection.model}</span> : null}
+    {!compact && effective ? <FixedModelLabel models={catalog.data.models} value={effective} /> : null}
   </div>
 }

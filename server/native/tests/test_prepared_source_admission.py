@@ -44,7 +44,7 @@ class PreparedSourceAdmissionTests(unittest.IsolatedAsyncioTestCase):
             'TASKONAUT_DATABASE_URL': os.environ['TSK724_TEST_POSTGRES_URL'],
             'TASKONAUT_PUBLIC_URL': 'https://example.invalid', 'OBJECT_STORAGE_BUCKET': 'fixture',
             'TEMPORAL_ADDRESS': 'localhost:7233', 'TEMPORAL_NAMESPACE': 'fixture',
-            'TASKONAUT_BUILD_SHA': 'a' * 40,
+            'TASKONAUT_BUILD_SHA': 'a' * 40, 'TASKONAUT_MODEL': 'fixture',
         }
         with patch.object(deployment.deployment_checks, 'check', new=AsyncMock(return_value={})):
             with self.assertRaises(ValueError):
@@ -73,7 +73,8 @@ class PreparedSourceAdmissionTests(unittest.IsolatedAsyncioTestCase):
             conn.execute(f'CREATE SCHEMA "{source}"')
         settings = Settings(_env_file=None, data_dir=tempfile.mkdtemp(prefix='tsk724-', dir=_TEST_TMP),
                             taskonaut_database_url=url, taskonaut_database_schema=source,
-                            taskonaut_native_schema=native, encryption_key=Fernet.generate_key().decode(),
+                            taskonaut_native_schema=native, agent_model='fixture',
+                            encryption_key=Fernet.generate_key().decode(),
                             session_secret=secrets.token_urlsafe(32),
                             workspace_password=secrets.token_urlsafe(32), auth_login_policy_bootstrap='local')
         config = ProductConfig('existing', 'standalone', url, source, native, 'verify',

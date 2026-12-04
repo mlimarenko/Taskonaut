@@ -40,7 +40,6 @@
     max-width: 100%;
   }
 }
-/* Graph chooser: one row per graph, names wrap before their supporting metadata. */
 .model-selection-graph { align-items: center; }
 .model-selection.model-selection-graph > .model-selection-graph-trigger {
   width: auto;
@@ -56,7 +55,22 @@
 }
 .model-selection-graph-value { display: grid; gap: 1px; min-width: 0; }
 .model-selection-graph-name, .model-selection-graph-value small { white-space: normal; overflow-wrap: anywhere; }
-.model-selection-graph-value small { color: var(--ui-muted); font-size: 12px; }
+.model-selection-graph-value small {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px;
+  color: var(--ui-muted); font-size: 12px;
+}
+.model-selection-default {
+  display: inline-flex; flex: none; align-items: center; gap: 3px;
+  color: var(--ui-primary); font-size: 12px; font-weight: 600; white-space: nowrap;
+}
+.model-selection-default > svg { flex: none; }
+.model-selection-unavailable { flex: none; color: var(--ui-danger); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.model-selection-graph-option { display: grid; gap: 2px; min-width: 0; }
+.model-selection-graph-option > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.model-selection-graph-option-meta {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px;
+  color: var(--ui-muted); font-size: 12px;
+}
 .model-selection-graph-menu[data-slot="select-content"] {
   min-width: min(var(--radix-select-trigger-width), var(--radix-select-content-available-width, 100vw - 16px), 360px);
   max-width: min(360px, var(--radix-select-content-available-width, 100vw - 16px));
@@ -84,7 +98,6 @@
   }
   .model-selection-graph-menu [data-slot="select-item"] { min-height: 44px; }
 }
-/* Request-readiness notice: one compact line outside the collapsed parameters. */
 .graph-selection-notice {
   display: flex;
   flex-wrap: wrap;
@@ -93,7 +106,7 @@
   min-width: 0;
   max-width: 100%;
   padding: 8px 12px;
-  border-radius: var(--ui-control-radius);
+  border-radius: var(--ui-radius-surface);
   background: var(--ui-danger-bg);
   color: var(--ui-danger);
   font-size: 12px;

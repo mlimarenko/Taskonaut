@@ -268,7 +268,7 @@ class DatabaseResumeTests(unittest.IsolatedAsyncioTestCase):
                 if self._testMethodName.startswith("test_approval") else {"kind": "question", "question": "What next?"})
         self.node = WaitNode(id="wait", label="Wait", wait=wait,
                              timeout_seconds=30, reason="Need input", outcomes=("satisfied", "timeout", "unavailable"))
-        successor = self._testMethodName.startswith(("test_successor", "test_guidance"))
+        successor = self._testMethodName.startswith(("test_successor", "test_guidance", "test_approval_history"))
         condition = ConditionNode(id="condition", label="Condition", predicate="True",
                                   outcomes=("true", "false", "missing", "error"))
         edges = [AgentEdge(id=f"edge{i}", source_node_id="wait", on_outcome=outcome,
@@ -440,6 +440,8 @@ class DatabaseResumeTests(unittest.IsolatedAsyncioTestCase):
     async def test_approval_positive_resumes_and_never_grants_effect(self):
         from pydantic_ai import DeferredToolResults
 
+        from taskonaut.agent_graph_wait import GraphWaits
+
         pending = ConversationTypeAdapter.validate_json(self.conversation).deferred_tool_requests
         call = pending.approvals[0]
         self.assertEqual(call.tool_name, "acknowledge_graph_wait")
@@ -447,11 +449,70 @@ class DatabaseResumeTests(unittest.IsolatedAsyncioTestCase):
             pending.build_results(approvals={call.tool_call_id: True}), mode="json",
         )
         turn = await self.database.resume(self.user, "session", "turn", "ack", results)
+        objects = ObjectStore(self.database.settings, self.security)
+        frontier = await self.database.graphs.frontier(turn.id, objects)
+        self.assertEqual((frontier.status, frontier.ready_visits), ("serial", ()))
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, turn.id)).status = "starting"
+        prepared = await self.database.prepare(turn.id)
+        self.assertEqual(prepared.scope.graph, self.scope.graph)
+        decision = await GraphWaits(self.database).advance(prepared.scope, turn.id)
+        self.assertEqual((decision.kind, decision.result.outcome), ("complete", "satisfied"))
+        conversation = await GraphWaitDeferred(self.database).conversation(prepared)
+        self.assertTrue(await self.database.graphs.complete(prepared.scope, decision.result, conversation, objects))
         async with self.database.sessions() as db:
             event = await db.scalar(select(Event).where(Event.identity == "graph-wait:turn:1"))
             state = json.loads(self.security.unseal(event.content))
             self.assertEqual((state["resolution"]["outcome"], state["resolution"]["turn_id"]), ("satisfied", turn.id))
             self.assertEqual(list(await db.scalars(select(Effect))), [])
+
+    async def test_approval_history_stays_on_the_answer_workflow(self):
+        from pydantic_ai import DeferredToolResults
+
+        from taskonaut.agent_graph_wait import GraphWaits
+        from taskonaut.history_handoff import AgentCheckpoint, load_history_checkpoint, save_history_checkpoint
+
+        pending = ConversationTypeAdapter.validate_json(self.conversation).deferred_tool_requests
+        results = TypeAdapter(DeferredToolResults).dump_python(
+            pending.build_results(approvals={pending.approvals[0].tool_call_id: True}), mode="json",
+        )
+        turn = await self.database.resume(self.user, "session", "turn", "ack", results)
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, turn.id)).status = "starting"
+        prepared = await self.database.prepare(turn.id)
+        decision = await GraphWaits(self.database).advance(prepared.scope, turn.id)
+        conversation = await GraphWaitDeferred(self.database).conversation(prepared)
+        objects = ObjectStore(self.database.settings, self.security)
+        self.assertFalse(await self.database.graphs.complete(prepared.scope, decision.result, conversation, objects))
+        successor = await self.database.graphs.begin(await self.database.prepare(turn.id), objects)
+        scope = successor.scope
+        self.assertEqual((scope.turn_id, scope.graph.run_id, scope.graph.visit), (turn.id, "turn", 2))
+        checkpoint = AgentCheckpoint(
+            prepared=successor,
+            conversation=ConversationTypeAdapter.dump_json(Conversation(conversation_id=scope.conversation_id)).decode(),
+            workspace=None, run_step=1, output_retries_used=0,
+        )
+        runtime = SimpleNamespace(database=self.database, objects=objects, security=self.security)
+        with patch("taskonaut.runtime.current", return_value=runtime):
+            saved = await save_history_checkpoint(checkpoint)
+            self.assertIsNotNone(saved.reference)
+            child = SimpleNamespace(workflow_id="taskonaut-root-visit:turn:2")
+            with patch("temporalio.activity.info", return_value=child), self.assertRaises(PermissionError):
+                await load_history_checkpoint(turn.id, saved.reference, check_caller=True)
+            own = SimpleNamespace(workflow_id=turn.workflow_id)
+            with patch("temporalio.activity.info", return_value=own):
+                with self.assertRaises(PermissionError):
+                    await load_history_checkpoint(turn.id, saved.reference, "foreign-parent", check_caller=True)
+                async with self.database.sessions() as db:
+                    self.assertIsNone(await db.scalar(select(Event.id).where(Event.kind == "history_segment")))
+                loaded = await load_history_checkpoint(turn.id, saved.reference, check_caller=True)
+        self.assertEqual(loaded.prepared.scope.graph, scope.graph)
+        self.assertEqual(loaded.prepared.scope.history_segment, scope.history_segment + 1)
+        async with self.database.sessions() as db:
+            receipt = await db.scalar(select(Event).where(
+                Event.identity == f"history_segment:{loaded.prepared.scope.root_run_id}",
+            ))
+            self.assertEqual((receipt.session_id, receipt.turn_id), ("session", turn.id))
 
     async def test_approval_expiry_uses_timeout_not_decline(self):
         from taskonaut.questions import expire_deferred_requests

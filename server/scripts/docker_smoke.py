@@ -1,4 +1,4 @@
-"""Check the real image using disposable volumes and synthetic credentials only."""
+"""Check the image's API and restart behavior in offline containers."""
 import argparse
 import json
 from pathlib import Path
@@ -32,6 +32,7 @@ with httpx.Client(base_url='http://127.0.0.1:8787') as client:
     assert client.get('/api/me').status_code == 401
     login = client.post('/api/login', json={'username':'admin','password':'synthetic-smoke-password'})
     login.raise_for_status()
+    assert client.post('/api/sessions', json={'title': 'Missing CSRF'}).status_code == 403
     client.headers['x-taskonaut-csrf'] = login.json()['csrf']
     sessions = client.get('/api/sessions'); sessions.raise_for_status()
     if not sessions.json():
@@ -74,7 +75,7 @@ def main():
     def start(suffix, volume, *environment, command=()):
         name = prefix + suffix
         containers.append(name)
-        docker('run', '-d', '--name', name, '-v', f'{volume}:/var/data',
+        docker('run', '-d', '--network', 'none', '--name', name, '-v', f'{volume}:/var/data',
                '-e', 'DATA_DIR=/var/data/taskonaut', '-e', 'WORKSPACE_PASSWORD=synthetic-smoke-password',
                *environment, args.image, *command)
         return name
@@ -86,15 +87,16 @@ def main():
             if docker('inspect', '-f', '{{.State.Running}}', name).stdout.strip() == 'false':
                 break
             time.sleep(.5)
-        raise RuntimeError('Server did not become healthy: ' + docker('logs', name).stderr)
+        logs = docker('logs', name)
+        raise RuntimeError('Server did not become healthy: ' + logs.stdout + logs.stderr)
 
     try:
         volume = prefix + '-data'; volumes.append(volume)
         docker('volume', 'create', volume)
-        docker('run', '--rm', '--entrypoint', python, '-v', f'{volume}:/var/data', args.image, '-c', SEED)
-        name = start('-app', volume, '-e', 'LITELLM_API_KEY=synthetic-not-used',
-                     '-e', 'LITELLM_API_BASE=http://127.0.0.1:9/v1',
-                     command=('taskonaut', 'dev', '--host', '0.0.0.0', '--port', '8787'))
+        docker('run', '--rm', '--network', 'none', '--entrypoint', python, '-v', f'{volume}:/var/data',
+               args.image, '-c', SEED)
+        name = start('-app', volume, '-e', 'TASKONAUT_PRODUCT_MODE=standalone',
+                     command=('taskonaut', 'serve', '--host', '127.0.0.1', '--port', '8787'))
         healthy(name)
         record(docker('exec', '--user', '10001:10001', name, python, '-c', VERIFY).stdout.strip())
         docker('stop', '--time', '30', name)

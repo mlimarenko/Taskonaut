@@ -1,10 +1,57 @@
-import type { ApiConnectionBody, ConnectionSettingsChangeWritable, KubernetesConnectionBody, SshConnectionBody } from "./generated/api"
+import type { ApiConnectionBody, ConnectionSettingsChangeWritable, KubernetesConnectionBody, PlanfixTokenConnectionWritable, SshConnectionBody } from "./generated/api"
 import { InterfaceError } from "./i18n"
 
 export type ScopedProvider = "ssh" | "kubernetes" | "api"
 const scopedProviders: readonly ScopedProvider[] = ["ssh", "kubernetes", "api"]
 export function isScopedProvider(value: string): value is ScopedProvider {
   return (scopedProviders as readonly string[]).includes(value)
+}
+
+const MAX_PLANFIX_PROJECTS = 100
+/** A positive project number that a JavaScript number can carry without rounding. */
+const PLANFIX_PROJECT = /^[1-9][0-9]{0,15}$/
+function checkedPlanfixProjects(projects: number[]): number[] {
+  if (projects.length < 1 || projects.length > MAX_PLANFIX_PROJECTS
+    || !projects.every(project => Number.isSafeInteger(project) && project > 0)) {
+    throw new InterfaceError("connections.invalidPlanfixProjects")
+  }
+  return projects
+}
+export function planfixProjectNumbers(value: string): number[] {
+  const values = [...new Set(value.trim().split(/[\s,]+/).filter(Boolean))]
+  if (values.length < 1 || values.length > MAX_PLANFIX_PROJECTS) {
+    throw new InterfaceError("connections.invalidPlanfixProjects")
+  }
+  const projects = values.map(item => Number(item))
+  if (!values.every((item, index) => PLANFIX_PROJECT.test(item)
+    && Number.isSafeInteger(projects[index]) && projects[index] > 0)) {
+    throw new InterfaceError("connections.invalidPlanfixProjects")
+  }
+  return checkedPlanfixProjects(projects)
+}
+
+/** A Planfix enrollment grants comment access only by explicit single-project consent. */
+export function planfixConnectionBody(baseUrl: string, credential: string, projects: number[], write = false): PlanfixTokenConnectionWritable {
+  const value = credential.trim()
+  if (!value) throw new InterfaceError("connections.tokenRequired")
+  const projectNumbers = checkedPlanfixProjects(projects)
+  if (write && projectNumbers.length !== 1) throw new InterfaceError("connections.planfixWriteOneProject")
+  const body: PlanfixTokenConnectionWritable = { base_url: baseUrl, token: value, project_numbers: projectNumbers }
+  if (write) body.write = true
+  return body
+}
+
+/** Planfix settings keep the saved token unless the operator supplies a replacement. */
+export function planfixSettingsBody(baseUrl: string, projects: number[], credential?: string): ConnectionSettingsChangeWritable {
+  const body: ConnectionSettingsChangeWritable = {
+    base_url: baseUrl, project_numbers: checkedPlanfixProjects(projects),
+  }
+  if (credential !== undefined) {
+    const value = credential.trim()
+    if (!value) throw new InterfaceError("connections.tokenRequired")
+    body.token = value
+  }
+  return body
 }
 
 export const kubernetesKinds = ["pod", "deployment", "statefulset", "daemonset", "job", "cronjob", "service", "ingress"] as const

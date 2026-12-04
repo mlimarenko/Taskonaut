@@ -12,6 +12,9 @@ from app.connector_errors import ConnectorError
 from app.gitlab import GitLab, redacted_evidence, source_capture
 from pydantic import ValidationError
 
+from taskonaut.agent_graph_contracts import DeterministicNode
+from taskonaut.agent_graph_service import AgentGraphs
+
 INSTANCE = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 
 
@@ -45,6 +48,52 @@ def repository_file_response(content, *, file_path='readme.txt', ref='main', com
 
 
 class AccountClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_raw_job_play_is_refused_before_dispatch(self):
+        async def credentials(_):
+            return {'base_url': 'https://git.example', 'token': 'fixture-token', 'account_scope': 'full'}
+
+        client = GitLab(SimpleNamespace(credentials=credentials))
+        client.lifecycle = Lifecycle()
+        paths = ('/projects/7/jobs/123/play', '/projects/group%252Frepo/jobs/0123/play/')
+        with patch.object(client, 'request') as request:
+            for path in paths:
+                with self.subTest(path=path):
+                    with self.assertRaises(ConnectorError) as caught:
+                        await adapter_call(client, 'gitlab_api_write', {'method': 'POST', 'path': path})
+                    self.assertFalse(caught.exception.dispatched)
+            request.assert_not_called()
+        self.assertEqual(client.lifecycle.events, [])
+
+    async def test_pipeline_reads_produce_deterministic_graph_results(self):
+        async def credentials(_):
+            return {'base_url': 'https://git.example.test', 'token': 'fixture-token', 'account_scope': 'full'}
+
+        pipeline = {'id': 42, 'project_id': 7, 'sha': 'a' * 40, 'status': 'success'}
+        adapter = GitLab(SimpleNamespace(credentials=credentials))
+
+        def respond(request):
+            self.assertEqual(request.method, 'GET')
+            if request.url.path == '/api/v4/projects/7/pipelines/42':
+                return httpx.Response(200, json=pipeline)
+            self.assertEqual(request.url.path, '/api/v4/projects/7/pipelines')
+            return httpx.Response(200, json=[pipeline], headers={'x-next-page': ''})
+
+        original = httpx.AsyncClient
+        transport = httpx.MockTransport(respond)
+        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
+            for operation, arguments, fields in (
+                ('gitlab_pipeline', {'project_id': '7', 'pipeline_id': 42}, pipeline),
+                ('gitlab_pipelines', {'project_id': '7', 'sha': pipeline['sha']}, {'items': [pipeline]}),
+            ):
+                with self.subTest(operation=operation):
+                    node = DeterministicNode(
+                        id='read', label='Read pipeline', operation=operation, grant_id=INSTANCE,
+                        outputs=tuple(fields), outcomes=('done',), success_outcome='done',
+                    )
+                    result = AgentGraphs.deterministic_result(node, await adapter_call(adapter, operation, arguments))
+                    self.assertEqual(result.outcome, 'done')
+                    self.assertEqual({key: result.data[key] for key in fields}, fields)
+
     async def test_encoded_repository_components_reach_fixed_origin(self):
         async def credentials(_):
             return {'base_url': 'https://git.example/install', 'token': 'fixture-token', 'account_scope': 'full'}

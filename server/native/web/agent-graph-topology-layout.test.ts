@@ -47,6 +47,18 @@ test("steps of one band keep their stored array order", () => {
   assert.ok(x(layout, "beta") < x(layout, "alpha"))
 })
 
+test("a join follows the longest fork even when a direct edge reaches it", () => {
+  for (const width of [320, 720]) {
+    const layout = layoutGraphTopology(
+      ["entry", "short", "long", "middle", "join"].map(node),
+      [edge("entry", "short"), edge("entry", "long"), edge("short", "join"), edge("long", "middle"), edge("middle", "join")],
+      "entry", width,
+    )
+    assert.ok(y(layout, "join") > y(layout, "middle"))
+    assert.ok(!overlaps(layout, "join", "middle"))
+  }
+})
+
 test("a disconnected block stays visible below the reachable steps and keeps its own order", () => {
   const layout = layoutGraphTopology(
     [node("entry"), node("next"), node("island"), node("island-next")],

@@ -1,15 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
-import { Tabs as TabsPrimitive } from "radix-ui"
 import { Activity, CheckSquare, ChevronLeft, File, Files, GitPullRequest, Maximize2, MessageSquare, Minimize2, Monitor, PanelRightClose, Plus, Search, Sparkles, Target, Terminal, X } from "lucide-react"
-import { Button, Input, Popover, PopoverContent, PopoverTrigger } from "@piping-space/ui"
+import { Button, Input, Popover, PopoverContent, PopoverTrigger, Tabs, TabsList, TabsTrigger, TabsContent } from "@piping-space/ui"
 import type { WorkspaceTab } from "./workspace-types"
 import { useI18n } from "./i18n"
+import { closeLayerOnEscape } from "./disclosure"
 import "./panel-tabs.css"
-
-export const PanelTabRoot = TabsPrimitive.Root
-export const PanelTabList = TabsPrimitive.List
-export const PanelTabTrigger = TabsPrimitive.Trigger
-export const PanelTabContent = TabsPrimitive.Content
 
 export type PanelState = { tabs: WorkspaceTab[]; activeId: string | null; visible: boolean; expanded: boolean }
 export const emptyPanelState: PanelState = { tabs: [], activeId: null, visible: false, expanded: false }
@@ -76,7 +71,7 @@ export function AddTabMenu({ onAdd }: { onAdd: (kind: AddTabKind) => void }) {
   const content = useRef<HTMLDivElement>(null)
   const filtered = choices.filter(item => `${item.label} ${item.description}`.toLowerCase().includes(query.toLowerCase()))
   return <Popover open={open} onOpenChange={value => { setOpen(value); if (value) setQuery("") }}>
-    <PopoverTrigger asChild><Button variant="ghost" size="icon-xs" aria-label={t("workspace.addPanelTab")} title={t("workspace.addTab")}><Plus size={17} /></Button></PopoverTrigger>
+    <PopoverTrigger asChild><Button className="panel-add" variant="ghost" size="icon-xs" aria-label={t("workspace.addPanelTab")} title={t("workspace.addTab")}><Plus size={17} aria-hidden="true" /></Button></PopoverTrigger>
     <PopoverContent ref={content} className="panel-add-menu" align="end" collisionPadding={12}>
       <label className="panel-add-search"><Search size={16} /><Input autoFocus aria-label={t("workspace.searchPanelTabs")} placeholder={t("workspace.search")} value={query} onChange={event => setQuery(event.target.value)}
         onKeyDown={event => { if (event.key === "ArrowDown") { event.preventDefault(); content.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus() } }} /></label>
@@ -100,16 +95,19 @@ export function PanelTabs({ state, dispatch, onAdd, children, returnFocus, onRet
 }) {
   const { t } = useI18n()
   const tablist = useRef<HTMLDivElement>(null)
+  const controls = useRef<HTMLDivElement>(null)
   const wasVisible = useRef(false)
   useEffect(() => {
     const restoringOverlay = !state.visible && wasVisible.current && onReturnFocus?.()
+    const opener = returnFocus?.current
+    const visibleHeaderAction = () => [...document.querySelectorAll<HTMLElement>(".topbar :is(.session-panel-toggle, .session-menu-trigger)")]
+      .find(button => button.getClientRects().length > 0)
     const target = state.visible
-      ? tablist.current?.querySelector<HTMLElement>('[aria-selected="true"]')
-      : wasVisible.current && !restoringOverlay ? (returnFocus?.current?.isConnected ? returnFocus.current : document.querySelector<HTMLElement>('.workspace-toggle')) : null
+      ? tablist.current?.querySelector<HTMLElement>('[aria-selected="true"]') ?? controls.current?.querySelector<HTMLElement>('.panel-add')
+      : wasVisible.current && !restoringOverlay ? (opener?.getClientRects().length ? opener : visibleHeaderAction()) : null
     if (!state.visible && returnFocus) returnFocus.current = null
     wasVisible.current = state.visible
     if (!target) return
-    target.scrollIntoView({ block: "nearest", inline: "nearest" })
     const previousFocus = document.activeElement
     const frame = requestAnimationFrame(() => {
       // Do not steal focus if the user has already returned to the composer.
@@ -118,10 +116,16 @@ export function PanelTabs({ state, dispatch, onAdd, children, returnFocus, onRet
     return () => cancelAnimationFrame(frame)
   }, [state.activeId, state.visible, returnFocus, onReturnFocus])
   const selected = Math.max(0, state.tabs.findIndex(tab => tab.id === state.activeId))
-  return <PanelTabRoot asChild value={state.activeId ?? ""} onValueChange={id => dispatch({ type: "select", id })}><aside className="details-panel tabbed-panel" aria-label={t("workspace.sessionPanel")} hidden={!state.visible}>
+  return <Tabs asChild value={state.activeId ?? ""} onValueChange={id => dispatch({ type: "select", id })}><aside className="details-panel tabbed-panel" aria-label={t("workspace.sessionPanel")} hidden={!state.visible}
+    onKeyDown={event => closeLayerOnEscape(event, () => dispatch({ type: "hide" }))}>
     <div className="panel-tabbar">
-      <Button type="button" variant="ghost" size="sm" className="panel-back" onClick={() => dispatch({ type: "hide" })}><ChevronLeft size={16} aria-hidden="true" /><span>{t("chat.backToConversation")}</span></Button>
-      <PanelTabList ref={tablist} className="panel-tablist" aria-label={t("workspace.openPanelTabs")} onKeyDown={event => {
+      <div className="panel-tab-actions" ref={controls}>
+        <Button type="button" variant="ghost" size="sm" className="panel-back" onClick={() => dispatch({ type: "hide" })}><ChevronLeft size={16} aria-hidden="true" /><span>{t("chat.backToConversation")}</span></Button>
+        <AddTabMenu onAdd={onAdd} />
+        <Button variant="ghost" size="icon-xs" className="panel-expand" aria-label={state.expanded ? t("workspace.restorePanelSize") : t("workspace.expandSidePanel")} title={state.expanded ? t("workspace.restoreSize") : t("workspace.expandPanel")} onClick={() => dispatch({ type: "expand" })}>{state.expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</Button>
+        <Button variant="ghost" size="icon-xs" className="panel-hide" aria-label={t("workspace.hideSidePanel")} title={t("workspace.hidePanel")} onClick={() => dispatch({ type: "hide" })}><PanelRightClose size={16} /></Button>
+      </div>
+      {state.tabs.length > 0 && <TabsList ref={tablist} className="panel-tablist" aria-label={t("workspace.openPanelTabs")} onKeyDown={event => {
         if (!(event.target instanceof HTMLElement) || event.target.getAttribute("role") !== "tab") return
         if (event.key !== "Delete") return
         event.preventDefault()
@@ -130,16 +134,17 @@ export function PanelTabs({ state, dispatch, onAdd, children, returnFocus, onRet
         if (next) requestAnimationFrame(() => tablist.current?.querySelector<HTMLButtonElement>(`[data-tab-id="${CSS.escape(next.id)}"]`)?.focus())
       }}>
         {state.tabs.map(tab => { const Icon = icons[tab.kind]; return <div key={tab.id} className={`panel-tab ${state.activeId === tab.id ? "selected" : ""}`}>
-          <PanelTabTrigger value={tab.id} data-tab-id={tab.id} title={tab.title}><Icon size={15} /><span>{tab.title}</span></PanelTabTrigger>
-          <Button className="panel-tab-close" variant="ghost" size="icon-xs" aria-label={t("workspace.closeTab", { name: tab.title })} onClick={() => dispatch({ type: "close", id: tab.id })}><X size={13} /></Button>
+          <TabsTrigger value={tab.id} data-tab-id={tab.id} title={tab.title}><Icon size={15} aria-hidden="true" /><span>{tab.title}</span></TabsTrigger>
+          <Button className="panel-tab-close" variant="ghost" size="icon-xs" aria-label={t("workspace.closeTab", { name: tab.title })} onClick={() => {
+            if (state.activeId !== tab.id) tablist.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus()
+            dispatch({ type: "close", id: tab.id })
+          }}><X size={13} aria-hidden="true" /></Button>
         </div> })}
-      </PanelTabList>
-      <div className="panel-tab-actions"><AddTabMenu onAdd={onAdd} /><Button variant="ghost" size="icon-xs" className="panel-expand" aria-label={state.expanded ? t("workspace.restorePanelSize") : t("workspace.expandSidePanel")} title={state.expanded ? t("workspace.restoreSize") : t("workspace.expandPanel")} onClick={() => dispatch({ type: "expand" })}>{state.expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</Button>
-        <Button variant="ghost" size="icon-xs" className="panel-hide" aria-label={t("workspace.hideSidePanel")} title={t("workspace.hidePanel")} onClick={() => dispatch({ type: "hide" })}><PanelRightClose size={16} /></Button></div>
+      </TabsList>}
     </div>
     {!state.tabs.length && <div className="panel-empty"><Files /><p>{t("workspace.panelEmpty")}</p></div>}
-    {state.tabs.map(tab => <PanelTabContent forceMount value={tab.id} key={tab.id} className={`panel-tab-content tab-${tab.kind}`} hidden={!state.visible || state.activeId !== tab.id}>
+    {state.tabs.map(tab => <TabsContent forceMount value={tab.id} key={tab.id} className={`panel-tab-content tab-${tab.kind}`} hidden={!state.visible || state.activeId !== tab.id}>
       {children(tab, state.visible && state.activeId === tab.id)}
-    </PanelTabContent>)}
-  </aside></PanelTabRoot>
+    </TabsContent>)}
+  </aside></Tabs>
 }

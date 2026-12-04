@@ -22,7 +22,7 @@ const instant = (value?: string | null) => {
 const belongsToSegment = (segment: WorkSegment, at: number | null) => at === null ? !segment.earlier
   : (segment.after === null || at >= segment.after)
     && (segment.before === null ? !segment.earlier : at < segment.before)
-const savedAnswer = (message: Message) => message.id >= 0 && message.role === "assistant"
+export const isSavedAnswer = (message: Message) => message.id >= 0 && message.role === "assistant"
   && message.source !== "delegation" && Boolean(message.content.trim())
 
 export function liveWorkText(segment: WorkSegment, live?: LiveTranscript) {
@@ -114,7 +114,7 @@ export function workSegments(messages: Message[], turns: Turn[]): Map<number, Wo
       before: boundaries[index + 1] ?? null,
       earlier: index < group.length - 1,
       hasFinalAnswer: index === group.length - 1 && messages.some(message =>
-        message.turn_id === item.turn.id && savedAnswer(message)),
+        message.turn_id === item.turn.id && isSavedAnswer(message)),
     }))
   }
   return segments
@@ -133,7 +133,7 @@ export function unanchoredWorkSegments(messages: Message[], turns: Turn[]): Map<
     const key = next?.id ?? null
     const group = result.get(key) ?? []
     group.push({ id: `${turn.id}:continuation`, turn, after: null, before: null, earlier: false,
-      hasFinalAnswer: messages.some(message => message.turn_id === turn.id && savedAnswer(message)) })
+      hasFinalAnswer: messages.some(message => message.turn_id === turn.id && isSavedAnswer(message)) })
     result.set(key, group)
   }
   return result
@@ -143,7 +143,7 @@ export function unanchoredWorkSegments(messages: Message[], turns: Turn[]): Map<
 export function positionWorkSegments(messages: Message[], anchored: Map<number, WorkSegment>, continuations: Map<number | null, WorkSegment[]>) {
   const answers = new Map<string, number>()
   for (const message of messages) {
-    if (savedAnswer(message)) answers.set(message.turn_id, message.id)
+    if (isSavedAnswer(message)) answers.set(message.turn_id, message.id)
   }
   const before = new Map<number | null, WorkSegment[]>()
   const after = new Map<number, WorkSegment[]>()

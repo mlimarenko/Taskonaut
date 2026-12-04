@@ -111,7 +111,10 @@ class StepProjectionTests(unittest.IsolatedAsyncioTestCase):
                           Event.__table__, InferenceUsage.__table__):
                 await connection.run_sync(table.create)
         self.sessions = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
-        self.route = SimpleNamespace(authority_identity=("test", "test", "litellm", None, ("admin", "member")))
+        self.route = SimpleNamespace(
+            authority_identity=("test", "test", "litellm", None, ("admin", "member")),
+            protocol="responses", decision_bound=None,
+        )
         self.graphs = AgentGraphs(SimpleNamespace(
             settings=SimpleNamespace(route_for=lambda _alias: self.route),
             security=SimpleNamespace(unseal=lambda value: value),

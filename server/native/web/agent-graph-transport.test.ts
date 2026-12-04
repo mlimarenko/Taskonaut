@@ -3,7 +3,6 @@ import test from "node:test"
 import { exportAgentGraph, importAgentGraph, validateAgentGraph } from "./generated/api"
 import { ApiError, validationIssues } from "./api"
 import { parsePortableDocument, portableImportBody } from "./agent-graph-editor-state"
-import { createGraphNode } from "./agent-graph-fields-model"
 import { exportGraphDocument } from "./agent-graph-portable-data"
 import { client } from "./generated/api/client.gen"
 
@@ -42,7 +41,10 @@ test("generated import submits original authored bytes once and preserves server
 
 test("generated validation and export do not publish, select or dispatch", async () => {
   const previous = globalThis.fetch, requests: Request[] = []
-  const node = createGraphNode("wait", "wait", "")
+  const node = { id: "decision", label: "Decision", inputs: {}, outputs: [],
+    limits: { visits: 1, inference_requests: 1, deadline_seconds: 60 }, kind: "decision" as const,
+    selection: { model: "decisions-alias", effort: null }, instructions: "Choose a route",
+    outcomes: ["yes", "no"], choices: { yes: "Proceed", no: "Stop" } }
   const definition = { id: "example", name: "Example", entry_node_id: node.id, nodes: [node],
     edges: node.outcomes.map((on_outcome, index) => ({ id: `edge-${index}`, source_node_id: node.id, on_outcome, target_node_id: null })) }
   const portable = { definition: { ...definition, custom_preserved: { nested: [0, false] } }, digest: "b".repeat(64) }

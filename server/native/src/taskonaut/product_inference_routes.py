@@ -31,8 +31,20 @@ if TYPE_CHECKING:
     from .product_inference import ProductInferenceService
 
 MAX_ENVELOPE_BYTES = 64 * 1024
-ROUTES = {"responses", "responses/compact", "chat/completions"}
+ROUTES = {"responses", "responses/compact", "chat/completions", "decisions"}
 SCOPE = TypeAdapter(RunScope)
+DENIED_HEADER = "x-taskonaut-inference-denied"
+BASIS_HEADER = "x-taskonaut-inference-basis"
+
+
+def _denied(error: Exception | None = None, status_code: int = 409) -> Response:
+    basis = getattr(error, "basis", "other")
+    if basis not in {"standing_budget", "incomplete_coverage"}:
+        basis = "other"
+    return Response(
+        status_code=status_code,
+        headers={DENIED_HEADER: "1", BASIS_HEADER: basis},
+    )
 
 
 def _signer(service: ProductInferenceService) -> URLSafeTimedSerializer:
@@ -46,9 +58,8 @@ def broker_request(
     if activity.logical_identity is None or activity.scope.product_grant is None:
         raise InferenceAdmissionError("Native broker requests require original product activity authority.")
     content = request.content
-    from .inference_routes import SUBSCRIPTION_BASE
     selected = service.model_route(activity.scope)
-    base = SUBSCRIPTION_BASE if selected.transport == "openai_subscription" else service.settings.litellm_api_base
+    base = service.settings.litellm_api_base
     prefix = httpx2.URL(base).path.rstrip("/") + "/"
     route = request.url.path.removeprefix(prefix)
     if route not in ROUTES:
@@ -137,8 +148,8 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
         authorization = request.headers.get("authorization", "")
         try:
             _verify(service, authorization, route, None)
-        except InferenceAdmissionError:
-            return Response(status_code=403, headers={"x-taskonaut-inference-denied": "1"})
+        except InferenceAdmissionError as error:
+            return _denied(error, 403)
         content = bytearray()
         async for chunk in request.stream():
             content.extend(chunk)
@@ -147,8 +158,10 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
                 service, authorization, route, bytes(content),
             )
             await service.database.authorize_scope(scope)
-        except (InferenceAdmissionError, PermissionError, HTTPException):
-            return Response(status_code=403, headers={"x-taskonaut-inference-denied": "1"})
+        except InferenceAdmissionError as error:
+            return _denied(error, 403)
+        except (PermissionError, HTTPException):
+            return _denied(None, 403)
         activity = InferenceActivity(
             service.database, scope, identity, requests=ordinal - 1, logical_identity=logical,
             foreground=foreground, broker_received_at=received_at,
@@ -160,8 +173,8 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
         correlation = PROPAGATOR.extract(request.headers)
         try:
             client = service.upstream_client()
-        except InferenceAdmissionError:
-            return Response(status_code=409, headers={"x-taskonaut-inference-denied": "1"})
+        except InferenceAdmissionError as error:
+            return _denied(error, 409)
         token = INFERENCE_ACTIVITY.set(activity)
         try:
             with attached(correlation):
@@ -174,7 +187,7 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
         except Exception:  # noqa: BLE001 - upstream errors can contain credentials; fixed safe response only
             await client.aclose()
             if activity.admission_error is not None:
-                return Response(status_code=409, headers={"x-taskonaut-inference-denied": "1"})
+                return _denied(activity.admission_error, 409)
             return Response(status_code=502)
         finally:
             INFERENCE_ACTIVITY.reset(token)

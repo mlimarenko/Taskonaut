@@ -17,6 +17,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -34,6 +35,15 @@ from .context_budget import (
     admit_source_request,
 )
 from .project_connections import GitLabConnection, gitlab_connection
+from .remediation import (
+    ADMISSION_OPERATION,
+    COMMIT_OPERATION,
+    HOST_ONLY_OPERATIONS,
+    MERGE_REQUEST_OPERATION,
+    PILOT_PROJECT,
+    PILOT_PROJECT_PATH,
+    remediation_branch,
+)
 from .security_intake import Target, normalize_trivy_report
 
 if TYPE_CHECKING:
@@ -58,6 +68,18 @@ class Args(BaseModel):
 class Page(Args):
     page: int = Field(default=1, ge=1, le=100000, strict=True)
     per_page: int = Field(default=50, ge=1, le=100, strict=True)
+
+
+class RemediationAdmit(Args):
+    """The findings field of the saved result of the exact canonical read node."""
+
+    findings: list[dict[str, object]] = Field(min_length=1)
+
+    @model_validator(mode='after')
+    def pilot_project(self):
+        if self.project_id != PILOT_PROJECT:
+            raise ValueError('The pilot remediation admission is limited to project 68.')
+        return self
 
 
 class Projects(BaseModel):
@@ -138,6 +160,37 @@ class Job(Args):
     job_id: int = Field(gt=0, strict=True)
 
 
+class ReviewEnvironment(Job):
+    environment_id: int = Field(gt=0, strict=True)
+    environment_name: str = Field(min_length=1, max_length=1024, strict=True)
+    job_name: str = Field(min_length=1, max_length=4096, strict=True)
+    pipeline_id: int = Field(gt=0, strict=True)
+    sha: str = Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
+    ref: str = Field(min_length=1, max_length=1024, pattern=r'^\S+$', strict=True)
+    expected_origin: str = Field(min_length=1, max_length=2048, strict=True)
+
+    @field_validator('environment_name', 'job_name', 'ref')
+    @classmethod
+    def safe_identity(cls, value):
+        if not value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError('Use a bounded identity without control characters.')
+        return value
+
+
+REVIEW_JOB_OPERATION = 'gitlab_play_review_job'
+
+
+class ReviewJobRequest(Job):
+    job_name: str = Field(min_length=1, max_length=4096, strict=True)
+    pipeline_id: int = Field(gt=0, strict=True)
+    ref: str = Field(min_length=1, max_length=4096, strict=True)
+    sha: str = Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
+    mr_iid: int = Field(gt=0, strict=True)
+    source_branch: str = Field(min_length=1, max_length=1024, strict=True)
+    default_branch: str = Field(min_length=1, max_length=1024, strict=True)
+    protected: Literal[False]
+
+
 class Logs(Args):
     job_id: int = Field(gt=0, strict=True)
     start_line: int = Field(default=1, ge=1, strict=True)
@@ -159,6 +212,18 @@ class TrivyIntake(Args):
     def report_path(cls, value):
         if '..' in value or any(ord(char) < 32 or ord(char) == 127 for char in value):
             raise ValueError('Use a CI Trivy report path without traversal or control characters.')
+        return value
+
+
+class TrivyCurrentDefaultIntake(TrivyIntake):
+    """The narrow qualification intent: the report must belong to the current default head."""
+    expected_job_name: str = Field(min_length=1, max_length=255, pattern=r'\S', strict=True)
+
+    @field_validator('expected_job_name')
+    @classmethod
+    def job_name(cls, value):
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError('Use an explicit CI job name without control characters.')
         return value
 
 
@@ -212,8 +277,8 @@ class CommitAction(BaseModel):
         return self
 
 
-class CreateCommit(Args):
-    start_sha: str = Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
+class CommitPatch(BaseModel):
+    model_config = ConfigDict(extra='forbid')
     commit_message: str = Field(min_length=1, max_length=2000, pattern=r'\S', strict=True)
     actions: list[CommitAction] = Field(min_length=1, max_length=20)
 
@@ -224,6 +289,24 @@ class CreateCommit(Args):
         if sum(len((action.content or '').encode('utf-8')) for action in self.actions) > 500000:
             raise ValueError('A commit is limited to 500000 UTF-8 content bytes.')
         return self
+
+
+class CreateCommit(Args, CommitPatch):
+    start_sha: str = Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
+
+
+class RemediationCommit(CommitPatch):
+    """The approved patch proposal; the host derives the project, branch and base."""
+
+    finding_key: str = Field(pattern=r'^[0-9a-f]{64}$', strict=True)
+
+
+class RemediationMergeRequest(BaseModel):
+    """The review title and description; the host derives both branches."""
+
+    model_config = ConfigDict(extra='forbid')
+    title: str = Field(min_length=1, max_length=255, pattern=r'\S', strict=True)
+    description: str = Field(default='', max_length=100000, strict=True)
 
 
 class Merge(AcceptanceScope, MergeRequest, Pipeline):
@@ -283,11 +366,17 @@ TOOLS = {
     'gitlab_pipelines': CapabilityDescriptor('gitlab', False, Pipelines, 'List pipelines for an exact commit SHA; follow next_arguments.', operation='gitlab_pipelines', remote_inference=False),
     'gitlab_pipeline': CapabilityDescriptor('gitlab', False, Pipeline, 'Read a project pipeline.', operation='gitlab_pipeline', remote_inference=False),
     'gitlab_pipeline_jobs': CapabilityDescriptor('gitlab', False, Jobs, 'List pipeline jobs; follow next_arguments.', operation='gitlab_pipeline_jobs', remote_inference=False),
-    'gitlab_job': CapabilityDescriptor('gitlab', False, Job, 'Read exactly one CI job by project ID and job ID: identity, status, commit SHA and web link. Reads metadata only, never the trace.', operation='gitlab_job', remote_inference=False),
+    'gitlab_job': CapabilityDescriptor('gitlab', False, Job, 'Read exactly one CI job by project ID and job ID: name, pipeline ID, ref, status, commit SHA and web link. Reads metadata only, never the trace.', operation='gitlab_job', remote_inference=False),
+    'gitlab_review_environment': CapabilityDescriptor('gitlab', False, ReviewEnvironment, 'Observe the selected review environment for the exact successful job and deployment. The HTTPS URL is observed data only, not authority to fetch it.', operation='gitlab_review_environment', remote_inference=False),
+    REVIEW_JOB_OPERATION: CapabilityDescriptor('gitlab', True, ReviewJobRequest, 'Host-only play of the exact admitted manual review job.', operation=REVIEW_JOB_OPERATION, effect='deploy', remote_inference=False),
     'gitlab_job_logs': CapabilityDescriptor('gitlab', False, Logs, 'Read bounded job log lines. Pin revision on continuation.', operation='gitlab_job_logs', remote_inference=False),
     'gitlab_trivy_intake': CapabilityDescriptor('gitlab', False, TrivyIntake, 'Read one bounded Trivy image report from an exact pipeline job and normalize its findings with deterministic identities. Keep the default include_findings for package details; pass include_findings false when only the counts are needed, since summary.unique_cves counts distinct CVE IDs including recorded aliases and summary.unique_advisories counts distinct primary advisories, neither of which is the package finding count. Advisory evidence only; required and advisory CI policy is unchanged.', operation='gitlab_trivy_intake', remote_inference=False),
+    ADMISSION_OPERATION: CapabilityDescriptor('gitlab', False, RemediationAdmit, 'Host-only remediation admission for project 68: use one saved current-default Trivy report or an exact SonarQube finding from a separate read connection. Model calls and predicate waits are refused; no branch or merge request is created.', operation=ADMISSION_OPERATION, remote_inference=False),
+    COMMIT_OPERATION: CapabilityDescriptor('gitlab', True, RemediationCommit, 'Host-only remediation commit on the one branch derived from the admitted finding: the saved current-default report supplies the project, base SHA and branch, and the exact approved patch proposal supplies the bounded text changes. Model calls, predicate waits, a second commit and a changed default head are refused; never repeat an uncertain mutation.', operation=COMMIT_OPERATION, remote_inference=False),
+    MERGE_REQUEST_OPERATION: CapabilityDescriptor('gitlab', True, RemediationMergeRequest, 'Host-only remediation merge request for human review: the saved confirmed commit on the admitted finding branch and the exact current default head are re-read before dispatch. Model calls, predicate waits, a foreign branch or project and an existing merge request send no mutation; never merge or deploy.', operation=MERGE_REQUEST_OPERATION, remote_inference=False),
+    'gitlab_trivy_current_default_intake': CapabilityDescriptor('gitlab', False, TrivyCurrentDefaultIntake, 'Read the same bounded Trivy image report only when it belongs to the current default head: the numeric project, default branch name and head SHA are confirmed before and after the artifact, the exact job must carry expected_job_name and show the branch ref, a non-tag job and the head commit, and only a terminal success or failed job qualifies. After the download the full latest job list must still select exactly that job id under the same name. The report is normalized by the same reader; use it for a remediation candidate, not for historical analysis. Advisory evidence only; required and advisory CI policy is unchanged.', operation='gitlab_trivy_current_default_intake', remote_inference=False),
     'gitlab_create_commit': CapabilityDescriptor('gitlab', True, CreateCommit, 'Create bounded text-file changes on a new isolated branch from an exact start_sha. Read update/delete files at that SHA and supply last_commit_id. Returns branch and commit for an MR; never repeat an uncertain mutation.', operation='gitlab_create_commit', remote_inference=False),
-    'gitlab_create_merge_request': CapabilityDescriptor('gitlab', True, Create, 'Create an MR from an existing source branch. Never retry an uncertain creation.', operation='gitlab_create_merge_request', remote_inference=False),
+    'gitlab_create_merge_request': CapabilityDescriptor('gitlab', True, Create, 'Create an MR from an existing source branch. A taskonaut/remediation branch requires the exact current default head and its confirmed commit. Never retry an uncertain creation.', operation='gitlab_create_merge_request', remote_inference=False),
     'gitlab_update_merge_request': CapabilityDescriptor('gitlab', True, Update, 'Update supplied title/description after checking before_image from merge_request. Not atomic CAS. Never repeat an uncertain update.', operation='gitlab_update_merge_request', remote_inference=False),
     'gitlab_comment_merge_request': CapabilityDescriptor('gitlab', True, Comment, 'Add an MR comment. Never retry an uncertain comment.', operation='gitlab_comment_merge_request', remote_inference=False),
     'gitlab_merge_merge_request': CapabilityDescriptor('gitlab', True, Merge, 'Merge the exact current MR head after successful current CI. ref is the source branch. Never schedule or repeat an uncertain merge.', operation='gitlab_merge_merge_request', remote_inference=False),
@@ -300,6 +389,10 @@ SOURCE_KINDS['gitlab_context_read'] = 'read'
 RETRY_SAFE_READS = READS
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+# The typed reviewed-merge operation owns publication. A raw API write must not
+# become a surrogate for merging or rebasing a merge request.
+MERGE_WRITE_PATH = re.compile(r'/merge_requests/[1-9][0-9]*/(?:merge|rebase)/?\Z')
+JOB_PLAY_WRITE_PATH = re.compile(r'/projects/.+/jobs/[0-9]+/play/?\Z')
 
 
 def repository_file(value, arguments, token):
@@ -394,6 +487,7 @@ def source_capture(name, value):
     return value, metadata
 MAX_ACCEPTANCE_PAGES = 20
 ACCEPTANCE_TIMEOUT_SECONDS = 90
+MR_PIPELINE_SOURCE = 'merge_request_event'
 CI_STATES = frozenset({'created', 'waiting_for_resource', 'preparing', 'pending', 'running',
                        'success', 'failed', 'canceled', 'canceling', 'skipped', 'manual', 'scheduled'})
 
@@ -522,6 +616,12 @@ def ci_state(value):
     return isinstance(value, str) and value in CI_STATES
 
 
+def delivery_pipeline_ref(iid: int, source_branch: str, pipeline_source: str) -> str:
+    if pipeline_source == MR_PIPELINE_SOURCE:
+        return f'refs/merge-requests/{iid}/head'
+    return source_branch
+
+
 def pipeline_identity(value, scope, identity=None, *, full=False):
     if (not isinstance(value, dict) or type(value.get('id')) is not int or value['id'] <= 0
             or (identity is not None and value['id'] != identity)
@@ -538,7 +638,19 @@ def pipeline_identity(value, scope, identity=None, *, full=False):
             raise ConnectorError('GitLab returned an invalid acceptance pipeline.', dispatched=True)
         ci_timestamp(value['updated_at'])
     return {key: value[key] for key in ('id', 'project_id', 'sha', 'ref', 'source', 'status',
-                                       'web_url', 'updated_at') if key in value}
+                                        'web_url', 'updated_at') if key in value}
+
+
+def delivery_head_pipeline(mr, project_id, iid, sha, source, *, expected_id=None):
+    ref = delivery_pipeline_ref(iid, mr['source_branch'], source)
+    try:
+        scope = AcceptanceScope(project_id=project_id, sha=sha, ref=ref, source=source)
+        head = pipeline_identity(mr.get('head_pipeline'), scope, expected_id)
+        if ci_state(head.get('status')):
+            return head
+    except (ConnectorError, ValidationError):
+        pass
+    raise ConnectorError('GitLab did not confirm the exact delivery head pipeline.', dispatched=False)
 
 
 def acceptance_check(value, scope, pipeline_id):
@@ -644,19 +756,50 @@ def job_image(value, project, job_id, base_url):
     commit = value.get('commit') if isinstance(value, dict) else None
     link = value.get('web_url') if isinstance(value, dict) else None
     canonical_link = installation_job_link(link, job_id, base_url) if isinstance(link, str) else None
+    def identity_text(text):
+        return (isinstance(text, str) and bool(text.strip()) and len(text) <= 4096
+                and not any(ord(char) < 32 or ord(char) == 127 for char in text))
+
     if (not isinstance(value, dict) or getattr(value, 'redacted', False)
             or type(value.get('id')) is not int or value['id'] != job_id
+            or not identity_text(value.get('name')) or not identity_text(value.get('ref'))
             or not ci_state(value.get('status'))
             or not isinstance(pipeline, dict)
+            or type(pipeline.get('id')) is not int or pipeline['id'] <= 0
             or type(pipeline.get('project_id')) is not int or str(pipeline['project_id']) != project
+            or pipeline.get('ref') != value['ref']
             or not isinstance(commit, dict)
             or not isinstance(commit.get('id'), str)
             or re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', commit['id']) is None
-            or ('sha' in pipeline and pipeline['sha'] != commit['id'])
+            or pipeline.get('sha') != commit['id']
             or canonical_link is None):
         raise ConnectorError('GitLab did not confirm the exact job identity.', dispatched=True)
     return {'id': job_id, 'project_id': pipeline['project_id'], 'status': value['status'],
+            'name': value['name'], 'pipeline_id': pipeline['id'], 'ref': value['ref'],
             'sha': commit['id'], 'web_url': canonical_link}
+
+
+def review_environment_url(value, expected_origin):
+    """Validate an observed URL against a selection filter; grant no fetch authority."""
+    if (not isinstance(value, str) or len(value) > 4096
+            or not isinstance(expected_origin, str) or len(expected_origin) > 2048):
+        return None
+    try:
+        url, origin = urlsplit(value), urlsplit(expected_origin)
+        if (any(ord(char) <= 32 or ord(char) == 127 for char in value + expected_origin)
+                or '\\' in value or '\\' in expected_origin
+                or url.scheme != 'https' or origin.scheme != 'https'
+                or not url.hostname or not origin.hostname
+                or url.username is not None or url.password is not None
+                or origin.username is not None or origin.password is not None
+                or url.query or url.fragment or origin.query or origin.fragment
+                or origin.path not in ('', '/') or '%' in url.netloc or '%' in origin.netloc
+                or url.hostname != origin.hostname or (url.port or 443) != (origin.port or 443)
+                or url.port == 0 or origin.port == 0):
+            return None
+    except ValueError:
+        return None
+    return urlunsplit(('https', url.netloc.lower(), url.path or '/', '', ''))
 
 
 def mr_fingerprint(image):
@@ -1105,19 +1248,22 @@ class GitLab:
                 raise ConnectorError('GitLab returned an empty nonterminal acceptance page.', dispatched=True)
         raise ConnectorError('GitLab acceptance pagination exceeds its bounded budget.', dispatched=True)
 
-    async def observe_acceptance(self, project_id, sha, ref, pipeline_source, *, credentials):
+    async def observe_acceptance(self, project_id, sha, ref, pipeline_source, *,
+                                 credentials, merge_request_iid=None):
         """Read one finite current observation; the caller owns policy and authority guards."""
-        scope = AcceptanceScope(project_id=project_id, sha=sha, ref=ref, source=pipeline_source)
+        pipeline_ref = (ref if merge_request_iid is None
+                        else delivery_pipeline_ref(merge_request_iid, ref, pipeline_source))
+        scope = AcceptanceScope(project_id=project_id, sha=sha, ref=pipeline_ref, source=pipeline_source)
         config = self.configuration(credentials)
         try:
             async with asyncio.timeout(ACCEPTANCE_TIMEOUT_SECONDS):
-                return await self.acceptance_observation(scope, config)
+                return await self.acceptance_observation(scope, config, checkout_ref=ref)
         except TimeoutError:
             raise ConnectorError('GitLab acceptance observation exceeded its time budget.',
                                  dispatched=True, retryable=True) from None
 
-    async def acceptance_observation(self, scope, config):
-        ref_path = '/projects/' + scope.project_id + '/repository/commits/' + quote(scope.ref, safe='')
+    async def acceptance_observation(self, scope, config, *, checkout_ref):
+        ref_path = '/projects/' + scope.project_id + '/repository/commits/' + quote(checkout_ref, safe='')
         head, _ = await self.request('GET', ref_path, credentials=config)
         if not isinstance(head, dict) or head.get('id') != scope.sha:
             raise ConnectorError('GitLab acceptance ref no longer names the submitted candidate.', dispatched=True)
@@ -1162,6 +1308,56 @@ class GitLab:
         result['pipeline'] = pipeline
         return result
 
+    async def delivery_identity(self, project_id, iid, sha, target_branch, pipeline_source,
+                                expected_protected, *, credentials, allow_merged=False):
+        """Read one exact merge request, its head and its target protection.
+
+        Every returned field is provider state; the caller builds the immutable
+        delivery candidate from it and supplies no identity claims. Before the
+        write the request must still be open at the reviewed head. After a
+        confirmed merge the same read accepts the merged state and its commit.
+        """
+        root = '/projects/' + project_id
+        value, _ = await self.request('GET', root + '/merge_requests/' + str(iid), credentials=credentials)
+        state = value.get('state') if isinstance(value, dict) else None
+        allowed_states = {'opened', 'merged'} if allow_merged else {'opened'}
+        if (not isinstance(value, dict) or type(value.get('id')) is not int or value['id'] <= 0
+                or type(value.get('iid')) is not int or value['iid'] != iid
+                or str(value.get('project_id')) != project_id
+                or str(value.get('source_project_id')) != project_id
+                or str(value.get('target_project_id')) != project_id
+                or state not in allowed_states
+                or not isinstance(value.get('source_branch'), str) or not value['source_branch']
+                or value.get('target_branch') != target_branch
+                or (state == 'opened' and value.get('sha') != sha)):
+            raise ConnectorError('GitLab did not confirm the exact delivery merge request.', dispatched=False)
+        pipeline_id = None
+        if state == 'opened':
+            head = delivery_head_pipeline(value, project_id, iid, sha, pipeline_source)
+            pipeline_id = head['id']
+        else:
+            merge_sha = value.get('merge_commit_sha')
+            if not isinstance(merge_sha, str) or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', merge_sha):
+                raise ConnectorError('GitLab did not confirm the delivery merge commit.', dispatched=False)
+        branch, _ = await self.request(
+            'GET', root + '/repository/branches/' + quote(target_branch, safe=''), credentials=credentials,
+        )
+        if (not isinstance(branch, dict) or branch.get('name') != target_branch
+                or type(branch.get('protected')) is not bool):
+            raise ConnectorError('GitLab did not confirm the exact delivery target branch.', dispatched=False)
+        if branch['protected'] != expected_protected:
+            raise ConnectorError('The delivery target branch protection differs from the owner terms.', dispatched=False)
+        web_url = value.get('web_url')
+        if not isinstance(web_url, str) or not web_url.startswith(('http://', 'https://')):
+            raise ConnectorError('GitLab did not confirm the exact delivery merge request URL.', dispatched=False)
+        return {
+            'project_id': project_id, 'iid': iid, 'mr_id': value['id'],
+            'source_branch': value['source_branch'], 'target_branch': target_branch,
+            'sha': value.get('sha'), 'pipeline_id': pipeline_id,
+            'pipeline_source': pipeline_source, 'target_protected': branch['protected'],
+            'state': state, 'merge_commit_sha': value.get('merge_commit_sha'), 'web_url': web_url,
+        }
+
     async def api_call(self, name, args, config):
         path, params = args['path'], args['params']
         body = args.get('body')
@@ -1179,6 +1375,19 @@ class GitLab:
                     'coverage': {'has_more': bool(next_page) if next_page is not None else None}}
         if self.lifecycle is None:
             raise ConnectorError('GitLab API writes require a durable effect lifecycle.', dispatched=False)
+        decoded = path
+        for _ in range(5):
+            expanded = unquote(decoded)
+            if expanded == decoded:
+                break
+            decoded = expanded
+        if MERGE_WRITE_PATH.search(decoded):
+            raise ConnectorError(
+                'Use gitlab_merge_merge_request for a reviewed merge; a raw merge or rebase write is forbidden.',
+                dispatched=False,
+            )
+        if JOB_PLAY_WRITE_PATH.search(decoded):
+            raise ConnectorError('A raw GitLab job play write is forbidden.', dispatched=False)
         desired = {'method': args['method'], 'path': path,
                    'request_sha256': hashlib.sha256(json.dumps({'params': params, 'body': body}, sort_keys=True).encode()).hexdigest()}
         await self.lifecycle.prepare(None, desired)
@@ -1225,8 +1434,8 @@ class GitLab:
             },
         }
 
-    async def trivy_intake(self, args, root, config):
-        """Read one bounded Trivy report from an exact pipeline job and normalize it."""
+    async def trivy_report(self, args, root, config):
+        """The one bounded pipeline-job artifact read both intake intents share."""
         pipeline_path = root + '/pipelines/' + str(args['pipeline_id'])
         pipeline, _ = await self.request('GET', pipeline_path, credentials=config)
         revision = pipeline.get('sha') if isinstance(pipeline, dict) else None
@@ -1250,35 +1459,51 @@ class GitLab:
                 or ('failure_reason' in job and job['failure_reason'] is not None
                     and not isinstance(job['failure_reason'], str))):
             raise ConnectorError('GitLab returned an invalid job identity for this report.', dispatched=True)
-        identity = {'id': args['job_id'], 'name': name, 'status': status, 'allow_failure': allow_failure,
-                    'failure_reason': job.get('failure_reason')}
         artifact, _ = await self.request('GET', root + '/jobs/' + str(args['job_id']) + '/artifacts/'
                                          + quote(args['artifact_path'], safe=''), credentials=config,
                                          raw='bytes', max_bytes=MAX_ARTIFACT_BYTES)
         if not isinstance(artifact, bytes):
             raise ConnectorError('GitLab did not return the requested report artifact.', dispatched=True)
+        return {'pipeline': pipeline, 'revision': revision, 'ref': pipeline.get('ref'), 'job': job,
+                'artifact': artifact,
+                'identity': {'id': args['job_id'], 'name': name, 'status': status,
+                             'allow_failure': allow_failure, 'failure_reason': job.get('failure_reason')}}
+
+    def trivy_document(self, artifact):
+        """One parsed report document and its exact bytes digest, or an unavailable reason."""
+        artifact_size = len(artifact)
         if not artifact:
-            return self.trivy_unavailable(args, config, revision, identity, None, 'empty_artifact')
+            return None, artifact_size, None, 'empty_artifact'
         artifact_sha256 = hashlib.sha256(artifact).hexdigest()
         try:
             document = json.loads(artifact.decode('utf-8'))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            return self.trivy_unavailable(args, config, revision, identity, artifact_sha256, 'unparsed_artifact')
+            return artifact_sha256, artifact_size, None, 'unparsed_artifact'
         if not isinstance(document, dict):
-            return self.trivy_unavailable(args, config, revision, identity, artifact_sha256,
-                                          'unsupported_report_document')
+            return artifact_sha256, artifact_size, None, 'unsupported_report_document'
+        return artifact_sha256, artifact_size, document, None
+
+    def trivy_normalized(self, args, record, document):
+        """The one normalization entry point; both intents read the same report shape."""
         artifact_name = document.get('ArtifactName')
-        intake = normalize_trivy_report(
-            document, project_id=args['project_id'], source_revision=revision,
+        return normalize_trivy_report(
+            document, project_id=args['project_id'], source_revision=record['revision'],
             target_name=artifact_name if isinstance(artifact_name, str) and artifact_name else args['artifact_path'],
             deployed_digest=args['deployed_digest'], max_db_age_hours=args['max_db_age_hours'], now=datetime.now(UTC))
+
+    async def trivy_intake(self, args, root, config):
+        """Read one bounded Trivy report from an exact pipeline job and normalize it."""
+        record = await self.trivy_report(args, root, config)
+        artifact_sha256, _, document, reason = self.trivy_document(record['artifact'])
+        if reason is not None:
+            return self.trivy_unavailable(args, config, record['revision'], record['identity'],
+                                          artifact_sha256, reason)
+        intake = self.trivy_normalized(args, record, document)
         packet = {
             'provider': 'gitlab', 'project_id': args['project_id'],
-            'pipeline': {'id': args['pipeline_id'], 'sha': revision}, 'source_revision': revision,
-            'job': identity,
-            'target': {**intake.target.model_dump(mode='json'),
-                       'artifact_path': args['artifact_path'], 'artifact_sha256': artifact_sha256,
-                       'artifact_url': trivy_artifact_url(config.base_url, args)},
+            'pipeline': {'id': args['pipeline_id'], 'sha': record['revision']},
+            'source_revision': record['revision'], 'job': record['identity'],
+            'target': self.trivy_target(args, config, intake.target, artifact_sha256),
             'scanner': {'name': intake.scanner.name, 'version': intake.scanner.version,
                         'server_version': intake.scanner.server_version,
                         'created_at': intake.scanner.created_at},
@@ -1292,15 +1517,132 @@ class GitLab:
             packet['findings'] = [finding.model_dump(mode='json') for finding in intake.findings]
         return packet
 
+    async def trivy_current_default_intake(self, args, root, config):
+        """Qualify one report against the current default head and the exact latest job."""
+        project = await self.project_default(root, args['project_id'], config)
+        branch = project['default_branch']
+        head = await self.default_head(root, branch, config)
+        record = await self.trivy_report(args, root, config)
+        pipeline, job, identity = record['pipeline'], record['job'], record['identity']
+        commit = job.get('commit')
+        if identity['status'] not in {'success', 'failed'}:
+            raise ConnectorError('The report job is not terminal.', dispatched=False, retryable=True)
+        if (record['ref'] != branch or record['revision'] != head
+                or job.get('tag') is not False or job.get('ref') != branch
+                or not isinstance(commit, dict) or commit.get('id') != record['revision']
+                or ('status' in pipeline and not ci_state(pipeline['status']))):
+            raise ConnectorError('GitLab did not confirm a branch job of the current default head.',
+                                 dispatched=True)
+        if identity['name'] != args['expected_job_name']:
+            raise ConnectorError('The requested job is not the expected Trivy job.', dispatched=False)
+        await self.trivy_latest_job(args, root, config, record)
+        after = await self.project_default(root, args['project_id'], config)
+        head_after = await self.default_head(root, branch, config)
+        if after != project or head_after != head:
+            raise ConnectorError('GitLab default branch changed while the report was read.',
+                                 dispatched=True, retryable=True)
+        observed = {
+            'provider': 'gitlab', 'project_id': args['project_id'],
+            'qualification': 'current_default',
+            'project': {'id': project['id'], 'path_with_namespace': project['path_with_namespace']},
+            'default_branch': {'name': branch, 'sha_before': head, 'sha_after': head_after},
+            'pipeline': {'id': args['pipeline_id'], 'sha': record['revision'], 'ref': record['ref'],
+                         'status': pipeline.get('status')},
+            'source_revision': record['revision'],
+            'job': {**identity, 'tag': False, 'ref': job.get('ref')},
+        }
+        artifact_sha256, artifact_size, document, reason = self.trivy_document(record['artifact'])
+        if reason is not None:
+            return self.trivy_qualified_unavailable(args, config, observed, artifact_sha256, artifact_size,
+                                                    reason)
+        intake = self.trivy_normalized(args, record, document)
+        packet = {
+            **observed,
+            'target': self.trivy_target(args, config, intake.target, artifact_sha256, artifact_size),
+            'scanner': {'name': intake.scanner.name, 'version': intake.scanner.version,
+                        'server_version': intake.scanner.server_version,
+                        'created_at': intake.scanner.created_at},
+            'database': {'status': intake.database.status, 'updated_at': intake.database.updated_at,
+                         'next_update': intake.database.next_update,
+                         'max_age_hours': intake.database.max_age_hours},
+            'outcome': intake.outcome, 'reason': intake.reason,
+            'summary': intake.summary.model_dump(mode='json'),
+        }
+        if args['include_findings']:
+            packet['findings'] = [finding.model_dump(mode='json') for finding in intake.findings]
+        return packet
+
+    async def trivy_latest_job(self, args, root, config, record):
+        """Re-read the full latest job list; the canonical name must still select that id."""
+        identity = record['identity']
+        rows = await self.acceptance_pages(root + '/pipelines/' + str(args['pipeline_id']) + '/jobs',
+                                          credentials=config, params={'include_retried': 'false'})
+        selected = [row for row in rows if isinstance(row, dict) and row.get('name') == identity['name']]
+        if len(selected) != 1 or selected[0].get('id') != args['job_id']:
+            raise ConnectorError('GitLab no longer lists the exact job for this report.',
+                                 dispatched=True, retryable=True)
+        latest = selected[0]
+        commit = latest.get('commit')
+        owner = latest.get('pipeline')
+        if (latest.get('status') != identity['status'] or latest.get('tag') is not False
+                or latest.get('ref') != record['ref']
+                or not isinstance(commit, dict) or commit.get('id') != record['revision']
+                or not isinstance(owner, dict) or owner.get('id') != args['pipeline_id']
+                or owner.get('sha') != record['revision'] or owner.get('ref') != record['ref']):
+            raise ConnectorError('GitLab changed the exact job while the report was read.',
+                                 dispatched=True, retryable=True)
+
+    async def project_default(self, root, project_id, config):
+        """Confirm the numeric project and the name of its default branch."""
+        value, _ = await self.request('GET', root, credentials=config)
+        path = value.get('path_with_namespace') if isinstance(value, dict) else None
+        branch = value.get('default_branch') if isinstance(value, dict) else None
+        if (not isinstance(value, dict) or type(value.get('id')) is not int
+                or str(value['id']) != project_id
+                or not isinstance(path, str) or not path
+                or not isinstance(branch, str) or not branch
+                or any(ord(char) < 32 or ord(char) == 127 for char in branch)):
+            raise ConnectorError('GitLab did not confirm the exact project and its default branch.',
+                                 dispatched=True)
+        return {'id': value['id'], 'path_with_namespace': path, 'default_branch': branch}
+
+    async def default_head(self, root, branch, config):
+        """One observed commit of the default branch, never a requested ref."""
+        value, _ = await self.request('GET', root + '/repository/branches/' + quote(branch, safe=''),
+                                      credentials=config)
+        commit = value.get('commit') if isinstance(value, dict) else None
+        sha = commit.get('id') if isinstance(commit, dict) else None
+        if (not isinstance(value, dict) or value.get('name') != branch
+                or not isinstance(sha, str)
+                or re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', sha) is None):
+            raise ConnectorError('GitLab did not confirm the head of the default branch.', dispatched=True)
+        return sha
+
+    async def confirm_remediation_default(self, branch, revision, config):
+        root = f'/projects/{PILOT_PROJECT}'
+        project = await self.project_default(root, PILOT_PROJECT, config)
+        if project['path_with_namespace'] != PILOT_PROJECT_PATH or project['default_branch'] != branch:
+            raise ConnectorError('GitLab did not confirm the pilot project and default branch.', dispatched=False)
+        if await self.default_head(root, branch, config) != revision:
+            raise ConnectorError('The SonarQube report is not for the current GitLab default SHA.',
+                                 code='stale_before_image', dispatched=False)
+
+    def trivy_target(self, args, config, target, artifact_sha256, artifact_size=None):
+        """The image identity plus the exact bytes it was read from."""
+        projected = {**target.model_dump(mode='json'), 'artifact_path': args['artifact_path'],
+                     'artifact_sha256': artifact_sha256,
+                     'artifact_url': trivy_artifact_url(config.base_url, args)}
+        if artifact_size is not None:
+            projected['artifact_size'] = artifact_size
+        return projected
+
     def trivy_unavailable(self, args, config, revision, job, artifact_sha256, reason):
         packet = {
             'provider': 'gitlab', 'project_id': args['project_id'],
             'pipeline': {'id': args['pipeline_id'], 'sha': revision}, 'source_revision': revision,
             'job': job,
-            'target': {**Target.from_digests('', None, args['deployed_digest']).model_dump(mode='json'),
-                       'artifact_path': args['artifact_path'],
-                       'artifact_sha256': artifact_sha256,
-                       'artifact_url': trivy_artifact_url(config.base_url, args)},
+            'target': self.trivy_target(args, config, Target.from_digests('', None, args['deployed_digest']),
+                                        artifact_sha256),
             'scanner': {'name': 'trivy', 'version': None, 'server_version': None, 'created_at': None},
             'database': {'status': 'unknown', 'updated_at': None, 'next_update': None,
                          'max_age_hours': args['max_db_age_hours']},
@@ -1312,7 +1654,23 @@ class GitLab:
             packet['findings'] = []
         return packet
 
-    async def call(self, name, arguments, *, instance_id: str, run=None):
+    def trivy_qualified_unavailable(self, args, config, observed, artifact_sha256, artifact_size, reason):
+        packet = {
+            **observed,
+            'target': self.trivy_target(args, config, Target.from_digests('', None, args['deployed_digest']),
+                                        artifact_sha256, artifact_size),
+            'scanner': {'name': 'trivy', 'version': None, 'server_version': None, 'created_at': None},
+            'database': {'status': 'unknown', 'updated_at': None, 'next_update': None,
+                         'max_age_hours': args['max_db_age_hours']},
+            'outcome': 'unavailable', 'reason': reason,
+            'summary': {'findings': 0, 'applicable': 0, 'unknown_applicability': 0, 'duplicates_removed': 0,
+                        'unique_advisories': None, 'unique_cves': None},
+        }
+        if args['include_findings']:
+            packet['findings'] = []
+        return packet
+
+    async def call(self, name, arguments, *, instance_id: str, run=None, credentials=None):
         if name not in TOOLS:
             raise ConnectorError('Unsupported GitLab operation.', dispatched=False)
         _, write, schema, _ = TOOLS[name]
@@ -1321,7 +1679,12 @@ class GitLab:
         # Include schema defaults while preserving omitted update fields.
         if schema is not Update:
             args = validated.model_dump()
-        config = self.configuration(await self.connectors.credentials(instance_id))
+        if name in HOST_ONLY_OPERATIONS or name == REVIEW_JOB_OPERATION:
+            raise ConnectorError(
+                'Remediation admission and publication require a saved deterministic graph visit.', dispatched=False)
+        config = self.configuration(credentials) if credentials is not None else self.configuration(
+            await self.connectors.credentials(instance_id),
+        )
         if name in {'gitlab_api_read', 'gitlab_api_write'}:
             return await self.api_call(name, args, config)
         if name == 'gitlab_projects':
@@ -1330,8 +1693,12 @@ class GitLab:
         if re.fullmatch(r'[1-9][0-9]*', project) is None:
             raise ConnectorError('Resolve the exact project name before dispatch.', dispatched=False)
         root = '/projects/' + project
+        if name == 'gitlab_review_environment':
+            return await self.review_environment(args, root, config)
         if name == 'gitlab_trivy_intake':
             return await self.trivy_intake(args, root, config)
+        if name == 'gitlab_trivy_current_default_intake':
+            return await self.trivy_current_default_intake(args, root, config)
         if name == 'gitlab_create_commit':
             return await self.create_commit(args, config)
         method, path, params, body = 'GET', root, {}, None
@@ -1419,21 +1786,74 @@ class GitLab:
                 raise ConnectorError('GitLab returned another branch identity.', dispatched=True)
             if name == 'gitlab_release':
                 return self.release_image(value, args['tag_name'])
-            return value
+            return dict(value)
         if not isinstance(value, list):
             raise ConnectorError('GitLab returned an invalid collection.', dispatched=True)
         continuation = None
         if next_page:
             continuation = {**args, 'page': pagination(next_page, args['page'])}
         has_more = bool(next_page) if next_page is not None else None
-        return {'items': value, 'next_arguments': continuation,
+        return {'items': list(value), 'next_arguments': continuation,
                 'coverage': {'has_more': has_more, 'scope': name,
                              'warning': 'Provider pagination coverage is unknown.' if has_more is None else ''}}
+
+    async def review_environment(self, args, root, config):
+        """Observe one exact current deployment without accessing its external URL."""
+        env_path = root + '/environments/' + str(args['environment_id'])
+        environment, _ = await self.request('GET', env_path, credentials=config)
+        if not isinstance(environment, dict) or getattr(environment, 'redacted', False):
+            raise ConnectorError('GitLab did not confirm the selected review environment.', dispatched=True)
+        last = environment.get('last_deployment')
+        url = review_environment_url(environment.get('external_url'), args['expected_origin'])
+        if (type(environment.get('id')) is not int or environment['id'] != args['environment_id']
+                or environment.get('name') != args['environment_name'] or environment.get('state') != 'available'
+                or url is None or not isinstance(last, dict) or type(last.get('id')) is not int or last['id'] <= 0
+                or last.get('status') != 'success'):
+            raise ConnectorError('The selected review environment is not ready or does not match.', dispatched=True)
+        job_value, _ = await self.request('GET', root + '/jobs/' + str(args['job_id']), credentials=config)
+        job = job_image(job_value, args['project_id'], args['job_id'], config.base_url)
+        current, _ = await self.request('GET', env_path, credentials=config)
+        if (not isinstance(current, dict) or getattr(current, 'redacted', False)
+                or any(current.get(key) != environment.get(key) for key in ('id', 'name', 'state', 'external_url'))
+                or not isinstance(current.get('last_deployment'), dict)
+                or current['last_deployment'].get('id') != last['id']
+                or current['last_deployment'].get('status') != 'success'):
+            raise ConnectorError('The review environment changed during observation.', dispatched=True)
+        deployments, _ = await self.request(
+            'GET', root + '/deployments', credentials=config,
+            params={'environment': args['environment_name'], 'order_by': 'id', 'sort': 'desc', 'per_page': 1},
+        )
+        if not isinstance(deployments, list) or getattr(deployments, 'redacted', False) or len(deployments) != 1:
+            raise ConnectorError('GitLab did not confirm the newest review deployment.', dispatched=True)
+        deployment = deployments[0]
+        if not isinstance(deployment, dict) or getattr(deployment, 'redacted', False):
+            raise ConnectorError('GitLab did not confirm the exact review deployment.', dispatched=True)
+        deployable = job_image(deployment.get('deployable'), args['project_id'], args['job_id'], config.base_url)
+        deployed_env = deployment.get('environment')
+        if (type(deployment.get('id')) is not int or deployment['id'] != last['id']
+                or deployment.get('status') != 'success' or deployment.get('sha') != args['sha']
+                or deployment.get('ref') != args['ref']
+                or not isinstance(deployed_env, dict)
+                or type(deployed_env.get('id')) is not int or deployed_env['id'] != args['environment_id']
+                or deployed_env.get('name') != args['environment_name']
+                or deployed_env.get('external_url') != environment['external_url']
+                or any(image[key] != expected for image in (job, deployable) for key, expected in (
+                    ('status', 'success'), ('name', args['job_name']), ('pipeline_id', args['pipeline_id']),
+                    ('sha', args['sha']), ('ref', args['ref'])))):
+            raise ConnectorError('The current deployment does not match the successful review job.', dispatched=True)
+        return {'project_id': int(args['project_id']), 'environment_id': args['environment_id'],
+                'environment_name': args['environment_name'], 'deployment_id': last['id'],
+                'job_id': args['job_id'], 'job_name': args['job_name'], 'pipeline_id': args['pipeline_id'],
+                'sha': args['sha'], 'ref': args['ref'], 'external_url': url, 'url_authority': 'observed_only'}
 
     @staticmethod
     def merge_image(value, args, *, merged=False):
         image = mr_image(value, args['project_id'], args['iid'])
-        if (value.get('sha') != args['sha'] or value.get('source_branch') != args['ref']
+        # A merged provider record may advance `sha` to the merge commit. The
+        # confirmed merge commit and the branch/project identity are the proof;
+        # the reviewed head equality is required only before the write.
+        head_matches = value.get('sha') == args['sha']
+        if ((not merged and not head_matches) or value.get('source_branch') != args['ref']
                 or value.get('target_branch') != args['target_branch']
                 or type(value.get('target_project_id')) is not int
                 or str(value['target_project_id']) != args['project_id']
@@ -1448,6 +1868,13 @@ class GitLab:
             if not isinstance(sha, str) or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', sha):
                 raise ConnectorError('GitLab merge commit identity is unavailable.', dispatched=True)
             image['merge_commit_sha'] = sha
+        elif args['source'] == MR_PIPELINE_SOURCE:
+            head = delivery_head_pipeline(
+                value, args['project_id'], args['iid'], args['sha'], args['source'],
+                expected_id=args['pipeline_id'],
+            )
+            if head['status'] != 'success':
+                raise ConnectorError('The delivery head pipeline is not successful.', dispatched=False)
         return image
 
     @staticmethod
@@ -1462,7 +1889,8 @@ class GitLab:
 
     async def publication_checks(self, args, config):
         observation = await self.observe_acceptance(args['project_id'], args['sha'], args['ref'],
-                                                    args['source'], credentials=config)
+                                                    args['source'], credentials=config,
+                                                    merge_request_iid=args.get('iid'))
         pipeline = observation['pipeline']
         checks = observation['jobs'] + observation['trigger_jobs']
         required = [row for row in checks if not row['allow_failure']]
@@ -1489,10 +1917,88 @@ class GitLab:
         if not isinstance(head, dict) or head.get('id') != args['sha']:
             raise ConnectorError('Release default head changed.', dispatched=False)
 
+    async def play_review_job(self, args, config, *, instance_id):
+        """Play one admitted job after fresh canonical reads and a durable claim."""
+        if self.lifecycle is None:
+            raise ConnectorError('Review job play requires a durable effect lifecycle.', dispatched=False)
+        project = args['project_id']
+
+        async def read(operation, selected):
+            return await self.call(operation, selected, instance_id=instance_id, credentials=config)
+
+        try:
+            current_project = await read('gitlab_project', {'project_id': project})
+            mr = await read('gitlab_merge_request', {'project_id': project, 'iid': args['mr_iid']})
+            branch = await read('gitlab_repository_branch', {'project_id': project, 'branch': args['source_branch']})
+            pipeline = await read('gitlab_pipeline', {'project_id': project, 'pipeline_id': args['pipeline_id']})
+            job = await read('gitlab_job', {'project_id': project, 'job_id': args['job_id']})
+            head = delivery_head_pipeline(mr, project, args['mr_iid'], args['sha'], MR_PIPELINE_SOURCE,
+                                          expected_id=args['pipeline_id'])
+            if (current_project.get('default_branch') != args['default_branch']
+                    or args['source_branch'] == args['default_branch']
+                    or mr.get('state') != 'opened' or mr.get('sha') != args['sha']
+                    or mr.get('source_branch') != args['source_branch']
+                    or type(mr.get('source_project_id')) is not int or str(mr['source_project_id']) != project
+                    or type(mr.get('target_project_id')) is not int or str(mr['target_project_id']) != project
+                    or branch.get('protected') is not False
+                    or head.get('ref') != args['ref']
+                    or type(pipeline.get('id')) is not int or pipeline['id'] != args['pipeline_id']
+                    or type(pipeline.get('project_id')) is not int or str(pipeline['project_id']) != project
+                    or pipeline.get('sha') != args['sha'] or pipeline.get('ref') != args['ref']
+                    or pipeline.get('source') != MR_PIPELINE_SOURCE
+                    or any(job.get(key) != expected for key, expected in (
+                        ('project_id', int(project)), ('id', args['job_id']), ('pipeline_id', args['pipeline_id']),
+                        ('name', args['job_name']), ('ref', args['ref']), ('sha', args['sha']), ('status', 'manual'),
+                    ))):
+                raise ValueError('stale review job')
+        except (ConnectorError, ValueError, TypeError, KeyError):
+            raise ConnectorError('The admitted review job is no longer current.', code='stale_before_image',
+                                 dispatched=False) from None
+        desired = {key: args[key] for key in ('project_id', 'job_id', 'pipeline_id', 'job_name', 'ref', 'sha')}
+        await self.lifecycle.prepare(job, desired)
+        path = f"/projects/{project}/jobs/{args['job_id']}/play"
+        try:
+            response, _ = await self.request('POST', path, credentials=config)
+            ack = job_image(response, project, args['job_id'], config.base_url)
+            if any(ack[key] != expected for key, expected in (
+                ('project_id', int(project)), ('id', args['job_id']), ('pipeline_id', args['pipeline_id']),
+                ('name', args['job_name']), ('ref', args['ref']), ('sha', args['sha']),
+            )) or ack['status'] == 'manual':
+                raise ConnectorError('GitLab did not acknowledge the exact played job.', dispatched=True)
+            await self.lifecycle.acknowledge(ack)
+            after = await read('gitlab_job', {'project_id': project, 'job_id': args['job_id']})
+            if (after['status'] == 'manual'
+                    or any(after[key] != ack[key] for key in ('project_id', 'id', 'pipeline_id', 'name', 'ref', 'sha'))):
+                raise ConnectorError('GitLab job readback identity changed.', dispatched=True)
+        except (ConnectorError, KeyError):
+            await self.lifecycle.observe('unknown', 'insufficient_evidence', None)
+            raise ConnectorError('GitLab job play outcome is unknown. Do not repeat.',
+                                 code='outcome_unknown', dispatched=True) from None
+        await self.lifecycle.observe('confirmed', 'acknowledged_identity', after)
+        return {**after, 'attribution': 'own_acknowledgement'}
+
     async def publish(self, name, args, method, path, body, config):
         root = '/projects/' + args['project_id']
         if name == 'gitlab_merge_merge_request':
             value, _ = await self.request('GET', root + '/merge_requests/' + str(args['iid']), credentials=config)
+            if value.get('state') == 'merged':
+                retained = await self.lifecycle.retained() if self.lifecycle is not None else None
+                if retained is None or retained.phase != 'dispatch_claimed':
+                    raise ConnectorError(
+                        'The merge request was already merged without this delivery attempt.',
+                        code='merge_foreign', dispatched=False,
+                    )
+                after = self.merge_image(value, args, merged=True)
+                acknowledgement = retained.acknowledgement
+                if (not isinstance(acknowledgement, dict)
+                        or acknowledgement.get('merge_commit_sha') != after.get('merge_commit_sha')):
+                    raise ConnectorError(
+                        'The saved merge acknowledgement is unavailable or does not match the observed merge.',
+                        code='merge_unknown', dispatched=True,
+                    )
+                await self.lifecycle.observe('confirmed', 'current_state', after)
+                return {**after, 'atomic': False, 'attribution': 'own_acknowledgement',
+                        'evidence': 'This delivery attempt saved a matching merge acknowledgement; no second write was sent.'}
             before = self.merge_image(value, args)
             observation = await self.publication_checks(args, config)
             value, _ = await self.request('GET', root + '/merge_requests/' + str(args['iid']), credentials=config)
@@ -1531,22 +2037,29 @@ class GitLab:
         except ConnectorError:
             # Permanent MR and explicit tag identities permit GET-only recovery, never resend.
             pass
-        outcome, basis, observed = await self.reconcile_publication(name, before, desired, config)
+        outcome, basis, observed = await self.reconcile_publication(
+            name, before, desired, config, acknowledgement=acknowledgement,
+        )
         if self.lifecycle is not None:
             await self.lifecycle.observe(outcome, basis, observed)
         if outcome != 'confirmed':
             raise ConnectorError(f'GitLab operation outcome is {outcome}. Do not repeat the mutation.',
                                  code='outcome_' + outcome, dispatched=True)
-        return {**observed, 'atomic': False, 'attribution': 'not_proven',
-                'evidence': 'Current resource state only; default-branch CI after merge is not established.'}
+        return {**observed, 'atomic': False, 'attribution': 'own_acknowledgement',
+                'evidence': 'This attempt saved a confirmed result; default-branch CI after merge is not established.'}
 
-    async def reconcile_publication(self, name, before, desired, config):
+    async def reconcile_publication(self, name, before, desired, config, *, acknowledgement=None):
         try:
             root = '/projects/' + str(before['project_id'])
             if name == 'gitlab_merge_merge_request':
                 value, _ = await self.request('GET', root + '/merge_requests/' + str(before['iid']), credentials=config)
                 after = self.merge_image(value, desired, merged=True)
                 if after['id'] != before['id']:
+                    return 'unknown', 'insufficient_evidence', None
+                # Only a result saved from this attempt's own successful PUT can
+                # attribute the merge. A concurrent merge by someone else does not.
+                if (not isinstance(acknowledgement, dict)
+                        or acknowledgement.get('merge_commit_sha') != after.get('merge_commit_sha')):
                     return 'unknown', 'insufficient_evidence', None
             else:
                 value, _ = await self.request('GET', root + '/releases/' + quote(before['tag_name'], safe=''), credentials=config)
@@ -1558,18 +2071,81 @@ class GitLab:
         except ConnectorError:
             return 'unknown', 'insufficient_evidence', None
 
-    async def create_commit(self, args, config):
+    async def merge_requests_for_source(self, root, source_branch, config):
+        """List the project's merge requests for one exact source branch, all states."""
+        value, next_page = await self.request(
+            'GET', root + '/merge_requests', credentials=config,
+            params={'source_branch': source_branch, 'state': 'all', 'per_page': 100},
+        )
+        if not isinstance(value, list) or not value and next_page:
+            raise ConnectorError('GitLab returned an invalid merge request collection.', dispatched=False)
+        for row in value:
+            if (not isinstance(row, dict) or type(row.get('id')) is not int or row['id'] <= 0
+                    or type(row.get('iid')) is not int or row['iid'] <= 0):
+                raise ConnectorError('GitLab returned an incomplete merge request identity.', dispatched=False)
+        return value
+
+    async def admit_merge_request(self, args, config):
+        """Confirm the exact default, its confirmed branch commit, and no existing MR."""
         root = '/projects/' + args['project_id']
-        # The caller cannot target an existing/default branch. This name belongs
-        # to this physical operation and is retained before the sole POST.
-        branch = 'taskonaut/' + uuid4().hex
+        project, _ = await self.request('GET', root, credentials=config)
+        if (not isinstance(project, dict) or type(project.get('id')) is not int
+                or str(project['id']) != args['project_id'] or not isinstance(project.get('default_branch'), str)
+                or project['default_branch'] != args['target_branch']
+                or ('start_sha' in args and project.get('path_with_namespace') != PILOT_PROJECT_PATH)):
+            raise ConnectorError('Merge request target is not the observed project default branch.',
+                                 code='wrong_project_or_default', dispatched=False)
+        default, _ = await self.request(
+            'GET', root + '/repository/branches/' + quote(args['target_branch'], safe=''), credentials=config)
+        if (not isinstance(default, dict) or default.get('name') != args['target_branch']
+                or not isinstance(default.get('commit'), dict)
+                or not isinstance(default['commit'].get('id'), str)
+                or re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', default['commit']['id']) is None):
+            raise ConnectorError('Merge request target default head was not confirmed.', dispatched=False)
+        default_sha = default['commit']['id']
+        if 'start_sha' in args and default_sha != args['start_sha']:
+            raise ConnectorError('The retained default head moved before merge request creation.',
+                                 code='stale_before_image', dispatched=False)
+        source, _ = await self.request(
+            'GET', root + '/repository/branches/' + quote(args['source_branch'], safe=''), credentials=config)
+        if (not isinstance(source, dict) or source.get('name') != args['source_branch']
+                or source.get('protected') is not False or not isinstance(source.get('commit'), dict)
+                or not isinstance(source['commit'].get('id'), str)
+                or re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', source['commit']['id']) is None
+                or source['commit']['id'] == default_sha
+                or ('source_sha' in args and source['commit']['id'] != args['source_sha'])):
+            raise ConnectorError('Merge request source branch was not confirmed as an isolated remediation commit.',
+                                 dispatched=False)
+        commit, _ = await self.request(
+            'GET', root + '/repository/commits/' + source['commit']['id'], credentials=config)
+        if (not isinstance(commit, dict) or commit.get('id') != source['commit']['id']
+                or commit.get('parent_ids') != [default_sha]):
+            raise ConnectorError('Merge request source commit is not based on the exact current default head.',
+                                 code='stale_before_image', dispatched=False)
+        if await self.merge_requests_for_source(root, args['source_branch'], config):
+            raise ConnectorError('A merge request already exists for this remediation branch; none was created.',
+                                 code='duplicate_merge_request', dispatched=False)
+
+    async def create_commit(self, args, config, *, finding_key: str | None = None):
+        root = '/projects/' + args['project_id']
+        delivery = getattr(self.lifecycle, 'delivery_constraint', None)
+        # A regular call gets a fresh branch; a retained finding owns its branch.
+        remediation = finding_key is not None
+        branch = remediation_branch(finding_key) if finding_key is not None else 'taskonaut/' + uuid4().hex
         changes = []
         try:
             project, _ = await self.request('GET', root, credentials=config)
             if (not isinstance(project, dict) or type(project.get('id')) is not int
                     or str(project['id']) != args['project_id'] or not isinstance(project.get('default_branch'), str)
-                    or not project['default_branch']
-                    or project['default_branch'] == branch):
+                     or not project['default_branch']
+                     or project['default_branch'] == branch
+                     or (delivery is not None and (
+                         delivery.get('project_id') != args['project_id']
+                         or delivery.get('target_ref') != project['default_branch']
+                         or delivery.get('commit') is not None
+                     ))
+                    or (remediation and (project.get('path_with_namespace') != PILOT_PROJECT_PATH
+                                         or project['default_branch'] != args['target_branch']))):
                 raise ConnectorError('GitLab did not confirm the selected project and default branch.', dispatched=False)
             default, _ = await self.request('GET', root + '/repository/branches/' + quote(project['default_branch'], safe=''), credentials=config)
             if (not isinstance(default, dict) or default.get('name') != project['default_branch']
@@ -1579,6 +2155,11 @@ class GitLab:
             source, _ = await self.request('GET', root + '/repository/commits/' + args['start_sha'], credentials=config)
             if not isinstance(source, dict) or source.get('id') != args['start_sha']:
                 raise ConnectorError('GitLab did not confirm the exact source commit.', dispatched=False)
+            if remediation and await self.merge_requests_for_source(
+                    root, branch, config):
+                raise ConnectorError(
+                    'A merge request already exists for this project finding; no commit was sent.',
+                    code='duplicate_merge_request', dispatched=False)
             try:
                 await self.request('GET', root + '/repository/branches/' + quote(branch, safe=''), credentials=config)
             except ConnectorError as error:
@@ -1611,7 +2192,11 @@ class GitLab:
                 'actions': [{key: value for key, value in action.items() if value is not None} for action in args['actions']],
                 'force': False}
         desired = {'project_id': args['project_id'], 'branch': branch, 'start_sha': args['start_sha'],
-                   'commit_message': args['commit_message'], 'changes': changes}
+                    'commit_message': args['commit_message'], 'changes': changes}
+        if remediation:
+            desired['target_branch'] = args['target_branch']
+        elif delivery is not None:
+            desired['target_branch'] = delivery['target_ref']
         if self.lifecycle is not None:
             await self.lifecycle.prepare({'source_sha': args['start_sha']}, desired)
         acknowledgement = None
@@ -1644,6 +2229,14 @@ class GitLab:
                                  code='outcome_' + outcome, dispatched=True)
         return {**observed, 'atomic': False, 'evidence': 'Exact isolated branch state observed; attribution is not proven.'}
 
+    async def remediation_merge_request(self, args, config):
+        """Open the one host-derived review MR through the canonical create path."""
+        root = '/projects/' + args['project_id']
+        body = {key: args[key] for key in ('source_branch', 'target_branch', 'title', 'description')}
+        return await self.mutate(
+            MERGE_REQUEST_OPERATION, args, 'POST', root + '/merge_requests', body, config,
+        )
+
     @staticmethod
     def commit_dispatch_reason(stage, error):
         """Closed labels only; the provider status is reported separately."""
@@ -1665,6 +2258,8 @@ class GitLab:
                 'project_id': desired['project_id']}
 
     async def reconcile_commit(self, desired, acknowledgement, config):
+        if 'target_branch' in desired and acknowledgement is None:
+            return 'unknown', 'insufficient_evidence', None
         root = '/projects/' + desired['project_id']
         try:
             branch, _ = await self.request('GET', root + '/repository/branches/' + quote(desired['branch'], safe=''), credentials=config)
@@ -1699,9 +2294,10 @@ class GitLab:
     async def mutate(self, name, args, method, path, body, config):
         if name in {'gitlab_merge_merge_request', 'gitlab_create_release'}:
             return await self.publish(name, args, method, path, body, config)
+        creating_mr = name in {'gitlab_create_merge_request', MERGE_REQUEST_OPERATION}
         before = None
         desired = dict(body)
-        if name != 'gitlab_create_merge_request':
+        if not creating_mr:
             value, _ = await self.request('GET', f"/projects/{args['project_id']}/merge_requests/{args['iid']}", credentials=config)
             before = mr_image(value, args['project_id'], args['iid'])
         if name == 'gitlab_update_merge_request':
@@ -1711,6 +2307,31 @@ class GitLab:
             desired = {key: body.get(key, before[key]) for key in ('title', 'description')}
         if any(config.token in value for value in body.values() if isinstance(value, str)):
             raise ConnectorError('Do not write connection credential material.', dispatched=False)
+        delivery = getattr(self.lifecycle, 'delivery_constraint', None)
+        if delivery is not None and name == 'gitlab_create_merge_request':
+            commit = delivery.get('commit')
+            if (not isinstance(commit, dict) or delivery.get('project_id') != args['project_id']
+                    or delivery.get('target_ref') != args['target_branch']
+                    or commit.get('project_id') != args['project_id']
+                    or commit.get('branch') != args['source_branch']
+                    or not isinstance(commit.get('id'), str)
+                    or re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', commit['id']) is None):
+                raise ConnectorError('The delivery merge request does not match its confirmed commit.', dispatched=False)
+            try:
+                await self.admit_merge_request({**args, 'source_sha': commit['id']}, config)
+            except ConnectorError as error:
+                raise ConnectorError(str(error), code=error.code, status_code=error.status_code,
+                                     dispatched=False) from None
+            desired['source_sha'] = commit['id']
+        if name == MERGE_REQUEST_OPERATION or (
+                creating_mr and args['source_branch'].startswith('taskonaut/remediation-')):
+            try:
+                await self.admit_merge_request(args, config)
+            except ConnectorError as error:
+                raise ConnectorError(str(error), code=error.code, status_code=error.status_code,
+                                     dispatched=False) from None
+        if name == MERGE_REQUEST_OPERATION:
+            desired['source_sha'] = args['source_sha']
         if self.lifecycle is not None:
             await self.lifecycle.prepare(before, desired)
         acknowledgement = None
@@ -1739,6 +2360,29 @@ class GitLab:
 
     async def reconcile(self, name, dispatch, acknowledgement, *, credentials):
         config = self.configuration(credentials)
+        if name == REVIEW_JOB_OPERATION:
+            desired = dispatch.get('desired') or {}
+            if not isinstance(acknowledgement, dict):
+                return 'unknown', 'insufficient_evidence', None
+            try:
+                project, job_id = desired['project_id'], desired['job_id']
+                expected = {'project_id': int(project), 'id': job_id, 'pipeline_id': desired['pipeline_id'],
+                            'name': desired['job_name'], 'ref': desired['ref'], 'sha': desired['sha']}
+                if (any(acknowledgement.get(key) != value for key, value in expected.items())
+                        or not ci_state(acknowledgement.get('status')) or acknowledgement['status'] == 'manual'):
+                    return 'unknown', 'insufficient_evidence', None
+                value, _ = await self.request('GET', f'/projects/{project}/jobs/{job_id}', credentials=config)
+                after = job_image(value, project, job_id, config.base_url)
+                if after['status'] == 'manual' or any(after.get(key) != value for key, value in expected.items()):
+                    return 'unknown', 'insufficient_evidence', None
+                return 'confirmed', 'acknowledged_identity', after
+            except (ConnectorError, KeyError, ValueError, TypeError):
+                return 'unknown', 'insufficient_evidence', None
+        remediation_mr = name == MERGE_REQUEST_OPERATION
+        if name == COMMIT_OPERATION:
+            name = 'gitlab_create_commit'
+        elif remediation_mr:
+            name = 'gitlab_create_merge_request'
         if name == 'gitlab_api_write':
             if (isinstance(acknowledgement, dict) and type(acknowledgement.get('status_code')) is int
                     and 200 <= acknowledgement['status_code'] < 300 and 'response' in acknowledgement):
@@ -1748,7 +2392,9 @@ class GitLab:
         if name == 'gitlab_create_commit':
             return await self.reconcile_commit(desired, acknowledgement, config)
         if name in {'gitlab_merge_merge_request', 'gitlab_create_release'}:
-            return await self.reconcile_publication(name, before, desired, config)
+            return await self.reconcile_publication(
+                name, before, desired, config, acknowledgement=acknowledgement,
+            )
         if name != 'gitlab_update_merge_request' and acknowledgement is None:
             return 'unknown', 'insufficient_evidence', None
         try:
@@ -1771,6 +2417,12 @@ class GitLab:
                         if not isinstance(value.get(key), str):
                             return 'unknown', 'insufficient_evidence', None
                         after[key] = value[key]
+                    if remediation_mr or 'source_sha' in desired:
+                        if (value.get('source_project_id') != after['project_id']
+                                or value.get('target_project_id') != after['project_id']
+                                or value.get('state') != 'opened'):
+                            return 'conflict', 'current_state', None
+                        after['source_sha'] = value.get('sha')
             matches = all(after.get(key) == expected for key, expected in desired.items())
             return ('confirmed' if matches else 'conflict'), ('current_state' if name == 'gitlab_update_merge_request'
                                                              else 'acknowledged_identity'), after

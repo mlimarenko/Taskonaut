@@ -30,15 +30,14 @@ operation is idempotent.
 
 ## Fresh install
 
-The protected setup service performs both steps:
+For a new installation, use the protected setup service and its installation
+state as described in [Docker installation](../deploy/docker/README.md).
+It invokes `python -m taskonaut.deployment initialize`, which provisions the
+native baseline before preparing and finalizing the source baseline. Do not run
+the source migrator first against two empty schemas: authentication readiness
+requires the native user table.
 
-```sh
-python -m app.schema_migrations --apply
-python -m taskonaut.product_start provision --apply
-```
-
-Set `TASKONAUT_DATABASE_INITIALIZE=true` for the source step. The native step
-creates the native schema, the current ORM tables/indexes/constraints, the
+The native step creates the native schema, the current ORM tables/indexes/constraints, the
 product-owned immutable triggers and the single `taskonaut-baseline-v1` receipt
 in one transaction. The SDK then provisions its lazy stores and writes its own
 receipt.

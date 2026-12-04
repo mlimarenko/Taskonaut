@@ -15,7 +15,6 @@ from temporalio.testing import WorkflowEnvironment
 
 from .api import create_app
 from .models import User
-from .openai_subscription import SubscriptionError
 from .product_config import ProductConfigurationError, load_product_config
 from .product_deployment import ProductDeploymentError, require_startable
 from .product_start import _check_listener, _settings
@@ -37,21 +36,6 @@ async def run(args: argparse.Namespace) -> None:
     settings = _settings(product_config) if product_config is not None else Settings()
     if args.data_dir and product_config is None:
         settings.data_dir = Path(args.data_dir)
-    if args.command == "subscription":
-        from .openai_subscription import login
-        store = settings.subscription_store(args.account)
-        if args.action == "login":
-            await login(store)
-        elif args.action == "logout":
-            await store.logout()
-            print("Subscription credentials removed.")
-        else:
-            import time
-            async with store.locked():
-                record = store.load()
-            print("Subscription credentials expired." if record.expires_at <= time.time() else
-                  "Subscription credentials present.")
-        return
     # Validate canonical configuration in every runtime/account entrypoint, not
     # only existing mode: ignored OIDC settings must fail before native bootstrap.
     if product_config is not None:
@@ -125,9 +109,6 @@ def main() -> None:
         server.add_argument("--host", default="127.0.0.1")
         server.add_argument("--port", default=8796, type=int)
     commands.add_parser("worker")
-    subscription = commands.add_parser("subscription", help="Manage server-owned subscription credentials")
-    subscription.add_argument("action", choices=("login", "status", "logout"))
-    subscription.add_argument("account", help="Explicit account reference from TASKONAUT_MODEL_ROUTES")
     user = commands.add_parser("user")
     user.add_argument("username")
     user.add_argument("--name")
@@ -135,7 +116,7 @@ def main() -> None:
     user.add_argument("--slack-user", help="Verified Slack member ID for this user")
     try:
         asyncio.run(run(parser.parse_args()))
-    except (ProductConfigurationError, ProductDeploymentError, SubscriptionError) as error:
+    except (ProductConfigurationError, ProductDeploymentError) as error:
         parser.exit(1, f"{error}\n")
 
 

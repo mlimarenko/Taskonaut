@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -3561,9 +3561,11 @@ dependencies = [
     { name = "asyncpg" },
     { name = "boto3" },
     { name = "cryptography" },
+    { name = "dnspython" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "itsdangerous" },
+    { name = "markdown-it-py" },
     { name = "modal" },
     { name = "openai" },
     { name = "packaging" },
@@ -3574,6 +3576,7 @@ dependencies = [
     { name = "pydantic-settings" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "python-dotenv" },
+    { name = "regex" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "temporalio" },
     { name = "uvicorn", extra = ["standard"] },
@@ -3592,9 +3595,11 @@ requires-dist = [
     { name = "asyncpg", specifier = ">=0.30,<1" },
     { name = "boto3", specifier = ">=1.43,<2" },
     { name = "cryptography", specifier = ">=44" },
+    { name = "dnspython", specifier = ">=2.9,<3" },
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "itsdangerous", specifier = ">=2.2,<3" },
+    { name = "markdown-it-py", specifier = ">=4,<5" },
     { name = "modal", specifier = ">=1.6.3,<2" },
     { name = "openai", specifier = "==3.45.0" },
     { name = "packaging", specifier = ">=24" },
@@ -3605,6 +3610,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.8,<3" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3" },
     { name = "python-dotenv", specifier = ">=1,<2" },
+    { name = "regex", specifier = ">=2024.11.6" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0,<3" },
     { name = "sqlglot", marker = "extra == 'postgres-migration'", specifier = ">=30.29,<31" },
     { name = "temporalio", specifier = "==1.35.0" },

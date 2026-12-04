@@ -32,6 +32,7 @@ from pathlib import Path
 import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 
 from .runner_auth import AUDIENCE, RunnerAuthority
 
@@ -119,7 +120,7 @@ def initialize(directory: Path, issuer: str, subject: str) -> dict:
     private = key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
     )
-    public = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+    public = json.loads(RSAAlgorithm.to_jwk(key.public_key()))
     public.pop("key_ops", None)
     fingerprint = key.public_key().public_bytes(
         serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo

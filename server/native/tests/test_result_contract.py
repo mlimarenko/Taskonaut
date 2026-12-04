@@ -114,6 +114,7 @@ class ResultContractHarness:
         self.sessions = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
         self.route = SimpleNamespace(
             authority_identity=("test", "test", "litellm", None, ("admin", "member")),
+            protocol="responses", decision_bound=None,
             authorize=lambda _role: None,
         )
         self.security = SimpleNamespace(

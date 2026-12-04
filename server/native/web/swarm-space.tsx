@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react"
 import { Bot, Check, Circle, Crown, OctagonAlert } from "lucide-react"
-import { Button } from "@/components/ui/button"
+import { Button } from "@piping-space/ui"
 import type { SwarmView } from "./swarm"
 import type { SpaceGraph } from "./space-field"
 import { useI18n, t, formatDate } from "./i18n"

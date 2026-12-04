@@ -2,7 +2,7 @@
 
 `github-rd` is an authored agent graph for a comparison that must show where its
 evidence came from. It is built by
-`taskonaut.github_rd_workflow.build_github_rd_workflow(model, effort=None,
+`taskonaut.github_rd_workflow.build_github_rd_workflow(model, *, effort=None,
 deadline_seconds=7200)`. The model alias is an installation choice passed by the
 caller; the graph never picks or discovers one.
 

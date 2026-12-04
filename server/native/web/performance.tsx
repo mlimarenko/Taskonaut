@@ -1,5 +1,5 @@
 import { Card } from "@/components/ui/card"
-import { TableCell, TableRow } from "@/components/ui/table"
+import { TableCell, TableRow } from "@piping-space/ui"
 import type { NativePerformance, TimingCard } from "./analytics-data"
 import { elapsed, finiteValue, spendCount } from "./analytics-format"
 import { ReportTable } from "./analytics-shared"
@@ -11,10 +11,10 @@ function PerformanceCard({ title, description, metric, id }: {
   title: string; description: string; metric: TimingCard; id: string
 }) {
   const { t } = useI18n()
-  const duration = (value: unknown) => finiteValue(value) ? elapsed(value) : "—"
-  return <Card className="performance-card" role="region" aria-labelledby={id}>
+  const duration = (value: unknown) => finiteValue(value) ? elapsed(value) : t("usage.notMeasuredValue")
+  return <Card className="performance-card">
     <h2 id={id} title={description}>{title}</h2>
-    <p className="performance-average" title={finiteValue(metric.mean_ms) ? undefined : t("usage.notMeasured")}>{duration(metric.mean_ms)}<span>{t("usage.average")}</span></p>
+    <p className="performance-average" title={finiteValue(metric.mean_ms) ? undefined : t("usage.notMeasured")}>{finiteValue(metric.mean_ms) ? <>{elapsed(metric.mean_ms)}<span>{t("usage.average")}</span></> : t("usage.notMeasuredValue")}</p>
     <dl className="performance-percentiles">
       <div><dt>{t("usage.median")}</dt><dd title={finiteValue(metric.p50_ms) ? undefined : t("usage.notMeasured")}>{duration(metric.p50_ms)}</dd></div>
       <div><dt>p95</dt><dd title={finiteValue(metric.p95_ms) ? undefined : t("usage.notMeasured")}>{duration(metric.p95_ms)}</dd></div>

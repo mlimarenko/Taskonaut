@@ -22,7 +22,8 @@ export function ModelSelectionControl({ models, value, onChange, disabled = fals
   const { t } = useI18n()
   label = label ?? t('chat.model')
   const id = useId()
-  const selected = models.find(model => model.alias === value.model)
+  const agentModels = models.filter(model => model.protocol !== "decisions")
+  const selected = agentModels.find(model => model.alias === value.model)
   const available = selected !== undefined
   const efforts = selected?.supported_efforts ?? []
   const effort = value.effort ?? null
@@ -30,11 +31,11 @@ export function ModelSelectionControl({ models, value, onChange, disabled = fals
   return <div className={`model-selection${compact ? " model-selection-compact" : ""}`}>
     <div className="model-selection-field">
       <Label htmlFor={`${id}-model`} className={compact ? "sr-only" : undefined}>{label}</Label>
-      <Select value={value.model} disabled={disabled || models.length === 0} onValueChange={model => onChange({ model, effort: null })}>
+      <Select value={value.model} disabled={disabled || agentModels.length === 0} onValueChange={model => onChange({ model, effort: null })}>
         <SelectTrigger id={`${id}-model`} aria-label={label} aria-invalid={!available}>
           <SelectValue placeholder={t('chat.chooseModel')}>{selected ? selected.label : t('chat.modelUnavailable')}</SelectValue>
         </SelectTrigger>
-        <SelectContent>{models.map(model => <SelectItem value={model.alias} key={model.alias}>
+        <SelectContent>{agentModels.map(model => <SelectItem value={model.alias} key={model.alias}>
           <span className="model-selection-option"><span>{model.label}</span><small>{model.provider} · {model.model_id}</small></span>
         </SelectItem>)}</SelectContent>
       </Select>

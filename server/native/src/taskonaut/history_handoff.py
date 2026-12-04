@@ -24,7 +24,7 @@ from temporalio.exceptions import ApplicationError
 
 from .contracts import PreparedTurn, RunScope
 from .deployment_handoff import DeploymentHandoff
-from .models import Effect, Event
+from .models import Effect, Event, Turn
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -225,18 +225,74 @@ async def save_history_checkpoint(checkpoint: AgentCheckpoint) -> CheckpointSave
 
 
 @activity.defn(name="taskonaut_load_history_checkpoint_v1")
-async def load_history_checkpoint(turn_id: str, reference: str) -> AgentCheckpoint:
+async def load_history_checkpoint(
+    turn_id: str, reference: str, parent_workflow_id: str | None = None,
+    check_caller: bool = False,
+) -> AgentCheckpoint:
+    from .database import activity_workflow_id
     from .runtime import current
 
     runtime = current()
     checkpoint = TypeAdapter(AgentCheckpoint).validate_json(await runtime.objects.get(reference))
     scope = checkpoint.prepared.scope
-    if scope.turn_id != turn_id or scope.history_segment < 0:
+    if scope.history_segment < 0:
         raise PermissionError("This history checkpoint belongs to another turn.")
     conversation = ConversationTypeAdapter.validate_json(checkpoint.conversation)
     if conversation.conversation_id != scope.conversation_id or conversation.deferred_tool_requests:
         raise PermissionError("This checkpoint is not a settled continuation of this turn.")
-    await runtime.database.authorize_scope(scope)
+    current_workflow = activity_workflow_id()
+    if scope.turn_id != turn_id:
+        # A serial answer turn keeps the original graph run but owns its own
+        # workflow. Only an isolated evidence workflow loads a different turn.
+        from .agent_graph_evidence_session import authorize_evidence_workflow
+
+        async with runtime.database.sessions() as db:
+            await authorize_evidence_workflow(db, runtime.database, scope, turn_id, current_workflow)
+    else:
+        await runtime.database.authorize_scope(scope)
+    graph = scope.graph
+    async with runtime.database.sessions() as db:
+        turn = await db.get(Turn, turn_id)
+        try:
+            _admission, _definition, _routes = await runtime.database.graphs.definition_for(
+                db, turn_id,
+            )
+            uses_dag = _definition.uses_dag
+        except PermissionError:
+            uses_dag = False
+    if current_workflow is not None:
+        if graph is not None and graph.invocation_id is not None:
+            expected_workflow = f"taskonaut-subworkflow:{graph.run_id}:{graph.invocation_id}"
+        elif scope.turn_id != turn_id or scope.caller_workflow_id is not None or uses_dag:
+            expected_workflow = (
+                f"taskonaut-root-visit:{turn_id}:{graph.visit}" if graph is not None else None
+            )
+        else:
+            expected_workflow = turn.workflow_id if turn is not None else None
+        if not expected_workflow or current_workflow != expected_workflow:
+            raise PermissionError("The checkpoint loader does not own this workflow.")
+    if check_caller:
+        if graph is not None and graph.invocation_id is not None:
+            from .agent_graph_models import AgentGraphInvocation, AgentGraphVisit
+
+            async with runtime.database.sessions() as db:
+                invocation = await db.get(AgentGraphInvocation, graph.invocation_id)
+                caller = (
+                    await db.get(AgentGraphVisit, (turn_id, invocation.parent_visit))
+                    if invocation is not None else None
+                )
+            if caller is None:
+                raise PermissionError("The checkpoint invocation caller is unavailable.")
+            expected_parent = (
+                turn.workflow_id if caller.invocation_id is None and turn is not None
+                else f"taskonaut-subworkflow:{turn_id}:{caller.invocation_id}"
+            )
+        elif scope.turn_id != turn_id or scope.caller_workflow_id is not None or uses_dag:
+            expected_parent = turn.workflow_id if turn is not None else None
+        else:
+            expected_parent = None
+        if parent_workflow_id != expected_parent:
+            raise PermissionError("The checkpoint does not match its Temporal parent.")
     scope.history_segment += 1
     await record_segment(runtime, scope)
     return checkpoint

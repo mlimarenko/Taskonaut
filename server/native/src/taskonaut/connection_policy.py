@@ -74,9 +74,22 @@ class ConnectionPolicy(BaseModel):
         if operation == "slack_search" and self.product is not None and self.product.get("access") == "bot":
             return False
         from app.capabilities import descriptor_for
-        from app.youtrack_tools import ACCOUNT_WRITE_OPERATIONS
+        from app.youtrack_tools import ACCOUNT_WRITE_OPERATIONS, PROJECT_WRITE_OPERATIONS
 
-        if operation in ACCOUNT_WRITE_OPERATIONS and (self.product or {}).get("account_scope") != "full":
+        product = self.product or {}
+        if operation in PROJECT_WRITE_OPERATIONS:
+            if (product.get("write") is not True or not product.get("project_id")
+                    or product.get("account_scope")):
+                return False
+        elif operation == "youtrack_issue_comment":
+            if product.get("account_scope") == "full":
+                pass  # The existing account-wide consent is unchanged.
+            elif (product.get("write") is True and product.get("project_id")
+                  and not product.get("account_scope")):
+                pass  # The host binds this comment to the confirmed tracker issue.
+            else:
+                return False
+        elif operation in ACCOUNT_WRITE_OPERATIONS and product.get("account_scope") != "full":
             return False
         desc = descriptor_for(operation)
         if desc is not None:

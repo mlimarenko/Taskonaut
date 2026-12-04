@@ -882,7 +882,10 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.database, SimpleNamespace(taskonaut_separate_broker=False, max_agent_iterations=0), None,
         )
         self.service.validate_request = lambda request, capture: ("gateway", "key")
-        self.service.model_route = lambda scope: SimpleNamespace(authorize=lambda role: None)
+        self.service.model_route = lambda scope: SimpleNamespace(
+            alias="test", model="test", transport="litellm", protocol="responses", decision_bound=None,
+            authorize=lambda role: None,
+        )
         self.service.slots = SimpleNamespace(acquire=AsyncMock(return_value=object()),
             release_async=AsyncMock(), ownership=lambda: (1, datetime.now(UTC).isoformat()))
         self.scope = SimpleNamespace(turn_id="turn", session_id="session", actor_id="actor", model="test",
@@ -916,6 +919,40 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
         # A failed request without a receipt is not a refund.
         with self.assertRaises(InferenceAdmissionError):
             await self.admit("2")
+
+    async def test_standing_budget_denial_carries_typed_basis(self):
+        first = await self.admit("basis-0")
+        await first.close()
+        with self.assertRaises(InferenceAdmissionError) as caught:
+            await self.admit("basis-1")
+        self.assertEqual(caught.exception.basis, "standing_budget")
+
+    async def test_broker_basis_crosses_worker_split(self):
+        class DeniedBroker(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                return httpx.Response(
+                    409, request=request,
+                    headers={
+                        "x-taskonaut-inference-denied": "1",
+                        "x-taskonaut-inference-basis": "standing_budget",
+                    },
+                )
+
+        self.database.product_inference = SimpleNamespace(
+            remote=True, proxy_request=lambda request, capture: request,
+        )
+        activity = InferenceActivity(self.database, self.scope, "split", logical_identity="split")
+        token = INFERENCE_ACTIVITY.set(activity)
+        try:
+            response = await InferenceUsageTransport(
+                DeniedBroker(), require_admission=True,
+            ).handle_async_request(httpx.Request(
+                "POST", "https://example.invalid/responses", json={"model": "test"},
+            ))
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(activity.admission_error.basis, "standing_budget")
 
     async def test_amended_budget_keeps_failed_reservation_and_refuses_second_worst_case(self):
         amended_budget = operating_budget(max_input_tokens=524288, request_bytes=131072,
@@ -1094,12 +1131,13 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
         activity = InferenceActivity(self.database, self.scope, "next", logical_identity="next")
         token = INFERENCE_ACTIVITY.set(activity)
         try:
-            with self.assertRaisesRegex(InferenceAdmissionError, "incomplete coverage"):
+            with self.assertRaisesRegex(InferenceAdmissionError, "incomplete coverage") as caught:
                 await transport.handle_async_request(httpx.Request(
                     "POST", "https://example.invalid/responses", json={"model": "test"},
                 ))
         finally:
             INFERENCE_ACTIVITY.reset(token)
+        self.assertEqual(caught.exception.basis, "incomplete_coverage")
         self.assertEqual(underlying.calls, 0)
         async with self.sessions() as db:
             self.assertEqual(len((await db.execute(select(ProductInferenceRequest))).scalars().all()), 1)
@@ -1287,14 +1325,81 @@ class BudgetRequestGuardTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(InferenceAdmissionError):
             self.service.validate_request(self.request(), capture)
 
-    def test_subscription_route_cannot_prove_the_output_ceiling(self):
+    async def test_non_openai_alias_uses_gateway_and_requires_its_tariff(self):
+        route = InferenceRoute(alias="deepseek", model="vendor/deepseek", transport="litellm")
+        self.settings.models = ["deepseek"]
+        self.settings.model_routes = (route,)
+        self.settings.inference_budget = budget(tariffs=(
+            {"alias": "deepseek", "input_usd_per_million": Decimal("0.5"),
+             "output_usd_per_million": Decimal(1)},
+        ))
+        scope = SimpleNamespace(surface="task", model="deepseek", session_id="session",
+                                turn_id="turn", actor_id="actor", graph=None)
+        activity = InferenceActivity(self.service.database, scope, "request-context")
+        async with httpx.AsyncClient() as client:
+            request = self.service.upstream_request(client, "responses", self.request(
+                model="vendor/deepseek").content, scope)
+        capture = activity.capture(request)
+        self.assertEqual(str(request.url), "https://llm.example/v1/responses")
+        self.assertEqual(capture.values["provider"], "litellm")
+        self.assertEqual(self.service.validate_request(request, capture), ("gateway", "key"))
+        self.settings.inference_budget = budget()
+        capture.budget_digest = self.settings.inference_budget.digest
+        with self.assertRaises(InferenceAdmissionError):
+            self.service.validate_request(request, capture)
+
+    async def test_untariffed_alias_never_reaches_transport(self):
+        route = InferenceRoute(alias="deepseek", model="vendor/deepseek", transport="litellm")
+        self.settings.models = ["deepseek"]
+        self.settings.model_routes = (route,)
+        self.service.database.product_inference = self.service
+        scope = SimpleNamespace(surface="task", model="deepseek", session_id="session",
+                                turn_id="turn", actor_id="actor", graph=None)
+        activity = InferenceActivity(self.service.database, scope, "request-context")
+        async def admit(request, capture):
+            self.service.validate_request(request, capture)
+        self.service.admit = admit
+        underlying = AsyncMock(spec=httpx.AsyncBaseTransport)
+        transport = InferenceUsageTransport(underlying, route=route, settings=self.settings)
+        request = self.request(model="vendor/deepseek")
+        token = INFERENCE_ACTIVITY.set(activity)
+        try:
+            with self.assertRaises(InferenceAdmissionError):
+                await transport.handle_async_request(request)
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
+        underlying.handle_async_request.assert_not_awaited()
+
+    async def test_revoked_gateway_model_is_refused_before_paid_dispatch(self):
+        route = self.settings.route_for("test")
+        self.service.database.product_inference = self.service
+        self.service.admit = AsyncMock()
+        scope = SimpleNamespace(surface="task", model="test", session_id="session",
+                                turn_id="turn", actor_id="actor", graph=None)
+        activity = InferenceActivity(self.service.database, scope, "request-context")
+        admission = SimpleNamespace(unsent=False, close=AsyncMock())
+        capture = SimpleNamespace(admission=admission, values={}, graph_output=None,
+                                  finish=AsyncMock(), end_attempt=lambda: None)
+        underlying = AsyncMock(spec=httpx.AsyncBaseTransport)
+        transport = InferenceUsageTransport(underlying, route=route, settings=self.settings)
+        token = INFERENCE_ACTIVITY.set(activity)
+        try:
+            with patch.object(activity, "capture", return_value=capture), patch(
+                "taskonaut.gateway_catalog.fetch_gateway_models", new=AsyncMock(return_value=("other",)),
+            ), self.assertRaisesRegex(InferenceAdmissionError, "no longer available"):
+                await transport.handle_async_request(self.request())
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
+        self.assertTrue(admission.unsent)
+        admission.close.assert_awaited_once()
+        underlying.handle_async_request.assert_not_awaited()
+
+    def test_native_subscription_pin_is_not_reinterpreted_as_gateway(self):
         route = InferenceRoute(alias="test", model="test-model", transport="openai_subscription", account="owner")
-        self.service.database.settings = SimpleNamespace(**{**vars(self.settings), "model_routes": (route,)})
+        self.settings.model_routes = (route,)
         with self.assertRaises(InferenceAdmissionError):
             self.service.validate_request(
-                httpx.Request("POST", "https://llm.example/v1/responses", json={"model": "test-model"},
-                              headers={"authorization": "Bearer secret"}),
-                self.capture(),
+                self.request(), self.capture(),
             )
 
     def test_missing_budget_refuses_instead_of_running_unbounded(self):

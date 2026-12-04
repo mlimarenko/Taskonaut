@@ -12,11 +12,21 @@ from uuid import uuid4
 
 from cryptography.fernet import Fernet
 from pydantic import ValidationError
+from pydantic_ai import RunContext
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 from sqlalchemy import func, select
 
 from taskonaut.acceptance import Candidate, ReviewerIdentity, ReviewReceipt, RuntimeReceipt
 from taskonaut.acceptance_models import AcceptanceDispatch, AcceptanceRecord, AcceptanceSubmission
-from taskonaut.acceptance_service import AcceptanceService, AcceptanceSummary, ReviewOpinion, Submission, identity
+from taskonaut.acceptance_service import (
+    AcceptanceService,
+    AcceptanceSummary,
+    ReviewOpinion,
+    Submission,
+    identity,
+)
+from taskonaut.acceptance_tools import AcceptanceCapability
 from taskonaut.artifact_materialization import ArtifactMaterialization
 from taskonaut.artifacts import SOURCE_CAPTURE_PREFIX
 from taskonaut.contracts import RunScope
@@ -170,7 +180,14 @@ class RuntimeVerificationTests(unittest.IsolatedAsyncioTestCase):
             row, value = await self.service.load(db, self.submission_id)
             with self.assertRaises(PermissionError):
                 await receipt(self.service, db, row, value)
-        await self.read_material()
+        scope = RunScope("reviewer", "review-turn", "owner", "test",
+                         goal_contract=self.value.scope.goal_contract, acceptance_review_id=self.submission_id)
+        ctx = RunContext(deps=scope, model=TestModel(), usage=RunUsage())
+        capability = AcceptanceCapability(self.service)
+        tools = await capability.get_toolset().get_tools(ctx)
+        visible = await capability.prepare_tools(ctx, [tool.tool_def for tool in tools.values()])
+        self.assertIn("read_acceptance_runtime_verification", {tool.name for tool in visible})
+        await self.read_material(scope)
         async with self.database.sessions.begin() as db:
             row, value = await self.service.load(db, self.submission_id)
             self.assertEqual((await receipt(self.service, db, row, value))[0].outcome, "passed")
@@ -355,7 +372,9 @@ class RuntimeVerificationTests(unittest.IsolatedAsyncioTestCase):
             dispatch = await db.get(AcceptanceDispatch, self.submission_id)
             self.assertEqual((dispatch.reviewer_session_id, dispatch.reviewer_turn_id), (reviewer, "assigned-turn"))
             self.assertEqual((await db.get(Session, reviewer)).status, "waiting")
-            self.assertEqual((await db.get(Turn, "assigned-turn")).status, "waiting")
+            turn = await db.get(Turn, "assigned-turn")
+            self.assertEqual(turn.status, "waiting")
+            self.assertIn("read_acceptance_runtime_verification", turn.prompt)
             goal = await db.get(Goal, "session")
             result = AcceptanceSummary.model_validate_json(self.database.security.unseal(goal.acceptance_summary))
             self.assertTrue(result.pending)

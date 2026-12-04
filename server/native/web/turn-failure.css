@@ -1,4 +1,4 @@
-.turn-failure{min-width:0;margin-block:12px;border:1px solid var(--ui-danger-border);border-radius:var(--radius-lg);background:var(--ui-danger-bg);color:var(--ui-danger);overflow:hidden}
+.turn-failure{min-width:0;margin-block:12px;border:1px solid var(--ui-danger-border);border-radius: var(--ui-radius-surface);background:var(--ui-danger-bg);color:var(--ui-danger);overflow:hidden}
 .turn-failure.is-session-warning{border-color:var(--ui-warning-border);background:var(--ui-warning-bg);color:var(--ui-warning)}
 .turn-failure-head{display:flex;align-items:flex-start;gap:10px;padding:12px 16px}
 .turn-failure-head>svg{flex-shrink:0;margin-top:3px}
@@ -11,12 +11,19 @@
 .turn-failure-details>summary:focus-visible{outline:2px solid var(--ui-primary);outline-offset:-2px}
 .turn-failure-body{padding:0 16px 16px;font-size:var(--ui-text-meta)}
 .turn-failure-reason{margin:0;font-size:var(--ui-text-meta);line-height:1.6;overflow-wrap:anywhere}
-.turn-failure-record{max-height:240px;margin:7px 0 0;padding:12px;border:1px solid var(--ui-border);border-radius:var(--radius-sm);background:var(--ui-subtle);font-family:var(--ui-font-mono);font-size:var(--ui-text-meta);line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto}
+.turn-failure-record{max-height:240px;margin:7px 0 0;padding:12px;border:1px solid var(--ui-border);border-radius: var(--ui-radius-surface);background:var(--ui-subtle);font-family:var(--ui-font-mono);font-size:var(--ui-text-meta);line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto}
 .turn-failure-record:focus-visible{outline:2px solid var(--ui-primary);outline-offset:2px}
-.failure-metadata{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 20px;margin:0}
+.failure-context{padding-block-end:12px;border-block-end:1px solid var(--ui-border)}
+.failure-metadata{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 24px;margin:0}
 .failure-metadata>div{min-width:0}
-.failure-metadata dt{color:var(--ui-foreground);margin-bottom:3px}
-.failure-metadata dd{margin:0;overflow-wrap:anywhere}
+.failure-metadata dt{color:var(--ui-muted);margin-block-end:2px;line-height:1.35}
+.failure-metadata dd{margin:0;color:var(--ui-foreground);overflow-wrap:anywhere;line-height:1.5}
+.failure-metadata-summary dd{font-size:var(--ui-text-body);font-weight:600}
+.failure-metadata-timing{margin-block-start:12px}
+.failure-metadata-identifiers{grid-template-columns:minmax(0,1fr);margin-block:4px 8px}
+.failure-diagnostics{margin-block-start:8px}
+.failure-diagnostics>summary{width:fit-content;max-width:100%;min-height:44px;padding-block:12px;cursor:pointer;color:var(--ui-foreground)}
+.failure-diagnostics>summary:focus-visible{outline:2px solid var(--ui-primary);outline-offset:2px}
 .turn-failure-body code{font-family:var(--ui-font-mono);font-size:var(--ui-text-meta);overflow-wrap:anywhere}
 .turn-failure-body h3{font-size:var(--ui-text-meta);font-weight:600;margin:18px 0 8px}
 .turn-failure-body .muted{color:var(--ui-foreground);font-size:var(--ui-text-meta);line-height:1.6}
@@ -27,7 +34,7 @@
 .failure-tool{margin-top:12px;min-width:0}
 .failure-tool header{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
 .failure-tool time{font-size:var(--ui-text-meta);color:var(--ui-muted)}
-.failure-tool pre{max-height:240px;margin:7px 0 0;padding:12px;border:1px solid var(--ui-border);border-radius:var(--radius-sm);background:var(--ui-subtle);font-family:var(--ui-font-mono);font-size:var(--ui-text-meta);line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto}
+.failure-tool pre{max-height:240px;margin:7px 0 0;padding:12px;border:1px solid var(--ui-border);border-radius: var(--ui-radius-surface);background:var(--ui-subtle);font-family:var(--ui-font-mono);font-size:var(--ui-text-meta);line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto}
 .failure-tool pre:focus-visible{outline:2px solid var(--ui-primary);outline-offset:2px}
-.failure-actions{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.failure-actions{margin-block:12px 16px}
 @media(max-width:600px){.failure-metadata{grid-template-columns:1fr}.turn-failure-head{padding:12px}.turn-failure-details>summary{padding:10px 12px}.turn-failure-body{padding:0 12px 12px}}

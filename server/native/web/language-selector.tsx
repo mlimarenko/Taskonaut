@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useLayoutEffect, useRef, useState } from "react"
 import { Languages } from "lucide-react"
-import { Button } from "@piping-space/ui"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { UtilityAction } from "./utility-action"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@piping-space/ui"
 import { updateSettingsGeneral, type Me } from "./generated/api"
 import type { GeneralPreferences } from "./general-preferences"
 import { localizedError, setLocale, useI18n } from "./i18n"
@@ -99,11 +99,11 @@ export function LanguageSelector() {
   return <div className="language-selector">
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button ref={trigger} type="button" variant="ghost" size="icon-sm" className="language-trigger"
-          aria-label={label} title={error === null ? label : `${label}. ${t("common.languageSaveFailed")}`}
+        <UtilityAction ref={trigger} type="button" className="language-trigger" label={label}
+          tooltip={error === null ? label : `${label}. ${t("common.languageSaveFailed")}`}
           aria-busy={busy} data-error={error !== null} disabled={busy}>
           <Languages aria-hidden="true" />
-        </Button>
+        </UtilityAction>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="language-menu" aria-label={t("common.language")}>
         <DropdownMenuRadioGroup value={current} onValueChange={value => {

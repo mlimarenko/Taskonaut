@@ -114,10 +114,13 @@ class DefaultResearchCatalogTests(unittest.TestCase):
             "notion_append", "notion_create_page", "notion_update_page",
             "notion_append_blocks", "notion_update_block",
             "slack_me", "slack_message", "slack_send",
-            "ironrag_read_document", "ironrag_search_documents",
             "github_search", "gitlab_api_read", "api_read",
         ):
             self.assertNotIn(refused, operations)
+
+    def test_selected_ironrag_grant_admits_only_stored_text(self):
+        grant = replace(product_grant("ironrag"), read_only=True)
+        self.assertEqual({state.operation for state in self.states([grant])}, {"ironrag_read_text_revision"})
 
     def test_empty_selection_admits_nothing(self):
         self.assertEqual(self.states([]), [])

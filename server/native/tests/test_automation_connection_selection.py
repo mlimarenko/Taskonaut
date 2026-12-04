@@ -6,12 +6,22 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from app.automation_sources import EventTrigger
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from taskonaut.agent_graph_contracts import (
+    AgentEdge,
+    AgentGraphDefinition,
+    AgentNode,
+    DeterministicNode,
+    GraphEntry,
+    InputBinding,
+)
 from taskonaut.contracts import Grant
+from taskonaut.model_catalog import ModelSelection
 from taskonaut.models import Base, User
 from taskonaut.product_automation_context_models import ProductAutomationExecutionContext as ExecutionContext
 from taskonaut.product_automation_definition import Definition
@@ -46,6 +56,61 @@ def github_grant(identity: str) -> Grant:
     )
 
 
+PLANFIX_ENDPOINT = "https://acme.planfix.com/rest"
+PLANFIX_EVENT = EventTrigger(
+    provider="planfix", event="task.ready", account=PLANFIX_ENDPOINT, project="7",
+)
+
+
+def planfix_grant(identity: str) -> Grant:
+    return Grant(
+        id=identity, kind="planfix", revision=1, credential="", read_only=True,
+        policy={"require_approval": False, "excluded_tools": [], "product": {
+            "provider": "planfix", "personal_owner": None, "access": "organization",
+            "repository_id": None, "authority": "planfix-authority", "project_id": 7,
+            "base_url": PLANFIX_ENDPOINT, "write": False,
+        }},
+    )
+
+
+def planfix_definition(selection: list[str]) -> Definition:
+    return Definition(
+        name="Planfix ready", prompt="Read the ready task.",
+        triggers=[{"id": "ready", "event": PLANFIX_EVENT}],
+        graph={"id": "planfix-ready", "revision": 1}, connection_ids=selection,
+        harness=CORE_IDENTITY,
+    )
+
+
+def planfix_graph() -> AgentGraphDefinition:
+    node = DeterministicNode(
+        id="read", label="Read ready task", outcomes=("success",),
+        operation="planfix_task_read", grant_id=A,
+        inputs={"task_id": InputBinding(kind="input", key="task_id")},
+    )
+    return AgentGraphDefinition(
+        id="planfix-ready", name="Planfix ready", entry_node_id="read",
+        entries=(GraphEntry(
+            id="ready", kind="event", target_node_id="read",
+            connection_id=A, event=PLANFIX_EVENT,
+        ),),
+        nodes=(node,),
+        edges=(AgentEdge(id="done", source_node_id="read", on_outcome="success", target_node_id=None),),
+    )
+
+
+def historical_graph() -> AgentGraphDefinition:
+    """A published revision that predates declared entry sources."""
+    return AgentGraphDefinition(
+        id="review", name="Review cycle", entry_node_id="first",
+        nodes=(AgentNode(
+            id="first", label="01", outcomes=("done",),
+            selection=ModelSelection(model="review-model"), instructions="Review the pending change.",
+        ),),
+        edges=(AgentEdge(id="first-done", source_node_id="first", on_outcome="done", target_node_id=None),),
+    )
+
+
 class Connections:
     """The catalog returns only the exact grants requested."""
 
@@ -71,6 +136,11 @@ class Connections:
         if not isinstance(value, dict):
             raise HTTPException(409, "This Slack account has no current installation.")
         return dict(value)
+
+
+class PlanfixConnections(Connections):
+    async def instance_id_for_grant(self, grant, *, db=None):
+        return f"instance-{grant.id}"
 
 
 class WideningConnections(Connections):
@@ -133,7 +203,14 @@ class AutomationConnectionSelectionTests(unittest.IsolatedAsyncioTestCase):
             admit_automation=AsyncMock(),
             automation_session=AsyncMock(),
             resolve_grants=AsyncMock(return_value=[]),
-            graphs=SimpleNamespace(resolve=AsyncMock()),
+            graphs=SimpleNamespace(
+                resolve=AsyncMock(return_value=(None, SimpleNamespace(entries=()), "worker")),
+                # Historical revisions keep their recorded bytes and declare no
+                # entry sources; the source falls back to the saved selection.
+                available=AsyncMock(return_value=SimpleNamespace(
+                    definition=historical_graph().model_dump_json(),
+                )),
+            ),
         )
         self.database = database
         service = ProductAutomationService(
@@ -249,6 +326,66 @@ class AutomationConnectionSelectionTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             self.assertIsNone(await db.get(ExecutionContext, ("a" * 32, 1)))
 
+    async def test_planfix_source_grant_must_be_in_the_execution_selection(self):
+        connections = PlanfixConnections([planfix_grant(A), planfix_grant(B)])
+        service = self.service_for(connections)
+        manifest = planfix_graph()
+        service.database.graphs.available = AsyncMock(
+            return_value=SimpleNamespace(definition=manifest.model_dump_json()),
+        )
+        service.database.graphs.resolve = AsyncMock(return_value=(None, manifest, "read"))
+        service.events = ProductAutomationEvents(service)
+        service.events._webhooks = AsyncMock(return_value={"planfix": "sealed-synthetic-receiver"})
+
+        for identity, selection in (("4" * 32, []), ("5" * 32, [B])):
+            value = planfix_definition(selection)
+            await self.add_binding(identity, value)
+            async with self.sessions.begin() as db:
+                binding = await db.get(Binding, identity)
+                with self.assertRaises(HTTPException) as denied:
+                    await service._capture_context(
+                        db, binding, value, SimpleNamespace(id=OWNER), capture=True,
+                        previous_generation=0,
+                    )
+            self.assertEqual(denied.exception.status_code, 409)
+            async with self.sessions() as db:
+                self.assertIsNone(await db.get(ExecutionContext, (identity, 1)))
+
+        positive = planfix_definition([A])
+        await self.add_binding("6" * 32, positive)
+        self.assertEqual(await self.capture("6" * 32, positive), [A])
+        async with self.sessions() as db:
+            binding = await db.get(Binding, "6" * 32)
+            selected, _workspace = await service._execution_context(
+                db, binding, SimpleNamespace(id=OWNER), positive,
+            )
+        self.assertEqual(selected, [A])
+
+        for identity, selection in (("7" * 32, []), ("8" * 32, [B])):
+            value = planfix_definition(selection)
+            await self.add_binding(identity, value)
+            async with self.sessions.begin() as db:
+                binding = await db.get(Binding, identity)
+                captured = await service.events.capture_authority(db, binding, value)
+                workspace = {"format": CONTEXT_FORMAT, "workspace": {}, "events": captured}
+                db.add(ExecutionContext(
+                    automation_id=identity, generation=1, owner_id=OWNER,
+                    authority_version=AUTHORITY, connection_ids=json.dumps(selection),
+                    workspace_context=json.dumps(workspace),
+                    fingerprint=service._context_fingerprint(
+                        identity, 1, OWNER, AUTHORITY, selection, workspace,
+                    ),
+                ))
+            service.database.admit_automation = AsyncMock()
+            async with self.sessions() as db:
+                binding = await db.get(Binding, identity)
+                with self.assertRaises(HTTPException) as denied:
+                    await service._execution_context(
+                        db, binding, SimpleNamespace(id=OWNER), value,
+                    )
+            self.assertEqual(denied.exception.status_code, 409)
+            service.database.admit_automation.assert_not_awaited()
+
     async def test_admission_refuses_a_definition_that_differs_from_the_saved_connection(self):
         service = self.service_for(Connections([slack_grant(A), slack_grant(B)]))
         saved_definition = definition([B])
@@ -282,6 +419,10 @@ class AutomationConnectionSelectionTests(unittest.IsolatedAsyncioTestCase):
             },
         })
         self.assertEqual(connections.selections, [[A, B]])
+        # A historical revision without entries is read through the production
+        # availability check, not decoded from a synthetic object.
+        reference = events.service.database.graphs.available.await_args.args[1]
+        self.assertEqual((reference.id, reference.revision), ("review", 1))
 
     async def test_slack_authority_refuses_absent_ambiguous_or_unselected_accounts(self):
         unlocated = Connections([slack_grant(A)], {A: {"team_id": "T1"}})
@@ -379,8 +520,9 @@ class AutomationConnectionSelectionTests(unittest.IsolatedAsyncioTestCase):
         }
         calls: list[str] = []
 
-        async def record(_db, row, _delivery, _context):
+        async def record(_db, row, _delivery, _context, *, instance_id=None):
             calls.append(row["id"])
+            self.assertEqual(instance_id, A if row["id"] == "a" * 32 else B)
             return "accepted"
 
         accept = AsyncMock(side_effect=record)
