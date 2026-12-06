@@ -116,22 +116,47 @@ class ProductSkillCatalog:
         if any(fresh[key] != original[key] for key in (*METADATA, "owner_id", "encrypted")):
             raise HTTPException(409, "The skill changed while it was being read. Refresh its revision.")
 
+    @staticmethod
+    def _escape_like(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
     async def listing(
         self, grant: ProductGrant, *, archived: bool = False, offset: int = 0, limit: int = 100,
-        shared: bool = False, name: str | None = None,
+        shared: bool = False, name: str | None = None, q: str = "",
+        scope: Literal["all", "personal", "organization"] = "all",
     ) -> dict[str, Any]:
         if not 1 <= limit <= 100 or not 0 <= offset <= 10000:
             raise HTTPException(422, "Use a bounded skill page.")
+        term = q.strip()
+        if len(term) > 200:
+            raise HTTPException(422, "Search text must contain at most 200 characters.")
         principal = await self.identity.require_current(grant)
         active = "" if archived else "AND archived=0"
-        filters = (" AND scope='organization'" if shared else "") + (" AND name=:name" if name else "")
+        effective_scope = "organization" if shared else scope
+        scope_filter = (
+            " AND scope='organization'" if effective_scope == "organization"
+            else " AND scope='personal' AND owner_id=:owner" if effective_scope == "personal"
+            else ""
+        )
+        name_filter = " AND name=:name" if name else ""
+        search_filter = (
+            " AND (LOWER(name) LIKE :pattern ESCAPE '\\'"
+            " OR LOWER(COALESCE(description, '')) LIKE :pattern ESCAPE '\\'"
+            " OR LOWER((CASE WHEN scope='organization' THEN 'org:' ELSE 'personal:' END) || name) LIKE :pattern ESCAPE '\\')"
+            if term else ""
+        )
+        params: dict[str, Any] = {
+            "owner": principal.id, "limit": limit + 1, "offset": offset, "name": name,
+        }
+        if term:
+            params["pattern"] = f"%{self._escape_like(term.lower())}%"
         try:
             async with self.identity._reader(self.identity.source_engine) as db:
                 rows = [dict(row) for row in (await db.execute(text(
                     f"SELECT * FROM {self._table('skills')} WHERE "
                     "(scope='organization' OR (scope='personal' AND owner_id=:owner)) "
-                    f"{active}{filters} ORDER BY scope,name,id LIMIT :limit OFFSET :offset"
-                ), {"owner": principal.id, "limit": limit + 1, "offset": offset, "name": name})).mappings()]
+                    f"{active}{scope_filter}{name_filter}{search_filter} ORDER BY scope,name,id LIMIT :limit OFFSET :offset"
+                ), params)).mappings()]
             principal = await self.identity.require_current(grant)
             # Scope/archive changes during an await must not release stale metadata.
             async with self.identity._reader(self.identity.source_engine) as db:
@@ -145,6 +170,7 @@ class ProductSkillCatalog:
                 self._metadata(row) for row in rows[:limit]
                 if row["id"] in fresh and fresh[row["id"]] == row
                 and self._visible(row, principal) and (archived or not row["archived"])
+                and (effective_scope == "all" or row["scope"] == effective_scope)
             ]
         except SQLAlchemyError:
             raise HTTPException(503, "The canonical skill library is unavailable.") from None
@@ -254,10 +280,12 @@ def routes(catalog: ProductSkillCatalog) -> APIRouter:
     async def listing(
         request: Request, archived: bool = False,
         offset: int = Query(0, ge=0, le=10000), limit: int = Query(100, ge=1, le=100),
+        q: str = Query("", max_length=200),
+        scope: Literal["all", "personal", "organization"] = "all",
     ) -> ProductSkillLibrary:
         principal = await catalog.identity.authenticate(request)
         return ProductSkillLibrary.model_validate(
-            await catalog.listing(principal.grant, archived=archived, offset=offset, limit=limit),
+            await catalog.listing(principal.grant, archived=archived, offset=offset, limit=limit, q=q, scope=scope),
         )
 
     @router.get("/{skill_id}", operation_id="getProductSkill")

@@ -80,6 +80,10 @@ MAX_DECISION_CHOICES = 64
 MAX_DECISION_INSTRUCTIONS_BYTES = 8192
 MAX_DECISION_CHOICE_BYTES = 200
 MAX_DECISION_DESCRIPTION_BYTES = 500
+# LiteLLM forwards these opt-ins to providers that support them. Long context
+# and image assets are outside the admitted text-only Decisions contract, so a
+# request that carries them is refused before dispatch.
+DECISION_FORBIDDEN_HEADER_PREFIX = "typesafe-danger-zone-"
 _DECISION_BODY_FIELDS = frozenset({
     "model", "input", "questions", "num_retries", "disable_fallbacks", "safety_identifier",
 })
@@ -95,15 +99,25 @@ def _bounded_text(value: object, *, name: str, max_bytes: int) -> str:
     return value
 
 
-def validate_decision_wire(body: dict[str, Any], *, output_tokens: int) -> None:
+def validate_decision_headers(headers: Any) -> None:
+    """Refuse provider opt-ins that widen the admitted Decisions request."""
+    for name in headers:
+        if str(name).lower().startswith(DECISION_FORBIDDEN_HEADER_PREFIX):
+            raise ValueError("Decisions long context and media opt-ins are not admitted.")
+
+
+def validate_decision_wire(body: dict[str, Any], *, output_tokens: int | None) -> None:
     """Refuse a Decisions request outside the typed-choice contract or its bound.
 
-    The protocol has no wire token ceiling, so the caller must supply the
-    gateway-key bound it reserves and the request must fit that bound. Only
-    typed choice questions are admitted: a graph branch needs one discrete
-    answer, never prose.
+    The protocol has no wire token ceiling, so an output-priced caller supplies
+    the gateway-key output bound it reserves; a free-output route supplies
+    ``None`` and reserves only its documented input ceiling. Only typed choice
+    questions are admitted: a graph branch needs one discrete answer, never
+    prose.
     """
-    if type(output_tokens) is not int or not 1 <= output_tokens <= DECISION_OUTPUT_CEILING:
+    if output_tokens is not None and (
+        type(output_tokens) is not int or not 1 <= output_tokens <= DECISION_OUTPUT_CEILING
+    ):
         raise ValueError("The Decisions output bound must be a positive admitted token count.")
     if not isinstance(body, dict) or set(body) - _DECISION_BODY_FIELDS:
         raise ValueError("The Decisions request selects an unadmitted field.")

@@ -184,6 +184,22 @@ test("an editor caption keeps its touch target on a narrow surface", () => {
   }
 })
 
+test("a long caption does not make its row or gutter slot taller", () => {
+  const nodes = [block("start", "Start"), block("review", "Review")]
+  const plan = (label: string) => planGraphTopology({
+    nodes,
+    edges: [outcome("start", "review", label), outcome("review", "start", label), outcome("review", null, label)],
+    entry: "start", available: 296, endLabel: "End",
+  })
+  const long = "outcome_with_a_very_long_key_that_must_stay_on_one_line"
+  const short = plan("done")
+  const wide = plan(long)
+  assert.equal(wide.layout.height, short.layout.height)
+  assert.deepEqual(wide.routes.map(({ box }) => box.bottom - box.top), short.routes.map(({ box }) => box.bottom - box.top))
+  assert.ok(wide.routes.every(route => route.caption.description.startsWith(long)))
+  assertCaptionsClear(wide, 296, 0)
+})
+
 test("a terminal branch keeps its own port and a visible arrowhead", () => {
   const covers = (box: TopologyPlan["routes"][number]["box"], x: number, y: number) =>
     x >= box.left - 2 && x <= box.right + 2 && y >= box.top - 2 && y <= box.bottom + 2
@@ -215,18 +231,15 @@ test("a terminal branch keeps its own port and a visible arrowhead", () => {
   }
 })
 
-test("a gutter caption stays on the interval of its own arrow", () => {
+test("a gutter caption stays on the interval of its own arrow without 90-degree rotation", () => {
   for (const available of [1200, 900, 768, 640, 420, 320, 296, 248]) {
     for (const touch of [0, captionTouchTarget]) {
       const plan = planGraphTopology({ ...reviewFlow, entry: "sort", available, endLabel: "End", touchTarget: touch })
-      const gutter = plan.routes.filter(route => route.rotate)
+      const gutter = plan.routes.filter(route => route.gutter)
       assert.ok(gutter.length > 0, `${available}px: the flow keeps its reversing transitions in the gutter`)
       for (const route of gutter) {
-        const centre = (route.box.top + route.box.bottom) / 2
-        const top = Math.min(route.start.y, route.tip.y)
-        const bottom = Math.max(route.start.y, route.tip.y)
-        assert.ok(centre >= top && centre <= bottom,
-          `${available}px: ${route.key} reads on its own arrow, not beside it`)
+        assert.equal(route.rotate, false, `${available}px: ${route.key} stays horizontal instead of rotating 90 degrees`)
+        assert.notEqual(route.laneIndex, null, `${available}px: ${route.key} has an assigned gutter lane`)
         // The visible label may shorten, but the exact labels stay reachable.
         for (const label of route.outcomes) {
           if (!label) continue
@@ -235,6 +248,43 @@ test("a gutter caption stays on the interval of its own arrow", () => {
         }
       }
     }
+  }
+})
+
+test("dense overlapping return edges, self-loops and long spans separate onto distinct gutter lanes", () => {
+  const dense = {
+    nodes: [
+      block("intake", "Intake"),
+      block("triage", "Triage"),
+      block("work", "Execute"),
+      block("review", "Review"),
+      block("verify", "Verify"),
+      block("finish", "Finish"),
+    ],
+    edges: [
+      outcome("intake", "triage", "start"),
+      outcome("triage", "work", "assign"),
+      outcome("work", "review", "submit"),
+      outcome("review", "verify", "approve"),
+      outcome("verify", "finish", "pass"),
+      outcome("finish", null, "done"),
+      // 6 overlapping return / self-loop / long-span edges:
+      outcome("triage", "triage", "retry_triage"),
+      outcome("work", "intake", "escalate_intake"),
+      outcome("review", "work", "request_changes"),
+      outcome("review", "intake", "reopen_intake"),
+      outcome("verify", "work", "failed_checks"),
+      outcome("finish", "intake", "reopen_from_finish"),
+    ],
+  }
+  for (const available of [1200, 900, 640, 320]) {
+    const plan = planGraphTopology({ ...dense, entry: "intake", available, endLabel: "End", touchTarget: captionTouchTarget })
+    const gutter = plan.routes.filter(route => route.gutter)
+    assert.equal(gutter.length, 6)
+    const distinctLanes = new Set(gutter.map(route => route.laneIndex))
+    assert.ok(distinctLanes.size >= 3, `${available}px: overlapping gutter routes separate onto multiple lanes (got ${distinctLanes.size})`)
+    for (const route of gutter) assert.equal(route.rotate, false)
+    assertCaptionsClear(plan, available, captionTouchTarget)
   }
 })
 

@@ -5,18 +5,20 @@ import hashlib
 import json
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from app.spend_recovery import ReceiptError
 from cryptography.fernet import Fernet
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from taskonaut.inference_usage import InferenceUsage
 from taskonaut.models import ComputerOperation, Effect, Event, Turn
-from taskonaut.product_drain import ProductDrainService
+from taskonaut.product_drain import ProductDrainError, ProductDrainService
+from taskonaut.product_drain_models import ProductDrainReceipt, ProductDrainState, ProductDrainWorker
 from taskonaut.product_inference import ProductInferenceRequest
 from taskonaut.product_inference_recovery import ProductInferenceRecovery, read_failure_evidence
 from taskonaut.security import Security
@@ -67,6 +69,118 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             usage = await db.get(InferenceUsage, "usage")
             count = await db.scalar(select(func.count()).select_from(Event))
             return row.status, usage.status, row.cost_usd, usage.cost_usd, row.finished_at, usage.finished_at, count
+
+    async def test_resume_ignores_terminal_unknown_but_blocks_pending(self):
+        async with self.engine.begin() as conn:
+            for table in (ProductDrainState.__table__, ProductDrainReceipt.__table__):
+                await conn.run_sync(lambda sync, table=table: table.create(sync))
+        started = datetime(2026, 10, 30, tzinfo=UTC)
+        owner = SimpleNamespace(role="worker", owner_pid=1, owner_started=started,
+                                cluster_policy="c" * 64, role_policy="w" * 64)
+        worker = SimpleNamespace(owner_pid=1, owner_started=started.isoformat(),
+                                 source_policy=owner.cluster_policy, worker_policy=owner.role_policy,
+                                 requested_drain=False)
+        service = ProductDrainService(
+            sessions=lambda: self.sessions, authority=lambda: owner, native_schema="native", task_queue="queue",
+        )
+        async with self.sessions.begin() as db:
+            db.add(ProductDrainState(id=1, generation=1, paused=True, request_key="upgrade",
+                                     request_fingerprint="a" * 64))
+            db.add(ProductInferenceRequest(
+                id="pending", request_key="pending-usage", logical_key="pending-logical",
+                session_id="session", turn_id="turn", actor_id="actor", authority_version="a", model="test",
+                gateway_scope="scope", key_hash="key", status="pending", owner_pid=1,
+                owner_started=started.isoformat(), created_at=started.isoformat(),
+            ))
+        before = await self.state()
+        with patch.object(service, "_live_workers", AsyncMock(return_value=[worker])), \
+             patch.object(service, "_require_adoption_retired", AsyncMock()):
+            for status in ("pending", "dispatching", "dispatched"):
+                async with self.sessions.begin() as db:
+                    (await db.get(ProductInferenceRequest, "pending")).status = status
+                with self.subTest(status=status), self.assertRaises(ProductDrainError):
+                    await service.request(paused=False, expected_generation=1, request_key="resume")
+            async with self.sessions.begin() as db:
+                pending = await db.get(ProductInferenceRequest, "pending")
+                pending.status = "completed"
+                (await db.get(InferenceUsage, "usage")).status = "pending"
+            with self.assertRaises(ProductDrainError):
+                await service.request(paused=False, expected_generation=1, request_key="resume")
+            async with self.sessions.begin() as db:
+                (await db.get(InferenceUsage, "usage")).status = "interrupted"
+            receipt = await service.request(paused=False, expected_generation=1, request_key="resume")
+        self.assertFalse(receipt["paused"])
+        self.assertEqual(await self.state(), before)
+        async with self.sessions() as db:
+            self.assertEqual(await ProductDrainService._unsettled(db), (0, 2))
+
+    async def test_begin_upgrade_waits_for_pending_but_not_terminal_history(self):
+        from taskonaut import deployment
+
+        async with self.engine.begin() as conn:
+            for table in (ProductDrainState.__table__, ProductDrainReceipt.__table__, ProductDrainWorker.__table__):
+                await conn.run_sync(lambda sync, table=table: table.create(sync))
+            await conn.execute(text("CREATE TABLE pg_stat_activity (pid INTEGER, backend_start TEXT)"))
+        started = datetime(2026, 10, 30, tzinfo=UTC)
+        owner = SimpleNamespace(role="worker", owner_pid=1, owner_started=started,
+                                cluster_policy="c" * 64, role_policy="w" * 64)
+        worker = SimpleNamespace(owner_pid=1, owner_started=started.isoformat(),
+                                 source_policy=owner.cluster_policy, worker_policy=owner.role_policy,
+                                 requested_drain=False)
+        service = ProductDrainService(
+            sessions=lambda: self.sessions, authority=lambda: owner, native_schema="native", task_queue="queue",
+        )
+        async with self.sessions.begin() as db:
+            db.add(ProductDrainState(id=1, generation=0, paused=False, request_key="bootstrap",
+                                     request_fingerprint="a" * 64))
+            db.add(ProductInferenceRequest(
+                id="pending", request_key="pending-usage", logical_key="pending-logical",
+                session_id="session", turn_id="turn", actor_id="actor", authority_version="a", model="test",
+                gateway_scope="scope", key_hash="key", status="pending", owner_pid=1,
+                owner_started=started.isoformat(), created_at=started.isoformat(),
+            ))
+        before = await self.state()
+        intent = {
+            "protocol": 1, "core": "pydantic-v1", "native_schema": "native", "task_queue": "queue",
+            "expected_generation": 0, "request_key": "upgrade",
+            "expected_worker": {"pid": 1, "backend_start": started.isoformat(), "source_policy": owner.cluster_policy},
+        }
+        source, target = "a" * 40, "b" * 40
+        installation = {
+            "revision": source, "phase": "initialized",
+            "upgrade": {"source": source, "target": target, "phase": "requesting_drain", "drain_command": intent},
+        }
+        observed = []
+
+        async def status(_values, _command):
+            current = await service.status()
+            if current["paused"] and not observed:
+                for status_name in ("pending", "dispatching", "dispatched"):
+                    async with self.sessions.begin() as db:
+                        (await db.get(ProductInferenceRequest, "pending")).status = status_name
+                    check = await service.status()
+                    self.assertEqual((check["state"], check["counts"]["requests"]), ("draining", 1))
+                observed.append(current["state"])
+                async with self.sessions.begin() as db:
+                    (await db.get(ProductInferenceRequest, "pending")).status = "completed"
+            elif current["paused"]:
+                observed.append(current["state"])
+            return current
+
+        async def request(_values, _command, recorded):
+            return await service.request(paused=True, expected_generation=0, request_key=recorded["request_key"])
+
+        with patch.object(service, "_live_workers", AsyncMock(return_value=[worker])), \
+             patch.object(deployment, "health", AsyncMock()), \
+             patch.object(deployment, "control", side_effect=status), \
+             patch.object(deployment, "reconcile_control", side_effect=request), \
+             patch.object(deployment, "ingress"), patch.object(deployment, "write_state"):
+            result = await deployment.begin_upgrade(
+                SimpleNamespace(revision=target, timeout=5), {}, installation, {"TASKONAUT_BUILD_SHA": source},
+            )
+        self.assertEqual(result["upgrade"], "drained")
+        self.assertEqual(observed, ["draining", "drained"])
+        self.assertEqual(await self.state(), before)
 
     async def test_poll_excludes_exact_carried_members_and_recovers_native_rows(self):
         self.recovery.carried_ids.return_value = frozenset({"carried"})

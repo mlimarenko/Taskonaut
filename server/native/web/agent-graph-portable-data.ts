@@ -1,4 +1,9 @@
-import { exportAgentGraph, type GraphReference } from "./generated/api"
+import { exportAgentGraph, getAgentGraphPublication, type GraphReference } from "./generated/api"
+
+export async function readGraphPublication(graph: GraphReference, signal?: AbortSignal) {
+  const { data } = await getAgentGraphPublication({ path: { graph_id: graph.id, revision: graph.revision }, signal })
+  return data
+}
 
 /** Keep authored numeric values intact; JavaScript cannot represent every native JSON integer. */
 export async function exportGraphDocument(graph: GraphReference): Promise<Blob> {

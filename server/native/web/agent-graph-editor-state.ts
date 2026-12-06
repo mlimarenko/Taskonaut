@@ -199,3 +199,296 @@ export function removeGraphNode(definition: AgentGraphDefinitionOutput, nodeId: 
     result_contract,
   }
 }
+
+export type NodeRemovalImpact = {
+  nodeId: string
+  nodeLabel: string
+  /** Incoming outcomes that will become explicit End because this node was their sole target. */
+  becomesTerminal: { sourceId: string; sourceLabel: string; outcome: string }[]
+  /** Fan-out incoming outcomes that keep other targets and only drop this branch. */
+  dropsBranch: { sourceId: string; sourceLabel: string; outcome: string; remainingTargetIds: string[] }[]
+  removedOutgoingCount: number
+  removedArtifacts: { id: string; name: string }[]
+  removedNeedsCount: number
+  removedInputRefs: { nodeId: string; nodeLabel: string; inputName: string }[]
+  removedResultEdgesCount: number
+  clearsResultContract: boolean
+  nextEntryNode: { id: string; label: string } | null
+}
+
+/** Preview the exact draft consequences of deleting one node before confirming (TSK-939). */
+export function describeNodeRemoval(definition: AgentGraphDefinitionOutput, nodeId: string): NodeRemovalImpact | null {
+  if (nodeRemovalBlock(definition, nodeId)) return null
+  const targetNode = definition.nodes.find(node => node.id === nodeId)
+  const remainingNodes = definition.nodes.filter(node => node.id !== nodeId)
+  if (!targetNode || remainingNodes.length === 0) return null
+
+  const labelOf = (id: string) => definition.nodes.find(node => node.id === id)?.label ?? id
+  const liveTargets = new Map<string, string[]>()
+  const ends = new Set<string>()
+  for (const edge of definition.edges) {
+    if (edge.source_node_id === nodeId || edge.target_node_id === nodeId) continue
+    const key = outcomeKey(edge)
+    if (edge.target_node_id === null) ends.add(key)
+    else {
+      const list = liveTargets.get(key) ?? []
+      list.push(edge.target_node_id)
+      liveTargets.set(key, list)
+    }
+  }
+
+  const becomesTerminal: NodeRemovalImpact["becomesTerminal"] = []
+  const dropsBranch: NodeRemovalImpact["dropsBranch"] = []
+  const seenIncoming = new Set<string>()
+  const removedEdges = new Set<string>()
+  let removedOutgoingCount = 0
+
+  for (const edge of definition.edges) {
+    if (edge.source_node_id === nodeId) {
+      removedEdges.add(edge.id)
+      removedOutgoingCount++
+      continue
+    }
+    if (edge.target_node_id !== nodeId) continue
+    const key = outcomeKey(edge)
+    const others = liveTargets.get(key) ?? []
+    if (others.length > 0 || ends.has(key)) {
+      removedEdges.add(edge.id)
+      if (!seenIncoming.has(key)) {
+        seenIncoming.add(key)
+        dropsBranch.push({
+          sourceId: edge.source_node_id,
+          sourceLabel: labelOf(edge.source_node_id),
+          outcome: edge.on_outcome,
+          remainingTargetIds: others,
+        })
+      }
+    } else if (!seenIncoming.has(key)) {
+      seenIncoming.add(key)
+      becomesTerminal.push({
+        sourceId: edge.source_node_id,
+        sourceLabel: labelOf(edge.source_node_id),
+        outcome: edge.on_outcome,
+      })
+    }
+  }
+
+  const removedArtifacts = definition.artifact_outputs
+    .filter(output => output.node_id === nodeId)
+    .map(output => ({ id: output.id, name: output.name }))
+  const removedNeedsCount = definition.needs.filter(need => need.node_id === nodeId || need.source_node_id === nodeId).length
+  const removedInputRefs: NodeRemovalImpact["removedInputRefs"] = []
+  for (const node of remainingNodes) {
+    for (const [inputName, binding] of Object.entries(node.inputs)) {
+      if (binding.kind === "reference" && binding.node_id === nodeId) {
+        removedInputRefs.push({ nodeId: node.id, nodeLabel: node.label, inputName })
+      }
+    }
+  }
+  const removedResultEdgesCount = definition.result_contract
+    ? definition.result_contract.terminal_edges.filter(id => removedEdges.has(id)).length
+    : 0
+  const clearsResultContract = Boolean(
+    definition.result_contract
+    && removedResultEdgesCount > 0
+    && removedResultEdgesCount === definition.result_contract.terminal_edges.length,
+  )
+  const nextEntryNode = definition.entry_node_id === nodeId
+    ? { id: remainingNodes[0].id, label: remainingNodes[0].label }
+    : null
+
+  return {
+    nodeId,
+    nodeLabel: targetNode.label,
+    becomesTerminal,
+    dropsBranch,
+    removedOutgoingCount,
+    removedArtifacts,
+    removedNeedsCount,
+    removedInputRefs,
+    removedResultEdgesCount,
+    clearsResultContract,
+    nextEntryNode,
+  }
+}
+
+export type DeletedNodeSnapshot = {
+  node: GraphNode
+  nodeIndex: number
+  wasEntry: boolean
+  removedEdges: GraphEdge[]
+  convertedToTerminalEdgeIds: string[]
+  removedEntries: AgentGraphDefinitionOutput["entries"]
+  removedArtifactOutputs: AgentGraphDefinitionOutput["artifact_outputs"]
+  removedNeeds: AgentGraphDefinitionOutput["needs"]
+  removedInputBindings: { nodeId: string; key: string; binding: GraphNode["inputs"][string] }[]
+  removedReworkFrom: { nodeId: string; rework: Extract<GraphNode, { kind: "evidence_gate" }>["rework"] }[]
+  previousResultContract: AgentGraphDefinitionOutput["result_contract"] | undefined
+}
+
+/** Delete a node and return both the next draft and a surgical undo snapshot (TSK-939). */
+export function removeGraphNodeWithSnapshot(
+  definition: AgentGraphDefinitionOutput,
+  nodeId: string,
+): { next: AgentGraphDefinitionOutput; snapshot: DeletedNodeSnapshot } | null {
+  const nodeIndex = definition.nodes.findIndex(node => node.id === nodeId)
+  if (nodeIndex < 0) return null
+  const next = removeGraphNode(definition, nodeId)
+  if (next === definition) return null
+  const nextEdgeById = new Map(next.edges.map(edge => [edge.id, edge]))
+  const removedEdges: GraphEdge[] = []
+  const convertedToTerminalEdgeIds: string[] = []
+  for (const edge of definition.edges) {
+    const after = nextEdgeById.get(edge.id)
+    if (!after) removedEdges.push(structuredClone(edge))
+    else if (edge.target_node_id === nodeId && after.target_node_id === null) convertedToTerminalEdgeIds.push(edge.id)
+  }
+  const removedInputBindings: DeletedNodeSnapshot["removedInputBindings"] = []
+  const removedReworkFrom: DeletedNodeSnapshot["removedReworkFrom"] = []
+  for (const node of definition.nodes) {
+    if (node.id === nodeId) continue
+    for (const [key, binding] of Object.entries(node.inputs)) {
+      if (binding.kind === "reference" && binding.node_id === nodeId) {
+        removedInputBindings.push({ nodeId: node.id, key, binding: structuredClone(binding) })
+      }
+    }
+    if (node.kind === "evidence_gate" && node.rework?.from_nodes.includes(nodeId)) {
+      removedReworkFrom.push({ nodeId: node.id, rework: structuredClone(node.rework) })
+    }
+  }
+  const previousResultContract = equal(definition.result_contract, next.result_contract)
+    ? undefined
+    : structuredClone(definition.result_contract)
+
+  return {
+    next,
+    snapshot: {
+      node: structuredClone(definition.nodes[nodeIndex]),
+      nodeIndex,
+      wasEntry: definition.entry_node_id === nodeId,
+      removedEdges,
+      convertedToTerminalEdgeIds,
+      removedEntries: structuredClone(definition.entries.filter(entry => entry.target_node_id === nodeId)),
+      removedArtifactOutputs: structuredClone(definition.artifact_outputs.filter(output => output.node_id === nodeId)),
+      removedNeeds: structuredClone(definition.needs.filter(need => need.node_id === nodeId || need.source_node_id === nodeId)),
+      removedInputBindings,
+      removedReworkFrom,
+      previousResultContract,
+    },
+  }
+}
+
+/**
+ * Surgically restore a deleted node, its transitions, artifact references, and
+ * entry status WITHOUT reverting other unsaved draft edits (TSK-939).
+ */
+export function undoNodeRemoval(
+  current: AgentGraphDefinitionOutput,
+  snapshot: DeletedNodeSnapshot,
+): AgentGraphDefinitionOutput {
+  if (current.nodes.some(node => node.id === snapshot.node.id)) return current
+  const insertAt = Math.min(snapshot.nodeIndex, current.nodes.length)
+  const nodes = [
+    ...current.nodes.slice(0, insertAt),
+    structuredClone(snapshot.node),
+    ...current.nodes.slice(insertAt),
+  ].map(node => {
+    const bindings = snapshot.removedInputBindings.filter(item => item.nodeId === node.id)
+    const reworkEntry = snapshot.removedReworkFrom.find(item => item.nodeId === node.id)
+    if (!bindings.length && !reworkEntry) return node
+    const nextInputs = { ...node.inputs }
+    for (const item of bindings) {
+      if (!(item.key in nextInputs)) nextInputs[item.key] = structuredClone(item.binding)
+    }
+    if (reworkEntry && node.kind === "evidence_gate") {
+      return { ...node, inputs: nextInputs, rework: structuredClone(reworkEntry.rework) }
+    }
+    return { ...node, inputs: nextInputs }
+  })
+  const nodeIds = new Set(nodes.map(node => node.id))
+  const converted = new Set(snapshot.convertedToTerminalEdgeIds)
+  const edges = current.edges.map(edge =>
+    converted.has(edge.id) && edge.target_node_id === null
+      ? { ...edge, target_node_id: snapshot.node.id }
+      : edge,
+  )
+  const existingEdgeIds = new Set(edges.map(edge => edge.id))
+  for (const edge of snapshot.removedEdges) {
+    if (existingEdgeIds.has(edge.id)) continue
+    if (!nodeIds.has(edge.source_node_id)) continue
+    if (edge.target_node_id !== null && !nodeIds.has(edge.target_node_id)) continue
+    edges.push(structuredClone(edge))
+    existingEdgeIds.add(edge.id)
+  }
+  const existingEntryIds = new Set(current.entries.map(entry => entry.id))
+  const entries = [
+    ...current.entries,
+    ...snapshot.removedEntries.filter(entry => !existingEntryIds.has(entry.id) && nodeIds.has(entry.target_node_id)).map(entry => structuredClone(entry)),
+  ]
+  const existingArtifactIds = new Set(current.artifact_outputs.map(output => output.id))
+  const artifact_outputs = [
+    ...current.artifact_outputs,
+    ...snapshot.removedArtifactOutputs.filter(output => !existingArtifactIds.has(output.id)).map(output => structuredClone(output)),
+  ]
+  const needKey = (need: { node_id: string; source_node_id: string }) => `${need.node_id}\u0000${need.source_node_id}`
+  const existingNeedKeys = new Set(current.needs.map(needKey))
+  const needs = [
+    ...current.needs,
+    ...snapshot.removedNeeds
+      .filter(need => !existingNeedKeys.has(needKey(need)) && nodeIds.has(need.node_id) && nodeIds.has(need.source_node_id))
+      .map(need => structuredClone(need)),
+  ]
+  const result_contract = snapshot.previousResultContract !== undefined && current.result_contract === null
+    ? structuredClone(snapshot.previousResultContract)
+    : snapshot.previousResultContract != null && current.result_contract !== null
+      ? {
+        ...current.result_contract,
+        terminal_edges: [...new Set([
+          ...current.result_contract.terminal_edges,
+          ...snapshot.previousResultContract.terminal_edges.filter(id => existingEdgeIds.has(id)),
+        ])],
+      }
+      : current.result_contract
+
+  return {
+    ...current,
+    entry_node_id: snapshot.wasEntry ? snapshot.node.id : current.entry_node_id,
+    nodes,
+    edges,
+    entries,
+    artifact_outputs,
+    needs,
+    result_contract,
+  }
+}
+
+export type ValidationRecord =
+  | { status: "idle" }
+  | { status: "running"; source: string; previousPassedSource?: string }
+  | { status: "passed"; source: string; limit: number }
+  | { status: "failed"; source: string; previousPassedSource?: string }
+
+export type ValidationDisplayKind = "idle" | "running" | "passed" | "stale" | "failed"
+
+/**
+ * Resolve the active validation status from the latest attempt and current draft
+ * serialization (TSK-955). A failed retry or a subsequent edit never keeps a
+ * prior 200 result as the active passed status.
+ */
+export function resolveValidationDisplay(record: ValidationRecord, currentSource: string): {
+  kind: ValidationDisplayKind
+  limit?: number
+  hadPreviousPass: boolean
+} {
+  if (record.status === "running") {
+    return { kind: "running", hadPreviousPass: Boolean(record.previousPassedSource) }
+  }
+  if (record.status === "failed") {
+    return { kind: "failed", hadPreviousPass: Boolean(record.previousPassedSource) }
+  }
+  if (record.status === "passed") {
+    if (record.source === currentSource) return { kind: "passed", limit: record.limit, hadPreviousPass: false }
+    return { kind: "stale", hadPreviousPass: true }
+  }
+  return { kind: "idle", hadPreviousPass: false }
+}

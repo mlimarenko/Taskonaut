@@ -32,7 +32,12 @@ from taskonaut.agent_graph_contracts import (
     WorkspaceCommandSpec,
     WorkspaceNode,
 )
-from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphReservation, AgentGraphRevision
+from taskonaut.agent_graph_models import (
+    AgentGraphAdmission,
+    AgentGraphDraft,
+    AgentGraphReservation,
+    AgentGraphRevision,
+)
 from taskonaut.agent_graph_runtime import permits, permits_wire_tool
 from taskonaut.agent_graph_service import AgentGraphs, GraphBudgetExceeded
 from taskonaut.contracts import Grant, NativeToolInvocation, RunScope
@@ -196,6 +201,8 @@ class GraphAuthorityTests(unittest.IsolatedAsyncioTestCase):
             session.active_turn = "turn"
             revision = AgentGraphRevision(graph_id="graph", revision=1, definition="{}", digest="a" * 64,
                                           author_id="actor")
+            db.add(AgentGraphDraft(id=definition.id, version=1, definition=definition.model_dump_json(), published_revision=1))
+            await db.flush()
             await self.database.graphs.admit(db, turn, revision, definition)
             binding, _ = await self.database.graphs.binding(db, "turn")
             self.scope = RunScope("session", "turn", "actor", settings.default_model, visibility="private", graph=binding,
@@ -305,6 +312,8 @@ class GraphAuthorityTests(unittest.IsolatedAsyncioTestCase):
             (await db.get(Session, "session")).active_turn = "turn-two"
             revision = AgentGraphRevision(graph_id="two-step", revision=1, definition="{}",
                                           digest="b" * 64, author_id="actor")
+            db.add(AgentGraphDraft(id=definition.id, version=1, definition=definition.model_dump_json(), published_revision=1))
+            await db.flush()
             await graphs.admit(db, turn, revision, definition)
             binding, _ = await graphs.binding(db, "turn-two")
             scope = RunScope("session", "turn-two", "actor", self.database.settings.default_model,
@@ -446,6 +455,8 @@ class _ReadOnlyCatalogAuthority(unittest.IsolatedAsyncioTestCase):
             session.active_turn = "turn"
             revision = AgentGraphRevision(graph_id="graph", revision=1, definition="{}", digest="a" * 64,
                                           author_id="actor")
+            db.add(AgentGraphDraft(id=definition.id, version=1, definition=definition.model_dump_json(), published_revision=1))
+            await db.flush()
             await self.database.graphs.admit(db, turn, revision, definition)
             binding, _ = await self.database.graphs.binding(db, "turn")
             self.scope = RunScope("session", "turn", "actor", settings.default_model, visibility="private",
@@ -615,6 +626,8 @@ class _DefaultAllWireAuthority(unittest.IsolatedAsyncioTestCase):
             (await db.get(Session, "session")).active_turn = "turn"
             revision = AgentGraphRevision(graph_id="graph", revision=1, definition="{}", digest="a" * 64,
                                           author_id="actor")
+            db.add(AgentGraphDraft(id=definition.id, version=1, definition=definition.model_dump_json(), published_revision=1))
+            await db.flush()
             await self.database.graphs.admit(db, turn, revision, definition)
             binding, _ = await self.database.graphs.binding(db, "turn")
             grants = await self.database.resolve_grants(db, "actor", selected, shared_session=False, surface="web")

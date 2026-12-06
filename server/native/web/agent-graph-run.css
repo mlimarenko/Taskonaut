@@ -13,8 +13,14 @@
 .agent-graph-now-step { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; min-width: 0; font-size: 16px; font-weight: 600; line-height: 1.35; }
 .agent-graph-now-ordinal { display: inline-grid; flex: none; place-items: center; inline-size: 22px; block-size: 22px; border-radius: 999px; background: var(--ui-secondary); color: var(--ui-foreground); font-size: 12px; font-variant-numeric: tabular-nums; transform: translateY(2px); }
 .agent-graph-now-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; color: var(--ui-muted); font-size: 12px; line-height: 1.4; }
-.agent-graph-now > button { flex: none; }
+.agent-graph-now-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }
 .agent-graph-details-hint { margin-inline-start: 6px; color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.agent-graph-view-tabs { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--ui-border); padding-bottom: 8px; }
+.agent-graph-visit-chooser { display: grid; gap: 8px; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); background: var(--ui-subtle); }
+.agent-graph-visit-chooser-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; font-size: 13px; }
+.agent-graph-visit-chooser-head > button { margin-inline-start: auto; }
+.agent-graph-visit-chooser-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.agent-graph-visit-chooser-list button { display: inline-flex; align-items: center; gap: 6px; }
 .agent-graph-run { margin: 6px 0 0; font-size: 13px; overflow-wrap: anywhere; container: run-details / inline-size; }
 .agent-graph-run > summary { width: fit-content; min-height: 28px; padding-block: 4px; color: var(--ui-muted); font-size: 13px; }
 .agent-graph-run summary { cursor: pointer; overflow-wrap: anywhere; }
@@ -114,7 +120,8 @@
 
 @container run-now (max-width: 520px) {
   .agent-graph-now { align-items: stretch; }
-  .agent-graph-now > button { width: 100%; min-height: 44px; }
+  .agent-graph-now-actions { width: 100%; }
+  .agent-graph-now-actions > button { flex: 1 1 auto; min-height: 44px; }
 }
 @container run-details (max-width: 620px) {
   .agent-graph-run > summary { min-height: 44px; }

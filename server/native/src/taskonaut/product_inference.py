@@ -29,12 +29,12 @@ from .contracts import RunScope
 from .inference_budget import MAX_OPERATING_COST_USD, InferenceBudget, StandingInferenceBudget
 from .inference_routes import (
     SUBSCRIPTION_GATEWAY_SCOPE,
-    DecisionOutputBound,
+    DecisionBound,
     InferenceRoute,
     verified_decision_bound,
 )
 from .inference_usage import InferenceUsage
-from .inference_wire import validate_wire_user
+from .inference_wire import validate_decision_headers, validate_wire_user
 from .models import Base, Session, Turn, User, now
 from .product_inference_transport import BrokerUpstream
 
@@ -230,7 +230,7 @@ class ProductInferenceService:
             digest(self.settings.litellm_api_key) if self.settings.litellm_api_key else "",
         )
 
-    def decision_bound(self, route: InferenceRoute) -> DecisionOutputBound:
+    def decision_bound(self, route: InferenceRoute) -> DecisionBound:
         settings = self.database.settings
         budget = settings.inference_budget
         if budget is None or settings.inference_acceptance is not None:
@@ -249,9 +249,23 @@ class ProductInferenceService:
             else:
                 bound = verified_decision_bound(route, gateway_sha256=gateway, key_sha256=key_hash)
         except ValueError:
-            raise InferenceAdmissionError("The Decisions route has no verified output bound for this gateway key.") from None
-        if budget.tariff(route.alias) is None or bound.max_output_tokens > budget.output_limit:
-            raise InferenceAdmissionError("The Decisions route has no tariff or exceeds the admitted output ceiling.")
+            raise InferenceAdmissionError("The Decisions route has no verified bound for this gateway key.") from None
+        tariff = budget.tariff(route.alias)
+        if tariff is None:
+            raise InferenceAdmissionError("The Decisions route has no admitted tariff.")
+        if bound.max_output_tokens is not None:
+            # An output-priced route keeps the installation's strict limiter.
+            if tariff.output_usd_per_million <= 0:
+                raise InferenceAdmissionError("An output-bound Decisions route needs an output tariff.")
+            if bound.max_output_tokens > budget.output_limit:
+                raise InferenceAdmissionError("The Decisions route exceeds the admitted output ceiling.")
+        else:
+            # A free-output provider can only reserve its documented input side.
+            # A non-zero output tariff would leave real spend unbounded.
+            if tariff.output_usd_per_million != 0:
+                raise InferenceAdmissionError("An input-only Decisions route requires a free output tariff.")
+            if bound.max_input_tokens is None or bound.max_input_tokens > budget.max_input_tokens:
+                raise InferenceAdmissionError("The Decisions input bound exceeds the admitted input ceiling.")
         return bound
 
     async def start(self, *, recovery: bool = True) -> None:
@@ -411,8 +425,10 @@ class ProductInferenceService:
         if protocol == "decisions":
             assert decision_bound is not None and budget is not None
             try:
+                validate_decision_headers(request.headers)
                 budget.validate_decision_wire(
                     selected_route.alias, body, len(request.content),
+                    input_tokens=decision_bound.max_input_tokens,
                     output_tokens=decision_bound.max_output_tokens,
                 )
             except (ValueError, TypeError, RecursionError):
@@ -536,9 +552,16 @@ class ProductInferenceService:
                 else:
                     # Only the host-assigned, separately isolated reviewer may
                     # use the non-task system path. A label is not a role grant.
-                    await self.database.acceptance.authorize_reviewer(db, scope)
-                    if scope.acceptance_review_id is None:
+                    dispatch = await self.database.acceptance.authorize_reviewer(db, scope)
+                    if scope.acceptance_review_id is None or dispatch is None:
                         raise InferenceAdmissionError("The task has no admitted published graph.")
+                    if protocol == "decisions":
+                        try:
+                            await self.database.acceptance.authorize_review_decision(
+                                db, scope, dispatch, json.loads(request.content), logical_identity, activity.requests,
+                            )
+                        except (PermissionError, ValueError) as error:
+                            raise InferenceAdmissionError("The request is not the admitted structured review.") from error
                 prior = await db.scalar(select(ProductInferenceRequest.id).where(
                     ProductInferenceRequest.logical_key == logical_key,
                     ProductInferenceRequest.status != "not_dispatched",
@@ -547,11 +570,17 @@ class ProductInferenceService:
                     raise InferenceAdmissionError(
                         "This model activity already dispatched a request. Its paid outcome cannot be replayed."
                     )
-                decision_output = self.decision_bound(selected_route).max_output_tokens if protocol == "decisions" else None
-                reservation = (
-                    budget.reservation(capture.values["model"], output_tokens=decision_output)
-                    if budget is not None else None
-                )
+                decision = self.decision_bound(selected_route) if protocol == "decisions" else None
+                if budget is None:
+                    reservation = None
+                elif decision is not None:
+                    reservation = budget.reservation(
+                        capture.values["model"],
+                        input_tokens=decision.max_input_tokens,
+                        output_tokens=decision.max_output_tokens if decision.max_output_tokens is not None else 0,
+                    )
+                else:
+                    reservation = budget.reservation(capture.values["model"])
                 if policy := self.database.settings.inference_acceptance:
                     await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope,0))"), {
                         "scope": f"taskonaut-inference-acceptance/{gateway}/{key_hash}",

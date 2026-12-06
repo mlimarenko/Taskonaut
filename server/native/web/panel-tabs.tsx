@@ -69,10 +69,13 @@ export function AddTabMenu({ onAdd }: { onAdd: (kind: AddTabKind) => void }) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState("")
   const content = useRef<HTMLDivElement>(null)
+  const selecting = useRef(false)
   const filtered = choices.filter(item => `${item.label} ${item.description}`.toLowerCase().includes(query.toLowerCase()))
   return <Popover open={open} onOpenChange={value => { setOpen(value); if (value) setQuery("") }}>
     <PopoverTrigger asChild><Button className="panel-add" variant="ghost" size="icon-xs" aria-label={t("workspace.addPanelTab")} title={t("workspace.addTab")}><Plus size={17} aria-hidden="true" /></Button></PopoverTrigger>
-    <PopoverContent ref={content} className="panel-add-menu" align="end" collisionPadding={12}>
+    <PopoverContent ref={content} className="panel-add-menu" align="end" collisionPadding={12} onCloseAutoFocus={event => {
+      if (selecting.current) { event.preventDefault(); selecting.current = false }
+    }}>
       <label className="panel-add-search"><Search size={16} /><Input autoFocus aria-label={t("workspace.searchPanelTabs")} placeholder={t("workspace.search")} value={query} onChange={event => setQuery(event.target.value)}
         onKeyDown={event => { if (event.key === "ArrowDown") { event.preventDefault(); content.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus() } }} /></label>
       <div role="menu" aria-label={t("workspace.addPanelTab")} onKeyDown={event => {
@@ -81,7 +84,7 @@ export function AddTabMenu({ onAdd }: { onAdd: (kind: AddTabKind) => void }) {
         const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
         const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
         buttons[event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : (index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length]?.focus()
-      }}>{filtered.map(item => { const Icon = icons[item.kind]; return <Button role="menuitem" key={item.kind} variant="ghost" onClick={() => { setOpen(false); onAdd(item.kind) }}><Icon size={17} /><span>{item.label}<small>{item.description}</small></span></Button> })}</div>
+      }}>{filtered.map(item => { const Icon = icons[item.kind]; return <Button role="menuitem" key={item.kind} variant="ghost" onClick={() => { selecting.current = true; setOpen(false); onAdd(item.kind) }}><Icon size={17} /><span>{item.label}<small>{item.description}</small></span></Button> })}</div>
       {!filtered.length && <p>{t("workspace.noMatchingTabs")}</p>}
     </PopoverContent>
   </Popover>
@@ -97,6 +100,7 @@ export function PanelTabs({ state, dispatch, onAdd, children, returnFocus, onRet
   const tablist = useRef<HTMLDivElement>(null)
   const controls = useRef<HTMLDivElement>(null)
   const wasVisible = useRef(false)
+  const [addSelection, setAddSelection] = useState(0)
   useEffect(() => {
     const restoringOverlay = !state.visible && wasVisible.current && onReturnFocus?.()
     const opener = returnFocus?.current
@@ -110,18 +114,26 @@ export function PanelTabs({ state, dispatch, onAdd, children, returnFocus, onRet
     if (!target) return
     const previousFocus = document.activeElement
     const frame = requestAnimationFrame(() => {
+      const tab = tablist.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.closest<HTMLElement>(".panel-tab")
+      const viewport = tablist.current?.closest<HTMLElement>(".pui-tabs__viewport")
+      if (tab && viewport) {
+        const bounds = tab.getBoundingClientRect()
+        const clip = viewport.getBoundingClientRect()
+        if (bounds.left < clip.left) viewport.scrollBy({ left: bounds.left - clip.left })
+        else if (bounds.right > clip.right) viewport.scrollBy({ left: bounds.right - clip.right })
+      }
       // Do not steal focus if the user has already returned to the composer.
       if (document.activeElement === previousFocus || document.activeElement === document.body) target.focus({ preventScroll: true })
     })
     return () => cancelAnimationFrame(frame)
-  }, [state.activeId, state.visible, returnFocus, onReturnFocus])
+  }, [state.activeId, state.visible, returnFocus, onReturnFocus, addSelection])
   const selected = Math.max(0, state.tabs.findIndex(tab => tab.id === state.activeId))
   return <Tabs asChild value={state.activeId ?? ""} onValueChange={id => dispatch({ type: "select", id })}><aside className="details-panel tabbed-panel" aria-label={t("workspace.sessionPanel")} hidden={!state.visible}
     onKeyDown={event => closeLayerOnEscape(event, () => dispatch({ type: "hide" }))}>
     <div className="panel-tabbar">
       <div className="panel-tab-actions" ref={controls}>
         <Button type="button" variant="ghost" size="sm" className="panel-back" onClick={() => dispatch({ type: "hide" })}><ChevronLeft size={16} aria-hidden="true" /><span>{t("chat.backToConversation")}</span></Button>
-        <AddTabMenu onAdd={onAdd} />
+        <AddTabMenu onAdd={kind => { onAdd(kind); setAddSelection(value => value + 1) }} />
         <Button variant="ghost" size="icon-xs" className="panel-expand" aria-label={state.expanded ? t("workspace.restorePanelSize") : t("workspace.expandSidePanel")} title={state.expanded ? t("workspace.restoreSize") : t("workspace.expandPanel")} onClick={() => dispatch({ type: "expand" })}>{state.expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</Button>
         <Button variant="ghost" size="icon-xs" className="panel-hide" aria-label={t("workspace.hideSidePanel")} title={t("workspace.hidePanel")} onClick={() => dispatch({ type: "hide" })}><PanelRightClose size={16} /></Button>
       </div>

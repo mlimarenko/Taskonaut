@@ -633,6 +633,7 @@ class Database:
         entry_schedule: Any = None,
         entry_event: Any = None,
         chat_launch: bool = False,
+        trusted_graph: bool = False,
     ) -> Turn:
         admitted_at = now()
         body.validate_event(actor.id)
@@ -654,8 +655,9 @@ class Database:
                 entry_source=entry_source, entry_connections=entry_connections,
                 entry_schedule=entry_schedule, entry_event=entry_event,
                 chat_launch=chat_launch,
+                trusted_graph=trusted_graph,
             )
-        if swarm_generated or automation_generated or delegated_authority is not None or acceptance_submission_id is not None:
+        if swarm_generated or automation_generated or delegated_authority is not None or acceptance_submission_id is not None or trusted_graph:
             raise ValueError("Generated input requires its admission transaction.")
         try:
             return await self._submit(
@@ -690,6 +692,7 @@ class Database:
         entry_schedule: Any = None,
         entry_event: Any = None,
         chat_launch: bool = False,
+        trusted_graph: bool = False,
     ) -> Turn:
         if db is None and not swarm_generated and not automation_generated and delegated_authority is None:
             await self.prefetch_session_audiences(actor, [session_id])
@@ -811,6 +814,7 @@ class Database:
                         transaction, actor, session_hint, requested_graph, requested_model,
                         entry_source=entry_source, entry_connections=entry_connections,
                         entry_schedule=entry_schedule, entry_event=entry_event,
+                        trusted=trusted_graph,
                     )
                 model = manifest.record_model(self.settings.default_model, entry_node_id)
                 member = await transaction.get(SwarmMember, session_id) if mission is not None else None
@@ -943,6 +947,7 @@ class Database:
                 capability = await self.graphs.admit(
                     transaction, turn, revision, manifest, grants=grants, context=context,
                     entry_node_id=entry_node_id,
+                    trusted=trusted_graph,
                     web_launch=(dialog and body.reply_to is None
                                 and not getattr(getattr(actor, "product_principal", None), "machine", False)),
                 )

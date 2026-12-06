@@ -1,12 +1,25 @@
-import React, { useState } from "react"
+import React, { useEffect, useRef, useState } from "react"
 import { Button, Input } from "@piping-space/ui"
 import { getAgentGraphConnections, type GraphReference, type NewMessage } from "./generated/api"
 import { useResource } from "./settings-state"
 import { useI18n } from "./i18n"
 import { activeProcessConnections, processConnectionsReady } from "./process-launch-state"
 
-export function useTaskConnections(scope: string, graph: GraphReference | null, visibility: "private" | "shared", sessionId?: string) {
+export type TaskConnectionsPersistence = {
+  initial?: { graphKey: string; value: string } | null
+  onChange?: (next: { graphKey: string; value: string } | null) => void
+}
+
+export function useTaskConnections(
+  scope: string,
+  graph: GraphReference | null,
+  visibility: "private" | "shared",
+  sessionId?: string,
+  persistence?: TaskConnectionsPersistence,
+) {
+  const graphKey = graph ? `${graph.id}:${graph.revision}` : ""
   const key = graph ? JSON.stringify([scope, graph.id, graph.revision, sessionId ?? null, visibility]) : null
+  const issueScopeKey = graph ? JSON.stringify([scope, graph.id, graph.revision, sessionId ?? null]) : null
   const preview = useResource(key, async signal => {
     if (!graph) throw new Error("Missing graph")
     const { data } = await getAgentGraphConnections({
@@ -17,14 +30,42 @@ export function useTaskConnections(scope: string, graph: GraphReference | null, 
     return data
   })
   const [issueDraft, setIssueDraft] = useState<{ key: string | null; value: string }>({ key: null, value: "" })
-  const issueText = issueDraft.key === key ? issueDraft.value : ""
+  const hydrated = useRef(false)
+  const previousGraphKey = useRef("")
+  const onChangeRef = useRef(persistence?.onChange)
+  onChangeRef.current = persistence?.onChange
+
+  useEffect(() => {
+    if (!graphKey) return
+    if (!hydrated.current) {
+      hydrated.current = true
+      previousGraphKey.current = graphKey
+      if (persistence?.initial && persistence.initial.graphKey === graphKey) {
+        setIssueDraft({ key: issueScopeKey, value: persistence.initial.value })
+      }
+      return
+    }
+    if (previousGraphKey.current && previousGraphKey.current !== graphKey) {
+      previousGraphKey.current = graphKey
+      setIssueDraft({ key: issueScopeKey, value: "" })
+      onChangeRef.current?.(null)
+    }
+  }, [graphKey, issueScopeKey, persistence?.initial])
+
+  const restored = !hydrated.current && persistence?.initial && persistence.initial.graphKey === graphKey
+    ? persistence.initial.value
+    : ""
+  const issueText = issueDraft.key === issueScopeKey ? issueDraft.value : restored
   const eligible = preview.data?.connections.filter(row => row.kind === "youtrack" && row.supports_youtrack_issue_scope) ?? []
   const grant = eligible.length === 1 ? eligible[0].id : null
   const issueId = issueText.trim()
   const issueValid = !issueId || Boolean(grant && /^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(issueId) && issueId.length <= 200)
   const issue: NewMessage["youtrack_issue"] = grant && issueId && issueValid ? { grant_id: grant, issue_id: issueId } : undefined
   return { preview, issueText, issue, issueValid, grant, issueConnection: eligible.length === 1 ? eligible[0] : null,
-    setIssue: (value: string) => setIssueDraft({ key, value }) }
+    setIssue: (value: string) => {
+      setIssueDraft({ key: issueScopeKey, value })
+      if (graphKey) onChangeRef.current?.(value ? { graphKey, value } : null)
+    } }
 }
 
 export function TaskConnectionsSettings({ state, pinned, pinnedIssue, issueScoped }: {
@@ -45,7 +86,7 @@ export function TaskConnectionsSettings({ state, pinned, pinnedIssue, issueScope
     {preview.data?.missing_optional ? <p role="status">{t("graphs.missingOptionalConnections")}</p> : null}
     {!pinned && state.grant && <label className="process-launch-field">
       <span>{t("connections.onlyIssue")} · {state.issueConnection?.name}{required ? " *" : ""}</span>
-      <Input value={state.issueText} onChange={event => state.setIssue(event.target.value)} autoComplete="off" spellCheck={false}
+      <Input data-launch-field="youtrack-issue" value={state.issueText} onChange={event => state.setIssue(event.target.value)} autoComplete="off" spellCheck={false}
         placeholder="PROJECT-123" maxLength={200} aria-invalid={!state.issueValid} />
       <span>{t(required ? "connections.issueRequired" : "graphs.issueScopeHelp")}</span>
       {!state.issueValid && <span className="error">{t("connections.issueIdNeeded")}</span>}

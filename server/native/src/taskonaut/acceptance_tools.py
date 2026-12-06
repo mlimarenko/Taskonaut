@@ -8,7 +8,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.toolsets import FunctionToolset
 
-from .acceptance_contracts import ResearchReport, ReviewJudgment
+from .acceptance_contracts import ResearchReport
 from .acceptance_service import AcceptanceService, ReviewOpinion
 from .contracts import RunScope
 from .goal_contracts import OPERATOR_VERIFICATION_PHASES
@@ -89,22 +89,16 @@ class AcceptanceCapability(AbstractCapability[RunScope]):
             covered_items: Annotated[list[str], Field(
                 description="Exact owner coverage item IDs for research. Use an empty list for other phases.",
             )],
-            judgments: Annotated[list[ReviewJudgment], Field(
-                max_length=2,
-                description="Owner-required structured review: exactly one technical and one product judgment, "
-                            "each with its verdict and rationale. Omit unless the contract's delivery policy "
-                            "enables structured review.",
-            )] | None = None,
         ) -> dict[str, str]:
             """Record your structured opinion, then return a brief final answer.
 
-            Missing or unproven evidence requires changes_requested.
-            Only your settled accepted answer can mint a receipt.
+            When structured delivery review is enabled, first read the pinned
+            Git evidence. The host submits those reads and the retained materials
+            to its Decisions route. Your note is not a verdict in that mode.
             """
             root(ctx)
             reference = await service.opinion(ctx.deps, ReviewOpinion(
                 outcome=outcome, reason=reason, covered_items=tuple(covered_items),
-                judgments=tuple(judgments or ()),
             ), input_id=accepted_input(ctx))
             return {"opinion_reference": reference, "status": "pending_saved_answer"}
 

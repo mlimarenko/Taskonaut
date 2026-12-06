@@ -18,7 +18,7 @@ from taskonaut.agent_graph_contracts import (
     ConnectorToolRef,
     GraphPublication,
 )
-from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphRevision
+from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphDraft, AgentGraphRevision
 from taskonaut.contracts import ExecutionContext, Grant, RunScope
 from taskonaut.database import Database
 from taskonaut.inference_routes import InferenceRoute
@@ -139,6 +139,9 @@ class CapabilityAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
     async def admit(self, database, definition, *, grants=None):
         async with database.sessions.begin() as db:
+            if await db.get(AgentGraphDraft, definition.id) is None:
+                db.add(AgentGraphDraft(id=definition.id, version=1, definition=definition.model_dump_json(), published_revision=1))
+                await db.flush()
             return await database.graphs.admit(
                 db, await db.get(Turn, "turn"), revision(definition.id), definition,
                 grants=grants if grants is not None else [self.grant],
@@ -148,6 +151,9 @@ class CapabilityAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def refuse(self, database, definition, *, grants=None) -> dict:
         with self.assertRaises(HTTPException) as caught:
             async with database.sessions.begin() as db:
+                if await db.get(AgentGraphDraft, definition.id) is None:
+                    db.add(AgentGraphDraft(id=definition.id, version=1, definition=definition.model_dump_json(), published_revision=1))
+                    await db.flush()
                 await database.graphs.admit(
                     db, await db.get(Turn, "turn"), revision(definition.id), definition,
                     grants=grants if grants is not None else [self.grant],

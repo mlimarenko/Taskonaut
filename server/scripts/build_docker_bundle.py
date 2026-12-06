@@ -30,8 +30,8 @@ FILES = (
 
 
 def build(source: Path, output: Path, image: str, revision: str, source_url: str) -> None:
-    if not re.fullmatch(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}", image):
-        raise ValueError("Supply an immutable image digest.")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._/-]*(?::[0-9]+)?(?:/[a-z0-9][a-z0-9._-]*)*:[0-9]+\.[0-9]+\.[0-9]+(?:[.-][A-Za-z0-9][A-Za-z0-9.-]*)?", image):
+        raise ValueError("Supply a versioned tag-only image reference.")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Supply the full release revision.")
     try:

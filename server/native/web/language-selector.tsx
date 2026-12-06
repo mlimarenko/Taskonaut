@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useLayoutEffect, useRef, useState } from "react"
-import { Languages } from "lucide-react"
+import { ChevronDown, Languages } from "lucide-react"
 import { UtilityAction } from "./utility-action"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@piping-space/ui"
+import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@piping-space/ui"
 import { updateSettingsGeneral, type Me } from "./generated/api"
 import type { GeneralPreferences } from "./general-preferences"
 import { localizedError, setLocale, useI18n } from "./i18n"
@@ -80,7 +80,7 @@ export function useAccountLocale(me: Me | null, onPreferences: (preferences: Par
   }, [bind, me?.user.id, me?.csrf, me?.preferences])
 }
 
-export function LanguageSelector() {
+export function LanguageSelector({ showLabel = false }: { showLabel?: boolean } = {}) {
   const context = useContext(LanguageContext)
   const { t, locale } = useI18n()
   const trigger = useRef<HTMLButtonElement>(null)
@@ -99,11 +99,18 @@ export function LanguageSelector() {
   return <div className="language-selector">
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <UtilityAction ref={trigger} type="button" className="language-trigger" label={label}
-          tooltip={error === null ? label : `${label}. ${t("common.languageSaveFailed")}`}
-          aria-busy={busy} data-error={error !== null} disabled={busy}>
-          <Languages aria-hidden="true" />
-        </UtilityAction>
+        {showLabel
+          ? <Button ref={trigger} type="button" variant="outline" size="sm" className="language-trigger-labelled"
+              aria-label={label} aria-busy={busy} data-error={error !== null} disabled={busy}>
+              <Languages size={15} aria-hidden="true" />
+              <span>{currentLabel}</span>
+              <ChevronDown size={14} aria-hidden="true" />
+            </Button>
+          : <UtilityAction ref={trigger} type="button" className="language-trigger" label={label}
+              tooltip={error === null ? label : `${label}. ${t("common.languageSaveFailed")}`}
+              aria-busy={busy} data-error={error !== null} disabled={busy}>
+              <Languages aria-hidden="true" />
+            </UtilityAction>}
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="language-menu" aria-label={t("common.language")}>
         <DropdownMenuRadioGroup value={current} onValueChange={value => {

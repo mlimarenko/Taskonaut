@@ -2,8 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { InterfaceError } from "./i18n.ts"
 import {
-  accountSettingsBody, apiConnectionBody, isScopedProvider, kubernetesConnectionBody, kubernetesKinds,
-  planfixConnectionBody, planfixProjectNumbers, planfixSettingsBody, sshConnectionBody,
+  accountSettingsBody, apiConnectionBody, credentialReplacementSettings, isScopedProvider, kubernetesConnectionBody, kubernetesKinds,
+  planfixConnectionBody, planfixProjectNumbers, planfixSettingsBody, productConnectionInitialState, sshConnectionBody,
   type KubernetesEnrollment,
 } from "./connection-enrollment.ts"
 
@@ -135,4 +135,35 @@ test("an API enrollment refuses the site root and a relative prefix", () => {
   assert.throws(() => apiConnectionBody({ ...base, pathPrefix: "/v1//orders" }), InterfaceError)
   assert.throws(() => apiConnectionBody({ ...base, pathPrefix: "/" + "é".repeat(512) }), InterfaceError)
   assert.throws(() => apiConnectionBody({ ...base, baseUrl: "https://api.example.com/v1", pathPrefix: "/v1" }), InterfaceError)
+})
+
+
+test("credential replacement pre-populates non-secret settings without carrying secrets or auto-enabling write scope", () => {
+  const saved = {
+    base_url: "https://youtrack.example.test",
+    project_ids: ["TSK", "DEV"],
+    account_scope: null,
+    write: true,
+  }
+  const carried = credentialReplacementSettings(true, saved)
+  assert.equal(carried, saved)
+  assert.equal(credentialReplacementSettings(false, saved), undefined)
+
+  const replacing = productConnectionInitialState(carried, false)
+  assert.equal(replacing.baseUrl, "https://youtrack.example.test")
+  assert.equal(replacing.projectIds, "TSK\nDEV")
+  assert.equal(replacing.projectScope, "projects")
+  assert.equal(replacing.token, "")
+  assert.equal(replacing.writeConsent, false)
+  assert.equal(replacing.accountConsent, false)
+
+  const editing = productConnectionInitialState(carried, true)
+  assert.equal(editing.writeConsent, true)
+  assert.equal(editing.accountConsent, true)
+
+  const brandNew = productConnectionInitialState(undefined, false)
+  assert.equal(brandNew.baseUrl, "")
+  assert.equal(brandNew.projectIds, "")
+  assert.equal(brandNew.token, "")
+  assert.equal(brandNew.writeConsent, false)
 })

@@ -159,7 +159,29 @@ export function outcomeEdges(definition: AgentGraphDefinitionOutput, nodeId: str
   return definition.edges.filter(edge => edge.source_node_id === nodeId && edge.on_outcome === outcome)
 }
 
-/** Every activated target, in edge order; an empty list is the explicit end. */
+export type OutcomeTransitionState = "unconfigured" | "end" | "targets"
+
+/**
+ * Contract distinction (TSK-933):
+ * - Missing edge record for a declared outcome => "unconfigured" (invalid draft warning)
+ * - Explicit edge with target_node_id === null => "end" (valid explicit terminal)
+ * - One or more target_node_id !== null edges => "targets"
+ */
+export function outcomeTransitionState(definition: AgentGraphDefinitionOutput, nodeId: string, outcome: string): OutcomeTransitionState {
+  const edges = outcomeEdges(definition, nodeId, outcome)
+  if (edges.length === 0) return "unconfigured"
+  if (edges.some(edge => edge.target_node_id !== null)) return "targets"
+  return "end"
+}
+
+/** Declared outcomes of one node that currently lack any transition edge. */
+export function unconfiguredNodeOutcomes(definition: AgentGraphDefinitionOutput, nodeId: string): string[] {
+  const node = definition.nodes.find(item => item.id === nodeId)
+  if (!node) return []
+  return node.outcomes.filter(outcome => outcomeTransitionState(definition, nodeId, outcome) === "unconfigured")
+}
+
+/** Every activated target, in edge order; an empty list is the explicit end (or unconfigured). */
 export function outcomeTargets(definition: AgentGraphDefinitionOutput, nodeId: string, outcome: string): string[] {
   return outcomeEdges(definition, nodeId, outcome).flatMap(edge => edge.target_node_id === null ? [] : [edge.target_node_id])
 }
@@ -231,6 +253,10 @@ function findCycle(nodes: readonly string[], links: readonly [string, string][])
   return null
 }
 
+export function findGraphCycle(definition: AgentGraphDefinitionOutput): string[] | null {
+  return findCycle(definition.nodes.map(node => node.id), graphLinks(definition))
+}
+
 /**
  * The server proves acyclicity once a graph branches, declares needs or
  * declares any artifact output: one explicit handoff already places the graph
@@ -240,7 +266,7 @@ function findCycle(nodes: readonly string[], links: readonly [string, string][])
 export function graphCycleViolation(definition: AgentGraphDefinitionOutput): string[] | null {
   const handoff = readGraphHandoff(definition)
   if (!hasBranchingOutcome(definition) && handoff.needs.length === 0 && handoff.artifact_outputs.length === 0) return null
-  return findCycle(definition.nodes.map(node => node.id), graphLinks(definition))
+  return findGraphCycle(definition)
 }
 
 /** True only when the change makes an otherwise valid graph violate the cycle rule. */

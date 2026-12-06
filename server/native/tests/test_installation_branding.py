@@ -162,6 +162,11 @@ class InstallationBrandingTests(unittest.IsolatedAsyncioTestCase):
     def test_settings_accept_strict_json_branding(self):
         settings = settings_from(json.dumps(branding(accent="plum")))
         self.assertEqual((settings.branding.name, settings.branding.accent), (NAME.strip(), "plum"))
+        for preset in ("teal", "amber", "blue", "violet", "emerald", "rose", "cyan"):
+            parsed = settings_from(json.dumps(branding(accent=preset)))
+            self.assertEqual(parsed.branding.accent, preset)
+        custom = settings_from(json.dumps(branding(accent="#894EEF")))
+        self.assertEqual(custom.branding.accent, "#894eef")
         default = settings_from(json.dumps({"name": "Taskonaut", "mark_png": mark_png()}))
         self.assertEqual(default.branding.accent, "blue")
 
@@ -187,6 +192,8 @@ class InstallationBrandingTests(unittest.IsolatedAsyncioTestCase):
             "unknown key": json.dumps(branding(theme="dark")),
             "numeric name": json.dumps(branding(name=7)),
             "unknown accent": json.dumps(branding(accent="green")),
+            "short hex accent": json.dumps(branding(accent="#fff")),
+            "bad hex accent": json.dumps(branding(accent="#zzzzzz")),
             "long name": json.dumps(branding(name="a" * 49)),
             "blank name": json.dumps(branding(name="\u200b")),
             "bidi override": json.dumps(branding(name="Acme \u202esp")),
@@ -205,3 +212,47 @@ class InstallationBrandingTests(unittest.IsolatedAsyncioTestCase):
         for label, raw in cases.items():
             with self.subTest(label), self.assertRaises(ValueError):
                 settings_from(raw)
+
+    async def test_workspace_branding_api_persists_ssr_and_enforces_admin(self):
+        client = await self.serve()
+        # Public GET works without authentication.
+        initial = await client.get("/api/branding")
+        self.assertEqual(initial.status_code, 200, initial.text)
+        self.assertEqual(initial.json()["name"], "Taskonaut")
+        self.assertEqual(initial.json()["customized"], False)
+
+        # Unauthenticated PUT is rejected.
+        unauth = await client.put(
+            "/api/settings/branding",
+            json={"name": "Printum AI", "monogram": "P", "accent": "#894eef"},
+        )
+        self.assertEqual(unauth.status_code, 401)
+
+        # Persist branding and verify restart survival + unsafe SVG rejection + reset.
+        runtime = Runtime(self.settings())
+        self.addAsyncCleanup(runtime.close)
+        from taskonaut.branding import WorkspaceBrandingPayload, WorkspaceBrandingStore
+        store = WorkspaceBrandingStore(runtime.objects, runtime.settings.branding)
+        png_url = "data:image/png;base64," + mark_png(32)
+        saved, customized = await store.save(WorkspaceBrandingPayload(
+            name="Printum Workspace",
+            monogram="PW",
+            accent="#894EEF",
+            logo_data_url=png_url,
+            favicon_data_url=png_url,
+        ))
+        self.assertTrue(customized)
+        self.assertEqual(saved.accent, "#894eef")
+
+        fresh_store = WorkspaceBrandingStore(runtime.objects, runtime.settings.branding)
+        reloaded, is_custom = await fresh_store.current()
+        self.assertTrue(is_custom)
+        self.assertEqual((reloaded.name, reloaded.monogram, reloaded.accent), ("Printum Workspace", "PW", "#894eef"))
+
+        bad_svg = "data:image/svg+xml;base64," + base64.b64encode(b"<svg><script>alert(1)</script></svg>").decode("ascii")
+        with self.assertRaises(ValueError):
+            WorkspaceBrandingPayload(name="Bad", monogram="B", accent="blue", logo_data_url=bad_svg)
+
+        reset_payload, reset_custom = await fresh_store.reset()
+        self.assertFalse(reset_custom)
+        self.assertEqual(reset_payload.name, "Taskonaut")

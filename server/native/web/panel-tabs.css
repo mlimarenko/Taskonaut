@@ -41,8 +41,9 @@
 .tabbed-panel[hidden], .panel-tab-content[hidden], .panel-tab-content[data-state="inactive"] { display: none !important; }
 .panel-tabbar { display: flex; align-items: center; gap: 6px; min-height: var(--ui-toolbar-height); padding: 4px 8px; border-bottom: 1px solid var(--ui-border); background: var(--ui-background); }
 .panel-tabbar > .pui-tabs__strip { border-radius: 0; flex: 1; min-width: 0; }
+.panel-tabbar .pui-tabs__viewport { container-type: inline-size; }
 .panel-tablist { gap: 4px; align-items: center; padding: 0 4px; box-shadow: none; background: var(--ui-background); }
-.panel-tab { display: flex; flex: 0 0 auto; align-items: center; min-width: 0; max-width: 220px; border: 1px solid transparent; border-radius: var(--ui-radius-row); }
+.panel-tab { display: flex; flex: 0 0 auto; align-items: center; min-width: 0; max-width: min(220px, 100cqi); border: 1px solid transparent; border-radius: var(--ui-radius-row); }
 .panel-tab.selected { background: var(--ui-selection); }
 .panel-tab > [role="tab"] { display: flex; align-items: center; gap: 7px; min-width: 0; min-height: 32px; padding: 6px 5px 6px 9px; font: 500 13px/18px var(--ui-font); text-align: left; cursor: pointer; color: var(--ui-foreground); }
 .panel-tab > [role="tab"][aria-selected="true"] { border-color: transparent; background: none; color: var(--ui-foreground); font-weight: 650; }

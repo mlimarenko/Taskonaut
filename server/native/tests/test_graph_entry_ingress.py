@@ -32,6 +32,7 @@ from taskonaut.agent_graph_models import (
     AgentGraphVisit,
 )
 from taskonaut.api import COOKIE, create_app
+from taskonaut.goal_models import Goal
 from taskonaut.inference_routes import InferenceRoute
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.models import Base, Session, Turn, User
@@ -157,6 +158,44 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
                 definition.id, draft.version, actor, transaction=db,
             )
 
+    async def test_session_remains_readable_with_invalid_sealed_goal_fields(self):
+        async with self.runtime.database.sessions.begin() as db:
+            db.add(Goal(
+                session_id="session", owner_id="actor", auth_version=0,
+                objective=self.runtime.security.seal("Visible objective"), status="blocked",
+                generation=3, model=CHAT_MODEL, grants_key="fixture",
+                reason="invalid", acceptance_summary="invalid",
+            ))
+        response = await self.client.get("/api/sessions/session")
+        self.assertEqual(response.status_code, 200, response.text)
+        goal = response.json()["goal"]
+        self.assertEqual(goal["objective"], "Visible objective")
+        self.assertEqual(goal["status"], "blocked")
+        self.assertEqual(goal["generation"], 3)
+        self.assertEqual(goal["reason"], "")
+        self.assertNotIn("acceptance", goal)
+        async with self.runtime.database.sessions.begin() as db:
+            goal = await db.get(Goal, "session")
+            goal.objective = "invalid"
+        response = await self.client.get("/api/sessions/session")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["goal"]["objective"], "")
+        self.assertEqual(response.json()["goal"]["status"], "blocked")
+
+    async def test_user_cannot_select_or_admit_internal_graph(self):
+        definition = graph(entries()).model_copy(update={"id": "internal", "internal": True})
+        await self.publish(definition)
+        reference = {"id": "internal", "revision": 1}
+        selection = await self.client.put(
+            "/api/sessions/session/agent-graph", json={"graph": reference},
+        )
+        self.assertEqual(selection.status_code, 422, selection.text)
+        submission = await self.client.post(
+            "/api/sessions/session/messages",
+            json={"prompt": "Run this", "request_key": "internal-test", "graph": reference},
+        )
+        self.assertEqual(submission.status_code, 422, submission.text)
+
     async def first_visit(self, turn_id):
         async with self.runtime.database.sessions() as db:
             run = await db.get(AgentGraphRun, turn_id)
@@ -266,7 +305,7 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get(config)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json(), {
-            "graph": ref, "selection": None, "instance": True, "parameters": expected, "youtrack_issue": None,
+            "graph": ref, "latest": False, "selection": None, "instance": True, "parameters": expected, "youtrack_issue": None,
         })
         changed = await self.client.put(config, json={"graph": other})
         self.assertEqual(changed.status_code, 409, changed.text)
@@ -538,7 +577,7 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
             state = await self.client.get(configuration)
             self.assertEqual(state.status_code, 200, state.text)
             self.assertEqual(state.json(), {
-                "graph": ref.model_dump(mode="json"), "selection": None, "instance": True, "parameters": values, "youtrack_issue": None,
+                "graph": ref.model_dump(mode="json"), "latest": False, "selection": None, "instance": True, "parameters": values, "youtrack_issue": None,
             })
             self.assertEqual((await self.client.put(configuration, json={"graph": other})).status_code, 409)
         preview = f"/api/agent-graphs/{ref.id}/revisions/{ref.revision}/connections"

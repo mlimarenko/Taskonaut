@@ -1,8 +1,12 @@
 import { strict as assert } from "node:assert"
 import { test } from "node:test"
-import { activeProcessConnections, homeSubmission, messageLaunchFields, parseLaunchParameters, processConnectionsReady } from "./process-launch-state"
+import {
+  activeProcessConnections, homeSubmission, isLaunchBlockerError, launchBlocker, launchBlockerError,
+  messageLaunchFields, parseLaunchParameters, processConnectionsReady, processStarters,
+} from "./process-launch-state"
 import type { GraphParameterOutput } from "./generated/api"
 import { visibleGraphReference } from "./agent-graph-selection-state"
+import { localizedError, setLocale } from "./i18n"
 
 const declarations: GraphParameterOutput[] = [
   { key: "count", label: "Count", type: "integer", required: true, default: null, choices: [1, 2] },
@@ -11,13 +15,13 @@ const declarations: GraphParameterOutput[] = [
 
 test("launch sends only declared, valid typed values", () => {
   assert.deepEqual(parseLaunchParameters(declarations, { count: "2", enabled: "false", stale: "secret" }),
-    { valid: true, values: { count: 2, enabled: false } })
+    { valid: true, values: { count: 2, enabled: false }, issues: [] })
   assert.equal(parseLaunchParameters(declarations, {}).valid, false)
   assert.equal(parseLaunchParameters(declarations, { count: "3" }).valid, false)
   assert.equal(parseLaunchParameters(declarations, { count: "1.5" }).valid, false)
   assert.equal(parseLaunchParameters(declarations, { count: "1", enabled: "invalid" }).valid, false)
   const text: GraphParameterOutput = { key: "text", label: "Text", type: "string", required: true, default: null, choices: [""] }
-  assert.deepEqual(parseLaunchParameters([text], { text: "" }), { valid: true, values: { text: "" } })
+  assert.deepEqual(parseLaunchParameters([text], { text: "" }), { valid: true, values: { text: "" }, issues: [] })
   assert.equal(parseLaunchParameters([{ ...text, choices: [] }], { text: " " }).valid, false)
   assert.equal(parseLaunchParameters([{ ...text, choices: [" "] }], { text: " " }).valid, true)
   assert.equal(parseLaunchParameters([{ ...text, required: false, choices: [] }], { text: "" }).valid, true)
@@ -58,4 +62,66 @@ test("first admission carries launch fields; pinned messages and replies never r
   assert.equal(home.visibility, "private")
   assert.deepEqual(messageLaunchFields(graph, { count: 0 }, issue, true, false), {})
   assert.deepEqual(messageLaunchFields(graph, { count: 0 }, issue, false, true), {})
+})
+
+test("launch blocker prioritizes missing parameters over connections and accepts 0 and false as valid", () => {
+  const params: GraphParameterOutput[] = [
+    { key: "repo", label: "Repository", type: "string", required: true, default: null, choices: [] },
+    { key: "retries", label: "Retries", type: "integer", required: true, default: null, choices: [] },
+    { key: "dry_run", label: "Dry run", type: "boolean", required: true, default: null, choices: [] },
+  ]
+  const readyConnections = {
+    loading: false, error: false, hasData: true, missingRequired: 0,
+    issueRequired: false, hasGrant: false, issueValid: true, hasIssue: false,
+  }
+  const missingAll = parseLaunchParameters(params, {})
+  const blocker = launchBlocker(missingAll.issues, readyConnections)
+  assert.equal(blocker?.kind, "parameters")
+  if (blocker?.kind === "parameters") {
+    assert.equal(blocker.firstKey, "repo")
+    assert.equal(blocker.focusField, "param:repo")
+    assert.deepEqual(blocker.issues.map(i => i.key), ["repo", "retries", "dry_run"])
+  }
+  setLocale("ru")
+  const ruErr = launchBlockerError(blocker!)
+  assert.equal(isLaunchBlockerError(ruErr), true)
+  assert.match(localizedError(ruErr), /Repository, Retries, Dry run/)
+  assert.doesNotMatch(localizedError(ruErr), /подключения/i)
+  setLocale("en")
+  assert.match(localizedError(ruErr), /Repository, Retries, Dry run/)
+
+  // Numeric 0 and boolean false are valid required values, not missing.
+  const validWithZeroAndFalse = parseLaunchParameters(params, { repo: "app", retries: "0", dry_run: "false" })
+  assert.deepEqual(validWithZeroAndFalse, { valid: true, values: { repo: "app", retries: 0, dry_run: false }, issues: [] })
+  assert.equal(launchBlocker(validWithZeroAndFalse.issues, readyConnections), null)
+
+  // Genuine missing connection reports connection reason when parameters are valid.
+  const connBlocker = launchBlocker(validWithZeroAndFalse.issues, { ...readyConnections, missingRequired: 1 })
+  assert.equal(connBlocker?.kind, "connections-missing")
+  setLocale("ru")
+  assert.match(localizedError(launchBlockerError(connBlocker!)), /подключение/i)
+})
+
+test("process starters are returned only when explicitly defined by the selected process", () => {
+  assert.deepEqual(processStarters(null), [])
+  assert.deepEqual(processStarters(undefined), [])
+  // Never guess starters from process name, ID, model, or locale.
+  assert.deepEqual(processStarters({ definition: { id: "code-review", name: "Review code" } }), [])
+  assert.deepEqual(processStarters({ definition: { id: "hr-intake", name: "HR Intake", starters: [] } }), [])
+  assert.deepEqual(processStarters({
+    definition: {
+      id: "support",
+      name: "Support triage",
+      starters: [
+        { label: "  Summarize ticket  ", prompt: "Summarize this customer ticket: " },
+        { label: "", prompt: "ignored" },
+        { label: "Empty prompt", prompt: "   " },
+        null,
+        { label: "Draft reply", prompt: "Draft a polite response for: " },
+      ],
+    },
+  }), [
+    { label: "Summarize ticket", prompt: "Summarize this customer ticket: " },
+    { label: "Draft reply", prompt: "Draft a polite response for: " },
+  ])
 })

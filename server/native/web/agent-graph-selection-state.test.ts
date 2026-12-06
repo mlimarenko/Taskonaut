@@ -11,9 +11,9 @@ type Entry = GraphPublication["definition"]["nodes"][number]
 const model: ModelDescriptor = {
   alias: "preview-model", label: "Preview model", provider: "preview", model_id: "preview",
   transport: "litellm", protocol: "responses", supported_efforts: ["low"],
-  default_effort: null, capability_source: null, decision_output_tokens: null,
+  default_effort: null, capability_source: null, decision_bound_configured: false,
 }
-const decisionModel: ModelDescriptor = { ...model, alias: "decisions-alias", protocol: "decisions", decision_output_tokens: 32, supported_efforts: [] }
+const decisionModel: ModelDescriptor = { ...model, alias: "decisions-alias", protocol: "decisions", decision_bound_configured: true, supported_efforts: [] }
 
 function entry(kind: Entry["kind"]): Entry {
   const base = {
@@ -61,9 +61,9 @@ function publication(node: Entry, allowOverride = true): GraphPublication {
     graph: { id: `${node.kind}-graph`, revision: 1 }, digest: "a".repeat(64),
     author_id: "preview", created_at: "2026-11-04T00:00:00Z",
     definition: {
-      id: `${node.kind}-graph`, name: "Preview graph", entry_node_id: node.id, nodes: [node],
+      id: `${node.kind}-graph`, name: "Preview graph", internal: false, retired: false, entry_node_id: node.id, nodes: [node],
       edges: node.outcomes.map(outcome => ({ id: `edge-${outcome}`, source_node_id: node.id, on_outcome: outcome, target_node_id: null })),
-      allow_entry_override: allowOverride, require_youtrack_issue: false, system_policy: "native-v1", result_contract: null, entries: [], artifact_outputs: [], needs: [], parameters: [],
+      allow_entry_override: allowOverride, require_youtrack_issue: false, system_policy: "native-v1", result_contract: null, entries: [], artifact_outputs: [], needs: [], parameters: [], starters: [],
       limits: { visits: 1, transitions: 1, model_steps: 1, inference_requests: 1, tool_calls: 1, deadline_seconds: 60 },
     },
   }
@@ -82,7 +82,7 @@ for (const kind of ["deterministic", "condition", "workspace", "wait"] as const)
 
 test("decision entry retains its pinned alias and ignores an agent override", () => {
   const graph = publication(entry("decision"))
-  for (const models of [[], [model], [{ ...decisionModel, protocol: "responses" as const }], [{ ...decisionModel, decision_output_tokens: null }], [{ ...decisionModel, decision_output_tokens: 0 }]]) {
+  for (const models of [[], [model], [{ ...decisionModel, protocol: "responses" as const }], [{ ...decisionModel, decision_bound_configured: false }]]) {
     const unavailable = selectGraphEntry(graph, models, null)
     assert.equal(unavailable.modelAvailable, false)
     assert.equal(unavailable.configuration, null)

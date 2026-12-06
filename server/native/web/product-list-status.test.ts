@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { automationConditionTone, automationRunTone, automationStatusValue, connectionStatus, credentialStatus, personalSlackStatus, settingsAutomationCondition, type ConnectionStatusInput } from "./product-list-status.ts"
+import { automationConditionTone, automationRunTone, automationStatusValue, connectionStatus, credentialStatus, settingsAutomationCondition, type ConnectionStatusInput } from "./product-list-status.ts"
 
 const key = (value: string) => value
 
@@ -32,13 +32,6 @@ test("reconnection and disabled states stay distinguishable", () => {
 
 test("a running check reports progress for the same row", () => {
   assert.deepEqual(connectionStatus(connection(), key, true), { tone: "progress", label: "connections.statusChecking" })
-})
-
-test("personal Slack uses the same contract", () => {
-  assert.deepEqual(personalSlackStatus({ connected: true, health: "healthy" }, key), { tone: "success", label: "connections.statusHealthy" })
-  assert.deepEqual(personalSlackStatus({ connected: true, health: "needs_attention" }, key), { tone: "warning", label: "connections.needsAttention" })
-  assert.deepEqual(personalSlackStatus({ connected: false, health: "unknown" }, key), { tone: "disabled", label: "connections.notConnected" })
-  assert.deepEqual(personalSlackStatus({ connected: true, health: "healthy" }, key, true), { tone: "progress", label: "connections.statusChecking" })
 })
 
 test("credential inventory keeps the same tones inside its table", () => {

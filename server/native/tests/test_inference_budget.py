@@ -216,10 +216,16 @@ class OperatingGrantChainTests(unittest.TestCase):
         output_budget = operating_budget(output_limit=512, max_input_tokens=524288,
                                          request_bytes=131072, tariffs=OPERATING_TARIFFS)
         with self.assertRaises(ValueError):
-            grant(output_budget, predecessor=self.previous_budget)
+            validate_amendment(self.previous, grant(
+                output_budget, predecessor=self.previous_budget, acceptance="acceptance/output"))
         with self.assertRaises(ValueError):
             grant(operating_budget(max_input_tokens=524288, request_bytes=131073,
                                    tariffs=OPERATING_TARIFFS), predecessor=self.previous_budget)
+
+    def test_amendment_may_raise_output_limit_to_the_hard_cap(self):
+        raised = operating_budget(output_limit=8192, tariffs=OPERATING_TARIFFS)
+        validate_amendment(self.previous, grant(
+            raised, predecessor=self.previous_budget, acceptance="acceptance/output-8192"))
 
     def test_amendment_retains_every_existing_alias_at_its_exact_price(self):
         removed = operating_budget(
@@ -828,8 +834,9 @@ class BudgetWireTests(unittest.TestCase):
             budget(since=datetime.now(UTC) + timedelta(hours=1))
 
     def test_output_limit_remains_hard_capped(self):
+        self.assertEqual(budget(output_limit=8192).output_limit, 8192)
         with self.assertRaises(ValueError):
-            budget(output_limit=1025)
+            budget(output_limit=8193)
 
 
 class AdmissionSession(AsyncSession):

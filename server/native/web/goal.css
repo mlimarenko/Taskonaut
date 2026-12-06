@@ -5,8 +5,17 @@
 .goal-summary-text { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; min-width: 0; }
 .goal-summary-text > strong { color: var(--ui-foreground); font-weight: 650; }
 .goal-objective { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; min-width: 0; overflow: hidden; overflow-wrap: anywhere; color: var(--ui-muted); font-weight: 400; }
-.goal-confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .goal-confirm-objective { overflow-wrap: anywhere; max-height: 30vh; overflow: auto; }
+@media (hover: none), (pointer: coarse), (max-width: 600px) {
+  .goal-confirm-actions > [data-slot="button"] {
+    min-inline-size: var(--ui-utility-size);
+    min-block-size: var(--ui-utility-size);
+    max-inline-size: 100%;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
 .goal-management { padding: 12px 16px; border-block-start: 1px solid var(--ui-border); }
 .goal-chip { gap: 4px; padding-inline: 6px; color: var(--ui-foreground); flex-shrink: 0; }
 .goal-chip-remove { opacity: 0; }

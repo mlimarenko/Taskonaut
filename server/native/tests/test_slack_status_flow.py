@@ -22,7 +22,7 @@ from taskonaut.agent_graph_contracts import (
     AgentNode,
     ModelSelection,
 )
-from taskonaut.agent_graph_models import AgentGraphRevision
+from taskonaut.agent_graph_models import AgentGraphDraft, AgentGraphRevision
 from taskonaut.database import Database
 from taskonaut.inference_routes import InferenceRoute
 from taskonaut.models import Delivery, Session, SlackThread, Turn, User
@@ -66,6 +66,8 @@ class SlackStatusFlowTests(unittest.IsolatedAsyncioTestCase):
             await connection.run_sync(Base.metadata.create_all)
         self.database.graphs.resolve = AsyncMock(return_value=self.graph())
         async with self.sessions.begin() as db:
+            definition = self.graph()[1]
+            db.add(AgentGraphDraft(id=definition.id, version=1, definition=definition.model_dump_json(), published_revision=1))
             db.add(User(id="alice", username="alice", display_name="Alice", password="unused",
                         slack_user_id=ALICE))
             db.add(User(id="bob", username="bob", display_name="Bob", password="unused",

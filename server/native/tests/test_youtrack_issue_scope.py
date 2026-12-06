@@ -665,6 +665,6 @@ class YouTrackIssueScopeTests(unittest.IsolatedAsyncioTestCase):
         listed = {(item["graph"]["id"], item["graph"]["revision"]) for item in response.json()}
         self.assertNotIn(("protected", 1), listed)
         self.assertIn(("protected", 2), listed)
-        self.assertIn(("unchanged", 1), listed)
+        self.assertNotIn(("unchanged", 1), listed)
         self.assertIn(("unchanged", 2), listed)
         self.assertEqual(self.requests, [])

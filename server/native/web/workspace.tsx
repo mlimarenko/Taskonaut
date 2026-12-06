@@ -228,11 +228,11 @@ function WorkspaceContents({ id, pullRequests, onPullRequest, onSubagent, onSuba
   </div>
 }
 
-export function SubagentPanel({ sessionId, agent, active = true, onOpenFile }: { sessionId: string; agent: PanelAgent; active?: boolean; onOpenFile?: OpenFile }) {
-  return <SubagentContent key={`${sessionId}:${agent.id}:${agent.can_inspect !== false}`} sessionId={sessionId} agent={agent} active={active} onOpenFile={onOpenFile} />
+export function SubagentPanel({ sessionId, agent, active = true, onOpenFile, onOpenStep }: { sessionId: string; agent: PanelAgent; active?: boolean; onOpenFile?: OpenFile; onOpenStep?: (turnId: string, ordinal: number) => void }) {
+  return <SubagentContent key={`${sessionId}:${agent.id}:${agent.can_inspect !== false}`} sessionId={sessionId} agent={agent} active={active} onOpenFile={onOpenFile} onOpenStep={onOpenStep} />
 }
 
-function SubagentContent({ sessionId, agent, active, onOpenFile }: { sessionId: string; agent: PanelAgent; active: boolean; onOpenFile?: OpenFile }) {
+function SubagentContent({ sessionId, agent, active, onOpenFile, onOpenStep }: { sessionId: string; agent: PanelAgent; active: boolean; onOpenFile?: OpenFile; onOpenStep?: (turnId: string, ordinal: number) => void }) {
   const { t } = useI18n()
   const [detail, setDetail] = useState<AgentDetail | null>(null)
   const [error, setError] = useState<unknown>(null), [loading, setLoading] = useState(false)
@@ -268,6 +268,19 @@ function SubagentContent({ sessionId, agent, active, onOpenFile }: { sessionId: 
     {!canInspect ? <p className="workspace-picker-empty">{t("workspace.subagentPrivate")}</p>
       : error ? <div className="workspace-picker-error" role="alert"><p>{localizedError(error)}</p><Button type="button" variant="outline" size="sm" disabled={!active || loading} onClick={() => setRevision(value => value + 1)}>{t("workspace.retry")}</Button></div>
         : !detail ? <p className="workspace-picker-empty" role="status">{active ? t("workspace.loadingSubagent") : t("workspace.detailsWhenSelected")}</p> : <>
+          <div className="subagent-provenance">
+            {detail.source_turn_id && detail.source_step_ordinal !== null && detail.source_step_ordinal !== undefined
+              ? <>
+                <span>{detail.source_node_name
+                  ? t("graphRun.spawnedByStep", { number: formatNumber(detail.source_step_ordinal), node: detail.source_node_name })
+                  : t("graphRun.spawnedByStepShort", { number: formatNumber(detail.source_step_ordinal) })}</span>
+                {onOpenStep && <Button type="button" variant="outline" size="xs"
+                  onClick={() => onOpenStep(detail.source_turn_id!, detail.source_step_ordinal!)}>
+                  {t("graphRun.openSpawningStep", { number: formatNumber(detail.source_step_ordinal) })}
+                </Button>}
+              </>
+              : <span className="muted">{t("graphRun.stepNotRecorded")}</span>}
+          </div>
           <div className="message-content subagent-result" onClickCapture={event => previewFileLink(event, sessionId, onOpenFile)}>{detail.output ? <Markdown remarkPlugins={[remarkGfm]}>{detail.output}</Markdown> : <p className="workspace-picker-empty">{t("workspace.noSavedResponse")}</p>}</div>
            <details onKeyDown={closeDetailsOnEscape}><summary>{t("workspace.recordedSteps", { number: formatNumber(detail.steps.length) })}</summary><ol className="subagent-steps">{detail.steps.map((step, index) => <li key={`${step.timestamp}:${index}`}><span>{step.kind === "run_completed" ? t("workspace.stepCompleted") : step.kind === "run_failed" ? t("workspace.stepFailed") : step.kind}{step.tool ? ` · ${toolLabel(step.tool)}` : ""}</span>{Number.isFinite(Date.parse(step.timestamp)) && <time dateTime={step.timestamp}>{formatDate(step.timestamp, { timeStyle: "medium" })}</time>}</li>)}</ol></details>
         </>}

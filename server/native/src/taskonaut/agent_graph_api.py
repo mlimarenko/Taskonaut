@@ -2,7 +2,7 @@
 
 from typing import Literal, get_args
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.routing import APIRoute
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -16,6 +16,7 @@ from .agent_graph_contracts import (
     ConnectorToolRef,
     GraphConnectionsPreview,
     GraphDefault,
+    GraphDefaultRequest,
     GraphDraft,
     GraphId,
     GraphImport,
@@ -46,7 +47,7 @@ from .agent_graph_delivery_return import (
     start_return,
 )
 from .agent_graph_instance import chat_instance
-from .agent_graph_models import AgentGraphAdmission, AgentGraphDraft, AgentGraphRevision
+from .agent_graph_models import AgentGraphAdmission, AgentGraphDefault, AgentGraphDraft, AgentGraphRevision
 from .agent_graph_plan import build_plan
 from .agent_graph_predicates import validate_json_value
 from .contracts import ExecutionContext
@@ -133,10 +134,8 @@ def routes(runtime, actor) -> APIRouter:
     async def drafts(user: User = Depends(actor)) -> list[GraphDraft]:
         admin(user)
         async with database.sessions() as db:
-            return [
-                service.draft(row)
-                for row in await db.scalars(select(AgentGraphDraft).order_by(AgentGraphDraft.id))
-            ]
+            values = [service.draft(row) for row in await db.scalars(select(AgentGraphDraft).order_by(AgentGraphDraft.id))]
+            return [value for value in values if not value.definition.internal and not value.definition.retired]
 
     @router.post("/api/settings/agent-graphs", operation_id="createAgentGraph")
     async def create(body: GraphSave, user: User = Depends(actor)) -> GraphDraft:
@@ -203,6 +202,16 @@ def routes(runtime, actor) -> APIRouter:
 
     router.include_router(import_router)
 
+    @router.get("/api/settings/agent-graphs/{graph_id}/revisions/{revision}", operation_id="getAgentGraphPublication")
+    async def read_publication(graph_id: str, revision: int, user: User = Depends(actor)) -> GraphPublication:
+        admin(user)
+        try:
+            reference = GraphReference(id=graph_id, revision=revision)
+        except ValueError:
+            raise HTTPException(422, "Invalid graph revision.") from None
+        async with database.sessions() as db:
+            return service.publication(await service.published(db, reference))
+
     @router.get("/api/settings/agent-graphs/{graph_id}/revisions/{revision}/export", operation_id="exportAgentGraph")
     async def export_graph(graph_id: str, revision: int, user: User = Depends(actor)) -> GraphPortable:
         admin(user)
@@ -239,6 +248,12 @@ def routes(runtime, actor) -> APIRouter:
         admin(user)
         return await service.unpublish(graph_id, body.expected_version)
 
+    @router.post("/api/settings/agent-graphs/{graph_id}/retire", operation_id="retireAgentGraph", status_code=204)
+    async def retire(graph_id: str, user: User = Depends(actor)) -> Response:
+        admin(user)
+        await service.retire(graph_id)
+        return Response(status_code=204)
+
     @router.get("/api/agent-graphs", operation_id="listPublishedAgentGraphs")
     async def published(user: User = Depends(actor)) -> list[GraphPublication]:
         async with database.sessions() as db:
@@ -248,12 +263,15 @@ def routes(runtime, actor) -> APIRouter:
             for row, draft in await db.execute(
                 select(AgentGraphRevision, AgentGraphDraft).join(
                     AgentGraphDraft, AgentGraphDraft.id == AgentGraphRevision.graph_id
-                ).where(AgentGraphDraft.published_revision.is_not(None)).order_by(
+                ).where(AgentGraphDraft.published_revision == AgentGraphRevision.revision).order_by(
                     AgentGraphRevision.graph_id,
                     AgentGraphRevision.revision,
                 )
             ):
                 value = service.publication(row)
+                draft_definition = service.draft(draft).definition
+                if value.definition.internal or value.definition.retired or draft_definition.internal or draft_definition.retired:
+                    continue
                 try:
                     if not await service.issue_scope_available(db, row, draft, current=current):
                         continue
@@ -268,7 +286,8 @@ def routes(runtime, actor) -> APIRouter:
     @router.get("/api/agent-graphs/default", operation_id="getDefaultAgentGraph")
     async def default(user: User = Depends(actor)) -> GraphDefault:
         async with database.sessions() as db:
-            return GraphDefault(graph=await service.selected(db))
+            stored = await db.get(AgentGraphDefault, "workspace")
+            return GraphDefault(graph=await service.selected(db), latest=stored is not None and stored.revision == 0)
 
     @router.get("/api/agent-graphs/{graph_id}/revisions/{revision}/connections", operation_id="getAgentGraphConnections")
     async def process_connections(
@@ -316,13 +335,25 @@ def routes(runtime, actor) -> APIRouter:
             )
 
     @router.put("/api/agent-graphs/default", operation_id="setDefaultAgentGraph")
-    async def set_default(body: GraphReference, user: User = Depends(actor)) -> GraphDefault:
+    async def set_default(body: GraphDefaultRequest, user: User = Depends(actor)) -> GraphDefault:
         admin(user)
+        reference = GraphReference(id=body.id, revision=body.revision)
         async with database.sessions.begin() as db:
-            publication = await service.published(db, body)
+            publication = await service.available(db, reference)
             service.validate(service.publication(publication).definition, user)
-            await service.select(db, body)
-        return GraphDefault(graph=body)
+            if body.latest:
+                draft = await db.get(AgentGraphDraft, reference.id)
+                if draft is None or draft.published_revision != reference.revision:
+                    raise HTTPException(409, "Select the current published revision.")
+            await service.select(db, reference)
+            if body.latest:
+                stored = await db.get(AgentGraphDefault, "workspace")
+                if stored is None:
+                    await db.flush()
+                    stored = await db.get(AgentGraphDefault, "workspace")
+                assert stored is not None
+                stored.revision = 0
+        return GraphDefault(graph=reference, latest=body.latest)
 
     @router.get("/api/sessions/{session_id}/agent-graph", operation_id="getSessionAgentGraph")
     async def session_graph(session_id: str, user: User = Depends(actor)) -> GraphSessionConfiguration:

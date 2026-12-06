@@ -40,9 +40,7 @@ class ModelDescriptor(BaseModel):
     supported_efforts: tuple[ReasoningEffort, ...]
     default_effort: ReasoningEffort | None
     capability_source: str | None
-    # None means the gateway has no documented output bound, so the route is
-    # visible but not admitted for Decisions inference.
-    decision_output_tokens: int | None
+    decision_bound_configured: bool
 
 
 # Public capability facts from OpenAI's immutable Codex model catalog. These do
@@ -78,7 +76,6 @@ def describe_model(route: InferenceRoute) -> ModelDescriptor:
     known = _OPENAI_MODELS.get(route.model) if route.transport == "openai_subscription" else None
     efforts = tuple(value for value in known[1] if value.value in _SDK_EFFORTS) if known else ()
     default = known[2] if known and known[2] in efforts else None
-    bound = route.decision_bound
     return ModelDescriptor(
         alias=route.alias,
         label=route.label or (known[0] if known else route.model),
@@ -89,7 +86,7 @@ def describe_model(route: InferenceRoute) -> ModelDescriptor:
         supported_efforts=efforts,
         default_effort=default,
         capability_source=OPENAI_CATALOG_SOURCE if known else None,
-        decision_output_tokens=bound.max_output_tokens if bound else None,
+        decision_bound_configured=route.decision_bound is not None,
     )
 
 

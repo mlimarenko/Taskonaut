@@ -1,5 +1,6 @@
 import type { AgentGraphDefinitionOutput, GraphPublication, SubworkflowTerminalMapOutput, TerminalGateDeliveryOutput } from "./generated/api"
 import { externalDecision, goalPolicyDeadline } from "./goal-policy"
+import { toolLabel } from "./tool-labels"
 
 type GraphNode = AgentGraphDefinitionOutput["nodes"][number]
 type AgentNode = Extract<GraphNode, { kind: "agent" }>
@@ -11,6 +12,8 @@ type SupportedKind = Exclude<GraphNode["kind"], "subworkflow" | "decision" | "ev
 
 const maxSubworkflowAttempts = 8
 const deliveryOperations = new Set(["gitlab_project", "gitlab_repository_branch", "gitlab_repository_tree", "gitlab_repository_commits", "gitlab_repository_file", "gitlab_create_commit", "gitlab_create_merge_request"])
+
+export const graphToolLabel = (tool: NodeTool) => toolLabel(tool.kind === "builtin" ? tool.name : tool.operation)
 
 export function eligibleDeliveryRevision(item: GraphPublication, grant: string): boolean {
   const graph = item.definition, node = graph.nodes[0]
@@ -25,7 +28,7 @@ export function eligibleDeliveryRevision(item: GraphPublication, grant: string):
 
 export type DeliveryDraft = {
   enabled: boolean; artifact: string; process: string; grant: string; project: string; ref: string; deadline: string
-  externalMarker: string; externalApprovers: string
+  externalMarker: string; externalApprovers: string; followLatest: boolean
 }
 
 export function deliveryDraftValue(
@@ -41,7 +44,7 @@ export function deliveryDraftValue(
     const deadline = goalPolicyDeadline(draft.deadline, now)
     if (!deadline) return null
     return {
-      artifact_id: draft.artifact, process_id: publication.graph.id, process_revision: publication.graph.revision,
+      artifact_id: draft.artifact, process_id: publication.graph.id, process_revision: draft.followLatest ? 1 : publication.graph.revision, follow_latest: draft.followLatest,
       grant_id: draft.grant, project_id: draft.project, target_ref: draft.ref, deadline,
       external_decision: externalDecision(draft),
     }

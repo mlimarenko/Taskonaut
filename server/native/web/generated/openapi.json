@@ -557,6 +557,11 @@
             "title": "Id",
             "type": "string"
           },
+          "internal": {
+            "default": false,
+            "title": "Internal",
+            "type": "boolean"
+          },
           "limits": {
             "$ref": "#/components/schemas/GraphLimits-Input"
           },
@@ -646,6 +651,20 @@
               }
             ]
           },
+          "retired": {
+            "default": false,
+            "title": "Retired",
+            "type": "boolean"
+          },
+          "starters": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphStarter"
+            },
+            "maxItems": 6,
+            "title": "Starters",
+            "type": "array"
+          },
           "system_policy": {
             "const": "native-v1",
             "default": "native-v1",
@@ -707,6 +726,11 @@
             "pattern": "^[a-z][a-z0-9_-]{0,63}$",
             "title": "Id",
             "type": "string"
+          },
+          "internal": {
+            "default": false,
+            "title": "Internal",
+            "type": "boolean"
           },
           "limits": {
             "$ref": "#/components/schemas/GraphLimits-Output"
@@ -797,6 +821,20 @@
               }
             ]
           },
+          "retired": {
+            "default": false,
+            "title": "Retired",
+            "type": "boolean"
+          },
+          "starters": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/GraphStarter"
+            },
+            "maxItems": 6,
+            "title": "Starters",
+            "type": "array"
+          },
           "system_policy": {
             "const": "native-v1",
             "default": "native-v1",
@@ -807,6 +845,8 @@
         "required": [
           "id",
           "name",
+          "internal",
+          "retired",
           "entry_node_id",
           "entries",
           "nodes",
@@ -814,6 +854,7 @@
           "artifact_outputs",
           "needs",
           "parameters",
+          "starters",
           "limits",
           "allow_entry_override",
           "require_youtrack_issue",
@@ -11983,7 +12024,7 @@
       },
       "EvidenceGateNode-Input": {
         "additionalProperties": false,
-        "description": "Independent evidence decisions bound to one exact version of a handoff.\n\n``subject`` names artifact declarations whose retained versions are reviewed;\n``inputs`` carries the authored criteria under review. Each decider is an\nordinary agent visit that receives exactly those declared materials through\nits own needs and records its decision through ``submit_evidence_decision``.\nThe gate never approves its own subject, and a changed artifact, criterion\nor SHA changes the version digest so earlier decisions stop applying.",
+        "description": "Independent evidence decisions bound to one exact version of a handoff.\n\n``subject`` names artifact declarations whose retained versions are reviewed;\n``inputs`` carries the authored criteria under review. An ordinary agent\ndecider receives exactly those declared materials through its own needs and\nrecords its decision through ``submit_evidence_decision``. A typed Decisions\ndecider instead selects one authored ``verdicts`` choice over the same\nmaterial; the host records the authored explanation and repair step. The gate\nnever approves its own subject, and a changed artifact, criterion or SHA\nchanges the version digest so earlier decisions stop applying.",
         "properties": {
           "blocked_outcome": {
             "default": "blocked",
@@ -12115,6 +12156,15 @@
             "pattern": "^[a-z][a-z0-9_-]{0,63}$",
             "title": "Success Outcome",
             "type": "string"
+          },
+          "verdicts": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/EvidenceVerdict"
+            },
+            "maxItems": 256,
+            "title": "Verdicts",
+            "type": "array"
           }
         },
         "required": [
@@ -12128,7 +12178,7 @@
       },
       "EvidenceGateNode-Output": {
         "additionalProperties": false,
-        "description": "Independent evidence decisions bound to one exact version of a handoff.\n\n``subject`` names artifact declarations whose retained versions are reviewed;\n``inputs`` carries the authored criteria under review. Each decider is an\nordinary agent visit that receives exactly those declared materials through\nits own needs and records its decision through ``submit_evidence_decision``.\nThe gate never approves its own subject, and a changed artifact, criterion\nor SHA changes the version digest so earlier decisions stop applying.",
+        "description": "Independent evidence decisions bound to one exact version of a handoff.\n\n``subject`` names artifact declarations whose retained versions are reviewed;\n``inputs`` carries the authored criteria under review. An ordinary agent\ndecider receives exactly those declared materials through its own needs and\nrecords its decision through ``submit_evidence_decision``. A typed Decisions\ndecider instead selects one authored ``verdicts`` choice over the same\nmaterial; the host records the authored explanation and repair step. The gate\nnever approves its own subject, and a changed artifact, criterion or SHA\nchanges the version digest so earlier decisions stop applying.",
         "properties": {
           "blocked_outcome": {
             "default": "blocked",
@@ -12260,6 +12310,15 @@
             "pattern": "^[a-z][a-z0-9_-]{0,63}$",
             "title": "Success Outcome",
             "type": "string"
+          },
+          "verdicts": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/EvidenceVerdict"
+            },
+            "maxItems": 256,
+            "title": "Verdicts",
+            "type": "array"
           }
         },
         "required": [
@@ -12315,6 +12374,56 @@
           "max_attempts"
         ],
         "title": "EvidenceReworkPolicy",
+        "type": "object"
+      },
+      "EvidenceVerdict": {
+        "additionalProperties": false,
+        "description": "One authored verdict a typed Decisions reviewer may select.\n\nThe model names only ``choice``. ``explanation`` becomes the retained\ndecision reason and belongs to the graph author, never to model prose.",
+        "properties": {
+          "choice": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Choice",
+            "type": "string"
+          },
+          "decider": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Decider",
+            "type": "string"
+          },
+          "explanation": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Explanation",
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "accepted",
+              "changes_requested"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "step": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Step"
+          }
+        },
+        "required": [
+          "decider",
+          "choice",
+          "outcome",
+          "explanation"
+        ],
+        "title": "EvidenceVerdict",
         "type": "object"
       },
       "ExternalApprover": {
@@ -14851,6 +14960,11 @@
               }
             ]
           },
+          "latest": {
+            "default": false,
+            "title": "Latest",
+            "type": "boolean"
+          },
           "selection": {
             "anyOf": [
               {
@@ -14864,9 +14978,37 @@
         },
         "required": [
           "graph",
+          "latest",
           "selection"
         ],
         "title": "GraphDefault",
+        "type": "object"
+      },
+      "GraphDefaultRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "latest": {
+            "default": false,
+            "title": "Latest",
+            "type": "boolean"
+          },
+          "revision": {
+            "maximum": 2147483647.0,
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "revision"
+        ],
+        "title": "GraphDefaultRequest",
         "type": "object"
       },
       "GraphDraft": {
@@ -16125,6 +16267,11 @@
             "title": "Instance",
             "type": "boolean"
           },
+          "latest": {
+            "default": false,
+            "title": "Latest",
+            "type": "boolean"
+          },
           "parameters": {
             "maxProperties": 32,
             "patternProperties": {
@@ -16175,12 +16322,37 @@
         },
         "required": [
           "graph",
+          "latest",
           "selection",
           "instance",
           "parameters",
           "youtrack_issue"
         ],
         "title": "GraphSessionConfiguration",
+        "type": "object"
+      },
+      "GraphStarter": {
+        "additionalProperties": false,
+        "description": "One optional prompt starter shown on Home when this process is selected.",
+        "properties": {
+          "label": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "prompt": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Prompt",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "prompt"
+        ],
+        "title": "GraphStarter",
         "type": "object"
       },
       "GraphStep": {
@@ -19537,16 +19709,9 @@
             ],
             "title": "Capability Source"
           },
-          "decision_output_tokens": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Decision Output Tokens"
+          "decision_bound_configured": {
+            "title": "Decision Bound Configured",
+            "type": "boolean"
           },
           "default_effort": {
             "anyOf": [
@@ -19604,7 +19769,7 @@
           "supported_efforts",
           "default_effort",
           "capability_source",
-          "decision_output_tokens"
+          "decision_bound_configured"
         ],
         "title": "ModelDescriptor",
         "type": "object"
@@ -26831,6 +26996,53 @@
         "title": "ReferenceBinding",
         "type": "object"
       },
+      "ReleaseUpdate": {
+        "properties": {
+          "current_version": {
+            "title": "Current Version",
+            "type": "string"
+          },
+          "latest_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Version"
+          },
+          "release_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Url"
+          },
+          "status": {
+            "enum": [
+              "up_to_date",
+              "update_available",
+              "unknown"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "current_version",
+          "latest_version",
+          "release_url"
+        ],
+        "title": "ReleaseUpdate",
+        "type": "object"
+      },
       "RenameConnectionInstance": {
         "additionalProperties": false,
         "properties": {
@@ -28672,6 +28884,28 @@
             "title": "Owner Id",
             "type": "string"
           },
+          "parent_node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Node Id"
+          },
+          "parent_node_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Node Name"
+          },
           "parent_session_id": {
             "anyOf": [
               {
@@ -28682,6 +28916,28 @@
               }
             ],
             "title": "Parent Session Id"
+          },
+          "parent_step_ordinal": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Step Ordinal"
+          },
+          "parent_turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Turn Id"
           },
           "pinned": {
             "title": "Pinned",
@@ -28767,7 +29023,11 @@
           "folder",
           "unread",
           "swarm_id",
-          "parent_session_id"
+          "parent_session_id",
+          "parent_turn_id",
+          "parent_step_ordinal",
+          "parent_node_id",
+          "parent_node_name"
         ],
         "title": "SessionDetailSession",
         "type": "object"
@@ -31203,6 +31463,50 @@
             "title": "Output",
             "type": "string"
           },
+          "source_node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Node Id"
+          },
+          "source_node_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Node Name"
+          },
+          "source_step_ordinal": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Step Ordinal"
+          },
+          "source_turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Turn Id"
+          },
           "steps": {
             "items": {
               "$ref": "#/components/schemas/SubagentStep"
@@ -31215,7 +31519,11 @@
           "id",
           "name",
           "output",
-          "steps"
+          "steps",
+          "source_turn_id",
+          "source_step_ordinal",
+          "source_node_id",
+          "source_node_name"
         ],
         "title": "SubagentDetail",
         "type": "object"
@@ -32162,6 +32470,11 @@
           "external_decision": {
             "$ref": "#/components/schemas/ExternalDecisionPolicy-Input"
           },
+          "follow_latest": {
+            "default": false,
+            "title": "Follow Latest",
+            "type": "boolean"
+          },
           "grant_id": {
             "maxLength": 200,
             "minLength": 1,
@@ -32222,6 +32535,11 @@
           "external_decision": {
             "$ref": "#/components/schemas/ExternalDecisionPolicy-Output"
           },
+          "follow_latest": {
+            "default": false,
+            "title": "Follow Latest",
+            "type": "boolean"
+          },
           "grant_id": {
             "maxLength": 200,
             "minLength": 1,
@@ -32256,6 +32574,7 @@
           "artifact_id",
           "process_id",
           "process_revision",
+          "follow_latest",
           "grant_id",
           "project_id",
           "target_ref",
@@ -33975,6 +34294,50 @@
             ],
             "title": "Session Id"
           },
+          "source_node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Node Id"
+          },
+          "source_node_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Node Name"
+          },
+          "source_step_ordinal": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Step Ordinal"
+          },
+          "source_turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Turn Id"
+          },
           "status": {
             "title": "Status",
             "type": "string"
@@ -34000,6 +34363,10 @@
           "session_id",
           "parent_id",
           "parent_name",
+          "source_turn_id",
+          "source_step_ordinal",
+          "source_node_id",
+          "source_node_name",
           "name",
           "avatar",
           "depth",
@@ -34465,6 +34832,156 @@
           }
         },
         "title": "WorkflowRuns",
+        "type": "object"
+      },
+      "WorkspaceBrandingPayload": {
+        "additionalProperties": false,
+        "description": "Server-persisted white-label branding document for the whole installation.",
+        "properties": {
+          "accent": {
+            "default": "blue",
+            "title": "Accent",
+            "type": "string"
+          },
+          "favicon_data_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Favicon Data Url"
+          },
+          "logo_data_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Logo Data Url"
+          },
+          "monogram": {
+            "title": "Monogram",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "monogram"
+        ],
+        "title": "WorkspaceBrandingPayload",
+        "type": "object"
+      },
+      "WorkspaceBrandingValues": {
+        "properties": {
+          "accent": {
+            "title": "Accent",
+            "type": "string"
+          },
+          "favicon_data_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Favicon Data Url"
+          },
+          "logo_data_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Logo Data Url"
+          },
+          "monogram": {
+            "title": "Monogram",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "monogram",
+          "accent",
+          "logo_data_url",
+          "favicon_data_url"
+        ],
+        "title": "WorkspaceBrandingValues",
+        "type": "object"
+      },
+      "WorkspaceBrandingView": {
+        "properties": {
+          "accent": {
+            "title": "Accent",
+            "type": "string"
+          },
+          "customized": {
+            "title": "Customized",
+            "type": "boolean"
+          },
+          "defaults": {
+            "$ref": "#/components/schemas/WorkspaceBrandingValues"
+          },
+          "favicon_data_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Favicon Data Url"
+          },
+          "logo_data_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Logo Data Url"
+          },
+          "monogram": {
+            "title": "Monogram",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "monogram",
+          "accent",
+          "logo_data_url",
+          "favicon_data_url",
+          "customized",
+          "defaults"
+        ],
+        "title": "WorkspaceBrandingView",
         "type": "object"
       },
       "WorkspaceCommandSpec-Input": {
@@ -35790,7 +36307,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/GraphReference"
+                "$ref": "#/components/schemas/GraphDefaultRequest"
               }
             }
           },
@@ -35998,6 +36515,24 @@
           }
         },
         "summary": "Start"
+      }
+    },
+    "/api/branding": {
+      "get": {
+        "operationId": "getBranding",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceBrandingView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Branding"
       }
     },
     "/api/connections": {
@@ -37229,6 +37764,34 @@
               "default": false,
               "title": "Instance Events",
               "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 200,
+              "title": "Q",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "unmigrated",
+                "active",
+                "paused",
+                "blocked"
+              ],
+              "title": "State",
+              "type": "string"
             }
           }
         ],
@@ -39694,6 +40257,32 @@
               "title": "Limit",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 200,
+              "title": "Q",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "personal",
+                "organization"
+              ],
+              "title": "Scope",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -39883,6 +40472,24 @@
           }
         },
         "summary": "Statuses"
+      }
+    },
+    "/api/release": {
+      "get": {
+        "operationId": "getReleaseUpdate",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseUpdate"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Release Update"
       }
     },
     "/api/runs/{run_id}/artifact": {
@@ -42677,6 +43284,86 @@
         "summary": "Publish"
       }
     },
+    "/api/settings/agent-graphs/{graph_id}/retire": {
+      "post": {
+        "operationId": "retireAgentGraph",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "graph_id",
+            "required": true,
+            "schema": {
+              "title": "Graph Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Retire"
+      }
+    },
+    "/api/settings/agent-graphs/{graph_id}/revisions/{revision}": {
+      "get": {
+        "operationId": "getAgentGraphPublication",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "graph_id",
+            "required": true,
+            "schema": {
+              "title": "Graph Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "title": "Revision",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphPublication"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Publication"
+      }
+    },
     "/api/settings/agent-graphs/{graph_id}/revisions/{revision}/export": {
       "get": {
         "operationId": "exportAgentGraph",
@@ -43238,6 +43925,60 @@
         "tags": [
           "product-billing"
         ]
+      }
+    },
+    "/api/settings/branding": {
+      "delete": {
+        "operationId": "resetSettingsBranding",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceBrandingView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Reset Settings Branding"
+      },
+      "put": {
+        "operationId": "updateSettingsBranding",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceBrandingPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceBrandingView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Settings Branding"
       }
     },
     "/api/settings/general": {

@@ -434,6 +434,17 @@ class TurnWorkflow(PydanticAIWorkflow):
             # Legacy histories ignore this state through DELIVERY_VERSION.
             self.mail_closing = True
 
+    async def settle_event_handlers(self) -> None:
+        """Release read-only stream polls before waiting for every handler.
+
+        A Workflow Stream poll is a long-running update handler, so the workflow
+        cannot observe ``all_handlers_finished`` while one is parked.
+        ``detach_pollers`` is the SDK's documented release for read-only polls;
+        mutating signal handlers and required delivery still settle below.
+        """
+        self.events.stream.detach_pollers()
+        await workflow.wait_condition(workflow.all_handlers_finished)
+
     @workflow.signal
     async def steer(self, turn_id: str) -> None:
         if turn_id in self.steered:
@@ -758,8 +769,7 @@ class TurnWorkflow(PydanticAIWorkflow):
                                 checkpoint.deployment_handoff
                                 if not checkpoint_maintenance and saved.deployment_allowed is not False else None
                             )
-                            self.events.stream.detach_pollers()
-                            await workflow.wait_condition(workflow.all_handlers_finished)
+                            await self.settle_event_handlers()
                             break
                         # An uncertain receipt or storage outage must not turn
                         # a still-live read/finalization path into a failed turn.
@@ -778,8 +788,7 @@ class TurnWorkflow(PydanticAIWorkflow):
                     with suppress(asyncio.CancelledError):
                         await keepalive
                     keepalive = None
-                self.events.stream.detach_pollers()
-                await workflow.wait_condition(workflow.all_handlers_finished)
+                await self.settle_event_handlers()
                 continue_args: list[Any] = [
                     turn_id, HistoryHandoff(
                         checkpoint=checkpoint_ref, stream_state=self.events.stream.get_state(),
@@ -1127,7 +1136,7 @@ class TurnWorkflow(PydanticAIWorkflow):
             serialized = self.terminal_conversation(prepared, output_text)
         reference = prepared.workspace
         self.finished = True
-        await workflow.wait_condition(lambda: workflow.all_handlers_finished())
+        await self.settle_event_handlers()
         usage = await workflow.execute_activity(
             "taskonaut_graph_usage_v1", args=[scope, primary.conversation],
             result_type=dict, **CONTROL,
@@ -1193,7 +1202,7 @@ class TurnWorkflow(PydanticAIWorkflow):
     async def fail_root_run(self, turn_id: str, message: str, *, status: str) -> dict:
         """The coordinator's single terminal failure settlement."""
         self.finished = True
-        await workflow.wait_condition(lambda: workflow.all_handlers_finished())
+        await self.settle_event_handlers()
         await workflow.execute_activity(
             "taskonaut_fail_turn_v1", args=[turn_id, message, None], **CONTROL,
         )
@@ -1475,7 +1484,7 @@ class TurnWorkflow(PydanticAIWorkflow):
                 # The child settles only its immutable visit. The coordinator
                 # owns the run's single public answer.
                 self.finished = True
-                await workflow.wait_condition(lambda: workflow.all_handlers_finished())
+                await self.settle_event_handlers()
                 return {
                     "status": "visit_complete", "ordinal": self.root_visit,
                     "scope": prepared.scope, "conversation": serialized,
@@ -1487,10 +1496,10 @@ class TurnWorkflow(PydanticAIWorkflow):
                 # A child settles only its invocation receipt; the root workflow
                 # joins and owns the public answer.
                 self.finished = True
-                await workflow.wait_condition(lambda: workflow.all_handlers_finished())
+                await self.settle_event_handlers()
                 return {"turn_id": turn_id, "status": "invocation_complete"}
         self.finished = True
-        await workflow.wait_condition(lambda: workflow.all_handlers_finished())
+        await self.settle_event_handlers()
         waiting = isinstance(output, DeferredToolRequests)
         if prepared.scope.graph is not None:
             usage = await workflow.execute_activity(

@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from taskonaut.agent_graph_models import AgentGraphAdmission
 from taskonaut.inference_budget import InferenceBudget, RouteTariff
-from taskonaut.inference_routes import DecisionOutputBound, InferenceRoute
+from taskonaut.inference_routes import DecisionBound, InferenceRoute
 from taskonaut.inference_usage import (
     INFERENCE_ACTIVITY,
     InferenceActivity,
@@ -71,7 +71,19 @@ def bound(**overrides):
         "evidence": "https://gateway.test/docs/decisions-output-bound",
     }
     values.update(overrides)
-    return DecisionOutputBound(**values)
+    return DecisionBound(**values)
+
+
+def input_bound(**overrides):
+    values = {
+        "gateway_sha256": GATEWAY,
+        "key_sha256": KEY_HASH,
+        "model": MODEL,
+        "max_input_tokens": 65536,
+        "evidence": "https://docs.example/models#free-output",
+    }
+    values.update(overrides)
+    return DecisionBound(**values)
 
 
 _MISSING = object()
@@ -175,18 +187,21 @@ class DecisionAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.engine.dispose()
 
-    def transport(self):
+    def transport(self, *, cost=None):
         async def handler(request):
             async with self.sessions() as db:
                 self.rows_before_send = list((await db.scalars(select(ProductInferenceRequest))).all())
             self.sent.append(request)
-            return httpx2.Response(200, json=RESPONSE)
+            headers = {"content-type": "application/json"}
+            if cost is not None:
+                headers["x-litellm-response-cost"] = cost
+            return httpx2.Response(200, headers=headers, stream=httpx2.ByteStream(json.dumps(RESPONSE).encode()))
 
         return InferenceUsageTransport(
             httpx2.MockTransport(handler), require_admission=True, route=self.route, settings=None,
         )
 
-    async def send(self, *, body=None, path="/decisions", key=KEY, logical="logical"):
+    async def send(self, *, body=None, path="/decisions", key=KEY, logical="logical", cost=None):
         activity = InferenceActivity(self.database, self.scope, "identity", logical_identity=logical)
         request = httpx2.Request(
             "POST", BASE + path, content=json.dumps(body or decision_body()).encode(),
@@ -194,7 +209,7 @@ class DecisionAdmissionTests(unittest.IsolatedAsyncioTestCase):
         )
         token = INFERENCE_ACTIVITY.set(activity)
         try:
-            response = await self.transport().handle_async_request(request)
+            response = await self.transport(cost=cost).handle_async_request(request)
         finally:
             INFERENCE_ACTIVITY.reset(token)
         await response.aread()
@@ -281,6 +296,38 @@ class DecisionAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.sent), 1)
         async with self.sessions() as db:
             self.assertEqual(len(list((await db.scalars(select(ProductInferenceRequest))).all())), 1)
+
+    def free_output_budget(self, *, output_price=Decimal(0)):
+        return InferenceBudget(
+            max_input_tokens=131072, request_bytes=131072, max_cost_usd=Decimal(10),
+            tariffs=(RouteTariff(
+                alias=ALIAS, input_usd_per_million=Decimal("0.042"),
+                output_usd_per_million=output_price,
+            ),),
+        )
+
+    async def test_free_output_route_reserves_input_only_and_records_real_usage(self):
+        self.route = route(decision_bound=input_bound())
+        self.budget = self.free_output_budget()
+        self.database.settings.inference_budget = self.budget
+        await self.send(cost="0.00000042")
+        row = self.rows_before_send[0]
+        expected = Decimal(65536) * Decimal("0.042") / Decimal(1_000_000)
+        self.assertEqual(row.reserved_usd, str(expected))
+        self.assertGreater(expected, 0)
+        async with self.sessions() as db:
+            usage = await db.get(InferenceUsage, row.request_key)
+            assert usage is not None
+            # Output is free, but its reported tokens are still recorded.
+            self.assertEqual((usage.input_tokens, usage.output_tokens), (10, 5))
+            self.assertEqual((usage.cost_status, Decimal(usage.cost_usd)), ("actual", Decimal("0.00000042")))
+
+    async def test_input_only_bound_with_a_paid_output_tariff_never_leaves(self):
+        self.route = route(decision_bound=input_bound())
+        self.database.settings.inference_budget = self.free_output_budget(
+            output_price=Decimal("0.001"),
+        )
+        await self.refused()
 
 
 if __name__ == "__main__":

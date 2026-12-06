@@ -8,16 +8,17 @@ retained producer receipts, checks independence and retains the decision.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Annotated, Literal
 
 from pydantic import Field
 from pydantic_ai import RunContext
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.toolsets import FunctionToolset
 
 from .agent_graph_contracts import GraphId
-from .agent_graph_evidence import EVIDENCE_TOOL
+from .agent_graph_evidence import EVIDENCE_TOOL, is_evidence_decider
 from .contracts import RunScope
 
 
@@ -77,3 +78,39 @@ class EvidenceGateCapability(AbstractCapability[RunScope]):
         if ctx.deps.graph is None:
             return [tool for tool in tool_defs if tool.name != EVIDENCE_TOOL]
         return tool_defs
+
+    @durable_operation("evidence_decider")
+    async def evidence_decider(self, scope: RunScope) -> bool:
+        """Resolve whether this visit may record a decision, outside the sandbox."""
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(scope, db=db)
+            _admission, definition, _routes = await self.database.graphs.definition_for(
+                db, scope.turn_id, invocation_id=scope.graph.invocation_id if scope.graph else None,
+            )
+        return scope.graph is not None and is_evidence_decider(definition, scope.graph.node_id)
+
+    async def before_model_request(self, ctx: RunContext[RunScope], request_context):
+        """Require the decision tool before a declared decider can finish.
+
+        The prompt alone does not bind a model to record its decision: a model
+        can call ``final_result`` first and strand the gate. Until this visit
+        receives the decision tool's return, force exactly that tool so the
+        reviewed version is recorded before any further prose or output tool.
+        """
+        if ctx.deps.graph is None or ctx.deps.authority_id is None:
+            return request_context
+        try:
+            decider = await self.evidence_decider(ctx.deps)
+        except (PermissionError, ValueError):
+            return request_context
+        if not decider:
+            return request_context
+        if any(
+            type(part).__name__ == "ToolReturnPart" and getattr(part, "tool_name", None) == EVIDENCE_TOOL
+            for message in ctx.messages
+            for part in message.parts
+        ):
+            return request_context
+        settings = dict(request_context.model_settings or {})
+        settings["tool_choice"] = [EVIDENCE_TOOL]
+        return replace(request_context, model_settings=settings)

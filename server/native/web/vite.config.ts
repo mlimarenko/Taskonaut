@@ -4,10 +4,15 @@ import { resolve } from "node:path"
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 
+const appVersion = process.env.VITE_APP_VERSION?.trim() ?? ""
+
 export default defineConfig({
   root: __dirname,
   cacheDir: mkdtempSync(resolve(tmpdir(), "taskonaut-vite-")),
   publicDir: resolve(__dirname, "public"),
+  define: {
+    __APP_VERSION__: JSON.stringify(appVersion),
+  },
   plugins: [
     tailwindcss(),
   ],

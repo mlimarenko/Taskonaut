@@ -82,6 +82,7 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default=Path(".data"), validation_alias="DATA_DIR")
     installation_root: Path | None = Field(default=None, exclude=True)
     installation_id: str = Field(default="", validation_alias="TASKONAUT_INSTALLATION_ID")
+    build_version: str = Field(default="", validation_alias="TASKONAUT_VERSION")
     database_url: str = Field(default="", validation_alias="TASKONAUT_DATABASE_URL")
     database_pool_size: int = Field(default=8, ge=1, le=256, validation_alias="TASKONAUT_DATABASE_POOL_SIZE")
     product_mode: Literal["standalone", "existing"] = Field(
@@ -127,6 +128,11 @@ class Settings(BaseSettings):
     model_catalog: str = Field(default="", exclude=True, validation_alias="TASKONAUT_MODELS")
     model_routes: list[InferenceRoute] = Field(
         default_factory=list, max_length=256, validation_alias="TASKONAUT_MODEL_ROUTES",
+    )
+    # Host-selected Decisions route for structured acceptance verdicts. It is
+    # never supplied by an agent prompt and must resolve to a Decisions route.
+    decision_model: str = Field(
+        default="jev", validation_alias="TASKONAUT_DECISION_MODEL",
     )
     _provisioned_routes: tuple[InferenceRoute, ...] | None = PrivateAttr(default=None)
 
@@ -256,9 +262,13 @@ class Settings(BaseSettings):
                 raise ValueError("A standing inference budget requires canonical PostgreSQL product admission.")
             for tariff in budget.tariffs:
                 try:
-                    self.policy_route(tariff.alias)
+                    route = self.policy_route(tariff.alias)
                 except ValueError:
                     raise ValueError("Each budget tariff needs a configured model route.") from None
+                if tariff.output_usd_per_million == 0 and (
+                    route.decision_bound is None or route.decision_bound.max_input_tokens is None
+                ):
+                    raise ValueError("A free output tariff requires an input-only Decisions bound.")
         aliases = [route.alias for route in self.model_routes]
         if len(aliases) != len(set(aliases)):
             raise ValueError("Model route aliases must be unique.")
@@ -266,10 +276,19 @@ class Settings(BaseSettings):
             raise ValueError("The default model must have an explicit route.")
         for route in self.model_routes:
             bound = route.decision_bound
-            if bound is not None and self.inference_output_limit is not None and (
-                bound.max_output_tokens > self.inference_output_limit
-            ):
-                raise ValueError("A Decisions output bound may not exceed the admitted output ceiling.")
+            if bound is None:
+                continue
+            if bound.max_output_tokens is not None:
+                if self.inference_output_limit is not None and (
+                    bound.max_output_tokens > self.inference_output_limit
+                ):
+                    raise ValueError("A Decisions output bound may not exceed the admitted output ceiling.")
+            elif budget is not None:
+                tariff = budget.tariff(route.alias)
+                if tariff is None or tariff.output_usd_per_million != 0:
+                    raise ValueError("An input-only Decisions route requires a free output tariff.")
+                if bound.max_input_tokens is None or bound.max_input_tokens > budget.max_input_tokens:
+                    raise ValueError("A Decisions input bound may not exceed the admitted input ceiling.")
         if aliases and self.default_model and self.policy_route(self.default_model).protocol != "responses":
             raise ValueError("The default model must use the Responses protocol.")
         if policy := self.inference_acceptance:

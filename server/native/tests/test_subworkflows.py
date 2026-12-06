@@ -45,6 +45,7 @@ from taskonaut.agent_graph_contracts import (
 from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
     AgentGraphClosure,
+    AgentGraphDraft,
     AgentGraphInvocation,
     AgentGraphRun,
     AgentGraphVisit,
@@ -1233,6 +1234,7 @@ class SubworkflowCoreTests(SubworkflowFixture):
                         status="queued", request_key="recursive", request_fingerprint="recursive",
                         prompt=self.security.seal("x"), workflow_id="recursive", connections="[]")
             db.add(turn)
+            db.add(AgentGraphDraft(id=recursive.id, version=1, definition=recursive.model_dump_json(), published_revision=1))
             await db.flush()
             with self.assertRaises(HTTPException) as error:
                 await self.graphs.admit(
@@ -1256,6 +1258,7 @@ class SubworkflowCoreTests(SubworkflowFixture):
                         status="queued", request_key="deep", request_fingerprint="deep",
                         prompt=self.security.seal("x"), workflow_id="deep", connections="[]")
             db.add(turn)
+            db.add(AgentGraphDraft(id=deep_root.id, version=1, definition=deep_root.model_dump_json(), published_revision=1))
             await db.flush()
             with self.assertRaises(HTTPException) as error:
                 await self.graphs.admit(
@@ -1277,6 +1280,7 @@ class SubworkflowCoreTests(SubworkflowFixture):
                         status="queued", request_key="unmapped", request_fingerprint="unmapped",
                         prompt=self.security.seal("x"), workflow_id="unmapped", connections="[]")
             db.add(turn)
+            db.add(AgentGraphDraft(id=missing.id, version=1, definition=missing.model_dump_json(), published_revision=1))
             await db.flush()
             with self.assertRaises(HTTPException) as error:
                 await self.graphs.admit(
@@ -1318,6 +1322,7 @@ class SubworkflowCoreTests(SubworkflowFixture):
                         status="queued", request_key="wait-root", request_fingerprint="wait-root",
                         prompt=self.security.seal("x"), workflow_id="wait-root", connections="[]")
             db.add(turn)
+            db.add(AgentGraphDraft(id=root.id, version=1, definition=root.model_dump_json(), published_revision=1))
             await db.flush()
             with self.assertRaises(HTTPException) as error:
                 await self.graphs.admit(

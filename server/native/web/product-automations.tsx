@@ -77,63 +77,137 @@ export function ProductAutomationList({ rows, onReview }: { rows: ProductAutomat
 /** This page reads canonical product definitions. Temporal owns all scheduling. */
 export function ProductAutomationsPage({ userId }: { userId: string }) {
   const { t } = useI18n()
-  const [pages, setPages] = useState(1), [version, setVersion] = useState(0)
-  const [state, setState] = useState<{ data?: AutomationInventory; loading: boolean; error: unknown }>({ loading: true, error: null })
-  const [search, setSearch] = useState(""), [filter, setFilter] = useState("all")
+  const [version, setVersion] = useState(0)
+  const [search, setSearch] = useState(""), [debouncedSearch, setDebouncedSearch] = useState("")
+  const [filter, setFilter] = useState<"all" | "unmigrated" | "active" | "paused" | "blocked">("all")
+  const [state, setState] = useState<{
+    queryKey: string; data?: AutomationInventory; loading: boolean; loadingMore: boolean; error: unknown; loadMoreError: unknown
+  }>({ queryKey: "", loading: true, loadingMore: false, error: null, loadMoreError: null })
   const [dialog, setDialog] = useState<{ id?: string; mode: "new" | "review" | "edit" } | null>(null)
   const opener = useRef<HTMLElement | null>(null)
+  const generation = useRef(0)
+  const loadMoreController = useRef<AbortController | null>(null)
   const refresh = useCallback(() => setVersion(value => value + 1), [])
   useEffect(() => {
-    const revoked = () => { setDialog(null); setState({ loading: true, error: "" }); refresh() }
+    const trimmed = search.trim()
+    if (!trimmed) { setDebouncedSearch(""); return }
+    const timer = setTimeout(() => setDebouncedSearch(trimmed), 200)
+    return () => clearTimeout(timer)
+  }, [search])
+  useEffect(() => {
+    const revoked = () => {
+      loadMoreController.current?.abort()
+      setDialog(null)
+      setState({ queryKey: "", loading: true, loadingMore: false, error: null, loadMoreError: null })
+      refresh()
+    }
     window.addEventListener("taskonaut:access-changed", revoked)
     return () => window.removeEventListener("taskonaut:access-changed", revoked)
   }, [refresh])
+  const queryKey = JSON.stringify([userId, debouncedSearch, filter])
   useEffect(() => {
+    loadMoreController.current?.abort()
+    loadMoreController.current = null
+    const versionNum = ++generation.current
     const controller = new AbortController()
     const requestAuth = csrfToken()
-    setState(previous => ({ ...previous, loading: true, error: "" }))
+    setState(previous => ({
+      queryKey,
+      data: previous.queryKey === queryKey ? previous.data : undefined,
+      loading: true,
+      loadingMore: false,
+      error: null,
+      loadMoreError: null,
+    }))
     void (async () => {
       try {
-        let offset = 0, result: AutomationInventory | undefined
-        const rows = new Map<string, ProductAutomation>()
-        for (let page = 0; page < pages; page++) {
-          const { data: next } = await listProductAutomations({ query: { limit: 50, offset }, signal: controller.signal })
-          if (controller.signal.aborted || csrfToken() !== requestAuth) return
-          if (next.source !== "canonical_product") throw new InterfaceError("automation.canonicalSourceMissing")
-          for (const row of next.automations) rows.set(row.id, row)
-          result = { ...next, automations: [...rows.values()] }
-          if (next.next_offset === null || next.next_offset <= offset) break
-          offset = next.next_offset
+        const { data: next } = await listProductAutomations({
+          query: { limit: 50, offset: 0, q: debouncedSearch || undefined, state: filter },
+          signal: controller.signal,
+        })
+        if (controller.signal.aborted || versionNum !== generation.current || csrfToken() !== requestAuth) return
+        if (next.source !== "canonical_product") throw new InterfaceError("automation.canonicalSourceMissing")
+        setState({ queryKey, data: next, loading: false, loadingMore: false, error: null, loadMoreError: null })
+      } catch (reason) {
+        if (!controller.signal.aborted && versionNum === generation.current && csrfToken() === requestAuth) {
+          setState({ queryKey, loading: false, loadingMore: false, error: reason, loadMoreError: null })
+          setDialog(null)
         }
-        if (!controller.signal.aborted && csrfToken() === requestAuth) setState({ data: result, loading: false, error: "" })
-      } catch (reason) { if (!controller.signal.aborted && csrfToken() === requestAuth) { setState({ loading: false, error: reason }); setDialog(null) } }
+      }
     })()
-    return () => controller.abort()
-  }, [userId, pages, version])
+    return () => { controller.abort(); loadMoreController.current?.abort(); ++generation.current }
+  }, [userId, debouncedSearch, filter, queryKey, version])
+  async function loadMore() {
+    const currentData = state.queryKey === queryKey ? state.data : undefined
+    if (!currentData || currentData.next_offset === null || state.loading || state.loadingMore) return
+    const nextOffset = currentData.next_offset
+    const versionNum = generation.current
+    const requestAuth = csrfToken()
+    loadMoreController.current?.abort()
+    const controller = new AbortController()
+    loadMoreController.current = controller
+    setState(previous => previous.queryKey === queryKey ? { ...previous, loadingMore: true, loadMoreError: null } : previous)
+    try {
+      const { data: next } = await listProductAutomations({
+        query: { limit: 50, offset: nextOffset, q: debouncedSearch || undefined, state: filter },
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted || versionNum !== generation.current || csrfToken() !== requestAuth) return
+      if (next.source !== "canonical_product") throw new InterfaceError("automation.canonicalSourceMissing")
+      setState(previous => {
+        if (previous.queryKey !== queryKey || !previous.data) return previous
+        const rows = new Map<string, ProductAutomation>(previous.data.automations.map(row => [row.id, row]))
+        for (const row of next.automations) rows.set(row.id, row)
+        const nextPageOffset = next.next_offset !== null && next.next_offset > nextOffset ? next.next_offset : null
+        return {
+          ...previous,
+          data: { ...next, automations: [...rows.values()], next_offset: nextPageOffset },
+          loadingMore: false,
+          loadMoreError: null,
+        }
+      })
+    } catch (reason) {
+      if (!controller.signal.aborted && versionNum === generation.current && csrfToken() === requestAuth) {
+        // Keep already-loaded partial results visible on continuation failure; clear only on 401/403.
+        const denied = reason instanceof ApiError && [401, 403].includes(reason.status)
+        if (denied) {
+          setState({ queryKey, loading: false, loadingMore: false, error: reason, loadMoreError: null })
+          setDialog(null)
+        } else {
+          setState(previous => previous.queryKey === queryKey ? { ...previous, loadingMore: false, loadMoreError: reason } : previous)
+        }
+      }
+    }
+  }
   const open = (mode: "new" | "review", id?: string) => { opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setDialog({ mode, id }) }
-  const rows = state.data?.automations.filter(row => `${row.name} ${row.triggers.map(trigger => trigger.event?.provider ?? trigger.schedule?.frequency ?? "").join(" ")}`.toLowerCase().includes(search.toLowerCase()) && (
-    filter === "all" || filter === "unmigrated" && !row.native || filter === "active" && row.native?.state === "active"
-    || filter === "paused" && (row.native ? row.native.state === "paused" : row.legacy_paused)
-    || filter === "blocked" && row.native?.sync_state === "blocked"
-  )) ?? []
+  const activeData = state.queryKey === queryKey ? state.data : undefined
+  const loading = state.queryKey !== queryKey || state.loading
+  const loadError = state.queryKey === queryKey ? state.error : null
+  const rows = activeData?.automations ?? []
+  const filtered = Boolean(debouncedSearch) || filter !== "all"
   return <section className="product-automations" aria-label={t("automation.savedLabel")}>
     <p className="ns-help">{t("automation.sharedHelp")}</p>
     <div className="ns-toolbar">
       <div className="ns-search"><Search size={16} /><Input type="search" aria-label={t("automation.search")} placeholder={t("automation.searchPlaceholder")} value={search} onChange={event => setSearch(event.target.value)} /></div>
-      <Choice label={t("automation.state")} value={filter} onChange={setFilter} options={[{ value: "all", label: t("automation.allStates") }, { value: "unmigrated", label: t("automation.notMigrated") }, { value: "active", label: t("automation.enabled") }, { value: "paused", label: t("automation.paused") }, { value: "blocked", label: t("automation.blocked") }]} />
-      <Button variant="outline" disabled={state.loading} onClick={refresh}><RefreshCw size={16} />{t("automation.refresh")}</Button>
-      {state.data?.capabilities?.create === true && <Button onClick={() => open("new")}><Plus size={16} />{t("automation.create")}</Button>}
+      <Choice label={t("automation.state")} value={filter} onChange={value => { if (value === "all" || value === "unmigrated" || value === "active" || value === "paused" || value === "blocked") setFilter(value) }} options={[{ value: "all", label: t("automation.allStates") }, { value: "unmigrated", label: t("automation.notMigrated") }, { value: "active", label: t("automation.enabled") }, { value: "paused", label: t("automation.paused") }, { value: "blocked", label: t("automation.blocked") }]} />
+      <Button variant="outline" disabled={loading} onClick={refresh}><RefreshCw size={16} />{t("automation.refresh")}</Button>
+      {activeData?.capabilities?.create === true && <Button onClick={() => open("new")}><Plus size={16} />{t("automation.create")}</Button>}
     </div>
-    {state.loading && <p className="ns-muted" role="status">{t("automation.loading")}</p>}
-    {state.error ? <ProductListEmpty kind="unavailable" title={t("automation.listUnavailable")} description={errorLabel(state.error)} action={<Button variant="outline" onClick={refresh}>{t("automation.retry")}</Button>} /> : null}
-    {state.data && <><ProductListCount shown={rows.length} note={state.data.next_offset !== null ? t("automation.moreAvailable") : undefined} />
-      {rows.length ? <ProductAutomationList rows={rows} onReview={id => open("review", id)} /> : <ProductListEmpty kind={search || filter !== "all" ? "filter" : "records"}
-        title={search || filter !== "all" ? t("automation.noMatches") : t("automation.noSaved")}
-        description={search || filter !== "all" ? t("automation.tryAnotherSearch") : state.data?.capabilities?.create === true ? t("automation.createHelp") : t("automation.createUnavailableHelp")}
-        action={search || filter !== "all" ? <Button variant="outline" onClick={() => { setSearch(""); setFilter("all") }}>{t("automation.clearFilters")}</Button> : state.data?.capabilities?.create === true ? <Button onClick={() => open("new")}><Plus size={16} />{t("automation.create")}</Button> : undefined} />}
-      {state.data.next_offset !== null && <Button className="pa-load-more" variant="outline" disabled={state.loading} onClick={() => setPages(value => value + 1)}>{t("automation.loadMore")}</Button>}
+    {loading && <p className="ns-muted" role="status">{debouncedSearch ? t("automation.searching") : t("automation.loading")}</p>}
+    {loadError ? <ProductListEmpty kind="unavailable" title={t("automation.listUnavailable")} description={errorLabel(loadError)} action={<Button variant="outline" onClick={refresh}>{t("automation.retry")}</Button>} /> : null}
+    {activeData && <><ProductListCount shown={rows.length} note={activeData.next_offset !== null ? t("automation.moreAvailable") : undefined} />
+      {rows.length ? <ProductAutomationList rows={rows} onReview={id => open("review", id)} /> : !loading && <ProductListEmpty kind={filtered ? "filter" : "records"}
+        title={filtered ? t("automation.noMatches") : t("automation.noSaved")}
+        description={filtered ? t("automation.tryAnotherSearch") : activeData.capabilities?.create === true ? t("automation.createHelp") : t("automation.createUnavailableHelp")}
+        action={filtered ? <Button variant="outline" onClick={() => { setSearch(""); setDebouncedSearch(""); setFilter("all") }}>{t("automation.clearFilters")}</Button> : activeData.capabilities?.create === true ? <Button onClick={() => open("new")}><Plus size={16} />{t("automation.create")}</Button> : undefined} />}
+      {activeData.next_offset !== null && <>
+        {Boolean(state.loadMoreError) && <p className="ns-error" role="alert">{t("automation.loadMoreFailed")}</p>}
+        <Button className="pa-load-more" variant="outline" disabled={loading || state.loadingMore} onClick={() => void loadMore()}>
+          {state.loadingMore ? t("automation.loadingMore") : t("automation.loadMore")}
+        </Button>
+      </>}
     </>}
-      {dialog && <AutomationDialog key={dialog.id ?? "new"} mode={dialog.mode} id={dialog.id} canCreate={state.data?.capabilities?.create === true} eventChoices={state.data?.event_choices ?? {}}
+      {dialog && <AutomationDialog key={dialog.id ?? "new"} mode={dialog.mode} id={dialog.id} canCreate={activeData?.capabilities?.create === true} eventChoices={activeData?.event_choices ?? {}}
       onMode={mode => setDialog(current => current ? { ...current, mode } : null)} onSaved={refresh} onClose={() => setDialog(null)} opener={opener} />}
   </section>
 }

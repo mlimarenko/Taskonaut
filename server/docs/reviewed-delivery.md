@@ -6,6 +6,16 @@ accepts the exact merge request head, unless the policy requires an external
 human decision instead. A stand is only accepted when target evidence is bound
 to the same order, generation and accepted source.
 
+## Process versions and visibility
+
+Only the current published version appears in process lists and editor history.
+Earlier revisions remain immutable audit records. A workspace default can follow
+the latest publication, and terminal delivery can follow the latest delivery
+process while pinning its resolved revision and digest for the run. A changed
+delivery revision refuses dispatch. Internal processes are hidden from user
+selection but may be started by the host for pinned delivery or return. Retiring
+a process hides it and prevents new starts; it does not delete its audit history.
+
 ## Configure a manually started task
 
 1. Use a [split installation](../deploy/docker/README.md#first-installation)

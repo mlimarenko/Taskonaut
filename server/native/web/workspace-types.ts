@@ -6,6 +6,13 @@ export type ActionSelection = {
   name: string
 }
 
+/** Recorded origin context for a file opened in OutputPanel (TSK-946). */
+export type OutputOrigin =
+  | { kind: "step-created"; turnId: string; ordinal: number; stepLabel: string }
+  | { kind: "step-opened"; turnId: string; ordinal: number; stepLabel: string }
+  | { kind: "user-attachment" }
+  | { kind: "unknown" }
+
 /** A file reference is authorized by its session preview endpoint. Arbitrary URLs are never fetched by the server. */
 export type OutputResource = {
   kind: "artifact" | "upload" | "link"
@@ -14,6 +21,7 @@ export type OutputResource = {
   url: string
   media_type?: string
   size?: number
+  origin?: OutputOrigin
 }
 
 export type WorkspaceTab = {

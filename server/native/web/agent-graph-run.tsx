@@ -23,7 +23,8 @@ import {
   visitState, withStepSelection, writeVisitCursor,
   type GraphStepSelection,
 } from "./agent-graph-step-state"
-import { nextRunAction, runTiming, stepAction } from "./agent-graph-run-presentation"
+import { currentRunStep, nextRunAction, nodeVisitSelection, readableStepLabel, runTiming, stepAction } from "./agent-graph-run-presentation"
+import { closeLayerOnEscape } from "./disclosure"
 import type { OutputResource } from "./workspace-types"
 import "./agent-graph-run.css"
 
@@ -32,6 +33,7 @@ const pageBudget = 20
 const dataCharacterLimit = 20000
 
 const stepLinkChanged = "taskonaut:graph-step-change"
+const runInspectorOpenRequested = "taskonaut:open-run-inspector"
 const stepSearch = () => window.location.search
 function subscribeStepLink(notify: () => void) {
   window.addEventListener("popstate", notify)
@@ -44,6 +46,21 @@ function subscribeStepLink(notify: () => void) {
 export function useLinkedGraphStep(): GraphStepSelection | null {
   const search = useSyncExternalStore(subscribeStepLink, stepSearch)
   return useMemo(() => parseStepSelection(search), [search])
+}
+
+/** Navigate to an exact graph visit in the current conversation, preserving Browser Back. */
+export function navigateToGraphStep(turnId: string, ordinal: number) {
+  if (!turnId || !Number.isSafeInteger(ordinal) || ordinal < 1) return
+  const next = { turnId, ordinal }
+  const url = `${location.pathname}${withStepSelection(location.search, next)}${location.hash}`
+  history.pushState(history.state, "", url)
+  window.dispatchEvent(new Event(stepLinkChanged))
+  window.dispatchEvent(new CustomEvent(runInspectorOpenRequested, { detail: { turnId } }))
+}
+
+/** Open the single run inspector for a turn (e.g. from an earlier split segment). */
+export function requestOpenRunInspector(turnId: string) {
+  window.dispatchEvent(new CustomEvent(runInspectorOpenRequested, { detail: { turnId } }))
 }
 
 // A run's first page always sets real totals; this is only the pre-fetch shape.
@@ -296,9 +313,11 @@ function contextRevisionText(item: ContextRevision) {
   return item.values.length ? `${item.facet}: ${item.values.join(", ")}` : item.facet
 }
 
-function VisitDetail({ step, label, pending, files, filesLoading, filesError, retryFiles, sessionId, models, onOpenArtifact }: {
+function VisitDetail({ step, turnId, label, isFallbackLabel, pending, files, filesLoading, filesError, retryFiles, sessionId, models, onOpenArtifact }: {
   step: GraphStep
+  turnId: string
   label: string
+  isFallbackLabel: boolean
   pending: boolean
   models: readonly ModelDescriptor[]
   files: readonly SessionFile[] | undefined
@@ -337,7 +356,7 @@ function VisitDetail({ step, label, pending, files, filesLoading, filesError, re
   return <>
     <header className="agent-graph-visit-heading">
       <div>
-        <h3>{formatNumber(step.ordinal)} · {label}</h3>
+        <h3>{isFallbackLabel ? label : `${formatNumber(step.ordinal)} · ${label}`}</h3>
         <p className="muted">{t("graphs.startedAt")}: <time dateTime={step.started_at}>{formatDate(step.started_at, { dateStyle: "medium", timeStyle: "medium" })}</time></p>
       </div>
       <Badge variant={state === "error" ? "destructive" : state === "finished" ? "secondary" : "outline"}>{stateLabel}</Badge>
@@ -413,6 +432,7 @@ function VisitDetail({ step, label, pending, files, filesLoading, filesError, re
         const resource: OutputResource | null = file ? {
           kind: "artifact", id: file.id, name: file.name, url: `/api/files/${encodeURIComponent(file.id)}`,
           media_type: file.media_type, size: file.size,
+          origin: { kind: "step-created", turnId, ordinal: step.ordinal, stepLabel: label },
         } : null
         return <li key={id}>
           {resource && onOpenArtifact
@@ -428,6 +448,7 @@ function VisitDetail({ step, label, pending, files, filesLoading, filesError, re
     <details className="agent-graph-visit-technical" onKeyDown={closeDetailsOnEscape}>
       <summary>{t("graphRun.visitTechnical")}</summary>
       <dl>
+        <dt>{t("graphRun.nodeId")}</dt><dd><CopyValue value={step.node_id} label={t("graphRun.nodeId")} /></dd>
         <dt>{t("graphs.visitDigest")}</dt><dd>{step.output_digest ? <CopyValue value={step.output_digest} label={t("graphs.visitDigest")} /> : t("workspace.notRecorded")}</dd>
         <dt>{t("graphs.visitConversation")}</dt><dd>{step.conversation_ref ? <CopyValue value={step.conversation_ref} label={t("graphs.visitConversation")} /> : t("workspace.notRecorded")}</dd>
         {step.effect_id && <><dt>{t("graphRun.effectId")}</dt><dd><CopyValue value={step.effect_id} label={t("graphRun.effectId")} /></dd></>}
@@ -441,7 +462,7 @@ function VisitDetail({ step, label, pending, files, filesLoading, filesError, re
   </>
 }
 
-export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAnswer = false, scope, models, publications = [], onOpenArtifact, onProgress, admin = false }: {
+export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAnswer = false, scope, models, publications = [], onOpenArtifact, onProgress, admin = false, show, onHideFocus }: {
   turnId?: string
   sessionId: string
   linkedVisit: number | null
@@ -453,6 +474,8 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
   onOpenArtifact?: (resource: OutputResource, sessionId: string) => void
   onProgress?: () => void
   admin?: boolean
+  show: boolean
+  onHideFocus: () => void
 }) {
   const { t } = useI18n()
   const viewKey = JSON.stringify([scope, sessionId, turnId])
@@ -490,7 +513,11 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
     }
   })
   const [open, setOpen] = useState(linkedVisit !== null)
+  const [viewMode, setViewMode] = useState<"steps" | "graph">("steps")
+  const [chooserNodeId, setChooserNodeId] = useState<string | null>(null)
   const [focusTarget, setFocusTarget] = useState<"limits" | "diagnostics" | "result" | `visit-${number}` | null>(null)
+  const inspectorRef = useRef<HTMLElement>(null)
+  const toggleRef = useRef<HTMLButtonElement>(null)
   const files = useResource<SessionFile[] | undefined>(open && sessionId ? JSON.stringify(["graph-run-files", scope, sessionId]) : null, async signal =>
     (await listSessionFiles({ path: { session_id: sessionId }, signal })).data)
   const previousActive = useRef({ turnId, sessionId, scope, active })
@@ -524,11 +551,27 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
     writeVisitCursor(visitStorage(), turnId, linkedVisit)
   }, [turnId, linkedVisit])
   useEffect(() => {
+    if (!turnId) return
+    const onOpenRequested = (event: Event) => {
+      const detail = (event as CustomEvent<{ turnId?: string }>).detail
+      if (detail?.turnId !== turnId) return
+      setOpen(true)
+      requestAnimationFrame(() => {
+        traceElement.current?.scrollIntoView({ block: "nearest" })
+        inspectorRef.current?.focus({ preventScroll: true })
+      })
+    }
+    window.addEventListener(runInspectorOpenRequested, onOpenRequested)
+    return () => window.removeEventListener(runInspectorOpenRequested, onOpenRequested)
+  }, [turnId])
+  useEffect(() => {
     if (!open || focusTarget === null) return
-    const target = detailsRef.current?.querySelector<HTMLElement>(`[data-run-focus="${focusTarget}"]`)
-      ?? detailsRef.current?.querySelector<HTMLElement>("summary")
-    let parent = target?.parentElement
-    while (parent instanceof HTMLDetailsElement) { parent.open = true; parent = parent.parentElement }
+    const container = inspectorRef.current
+    const target = container?.querySelector<HTMLElement>(`[data-run-focus="${focusTarget}"]`)
+      ?? toggleRef.current
+    for (let layer = target?.parentElement; layer && layer !== container; layer = layer.parentElement) {
+      if (layer instanceof HTMLDetailsElement) layer.open = true
+    }
     target?.focus()
     setFocusTarget(null)
   }, [open, focusTarget])
@@ -537,7 +580,6 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
   const run = data?.run
   const steps = data?.steps ?? []
   const traceElement = useRef<HTMLElement>(null)
-  const detailsRef = useRef<HTMLDetailsElement>(null)
   useLayoutEffect(() => {
     const element = traceElement.current
     if (!element || !onProgress || open) return
@@ -567,13 +609,21 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
     window.dispatchEvent(new Event(stepLinkChanged))
   }
   const loadFailure = resource.error && <p role="alert" className="error">{t("graphs.visitsError")} <Button variant="ghost" size="sm" onClick={() => { recovery.current = 0; resource.refresh() }}>{t("graphs.retryVisits")}</Button></p>
-  if (loadFailure && !data) return loadFailure
-  if (!data || !run) return !resource.loading ? <p className="agent-graph-trace">{t("graphs.traceUnknown")}</p> : null
+  if (loadFailure && !data) return <div hidden={!show && !open}>{loadFailure}</div>
+  if (!data || !run) return !resource.loading ? <p hidden={!show && !open} className="agent-graph-trace">{t("graphs.traceUnknown")}</p> : null
   const publication = publications.find(item => item.graph.id === run.graph.id && item.graph.revision === run.graph.revision)
   const graphName = publication?.definition.name ?? t("graphs.traceTitle")
-  const nodeLabel = (id: string) => publication?.definition.nodes.find(node => node.id === id)?.label || id
-  // Node IDs belong to a definition. A child visit may reuse a root node's ID.
-  const visitLabel = (step: GraphStep) => step.delegated ? step.node_id : nodeLabel(step.node_id)
+  const stepFormats = {
+    step: (ordinal: number) => t("graphRun.fallbackStepName", { number: formatNumber(ordinal) }),
+    delegated: (ordinal: number) => t("graphRun.fallbackDelegatedStepName", { number: formatNumber(ordinal) }),
+  }
+  const visitInfo = (step: GraphStep) => readableStepLabel(step, publication, stepFormats)
+  const visitLabel = (step: GraphStep) => visitInfo(step).label
+  const activeView: "steps" | "graph" = viewMode === "graph" && publication ? "graph" : "steps"
+  const chooserVisits = chooserNodeId ? nodeVisitSelection(steps, chooserNodeId) : null
+  const chooserNodeLabel = chooserNodeId
+    ? publication?.definition.nodes.find(node => node.id === chooserNodeId)?.label?.trim() || chooserNodeId
+    : ""
   const cursor = steps.find(step => step.ordinal === run.visit)
   const working = (step: GraphStep) => run.state === "active" && (visitState(step) === "waiting" || visitState(step) === "unfinished")
   const coverageLabels: Record<string, string> = {
@@ -597,7 +647,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
     : t(nodeKindLabelKeys[node.kind])
   const timing = runTiming(run, steps)
   const action = nextRunAction(run, steps)
-  const activeStep = cursor ?? steps.at(-1)
+  const activeStep = currentRunStep(run, steps)
   const actionLabel = !action ? null : action.kind === "current" ? t("graphRun.openCurrent")
     : action.kind === "latest" ? t("graphRun.openLatest")
       : action.kind === "result" ? t(run.result?.state === "satisfied" ? "graphRun.reviewResult" : "graphRun.reviewResultIssues")
@@ -616,7 +666,34 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
     setOpen(true)
     setFocusTarget(action.kind === "limits" ? "limits" : action.kind === "result" ? "result" : "diagnostics")
   }
-  return <section ref={traceElement} className="agent-graph-trace" aria-label={t("graphs.traceTitle")}>
+  function closeInspector() {
+    setOpen(false)
+    setChooserNodeId(null)
+    if (!show) onHideFocus()
+    else toggleRef.current?.focus({ preventScroll: true })
+  }
+  function handleTopologySelect(nodeId: string) {
+    const selection = nodeVisitSelection(steps, nodeId)
+    if (selection.kind === "unvisited") return
+    if (selection.kind === "single") {
+      setChooserNodeId(null)
+      selectVisit(selection.ordinal)
+      return
+    }
+    setChooserNodeId(previous => previous === nodeId ? null : nodeId)
+  }
+  return <section ref={traceElement} hidden={!show && !open} className="agent-graph-trace" aria-label={t("graphs.traceTitle")}
+    onKeyDown={event => {
+      if (chooserNodeId) {
+        closeLayerOnEscape(event, () => {
+          const targetId = chooserNodeId
+          setChooserNodeId(null)
+          inspectorRef.current?.querySelector<HTMLButtonElement>(`[data-node-id="${CSS.escape(targetId)}"]`)?.focus({ preventScroll: true })
+        })
+        return
+      }
+      if (open) closeLayerOnEscape(event, closeInspector)
+    }}>
     {loadFailure}
     <div className="agent-graph-now" data-state={run.state}>
       <div className="agent-graph-now-copy">
@@ -640,12 +717,26 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
           {runModel && <span>{runModel}</span>}
         </div>
       </div>
-      {action && actionLabel && <Button type="button" size="sm" onClick={runAction}>{actionLabel}</Button>}
+      <div className="agent-graph-now-actions">
+        {action && actionLabel && <Button type="button" size="sm" onClick={runAction}>{actionLabel}</Button>}
+        <Button ref={toggleRef} type="button" size="sm" variant="outline" aria-expanded={open}
+          onClick={() => open ? closeInspector() : setOpen(true)}>
+          {t("graphRun.openDetails")} <span className="agent-graph-details-hint">{formatNumber(steps.length)}</span>
+        </Button>
+      </div>
     </div>
-    <details ref={detailsRef} className="agent-graph-run" open={open} onKeyDown={closeDetailsOnEscape} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{t("graphRun.openDetails")} <span className="agent-graph-details-hint">{formatNumber(steps.length)}</span></summary>
-    {open && <section className="agent-graph-inspector" aria-label={t("graphs.visitInspector")}>
-      {steps.length > 0 && <nav className="agent-graph-stepper" aria-label={t("graphRun.steps")}>
+    {open && <section ref={inspectorRef} tabIndex={-1} className="agent-graph-inspector" aria-label={t("graphs.visitInspector")}>
+      {publication && <div className="agent-graph-view-tabs" role="tablist" aria-label={t("graphRun.viewMode")}>
+        <Button type="button" role="tab" size="sm" variant={activeView === "steps" ? "secondary" : "ghost"}
+          aria-selected={activeView === "steps"} onClick={() => { setViewMode("steps"); setChooserNodeId(null) }}>
+          {t("graphRun.viewSteps")} <span className="agent-graph-details-hint">{formatNumber(steps.length)}</span>
+        </Button>
+        <Button type="button" role="tab" size="sm" variant={activeView === "graph" ? "secondary" : "ghost"}
+          aria-selected={activeView === "graph"} onClick={() => setViewMode("graph")}>
+          {t("graphRun.viewGraph")}
+        </Button>
+      </div>}
+      {activeView === "steps" && steps.length > 0 && <nav className="agent-graph-stepper" aria-label={t("graphRun.steps")}>
         <ol>{steps.map(item => {
           const chosen = item.ordinal === selectedOrdinal
           const state = visitState(item)
@@ -660,28 +751,48 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
           </Button></li>
         })}</ol>
       </nav>}
+      {activeView === "graph" && publication && <div className="agent-graph-scheme">
+        <AgentGraphTopology
+          nodes={publication.definition.nodes.map(item => ({ id: item.id, label: item.label, modelLabel: nodeModelLabel(item), kind: item.kind }))}
+          edges={publication.definition.edges.map(edge => ({ id: edge.id, source: edge.source_node_id, target: edge.target_node_id, label: edge.on_outcome }))}
+          entry={publication.definition.entry_node_id} selected={selectedStep?.delegated ? undefined : selectedStep?.node_id}
+          active={run.state === "active" && !cursor?.delegated ? run.node_id : undefined} visits={visitCounts}
+          onSelect={handleTopologySelect} />
+        {chooserVisits?.kind === "multiple" && <section className="agent-graph-visit-chooser"
+          aria-label={t("graphRun.visitChooserTitle", { node: chooserNodeLabel })}>
+          <div className="agent-graph-visit-chooser-head">
+            <strong>{t("graphRun.visitChooserTitle", { node: chooserNodeLabel })}</strong>
+            <span className="muted">{t("graphRun.visitChooserHint")}</span>
+            <Button type="button" size="xs" variant="ghost" aria-label={t("graphRun.visitChooserClose")}
+              onClick={() => setChooserNodeId(null)}>×</Button>
+          </div>
+          <ol className="agent-graph-visit-chooser-list">{chooserVisits.visits.map(item => {
+            const isCurrent = item.ordinal === selectedOrdinal
+            const state = visitState(item)
+            return <li key={item.ordinal}><Button type="button" size="sm"
+              variant={isCurrent ? "secondary" : "outline"} aria-current={isCurrent ? "step" : undefined}
+              onClick={() => { selectVisit(item.ordinal); setChooserNodeId(null) }}>
+              <span>#{formatNumber(item.ordinal)}</span>
+              <span>{t(state === "finished" ? "workspace.statusCompleted" : `graphs.traceVisit.${state}`)}</span>
+              <time dateTime={item.started_at}>{formatDate(item.started_at, { timeStyle: "short" })}</time>
+              {isCurrent && <Badge variant="default">{t("graphRun.visitChooserCurrent")}</Badge>}
+            </Button></li>
+          })}</ol>
+        </section>}
+      </div>}
       {run.result && <section className="agent-graph-result-inline" aria-label={t("graphRun.result")}>
         <ResultReasons result={run.result} />
       </section>}
       <div className="agent-graph-visit-detail">
-        {selectedStep ? <VisitDetail label={visitLabel(selectedStep)} step={selectedStep} pending={working(selectedStep)}
-          files={files.data} filesLoading={files.loading} filesError={files.error} retryFiles={files.refresh}
-          sessionId={sessionId} models={models} onOpenArtifact={onOpenArtifact} />
-          : <p className="muted">{t("graphs.visitNoSteps")}</p>}
+        {selectedStep ? (() => {
+          const info = visitInfo(selectedStep)
+          return <VisitDetail turnId={turnId ?? run.turn_id} label={info.label} isFallbackLabel={info.isFallback}
+            step={selectedStep} pending={working(selectedStep)}
+            files={files.data} filesLoading={files.loading} filesError={files.error} retryFiles={files.refresh}
+            sessionId={sessionId} models={models} onOpenArtifact={onOpenArtifact} />
+        })() : <p className="muted">{t("graphs.visitNoSteps")}</p>}
       </div>
-      {publication && <details className="agent-graph-scheme">
-        <summary>{t("graphRun.scheme")}</summary>
-        <AgentGraphTopology
-          nodes={publication.definition.nodes.map(item => ({ id: item.id, label: item.label, modelLabel: nodeModelLabel(item) }))}
-          edges={publication.definition.edges.map(edge => ({ id: edge.id, source: edge.source_node_id, target: edge.target_node_id, label: edge.on_outcome }))}
-          entry={publication.definition.entry_node_id} selected={selectedStep?.delegated ? undefined : selectedStep?.node_id}
-          active={run.state === "active" && !cursor?.delegated ? run.node_id : undefined} visits={visitCounts}
-          onSelect={nodeId => {
-            const latest = steps.filter(item => !item.delegated && item.node_id === nodeId).at(-1)
-            if (latest) selectVisit(latest.ordinal)
-          }} />
-      </details>}
-      <details className="agent-graph-service">
+       <details className="agent-graph-service" onKeyDown={closeDetailsOnEscape}>
         <summary>{t("graphRun.service")}</summary>
         <div className="agent-graph-service-body">
           <dl className="agent-graph-run-facts">
@@ -757,7 +868,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
           </section>
         </div>
       </details>
-      {admin && <a href={`#settings/agent-graphs/${run.graph.id}`}>{t("graphs.openSettings")}</a>}
+      {admin && <a href={`#settings/agent-graphs/${run.graph.id}/revisions/${run.graph.revision}`}>{t("graphs.openSettings")}</a>}
     </section>}
-  </details></section>
+  </section>
 }

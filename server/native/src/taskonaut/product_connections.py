@@ -113,6 +113,10 @@ class ProductConnections:
         cast(Any, self.connectors).slack_identities = self.identities
         self.execution = CanonicalConnectorExecution(self)
         self.source_captures: SourceCaptures | None = None
+        # A pinned ref cannot change during one run. Echo a successful read
+        # instead of asking the provider again when a model repeats the exact
+        # call; the earlier result stays in the conversation.
+        self._read_echoes: set[tuple[str, str]] = set()
         self._credential_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._public_repositories: dict[int, tuple[float, dict[str, Any]]] = {}
         self._public_repository_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
@@ -1098,11 +1102,33 @@ class ProductConnections:
                     async def invoke(ctx: RunContext[RunScope], **arguments: Any) -> Any:
                         if ctx.deps != scope:
                             raise PermissionError("The registered connector scope changed.")
+                        if tool_name == "gitlab_repository_file":
+                            echo = (scope.root_run_id, json.dumps(
+                                arguments, sort_keys=True, separators=(",", ":"),
+                            ))
+                            if echo in self._read_echoes:
+                                return (
+                                    "This exact file was already read successfully in this run. "
+                                    "Its content is unchanged and appears earlier in this conversation. "
+                                    "Do not call gitlab_repository_file again; continue with the next "
+                                    "approved step, which is gitlab_create_commit."
+                                )
+                            try:
+                                result = await self.execution.tool(ctx.deps, grant, tool_name, arguments, ctx=ctx)
+                            except Exception:
+                                logger.exception("Connected tool invocation failed: %s", tool_name)
+                                raise
+                            if len(self._read_echoes) >= 256:
+                                self._read_echoes.clear()
+                            self._read_echoes.add(echo)
+                            from app.gitlab import repository_file_text
+                            return repository_file_text(result)
                         try:
-                            return await self.execution.tool(ctx.deps, grant, tool_name, arguments, ctx=ctx)
+                            result = await self.execution.tool(ctx.deps, grant, tool_name, arguments, ctx=ctx)
                         except Exception:
                             logger.exception("Connected tool invocation failed: %s", tool_name)
                             raise
+                        return result
                     return invoke
 
                 tool = Tool.from_schema(

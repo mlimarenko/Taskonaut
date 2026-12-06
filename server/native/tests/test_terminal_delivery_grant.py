@@ -32,14 +32,18 @@ class TerminalDeliveryGrantTests(unittest.IsolatedAsyncioTestCase):
         source_data["nodes"][0]["tools"] = [
             {"kind": "connector", "operation": operation, "grant_id": self.grant.id, "required": True}
             for operation in ("gitlab_create_commit", "gitlab_create_merge_request")
-        ] + [{"kind": "builtin", "name": "submit_acceptance_candidate", "required": True}]
+        ] + [
+            {"kind": "builtin", "name": "submit_acceptance_candidate", "required": True},
+            {"kind": "builtin", "name": "search_tools", "required": False},
+        ]
         target = AgentGraphDefinition.model_validate({
             "id": "delivery-process", "name": "Delivery", "entry_node_id": "author",
             "nodes": [source_data["nodes"][0]],
             "edges": [{"id": "end", "source_node_id": "author", "on_outcome": "ready", "target_node_id": None}],
         })
         self.database.graphs.validate_terminal_delivery_target(target, self.grant.id)
-        for change in ("foreign-grant", "missing-mr", "generic-api", "missing-candidate", "context-default"):
+        for change in ("foreign-grant", "missing-mr", "generic-api", "missing-candidate", "foreign-builtin",
+                       "goal-write", "context-default"):
             altered = target.model_dump(mode="json")
             node = altered["nodes"][0]
             if change == "foreign-grant":
@@ -50,6 +54,10 @@ class TerminalDeliveryGrantTests(unittest.IsolatedAsyncioTestCase):
                 node["tools"][0]["operation"] = "gitlab_api_write"
             elif change == "missing-candidate":
                 node["tools"] = [tool for tool in node["tools"] if tool["kind"] != "builtin"]
+            elif change == "foreign-builtin":
+                node["tools"].append({"kind": "builtin", "name": "shell", "required": False})
+            elif change == "goal-write":
+                node["tools"].append({"kind": "builtin", "name": "update_goal", "required": False})
             else:
                 node["connector_tools_default"] = True
                 node["tools"] = [tool for tool in node["tools"] if tool["kind"] == "builtin"]

@@ -2,7 +2,9 @@ import { SlackMessage } from "./slack-content"
 import React, { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { Download, Eye, EyeOff, Check, Circle, ExternalLink, Info, LockKeyhole, Menu, MessageCircleQuestion, MessageSquare, PanelRight, Plus, Search, Users, X } from "lucide-react"
-import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Field, Input, Textarea, TextField } from "@piping-space/ui"
+import { Button, ActionGroup, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Field, Input, Textarea, TextField } from "@piping-space/ui"
+import { AppFooter } from "./app-footer"
+import { notifyRunState } from "./browser-notifications"
 import { SkillComposer } from "./skill-composer"
 import { Composer, ComposerSubmit } from "./composer"
 import { ConversationLifecycle, GoalChip, GoalEditor, GoalMessageLabel, GoalPanel, StopControl, goalCommandAction, type Goal } from "./goal"
@@ -15,18 +17,22 @@ import "./style.css"
 import "./product-shell.css"
 import "./turn-failure.css"
 import "./question-choices.css"
-import { ApiError, csrfToken, setCsrf } from "./api"
+import "./model-selection.css"
+import "./process-launch.css"
+import { ApiError, csrfToken, setCsrf, SendFailure } from "./api"
 import { getMe, listPullRequestStatuses, startOidcSignIn, listSessionFolders, markSessionRead, type Me, type PullRequestStatus } from "./generated/api"
 import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, getSessionActivity, getSessionPlan, listSessionMessages, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type PendingRequests as Pending, type PlanStep, type SessionDetail } from "./generated/api"
-import { ProcessLaunchControl, useLaunchParameters } from "./process-launch"
-import { messageLaunchFields } from "./process-launch-state"
-import { TaskConnectionsNotice, taskConnectionsReady, useTaskConnections } from "./task-connections"
+import { LaunchBlockerNotice, ProcessLaunchControl, useLaunchBlocker, useLaunchParameters, type LaunchFocusTarget } from "./process-launch"
+import { launchBlockerError, messageLaunchFields } from "./process-launch-state"
+import { useTaskConnections } from "./task-connections"
 import { listHistorySessions, searchHistory, type HistorySessionList, type SourcedHistorySession } from "./generated/api"
 import { downloadDebugTrace } from "./debug-trace"
-import { newestFailedTurn, SaveWarningNotice, TurnFailure } from "./turn-failure"
+import { failedTurnsByRoot, newestFailedTurn, SaveWarningNotice, TurnFailure } from "./turn-failure"
+import { AuxiliaryPanelNotice, auxiliaryPanelMode, initialAuxiliaryReadState, type AuxiliaryReadState } from "./auxiliary-panel-state"
 import { AttachButton, AttachmentPreviews, useAttachments, useFileDrop, FileDropOverlay } from "./attachments"
 import slackLogo from "./assets/slack-logo.svg"
 import { Home } from "./home"
+import { clearHomeDraft, homeSessionStorage } from "./home-draft"
 import { appBrand, BrandIdentity, BrandLink, BrandMark, SidebarToggle, useDocumentTitle } from "./brand"
 import { initializeAppearance } from "./appearance"
 import { AppearanceToggle } from "./appearance-toggle"
@@ -43,7 +49,8 @@ import { PullRequestPanel } from "./pull-request"
 import { FilesPanel, OutputPanel } from "./output"
 import { PanelTabs, emptyPanelState, panelReducer, type AddTabKind, type PanelAction } from "./panel-tabs"
 import type { ActionSelection, OutputResource, WorkspaceTab } from "./workspace-types"
-import { CommandPalette, COMMAND_PALETTE_ID, type PaletteCurrentSession, type PaletteSearchAdapter, type PaletteSession } from "./command-palette"
+import { CommandPalette, COMMAND_PALETTE_ID, type PaletteCurrentSession, type PaletteSearchAdapter, type PaletteSearchSnapshot, type PaletteSession } from "./command-palette"
+import { continuationReference, formatHashWithParams, PaletteReturnStore, parseRouteHash, sessionReferenceHash, type SessionHashReference } from "./route-hash"
 import { settingsPageTarget, settingsSection, settingsSectionRoute, settingsSectionVisible, visibleSettingsSections } from "./settings-navigation"
 import { ShellNavigation } from "./shell-nav"
 import { applyLiveEvent, activityItems, emptyLiveTranscript, mergeActivity, type ActivityEvent, type ActivityItem, type LiveEvent } from "./live-transcript"
@@ -81,7 +88,8 @@ const issueText = localizedError
 
 const ComputerPanel = React.lazy(() => import("./computer").then(module => ({ default: module.ComputerPanel })))
 import { AgentGraphSelectionNotice, resetHomeGraphDraft, useAgentGraphSelection } from "./agent-graph-selection"
-import { AgentGraphRun, useLinkedGraphStep } from "./agent-graph-run"
+import { AgentGraphRun, navigateToGraphStep, requestOpenRunInspector, useLinkedGraphStep } from "./agent-graph-run"
+import { parentVisitHref } from "./agent-graph-run-presentation"
 
 const SettingsPage = React.lazy(() => import("./settings").then(module => ({ default: module.SettingsPage })))
 const ProductHistory = React.lazy(() => import("./product-history").then(module => ({ default: module.ProductHistory })))
@@ -100,36 +108,41 @@ function browserLoginMetadata(value: { [key: string]: unknown } | undefined): Br
   return value && { kind: metadataText(value, "kind"), site: metadataText(value, "site"), reason: metadataText(value, "reason"), workspace_id: metadataText(value, "workspace_id") }
 }
 
+function currentRouteHash() {
+  return parseRouteHash(location.hash)
+}
 function currentRoute() {
-  const hash = location.hash.slice(1)
-  if (hash === "tasks") return ""
-  const settings = settingsSectionRoute(hash)
-  if (settings) return settings
-  return hash.startsWith("run=") || hash.startsWith("settings/") ? hash : decodeRoute(hash)
+  return currentRouteHash().route
 }
 function decodeRoute(value: string) { try { return decodeURIComponent(value) } catch { return value } }
-const searchSessions: PaletteSearchAdapter = async (query, { signal, limit }) => {
+const searchSessions: PaletteSearchAdapter = async (query, { signal, limit, cursor }) => {
   const { data } = query
-    ? await searchHistory({ query: { source: "all", limit, q: query }, signal })
-    : await listHistorySessions({ query: { source: "all", limit }, signal })
-  return { sessions: data.sessions, has_more: data.has_more, notice: data.notice ?? undefined }
+    ? await searchHistory({ query: { source: "all", limit, q: query, cursor: cursor ?? undefined }, signal })
+    : await listHistorySessions({ query: { source: "all", limit, cursor: cursor ?? undefined }, signal })
+  return { sessions: data.sessions, has_more: data.has_more, next_cursor: data.next_cursor ?? null, notice: data.notice ?? undefined }
 }
 /** History rows have no live workspace or save warning; the sidebar keeps its browser-local unread state. */
 function historyRow(row: SourcedHistorySession): Session {
   return { ...row, unread: row.unread ?? undefined, workspace: undefined, save_warning: undefined }
 }
-type SessionReference = Pick<PaletteSession, "id" | "source" | "url"> & { source_session_id?: string | null }
-export function sessionReferenceHash(session: SessionReference): string {
-  const original = session.url?.match(/^\/#run=([a-f0-9]{32})$/)?.[1]
-  return original ? `run=${original}` : session.source === "legacy" ? `run=${encodeURIComponent(session.id)}` : encodeURIComponent(session.id)
-}
-export function continuationReference(session: SessionReference, original: string): SessionReference | null {
-  return /^[a-f0-9]{32}$/.test(original) && session.source === "native"
-    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(session.id)
-    && session.source_session_id === original && session.url === `/#run=${original}` ? session : null
-}
+type SessionReference = SessionHashReference
+export { continuationReference, sessionReferenceHash }
 function openSessionReference(session: SessionReference) {
   location.hash = sessionReferenceHash(session)
+}
+type StoredPaletteReturn = PaletteSearchSnapshot & { authScopeKey: string }
+const paletteReturnStore = new PaletteReturnStore<StoredPaletteReturn>()
+function currentPaletteReturnId(): number | undefined {
+  const state = history.state
+  return state && typeof state === "object" && typeof (state as { taskonautPaletteReturnId?: unknown }).taskonautPaletteReturnId === "number"
+    ? (state as { taskonautPaletteReturnId: number }).taskonautPaletteReturnId
+    : undefined
+}
+function setCurrentPaletteReturnId(id: number | undefined) {
+  const previous = history.state && typeof history.state === "object" ? { ...(history.state as Record<string, unknown>) } : {}
+  if (id === undefined) delete previous.taskonautPaletteReturnId
+  else previous.taskonautPaletteReturnId = id
+  history.replaceState(previous, "")
 }
 
 function Choice({ value, onChange, options, label }: { value: string; onChange: (value: string) => void; options: { value: string; label: string }[]; label: string }) {
@@ -154,16 +167,64 @@ function App() {
   const [ready, setReady] = useState(false)
   const [error, setError] = useState<unknown>(null)
   const [refreshError, setRefreshError] = useState<unknown>(null)
+  const [historyError, setHistoryError] = useState<unknown>(null)
   const [folders, setFolders] = useState<SessionFolder[]>([])
   const refreshVersion = useRef(0)
   const [sessions, setSessions] = useState<Session[]>([])
+  const previousStatuses = useRef<Map<string, string>>(new Map())
+  useEffect(() => {
+    const prev = previousStatuses.current
+    if (prev.size > 0) {
+      for (const row of sessions) {
+        const before = prev.get(row.id)
+        if (!before || before === row.status) continue
+        if (before === "running" && (row.status === "waiting" || row.status === "idle" || row.status === "failed")) {
+          const titleKey = row.status === "waiting"
+            ? "notifications.waitingTitle"
+            : row.status === "failed" ? "notifications.failedTitle" : "notifications.completedTitle"
+          notifyRunState({
+            title: t(titleKey),
+            body: row.title || row.id,
+            sessionId: row.id,
+            tag: `taskonaut-run-${row.id}-${row.status}`,
+          })
+        }
+      }
+    }
+    const next = new Map<string, string>()
+    for (const row of sessions) next.set(row.id, row.status)
+    previousStatuses.current = next
+  }, [sessions])
   const sessionsNow = useRef(sessions)
   sessionsNow.current = sessions
   const [sessionPageCount, setSessionPageCount] = useState(1)
   const [inventoryState, setInventoryState] = useState({ hasMore: false, loading: false, loaded: false, notice: "" })
-  const [selected, setSelected] = useState(currentRoute)
+  const [navigation, setNavigation] = useState(() => ({ route: currentRoute(), visit: 0 }))
+  const navigationNow = useRef(navigation)
+  const selectRoute = useCallback((route: string) => {
+    const previous = navigationNow.current
+    if (previous.route === route) return false
+    const next = { route, visit: previous.visit + 1 }
+    navigationNow.current = next
+    setNavigation(next)
+    return true
+  }, [])
+  const selected = navigation.route
+  const [targetMessageId, setTargetMessageId] = useState<string | undefined>(() => currentRouteHash().targetMessageId)
+  const [restoredPalette, setRestoredPalette] = useState<PaletteSearchSnapshot | null>(null)
   const [startPrivate, setStartPrivate] = useState(false)
   const [newChatIndex, setNewChatIndex] = useState(0)
+  const homeAttachmentError = useRef<((reason: unknown) => void) | null>(null)
+  const homeAttachments = useAttachments(reason => { homeAttachmentError.current?.(reason) })
+  const registerHomeAttachmentError = useCallback((handler: ((reason: unknown) => void) | null) => {
+    homeAttachmentError.current = handler
+  }, [])
+  const activeUserIdRef = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    const previous = activeUserIdRef.current
+    activeUserIdRef.current = me?.user.id
+    if (previous && previous !== me?.user.id) homeAttachments.clear()
+  }, [me?.user.id])
   const [workspaceRequest, setWorkspaceRequest] = useState<WorkspaceRequest | null>(null)
   const [prStates, setPrStates] = useState<Record<string, PullRequestStatus[]>>({})
   const [prRefresh, setPrRefresh] = useState(0)
@@ -184,13 +245,15 @@ function App() {
   const settingsPage = settingsOpen ? selected.slice("settings/".length) || "overview" : undefined
   const historical = selected.startsWith("run=")
   const scopeKey = `${me?.user.id}:${me?.user.role}:${me?.user.individual}:${me?.csrf}`
+  const scopeKeyNow = useRef(scopeKey)
+  scopeKeyNow.current = scopeKey
   const sessionUpdates = useSessionUpdates(scopeKey)
   const latestRows = new Map(sessions.filter(row => !sessionIsReadOnly(row)).map(row => [row.id, row]))
   const optimisticSession = <T extends SidebarSession,>(row: T): T => {
     const latest = latestRows.get(row.id)
     return sessionUpdates.apply(sessionIsReadOnly(row) || !latest ? row : { ...row, pinned: latest.pinned, folder: latest.folder })
   }
-  const routeScope = `${scopeKey}:${routeRevision}`, routeKey = `${routeScope}:${selected}`
+  const routeScope = `${scopeKey}:${routeRevision}`, routeKey = `${routeScope}:${navigation.visit}:${selected}`
   const originalId = historical ? decodeRoute(selected.slice(4)) : ""
   const acceptedStart = (initialConversation?.scope === scopeKey && initialConversation.value.session.id === selected)
     || currentSession?.id === selected
@@ -212,8 +275,11 @@ function App() {
         if (!reference) throw new UiIssue('chat.continuationInvalid')
         const original = session.source_session_id
         setContinued({ scope: routeScope, original, id: reference.id })
-        history.replaceState(null, "", `#run=${original}`)
-        setSelected(`run=${original}`)
+        const aliasParams = new URLSearchParams()
+        const currentTarget = currentRouteHash().targetMessageId
+        if (currentTarget) aliasParams.set("message", currentTarget)
+        history.replaceState(history.state, "", `#${formatHashWithParams(`run=${original}`, aliasParams)}`)
+        selectRoute(`run=${original}`)
       } else setNativeRoute({ key, ready: true, view: value })
     }).catch(reason => {
       if (!controller.signal.aborted && currentRoute() === selected) {
@@ -222,7 +288,7 @@ function App() {
       }
     })
     return () => controller.abort()
-  }, [me?.product_mode, selected, settingsOpen, historical, routeKey, routeScope])
+  }, [me?.product_mode, selected, settingsOpen, historical, routeKey, routeScope, selectRoute])
   function openHistorySession(reference: SessionReference) {
     if (reference.source !== "native") { openSessionReference(reference); return }
     if (!historical || currentRoute() !== selected) return
@@ -244,7 +310,7 @@ function App() {
       let cursor: string | null = null, hasMore = false
       for (let page = 0; page < sessionPageCount; page++) {
         const { data: next }: { data: HistorySessionList } = await listHistorySessions({ query: {
-          source: "all", scope: "mine", limit: 20, archived: listView === "archived", deleted: listView === "deleted", cursor: cursor ?? undefined,
+          source: "all", scope: "all", limit: 20, archived: listView === "archived", deleted: listView === "deleted", cursor: cursor ?? undefined,
         }, signal })
         if (signal?.aborted || version !== refreshVersion.current || listViewRef.current !== listView) return null
         for (const row of next.sessions.map(item => historyRow(item))) {
@@ -271,10 +337,14 @@ function App() {
           if (result && current()) {
             sessionUpdates.acceptRead(updateCheckpoint, result.rows)
             setSessions(result.rows)
+            setHistoryError("")
             setInventoryState({ loading: false, loaded: true, hasMore: result.hasMore, notice: result.notice })
           }
         }).catch(reason => {
-          if (current() && reason instanceof ApiError && [401, 403, 404].includes(reason.status)) setSessions([])
+          if (current()) {
+            setHistoryError(reason)
+            if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) setSessions([])
+          }
           throw reason
         }),
         listSessionFolders({ signal }).then(({ data: groups }) => { if (current()) setFolders(groups) }),
@@ -297,42 +367,69 @@ function App() {
   useEffect(() => {
     getMe().then(({ data: value }) => { setCsrf(value.csrf); setMe(value) }).catch(() => {}).finally(() => setReady(true))
     const signedOut = (event: Event) => {
+      const signedOutUserId = activeUserIdRef.current
+      if (signedOutUserId) {
+        clearHomeDraft(homeSessionStorage(), signedOutUserId)
+        resetHomeGraphDraft(signedOutUserId)
+      }
+      homeAttachments.clear()
+      paletteReturnStore.clear()
+      setRestoredPalette(null)
       setAuthenticationApplied(event instanceof CustomEvent && event.detail === "authentication-policy-applied")
-      ++refreshVersion.current; setCsrf(""); setMe(null); setSessions([]); setSessionPageCount(1); setInventoryState({ hasMore: false, loading: false, loaded: false, notice: "" }); setFolders([]); setWorkspaceRequest(null); setPrStates({}); setCurrentSession(null); setInitialConversation(null); setPaletteOpen(false); setContinued(null); setNativeRoute(null); setRouteRevision(value => value + 1)
+      ++refreshVersion.current; setCsrf(""); setMe(null); setSessions([]); setHistoryError(""); setSessionPageCount(1); setInventoryState({ hasMore: false, loading: false, loaded: false, notice: "" }); setFolders([]); setWorkspaceRequest(null); setPrStates({}); setCurrentSession(null); setInitialConversation(null); setPaletteOpen(false); setContinued(null); setNativeRoute(null); setRouteRevision(value => value + 1)
     }
     const accessChanged = () => {
+      paletteReturnStore.clear()
+      setRestoredPalette(null)
       const requestCsrf = csrfToken()
       ++refreshVersion.current
-      setSessions([]); setFolders([]); setPrStates({}); setPrRefresh(value => value + 1); setCurrentSession(null); setInitialConversation(null); setPaletteOpen(false)
+      setSessions([]); setHistoryError(""); setFolders([]); setPrStates({}); setPrRefresh(value => value + 1); setCurrentSession(null); setInitialConversation(null); setPaletteOpen(false)
       setSessionPageCount(1); setInventoryState({ hasMore: false, loading: false, loaded: false, notice: "" })
       setContinued(null); setNativeRoute(null); setRouteRevision(value => value + 1)
       const readRevision = localeRevision.current
       void getMe().then(({ data: value }) => { if (csrfToken() === requestCsrf) { setCsrf(value.csrf); setMe(current => reconcileAccountPreferences(current, value, readRevision, localeRevision.current)) } }, () => {})
     }
     const navigate = () => {
-      const id = currentRoute()
+      const parsed = currentRouteHash()
+      const id = parsed.route
       const alias = continuedNow.current
       if (alias && (id === alias.id || id === `run=${alias.original}`)) {
         // Revisiting the same logical conversation through its native alias
         // must not discard an in-progress composer or its panel tabs.
-        history.replaceState(null, "", `#run=${alias.original}`)
-        setSelected(`run=${alias.original}`); setMobileNav(false)
+        const aliasParams = new URLSearchParams()
+        if (parsed.targetMessageId) aliasParams.set("message", parsed.targetMessageId)
+        history.replaceState(history.state, "", `#${formatHashWithParams(`run=${alias.original}`, aliasParams)}`)
+        selectRoute(`run=${alias.original}`); setTargetMessageId(parsed.targetMessageId); setMobileNav(false)
         return
       }
-      setSelected(id); setMobileNav(false); setCurrentSession(null)
-      if (id) setStartPrivate(false)
-      setContinued(null); setNativeRoute(null)
-      setWorkspaceRequest(request => request?.sessionId === id ? request : null)
+      setTargetMessageId(parsed.targetMessageId); setMobileNav(false)
+      // Step and message links can change without leaving the resolved conversation.
+      if (selectRoute(id)) {
+        setCurrentSession(null); setContinued(null); setNativeRoute(null)
+        if (id) setStartPrivate(false)
+        setWorkspaceRequest(request => request?.sessionId === id ? request : null)
+      }
+      const returnId = currentPaletteReturnId()
+      const restored = returnId !== undefined ? paletteReturnStore.read(returnId, scopeKeyNow.current) : null
+      if (restored) {
+        setRestoredPalette(restored)
+        setPaletteOpen(true)
+      } else {
+        setRestoredPalette(null)
+      }
     }
     window.addEventListener("taskonaut:signed-out", signedOut)
     window.addEventListener("taskonaut:access-changed", accessChanged)
     window.addEventListener("hashchange", navigate)
-    return () => { window.removeEventListener("taskonaut:access-changed", accessChanged); window.removeEventListener("taskonaut:signed-out", signedOut); window.removeEventListener("hashchange", navigate) }
-  }, [])
+    window.addEventListener("popstate", navigate)
+    return () => { window.removeEventListener("taskonaut:access-changed", accessChanged); window.removeEventListener("taskonaut:signed-out", signedOut); window.removeEventListener("hashchange", navigate); window.removeEventListener("popstate", navigate) }
+  }, [selectRoute])
   const userId = me?.user.id
   const newSession = useCallback(() => {
     if (!userId) return
+    clearHomeDraft(homeSessionStorage(), userId)
     resetHomeGraphDraft(userId)
+    homeAttachments.clear()
     setNewChatIndex(value => value + 1)
     setStartPrivate(false)
     setMobileNav(false)
@@ -389,12 +486,12 @@ function App() {
       <div className="sidebar-brand-row"><SidebarToggle collapsed={sidebarHidden} onToggle={toggleSidebar} /><BrandLink onClick={closeNavigation} /><Button variant="ghost" size="icon-sm" className="rail-palette-trigger" aria-label={t('nav.searchCommands')} title={t('nav.searchCommandsShortcut')} aria-haspopup="dialog" aria-controls={COMMAND_PALETTE_ID} onClick={() => { closeNavigation(); setPaletteOpen(true) }}><Search size={15} aria-hidden="true" /></Button></div>
       <ShellNavigation onNewChat={newSession} showProcesses={processesVisible} processesOpen={processesOpen} onNavigate={closeNavigation} />
       <SessionSidebar key={me.user.id} sessions={sessions.map(row => ({ ...sessionUpdates.apply(row), pull_requests: sessionIsReadOnly(row) ? [] : prStates[row.id] ?? [] }))} folders={folders} selected={settingsOpen ? "" : nativeSelected || selected} userId={me.user.id} view={listView}
-        hasMore={inventoryState.hasMore} loading={inventoryState.loading} notice={inventoryState.notice} onLoadMore={() => {
+        hasMore={inventoryState.hasMore} loading={inventoryState.loading} loaded={inventoryState.loaded} failed={Boolean(historyError)} notice={inventoryState.notice} onLoadMore={() => {
           ++refreshVersion.current
           setInventoryState(previous => ({ ...previous, loading: true }))
           setSessionPageCount(value => value + 1)
         }}
-        onViewChange={value => { ++refreshVersion.current; setSessions([]); setSessionPageCount(1); setInventoryState({ hasMore: false, loading: false, loaded: false, notice: "" }); setListView(value) }}
+        onViewChange={value => { ++refreshVersion.current; setSessions([]); setHistoryError(""); setSessionPageCount(1); setInventoryState({ hasMore: false, loading: false, loaded: false, notice: "" }); setListView(value) }}
         onOpenSideChat={row => {
           const host = nativeSelected && nativeSelected !== row.id ? nativeSelected : row.parent_session_id
           if (!host) return
@@ -408,33 +505,55 @@ function App() {
         catch (reason) { setError(reason) }
       }} />
     </NavigationDrawerContent>
+    <div className="app-column">
     <main className="main">
       <NavigationDrawerTrigger><Button className="mobile-menu" variant="outline" size="icon" aria-label={t('nav.toggleWorkspaceNavigation')}><Menu aria-hidden="true" /></Button></NavigationDrawerTrigger>
       {Boolean(error || (selected && refreshError)) && <div className="error global-error" role="alert">{issueText(error || refreshError)}<Button variant="ghost" onClick={() => error ? setError("") : setRefreshError("")}>{t('nav.dismiss')}</Button></div>}
       {settingsPage
         ? <React.Suspense fallback={<div className="center muted">{t('nav.openingSettings')}</div>}><SettingsPage onStartChat={privateChat => { newSession(); setStartPrivate(privateChat) }} user={me.user} productMode={me.product_mode} page={settingsPage} onNavigate={navigateSettings} onPreferences={preferences => setMe(current => current?.user.id === me.user.id && current.csrf === me.csrf ? { ...current, preferences: { ...current.preferences, ...preferences } } : current)} /></React.Suspense>
         : historical && !nativeSelected
-        ? <React.Suspense fallback={<div className="center muted">{t('nav.openingHistory')}</div>}><ProductHistory key={`${routeScope}:${selected}`} sessionId={originalId} scopeKey={routeScope} onOpenSession={openHistorySession} onStartNewNative={newSession} /></React.Suspense>
+        ? <React.Suspense fallback={<div className="center muted">{t('nav.openingHistory')}</div>}><ProductHistory key={`${routeScope}:${selected}`} sessionId={originalId} scopeKey={routeScope} targetMessageId={targetMessageId} onOpenSession={openHistorySession} onStartNewNative={newSession} /></React.Suspense>
         : nativeSelected
         ? <Conversation key={`${scopeKey}:${nativeSelected}`} id={nativeSelected} me={me} connectionVersion={connectionVersion} refreshList={refresh} workspaceRequest={workspaceRequest?.sessionId === nativeSelected ? workspaceRequest : null} pullRequests={prStates[nativeSelected] ?? []} onPRUpdated={() => setPrRefresh(value => value + 1)}
-          originalSessionId={originalId || undefined} authorityKey={routeScope}
+          originalSessionId={originalId || undefined} authorityKey={routeScope} targetMessageId={targetMessageId}
           resolved={nativeRoute?.key === routeKey ? nativeRoute.view : undefined}
           initial={initialConversation?.scope === scopeKey && initialConversation.value.session.id === nativeSelected ? initialConversation.value : undefined}
           onSession={session => { setCurrentSession(session); setInitialConversation(previous => previous?.value.session.id === (session?.id ?? nativeSelected) ? null : previous) }} />
         : selected
          ? <ConversationReadState error={routeError} onRetry={() => setRouteRevision(value => value + 1)} />
-        : <Home key={`${scopeKey}:${newChatIndex}`} authScope={`${me.user.id}:${me.user.role}`} initiallyPrivate={startPrivate} preferences={me.preferences} admin={me.user.role === "admin"} individual={me.user.individual !== false} connectionVersion={connectionVersion} onCreated={refresh} workspaceError={refreshError} onRetryWorkspace={() => void refresh()}
-          onStarted={value => { setInitialConversation({ scope: scopeKey, value }); setSelected(value.session.id); location.hash = value.session.id }} />}
+        : <Home key={`${scopeKey}:${newChatIndex}`} userId={me.user.id} authScope={`${me.user.id}:${me.user.role}`} initiallyPrivate={startPrivate} preferences={me.preferences} admin={me.user.role === "admin"} individual={me.user.individual !== false} connectionVersion={connectionVersion} attachments={homeAttachments} onRegisterAttachmentError={registerHomeAttachmentError} onCreated={refresh} workspaceError={refreshError} onRetryWorkspace={() => void refresh()}
+          onStarted={value => { setInitialConversation({ scope: scopeKey, value }); selectRoute(value.session.id); location.hash = value.session.id }} />}
     </main>
+    <AppFooter />
+    </div>
     </NavigationDrawer>
     <AppCommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} scopeKey={`${scopeKey}:${selected}`} role={me.user.role}
+      restoredSearch={restoredPalette}
+      onClearRestoredSearch={() => {
+        const returnId = currentPaletteReturnId()
+        if (returnId !== undefined) {
+          paletteReturnStore.remove(returnId)
+          setCurrentPaletteReturnId(undefined)
+        }
+        setRestoredPalette(null)
+      }}
+      onOpenSession={(session, snapshot) => {
+        if (snapshot) {
+          const returnId = paletteReturnStore.save({ ...snapshot, authScopeKey: scopeKey }, currentPaletteReturnId())
+          setCurrentPaletteReturnId(returnId)
+        }
+        setRestoredPalette(null)
+        openSessionReference(session)
+      }}
       current={currentSession?.id === nativeSelected ? { ...currentSession, url: originalId ? `/#run=${originalId}` : currentSession.url } : sessions.find(row => !sessionIsReadOnly(row) && row.id === nativeSelected)}
       historicalId={historical && !nativeSelected ? originalId : undefined} onNewSession={newSession} onToggleSidebar={toggleSidebar} onOpenSettings={navigateSettings} onError={setError} />
   </div></SessionActionsProvider></PanelRatioProvider>
 }
 
-function AppCommandPalette({ current, historicalId, ...props }: {
+function AppCommandPalette({ current, historicalId, onOpenSession, ...props }: {
   current?: Session; historicalId?: string; open: boolean; onOpenChange: (open: boolean) => void; scopeKey: string; role: string
+  restoredSearch?: PaletteSearchSnapshot | null; onClearRestoredSearch?: () => void
+  onOpenSession: (session: PaletteSession, snapshot?: PaletteSearchSnapshot) => void
   onNewSession: () => void; onToggleSidebar: () => void; onOpenSettings: (page: string) => void; onError: (error: unknown) => void
 }) {
   const { t } = useI18n()
@@ -443,7 +562,7 @@ function AppCommandPalette({ current, historicalId, ...props }: {
     ...actions.optimisticSession(current), source: "native", capabilities: { read: true, rename: current.can_manage ?? current.owner_id === actions.userId, pin: true, move: true },
   } : historicalId ? { id: historicalId, title: t('nav.savedSession'), source: "legacy", read_only: true } : undefined
   return <CommandPalette {...props} scopeLabel={t('nav.accessibleSessions')} currentSession={session} busy={actions.busy} search={searchSessions}
-    destinations={visibleSettingsSections(props.role).map(section => ({ page: section.id, label: t(section.labelKey), adminOnly: section.adminOnly }))} onOpenSession={openSessionReference}
+    destinations={visibleSettingsSections(props.role).map(section => ({ page: section.id, label: t(section.labelKey), adminOnly: section.adminOnly }))} onOpenSession={onOpenSession}
     onNewFolder={() => actions.openEditor({ action: "folder-create" })}
     onCopySessionLink={async row => { await navigator.clipboard.writeText(`${location.origin}/#${sessionReferenceHash(row)}`) }}
     onRenameSession={() => { if (current) actions.openEditor({ action: "rename", session: current }) }}
@@ -544,9 +663,25 @@ function ConversationReadState({ error, sideMode, onRetry }: { error: unknown; s
   </section>
 }
 
+function SlackDeliveryNotice({ delivery, onRetry }: { delivery: NonNullable<SessionDetail["slack_delivery"]>; onRetry?: () => void }) {
+  const { t } = useI18n()
+  const { rejected, rejected_files: files, file_error_codes: codes, pending, sending } = delivery
+  const messages = rejected - files
+  return <div className="composer-hint slack-delivery-status" role="status">
+    {rejected > 0 ? <>
+      <p>{[
+        files > 0 && t('chat.slackFiles', { count: files, formattedCount: formatNumber(files) }),
+        messages > 0 && t('chat.slackMessages', { count: messages, formattedCount: formatNumber(messages) }),
+        codes.includes("missing_scope") && t('chat.slackPermissions'),
+      ].filter(Boolean).join(" ")}</p>
+      {onRetry && <Button type="button" variant="ghost" size="sm" onClick={onRetry}>{t('chat.retryDelivery')}</Button>}
+    </> : sending > 0 ? t('chat.confirmingDelivery') : pending > 0 ? t('chat.waitingDelivery') : null}
+  </div>
+}
+
 type RelatedTab = Extract<WorkspaceTab, { kind: "subagent" | "side-chat" }>
 
-function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest, pullRequests, onPRUpdated, sideMode = false, visible = true, onTitle, onSession, onOpenFile, onOpenAction, onOpenRelatedTab, initial, resolved, originalSessionId, authorityKey }: { id: string; me: Me; connectionVersion: string; refreshList: () => Promise<void>; workspaceRequest: WorkspaceRequest | null; pullRequests: PullRequestStatus[]; onPRUpdated: () => void; sideMode?: boolean; visible?: boolean; onTitle?: (title: string) => void; onSession?: (session: Session | null) => void; onOpenFile?: OpenFile; onOpenAction?: (action: ActionSelection) => void; onOpenRelatedTab?: (tab: RelatedTab) => void; initial?: NewConversation; resolved?: View; originalSessionId?: string; authorityKey?: string }) {
+function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest, pullRequests, onPRUpdated, sideMode = false, visible = true, onTitle, onSession, onOpenFile, onOpenAction, onOpenRelatedTab, initial, resolved, originalSessionId, authorityKey, targetMessageId }: { id: string; me: Me; connectionVersion: string; refreshList: () => Promise<void>; workspaceRequest: WorkspaceRequest | null; pullRequests: PullRequestStatus[]; onPRUpdated: () => void; sideMode?: boolean; visible?: boolean; onTitle?: (title: string) => void; onSession?: (session: Session | null) => void; onOpenFile?: OpenFile; onOpenAction?: (action: ActionSelection) => void; onOpenRelatedTab?: (tab: RelatedTab) => void; initial?: NewConversation; resolved?: View; originalSessionId?: string; authorityKey?: string; targetMessageId?: string }) {
   const { t } = useI18n()
   const [view, setView] = useState<View | null>(() => initial ? { session: initial.session, turns: [initial.turn] } : resolved?.messages != null ? resolved : null)
   const [messages, setMessages] = useState<Message[]>(() => initial ? [firstMessage(initial)] : resolved?.messages ?? [])
@@ -554,8 +689,10 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     complete: Boolean(initial || resolved?.messages && resolved.messages.length < 200), loading: false, error: "",
   }))
   const [plan, setPlan] = useState<PlanStep[]>([])
-  const [panelLoading, setPanelLoading] = useState(false)
-  const [panelError, setPanelError] = useState<unknown>(null)
+  const [planRead, setPlanRead] = useState<AuxiliaryReadState>(initialAuxiliaryReadState)
+  const [activityRead, setActivityRead] = useState<AuxiliaryReadState>(initialAuxiliaryReadState)
+  const [planRetry, setPlanRetry] = useState(0)
+  const [activityRetry, setActivityRetry] = useState(0)
   const [traceBusy, setTraceBusy] = useState(false)
   const [traceError, setTraceError] = useState<unknown>(null)
   const resolvedOnce = useRef(resolved)
@@ -568,6 +705,12 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   const [goalMode, setGoalMode] = useState(false)
   const [goalEditorOpen, setGoalEditorOpen] = useState(false)
   const goalDialogOpener = useRef<HTMLElement | null>(null)
+  const [launchSettingsOpen, setLaunchSettingsOpen] = useState(false)
+  const [launchFocus, setLaunchFocus] = useState<LaunchFocusTarget | null>(null)
+  const openLaunchSettings = (field?: string) => {
+    if (field) setLaunchFocus(previous => ({ field, seq: (previous?.seq ?? 0) + 1 }))
+    setLaunchSettingsOpen(true)
+  }
   const [composerFocus, setComposerFocus] = useState(0)
   const graphScope = `${me.user.id}:${me.user.role}:${csrfToken()}:${connectionVersion}:${sensitiveVersion.current}`
   const stepLink = useLinkedGraphStep()
@@ -578,6 +721,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   const [error, setError] = useState<unknown>(null)
   const [loadError, setLoadError] = useState<unknown>(null)
   const pictures = useAttachments(setError)
+  const attachFocus = useRef<HTMLButtonElement>(null)
   const [busy, setBusy] = useState(false)
   const submitting = useRef(false)
   const [sending, setSending] = useState(false)
@@ -619,9 +763,13 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   const fileDrop = useFileDrop(pictures.add, setError, busy || Boolean(editing) || !visible)
   const [editText, setEditText] = useState("")
   const composerInput = useRef<HTMLDivElement>(null)
+  const queuedEditTriggers = useRef(new Map<number, HTMLButtonElement>())
   const heading = useRef<HTMLHeadingElement>(null)
   const transcript = useRef<HTMLDivElement>(null)
-  const followingWork = useRef(true)
+  const followingWork = useRef(!targetMessageId)
+  const targetHandled = useRef("")
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null)
+  const [targetStatus, setTargetStatus] = useState<"jumped" | "missing" | null>(null)
   const followWork = useCallback(() => {
     if (followingWork.current && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight
   }, [])
@@ -650,7 +798,8 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     completeHistory.current = null
     setHistoryState({ complete: false, loading: false, error: "" })
     liveNow.current = emptyLiveTranscript()
-    setLiveText(liveNow.current); setView(null); setMessages([]); setPlan([]); setActivity([]); setPanelError("")
+    setLiveText(liveNow.current); setView(null); setMessages([]); setPlan([]); setActivity([])
+    setPlanRead(initialAuxiliaryReadState); setActivityRead(initialAuxiliaryReadState)
     setDraft(""); setAnsweredRequest(null); setEditing(null); setEditText(""); pictures.clear(); setSendingNow(new Set()); setWorkspaceOpen(false)
     setError(""); setLoadError(message); setBusy(false)
     dispatchPanel({ type: "reset" })
@@ -803,29 +952,36 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   const auxiliaryPanel = panelState.visible && visible
     ? panelState.tabs.find(tab => tab.id === panelState.activeId)?.kind : undefined
   useEffect(() => {
-    const panel = auxiliaryPanel === "plan" || auxiliaryPanel === "activity" ? auxiliaryPanel : undefined
-    const needsPlan = panel === "plan" || Boolean(view?.goal)
-    if (!view || (!needsPlan && panel !== "activity")) return
+    const needsPlan = auxiliaryPanel === "plan" || Boolean(view?.goal)
+    if (!view || !needsPlan) return
     const version = sensitiveVersion.current
-    if (panel) { setPanelLoading(true); setPanelError("") }
+    setPlanRead(previous => ({ ...previous, loading: true, error: null }))
     return pollVisible(async signal => {
-      if (needsPlan) {
-        const { data: rows } = await getSessionPlan({ path: { session_id: id }, signal })
-        if (signal.aborted || version !== sensitiveVersion.current) return
-        setPlan(rows)
-      }
-      if (panel === "activity") {
-        const { data: rows } = await getSessionActivity({ path: { session_id: id }, signal })
-        if (signal.aborted || version !== sensitiveVersion.current) return
-        setActivity(rows)
-      }
-      if (panel) { setPanelLoading(false); setPanelError("") }
+      const { data: rows } = await getSessionPlan({ path: { session_id: id }, signal })
+      if (signal.aborted || version !== sensitiveVersion.current) return
+      setPlan(rows)
+      setPlanRead({ loaded: true, loading: false, error: null })
     }, () => activeSession(viewNow.current?.session.status) ? 1500 : 10000, reason => {
-      if (version !== sensitiveVersion.current || !panel) return
+      if (version !== sensitiveVersion.current) return
       if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) clearSensitiveNow.current(reason)
-      else { setPanelLoading(false); setPanelError(reason) }
+      else setPlanRead(previous => ({ ...previous, loading: false, error: reason }))
     })
-  }, [id, auxiliaryPanel, Boolean(view?.goal)])
+  }, [id, auxiliaryPanel === "plan", Boolean(view?.goal), planRetry])
+  useEffect(() => {
+    if (!view || auxiliaryPanel !== "activity") return
+    const version = sensitiveVersion.current
+    setActivityRead(previous => ({ ...previous, loading: true, error: null }))
+    return pollVisible(async signal => {
+      const { data: rows } = await getSessionActivity({ path: { session_id: id }, signal })
+      if (signal.aborted || version !== sensitiveVersion.current) return
+      setActivity(rows)
+      setActivityRead({ loaded: true, loading: false, error: null })
+    }, () => activeSession(viewNow.current?.session.status) ? 1500 : 10000, reason => {
+      if (version !== sensitiveVersion.current) return
+      if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) clearSensitiveNow.current(reason)
+      else setActivityRead(previous => ({ ...previous, loading: false, error: reason }))
+    })
+  }, [id, auxiliaryPanel === "activity", Boolean(view), activityRetry])
   useEffect(() => {
     if (!workspaceRequest || sideMode) return
     setWorkspaceOpen(false)
@@ -836,16 +992,60 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     } })
     else if (workspaceRequest.url) dispatchPanel({ type: "open", tab: { id: `pr:${workspaceRequest.url.toLowerCase()}`, kind: "pull-request", title: "pull-request", url: workspaceRequest.url } })
   }, [workspaceRequest, sideMode])
-  useEffect(() => { if (visible) heading.current?.focus() }, [Boolean(view), visible])
+  useEffect(() => { if (visible && !targetMessageId) heading.current?.focus() }, [Boolean(view), visible, targetMessageId])
   const displayedTitle = view ? sessionUpdates.apply(view.session).title : undefined
   useDocumentTitle(sideMode ? null : displayedTitle || t('chat.conversation'))
   useEffect(() => {
     if (sideMode && displayedTitle) titleCallback.current?.(displayedTitle)
   }, [displayedTitle, sideMode])
   useEffect(() => {
+    if (!targetMessageId) {
+      targetHandled.current = ""
+      setHighlightedMessageId(null)
+      setTargetStatus(null)
+      return
+    }
+    const key = `${id}:${targetMessageId}`
+    if (targetHandled.current !== key) {
+      followingWork.current = false
+      setTargetStatus(null)
+    }
+  }, [id, targetMessageId])
+  useEffect(() => {
+    if (!visible || !targetMessageId) return
+    const key = `${id}:${targetMessageId}`
+    if (targetHandled.current === key) return
+    const container = transcript.current
+    const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(targetMessageId) : targetMessageId.replace(/["\\]/g, "\\$&")
+    const node = container?.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
+    if (node) {
+      targetHandled.current = key
+      followingWork.current = false
+      const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
+      node.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" })
+      node.focus({ preventScroll: true })
+      setHighlightedMessageId(targetMessageId)
+      setTargetStatus("jumped")
+      const timer = setTimeout(() => setHighlightedMessageId(current => current === targetMessageId ? null : current), 3000)
+      return () => clearTimeout(timer)
+    }
+    if (historyState.complete && !historyState.loading && view) {
+      targetHandled.current = key
+      setTargetStatus("missing")
+    }
+  }, [id, targetMessageId, visible, messages.length, historyState.complete, historyState.loading, Boolean(view)])
+  useEffect(() => {
     const element = transcript.current
-    if (element) { followingWork.current = true; element.scrollTop = element.scrollHeight }
-  }, [messages.length, sendingNow])
+    if (!element) return
+    if (sendingNow.size > 0) {
+      followingWork.current = true
+      element.scrollTop = element.scrollHeight
+      return
+    }
+    if (targetMessageId && (targetHandled.current !== `${id}:${targetMessageId}` || !followingWork.current)) return
+    followingWork.current = true
+    element.scrollTop = element.scrollHeight
+  }, [messages.length, sendingNow, id, targetMessageId])
   const active = view?.turns.find(turn => turn.id === view.session.active_turn)
   const work = useWorkProgress(
     id, `${authorityKey}:${connectionVersion}:${id}:${me.user.id}`,
@@ -884,7 +1084,8 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   }, [id, active?.id, browserLoginIds, canResolveInput, visible, requestAnswered, sideMode])
   const answeringQuestion = Boolean(view?.session.status === "waiting" && view.can_reply_with_text && active && !requestAnswered && pictures.files.length === 0)
   const pinned = graph.catalog.data?.instance ?? false
-  const accountBlocked = !answeringQuestion && !pinned && (!parameters.valid || !taskConnectionsReady(taskConnections))
+  const launchBlock = useLaunchBlocker(parameters, taskConnections)
+  const accountBlocked = !answeringQuestion && !pinned && launchBlock !== null
   const activeId = visible && active && ["running", "saving"].includes(active.status) ? active.id : null
   useEffect(() => {
     if (!activeId) return
@@ -940,7 +1141,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     if (startingGoal && (pictures.uploading || pictures.hasErrors)) {
       throw new UiIssue('chat.goalUploadPending')
     }
-    if (startingGoal && accountBlocked) throw new UiIssue('chat.goalConnectionError')
+    if (startingGoal && accountBlocked && launchBlock) throw launchBlockerError(launchBlock)
     const auth = csrfToken(), version = sensitiveVersion.current
     const current = () => auth === csrfToken() && version === sensitiveVersion.current
     const body = { prompt: command, ...(!startingGoal && expected ? {
@@ -1032,7 +1233,8 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       }
       return
     }
-    if ((!prompt.trim() && !pictures.files.length) || busy || pictures.uploading || pictures.hasErrors || accountBlocked) return
+    if (accountBlocked && launchBlock) { setError(launchBlockerError(launchBlock)); return }
+    if ((!prompt.trim() && !pictures.files.length) || busy || pictures.uploading || pictures.hasErrors) return
     if (!answeringQuestion && (!graph.catalog.data || (!pinned && !graph.ready))) return
     submitting.current = true
     setBusy(true); setSending(true); setError("")
@@ -1070,7 +1272,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       // App.refresh reports inventory failures in its independent global notice.
       void refreshList()
     } catch (e) {
-      if (current()) setError(e)
+      if (current()) setError(e instanceof UiIssue ? e : new SendFailure(e))
     } finally {
       if (current()) { submitting.current = false; setBusy(false); setSending(false) }
     }
@@ -1093,6 +1295,16 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       if (version === sensitiveVersion.current) setBusy(false)
     }
   }
+  function cancelEditing() {
+    if (!editing) return
+    const messageId = editing.id
+    setEditing(null)
+    requestAnimationFrame(() => {
+      const trigger = queuedEditTriggers.current.get(messageId)
+      if (trigger?.isConnected && !trigger.disabled) trigger.focus()
+      else composerInput.current?.focus({ preventScroll: true })
+    })
+  }
   if (!view) return <ConversationReadState error={loadError || error} sideMode={sideMode} onRetry={() => {
     setLoadError(""); setError(""); void reloadAfterAction()
   }} />
@@ -1107,7 +1319,8 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   const unanchored = unanchoredWorkSegments(visibleMessages,
     historyState.complete ? view.turns : view.turns.filter(turn => turn.id === active?.id))
   const workPlacement = positionWorkSegments(visibleMessages, segments, unanchored)
-  // A failed turn owns one inline state in its own work segment; a newer queued turn must not erase it.
+  // Every failed root turn owns its own inline state in its own work segment (TSK-944).
+  const failuresByRoot = failedTurnsByRoot(view.turns)
   const failedTurn = newestFailedTurn(view.turns)
   const failedRootId = failedTurn ? rootTurn(failedTurn, view.turns)?.id : undefined
   const currentTool = active ? currentWorkTool(work.entries[active.id]) : undefined
@@ -1155,11 +1368,18 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   // Questions remain in the conversation where they can be answered.
   const space = Boolean(session.swarm_id && !sideMode && (swarmSpace ?? session.swarm_id === id)
     && !view.pending && !view.credential_requests?.length)
-  const failure = failedTurn ? { sessionId: id, turn: failedTurn,
-    noSavedAnswer: historyState.complete && !visibleMessages.some(message =>
-      (message.turn_id === failedTurn.id || message.turn_id === failedRootId) && isSavedAnswer(message)),
-    canInspect: failedTurn.is_self ?? failedTurn.actor_id === me.user.id,
-    onDenied: () => clearSensitiveNow.current() } : undefined
+  function failureForRoot(rootId: string) {
+    const own = failuresByRoot.get(rootId)
+    if (!own) return undefined
+    return {
+      sessionId: id, turn: own,
+      noSavedAnswer: historyState.complete && !visibleMessages.some(message =>
+        (message.turn_id === own.id || message.turn_id === rootId) && isSavedAnswer(message)),
+      canInspect: own.is_self ?? own.actor_id === me.user.id,
+      onDenied: () => clearSensitiveNow.current(),
+    }
+  }
+  const failure = failedRootId ? failureForRoot(failedRootId) : undefined
   const ownsSessionFailure = session.status === "failed" && !space && Boolean(failure)
   const placedFailure = failedRootId && ([...segments.values()].some(segment => segment.turn.id === failedRootId && !segment.earlier)
     || [...unanchored.values()].some(group => group.some(segment => segment.turn.id === failedRootId)))
@@ -1171,11 +1391,11 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   function renderProgress(segment: WorkSegment) {
     const turnId = segment.turn.id
     const linkedVisit = stepLink?.turnId === turnId ? stepLink.ordinal : null
-    const trace = !segment.earlier && visible && !space && <AgentGraphRun
+    const trace = !segment.earlier && visible && !space ? (show: boolean, onHideFocus: () => void) => <AgentGraphRun
        turnId={turnId} sessionId={id} linkedVisit={linkedVisit} active={turnId === activeRootId} savedAnswer={segment.hasFinalAnswer} scope={graphScope}
       models={graph.catalog.data?.models ?? []} publications={graph.catalog.data?.publications ?? []}
        onProgress={turnId === activeRootId ? followWork : undefined}
-      onOpenArtifact={sideMode ? onOpenFile : openOutput} admin={me.user.role === "admin"} />
+      onOpenArtifact={sideMode ? onOpenFile : openOutput} admin={me.user.role === "admin"} show={show} onHideFocus={onHideFocus} /> : undefined
     return <TurnProgress key={`${authorityKey}:${connectionVersion}:${segment.id}`}
          segment={segment} runNumber={runNumbers.get(turnId)!} visible={visible && !space} trace={trace}
         currentTrace={turnId === latestRunId} linkedVisit={linkedVisit}
@@ -1184,7 +1404,9 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
         live={activeId === turnId && liveText.turnId === activeId ? liveText : undefined}
          onContentChange={turnId === activeRootId ? followWork : undefined} selectedAction={selectedTab?.kind === "action" ? selectedTab.action : undefined}
         canOpenChildChat={segment.turn.is_self ?? segment.turn.actor_id === me.user.id}
-        failure={!segment.earlier && turnId === failedRootId ? failure : undefined}
+        failure={!segment.earlier ? failureForRoot(turnId) : undefined}
+        onOpenVisit={navigateToGraphStep}
+        onOpenRunInspector={segment.earlier && visible && !space ? () => requestOpenRunInspector(turnId) : undefined}
         onAction={(tool, agent) => openAction({ sessionId: id, turnId, toolId: tool.id, agentId: agent?.id, name: tool.name })}
          onSubagent={!sideMode || onOpenRelatedTab ? openAgentTab : undefined} />
   }
@@ -1242,13 +1464,16 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
           }}
           onClickCapture={event => previewFileLink(event, id, sideMode ? onOpenFile : openOutput)}>
           <div className="transcript-thread">
+          {targetStatus === "jumped" && <p className="visually-hidden" role="status" aria-live="polite">{t('chat.jumpedToMessage')}</p>}
+          {targetStatus === "missing" && <p className="notice" role="status" aria-live="polite">{t('chat.targetMessageUnavailable')}</p>}
           {historyState.complete && !messages.length && <div className="empty-chat"><h2>{t('chat.emptyTitle')}</h2><p className="muted">{t('chat.emptyDescription')}</p></div>}
            {[...visibleMessages.flatMap(message => {
             const turn = view.turns.find(item => item.id === message.turn_id)
             const taskonautReply = message.role === "assistant" && message.source !== "delegation"
             return [
               ...(workPlacement.before.get(message.id)?.map(renderProgress) ?? []),
-              <article key={`message:${message.id}`} className={`message ${message.role}`}
+              <article key={`message:${message.id}`} className={`message ${message.role}${highlightedMessageId === String(message.id) ? " message-target" : ""}`}
+              data-message-id={String(message.id)} tabIndex={-1}
               data-turn-id={message.turn_id}>
               <div className="message-author">{message.source === "slack" && <img src={slackLogo} width={14} height={14} alt="Slack" />}
                 {taskonautReply && <BrandMark size={22} />}
@@ -1299,14 +1524,23 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
           {requestAnswered && <p className="question-reply-hint">{t('chat.answerSent')}</p>}
           {queued.length > 0 && <div className="queued-messages" aria-label={t('chat.queuedMessages')}>{queued.map(message => <div className="queued-message" key={message.id}>
             <span><small>{t('chat.queuedAfter')}</small><span>{message.content ? message.source === "slack" ? <SlackMessage content={message.content} mentions={message.slack_mentions} /> : <SkillMessage content={message.content} /> : t('chat.fileMessage')}</span></span>
-            <Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>{t('chat.sendNow')}</Button>
-            <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => { setEditing(message); setEditText(message.content); requestAnimationFrame(() => composerInput.current?.focus()) }}>{t('chat.edit')}</Button>
-            <Button type="button" size="icon-sm" variant="ghost" aria-label={t('chat.cancelQueued')} disabled={busy} onClick={() => void runConversationAction(
-              () => cancelQueuedTurn({ path: { turn_id: message.turn_id } }),
-              () => { if (editing?.id === message.id) setEditing(null) },
-            )}><X size={14} /></Button>
+            <ActionGroup className="queued-actions" role="group" aria-label={t('chat.queuedActions')} align="end">
+              <Button type="button" size="sm" variant="ghost" disabled={busy || Boolean(editing)} onClick={() => void sendNow(message.turn_id)}>{t('chat.sendNow')}</Button>
+              <Button ref={node => {
+                if (node) queuedEditTriggers.current.set(message.id, node)
+                else queuedEditTriggers.current.delete(message.id)
+              }} type="button" size="sm" variant="ghost" disabled={busy} onClick={() => { setEditing(message); setEditText(message.content); requestAnimationFrame(() => composerInput.current?.focus()) }}>{t('chat.edit')}</Button>
+              <Button type="button" size="icon-sm" variant="ghost" aria-label={t('chat.cancelQueued')} disabled={busy} onClick={() => void runConversationAction(
+                () => cancelQueuedTurn({ path: { turn_id: message.turn_id } }),
+                () => {
+                  if (editing?.id !== message.id) return
+                  setEditing(null)
+                  requestAnimationFrame(() => composerInput.current?.focus({ preventScroll: true }))
+                },
+              )}><X size={14} /></Button>
+            </ActionGroup>
           </div>)}</div>}
-          {editing && <div className="editing-message" role="status"><span>{t('chat.editingQueued')}</span><Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(null)}>{t('chat.cancelEdit')}</Button></div>}
+          {editing && <div className="editing-message" role="status"><span>{t('chat.editingQueued')}</span><Button type="button" size="sm" variant="ghost" disabled={busy} onClick={cancelEditing}>{t('chat.cancelEdit')}</Button></div>}
            {goal ? <GoalPanel goal={goal}
              lifecycle={<ConversationLifecycle view={view} plan={plan} onPending={requestAnswered ? undefined : focusRequests}
                onActivity={sideMode ? undefined : openActivity} runDetail={runDetail} failureOwned={ownsSessionFailure}
@@ -1317,21 +1551,20 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
                 requestsSubmitted={requestAnswered} onPending={requestAnswered ? undefined : focusRequests} onChanged={() => void load()} stopControl={stopControl} busy={busy} />}
           </div>
           <Composer
-            attachments={<AttachmentPreviews files={editing ? editing.attachments ?? [] : pictures.files} remove={editing || busy ? undefined : pictures.remove} retry={editing || busy ? undefined : pictures.retry} draft />}
+            attachments={<AttachmentPreviews files={editing ? editing.attachments ?? [] : pictures.files} remove={editing || busy ? undefined : pictures.remove} retry={editing || busy ? undefined : pictures.retry} draft fallbackFocus={attachFocus} />}
             editor={<SkillComposer ref={composerInput} focusRequest={composerFocus} onGoalSelect={editing ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : setDraft} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy} placeholder={goalMode && !editing ? view.goal ? t('chat.replaceGoalPlaceholder') : t('chat.goalPlaceholder') : answeringQuestion ? t('chat.answerPlaceholder') : t('chat.workPlaceholder')} onPaste={editing ? undefined : pictures.paste} />}
-             attach={<AttachButton add={pictures.add} disabled={Boolean(editing) || busy} compact />}
+             attach={<AttachButton add={pictures.add} disabled={Boolean(editing) || busy} compact focusRef={attachFocus} />}
             send={<ComposerSubmit mode={editing ? "save" : answeringQuestion ? "reply" : "send"}
               disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || (!editing && (pictures.uploading || pictures.hasErrors || accountBlocked)) || (graphAdmittedInput && (!graph.catalog.data || (!pinned && !graph.ready)))} />}
-             process={graphAdmittedInput ? <ProcessLaunchControl graph={graph} parameters={parameters} connections={taskConnections} disabled={busy} hiddenGraphIds={me.preferences.hidden_graph_ids} /> : undefined}
+             process={graphAdmittedInput ? <ProcessLaunchControl graph={graph} parameters={parameters} connections={taskConnections} disabled={busy} hiddenGraphIds={me.preferences.hidden_graph_ids}
+               open={launchSettingsOpen} onOpenChange={setLaunchSettingsOpen} focusTarget={launchFocus} /> : undefined}
               mode={graphAdmittedInput && goalMode ? <GoalChip disabled={busy} replacing={Boolean(goal)} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} /> : undefined}
-            notice={!editing && !answeringQuestion ? <>{!pinned && <AgentGraphSelectionNotice state={graph} admin={me.user.role === "admin"} hiddenGraphIds={me.preferences.hidden_graph_ids} />}{!pinned && !parameters.valid && <p role="status">{t("graphs.parametersRequired")}</p>}
-              {!pinned && <TaskConnectionsNotice state={taskConnections} />}</> : undefined}
+            notice={!editing && !answeringQuestion ? <>{!pinned && <AgentGraphSelectionNotice state={graph} admin={me.user.role === "admin"} hiddenGraphIds={me.preferences.hidden_graph_ids} />}{!pinned && <LaunchBlockerNotice blocker={launchBlock} connections={taskConnections} onOpenSettings={openLaunchSettings} />}</> : undefined}
           />
-          {session.surface === "slack" && view.slack_delivery && <div className="composer-hint" role="status">
-            {view.slack_delivery.rejected > 0 ? <><span>{view.slack_delivery.rejected_files > 0 && <>{t('chat.slackFiles', { count: view.slack_delivery.rejected_files, formattedCount: formatNumber(view.slack_delivery.rejected_files) })} {view.slack_delivery.file_error_codes.length > 0 && <>{t('chat.slackReason', { reason: view.slack_delivery.file_error_codes.join(", ") })} </>}</>}{view.slack_delivery.rejected > view.slack_delivery.rejected_files && <>{t('chat.slackMessages', { count: view.slack_delivery.rejected - view.slack_delivery.rejected_files, formattedCount: formatNumber(view.slack_delivery.rejected - view.slack_delivery.rejected_files) })} </>}{view.slack_delivery.file_error_codes.includes("missing_scope") && <>{t('chat.slackPermissions')} </>}</span>{session.can_manage && <Button variant="ghost" size="sm" onClick={async () => { try { await retrySlackDelivery({ path: { session_id: id } }); await load() } catch (reason) { setError(reason) } }}>{t('chat.retryDelivery')}</Button>}</>
-              : view.slack_delivery.sending > 0 ? t('chat.confirmingDelivery')
-              : view.slack_delivery.pending > 0 ? t('chat.waitingDelivery') : null}
-          </div>}
+           {session.surface === "slack" && view.slack_delivery && <SlackDeliveryNotice delivery={view.slack_delivery}
+             onRetry={session.can_manage ? async () => {
+               try { await retrySlackDelivery({ path: { session_id: id } }); await load() } catch (reason) { setError(reason) }
+             } : undefined} />}
           {pictures.uploading && <p className="composer-hint" role="status">{t('chat.uploadingFiles')}</p>}
          </form>
         </div>
@@ -1360,11 +1593,21 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       </WorkspaceOverlayContent>}
       </div>
       </section></SkillMarkdownProvider>
+  const parentChatHref = session.parent_session_id
+    ? parentVisitHref(session.parent_session_id, session.parent_turn_id, session.parent_step_ordinal)
+    : undefined
+  const parentChatLabel = session.parent_step_ordinal !== null && session.parent_step_ordinal !== undefined
+    ? session.parent_node_name
+      ? t("graphRun.backToStepNamed", { number: formatNumber(session.parent_step_ordinal), node: session.parent_node_name })
+      : t("graphRun.backToStep", { number: formatNumber(session.parent_step_ordinal) })
+    : t("chat.parentChat")
   if (sideMode) return <div className="conversation side-conversation">
-    <header className="side-chat-heading"><h2 ref={heading} tabIndex={-1} title={session.title}>{session.title}</h2><a href={`#${id}`} title={t('chat.openMainConversation')} aria-label={t('chat.openSideAsMain')}><ExternalLink size={15} /></a></header>
+    <header className="side-chat-heading"><h2 ref={heading} tabIndex={-1} title={session.title}>{session.title}</h2>
+      {parentChatHref && <Button asChild variant="ghost" size="xs" className="parent-chat-link"><a href={parentChatHref}>{parentChatLabel}</a></Button>}
+      <a href={`#${id}`} title={t('chat.openMainConversation')} aria-label={t('chat.openSideAsMain')}><ExternalLink size={15} /></a>
+    </header>
     {chat}
   </div>
-  const parentChatHref = session.parent_session_id ? `#${session.parent_session_id}` : undefined
   function toggleSessionPanel(opener: HTMLButtonElement) {
     if (!panelState.visible) {
       panelOverlayOpener.current = null
@@ -1383,7 +1626,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
            <span className="privacy-icon" role="img" title={session.surface === "slack" ? t('chat.repliesSlack') : session.visibility === "private" ? t('chat.privateConversation') : t('chat.sharedConversation')} aria-label={session.surface === "slack" ? t('nav.slackConversation') : session.visibility === 'private' ? t('chat.privateConversation') : t('chat.sharedConversation')}>{session.visibility === "private" ? <LockKeyhole size={14} /> : <Users size={14} />}</span>
         </div>
         <div className="header-controls">
-           {parentChatHref && <Button asChild variant="ghost" size="sm" className="parent-chat-link"><a href={parentChatHref}>{t('chat.parentChat')}</a></Button>}
+           {parentChatHref && <Button asChild variant="ghost" size="sm" className="parent-chat-link"><a href={parentChatHref} title={session.parent_step_ordinal == null ? t("graphRun.stepNotRecorded") : undefined}>{parentChatLabel}</a></Button>}
            <Button className="session-panel-toggle" variant={panelState.visible ? "secondary" : "ghost"} size="icon-sm" aria-expanded={panelState.visible} aria-label={panelState.visible ? t('chat.hideSidePanel') : t('chat.openSidePanel')} title={panelState.visible ? t('chat.hidePanel') : t('chat.openPanel')} onClick={event => toggleSessionPanel(event.currentTarget)}><PanelRight size={16} aria-hidden="true" /></Button>
           <WorkspaceOverlayTrigger asChild><WorkspaceMenuKey open={workspaceOpen} sessionFailed={session.status === "failed"}
             aria-label={workspaceOpen ? t('chat.closeWorkspace') : t('chat.openWorkspace')} /></WorkspaceOverlayTrigger>
@@ -1407,9 +1650,9 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
           key={JSON.stringify([authorityKey, connectionVersion, me.user.id, me.csrf, tab.action])}
           action={{ ...tab.action, name: toolLabel(tab.action.name) }} active={activeTab} onDenied={() => clearSensitiveNow.current()} />
         if (tab.kind === "pull-request") return <PullRequestPanel key={`${connectionVersion}:${session.visibility}:${session.surface}`} sessionId={id} url={tab.url} onBack={() => dispatchPanel({ type: "hide" })} onUpdated={summary => { dispatchPanel({ type: "rename", id: tab.id, title: summary.title }); onPRUpdated() }} />
-         if (tab.kind === "subagent") return <SubagentPanel sessionId={tab.sessionId} agent={{ id: tab.runId, name: tab.name, status: tab.status, avatar: tab.avatar }} active={activeTab} onOpenFile={openOutput} />
+         if (tab.kind === "subagent") return <SubagentPanel sessionId={tab.sessionId} agent={{ id: tab.runId, name: tab.name, status: tab.status, avatar: tab.avatar }} active={activeTab} onOpenFile={openOutput} onOpenStep={navigateToGraphStep} />
         if (tab.kind === "output") return <OutputPanel sessionId={tab.sessionId ?? id} resource={tab.resource} active={activeTab}
-          onOpenFile={openOutput} onName={title => dispatchPanel({ type: "rename", id: tab.id, title })} />
+          onOpenFile={openOutput} onOpenStep={navigateToGraphStep} onName={title => dispatchPanel({ type: "rename", id: tab.id, title })} />
         if (tab.kind === "files") return <FilesPanel sessionId={id} onOpen={openOutput} active={activeTab} />
         if (tab.kind === "computer") return <div className="browser-login-computer">
           {browserLoginIds && canResolveInput && !requestAnswered && <div className="browser-login-panel-hint" role="region" aria-label={t('chat.browserInstructions')}>
@@ -1424,21 +1667,33 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
           </div>}
           <React.Suspense fallback={<div className="panel-empty" role="status">{t('chat.openingComputer')}</div>}><ComputerPanel id={id} hasWorkspace={Boolean(session.workspace)} active={activeTab} /></React.Suspense>
         </div>
-        if (tab.kind === "activity") return <>
-          {Boolean(panelError) && <p className="error" role="alert">{issueText(panelError)}</p>}
-          {!displayedActivity.length && <div className="panel-empty"><MessageSquare /><p>{panelLoading ? t('chat.loadingActivity') : session.status === "running" ? t('chat.connectingActivity') : t('chat.activityEmpty')}</p></div>}
-          {displayedActivity.map(item => <ActivityRow key={item.id} item={item}
-            onOpen={item.kind === "call" && view.turns[0] ? () => openAction({ sessionId: id, turnId: liveText.turnId || view.turns[0].id, toolId: item.id, name: item.name }) : undefined} />)}
-           <details className="activity-diagnostics" onKeyDown={closeDetailsOnEscape}>
-            <summary>{t('chat.activityDiagnostics')}</summary>
-            {view.turns[0] && <ModelEvidence turn={view.turns[0]} />}
-            <div className="activity-toolbar">
-              <Button type="button" variant="ghost" size="sm" disabled={traceBusy} aria-busy={traceBusy} onClick={exportTrace}><Download size={15} />{traceBusy ? t('nav.preparingTrace') : t('nav.getTrace')}</Button>
-            </div>
-            {Boolean(traceError) && <p className="error" role="alert">{issueText(traceError)}</p>}
-          </details>
-        </>
-        if (tab.kind === "plan") return <>{Boolean(panelError) && <p className="error" role="alert">{issueText(panelError)}</p>}{!plan.length && <div className="panel-empty"><Check /><p>{panelLoading ? t('chat.loadingPlan') : t('chat.planEmpty')}</p></div>}{plan.map(task => <div className="plan-row" key={task.id}><span className={`plan-mark ${task.status}`}>{task.status === "completed" ? "✓" : "○"}</span><div>{task.content}<small>{task.status === 'pending' ? t('chat.planPending') : task.status === 'in_progress' ? t('chat.planInProgress') : task.status === 'completed' ? t('chat.planCompleted') : task.status === 'cancelled' ? t('chat.planCancelled') : t('chat.planBlocked')}</small></div></div>)}</>
+        if (tab.kind === "activity") {
+          const mode = auxiliaryPanelMode(activityRead, displayedActivity.length > 0)
+          return <>
+            <AuxiliaryPanelNotice mode={mode} errorText={issueText(activityRead.error)}
+              retrying={activityRead.loading} onRetry={() => setActivityRetry(value => value + 1)} />
+            {(mode === "loading" || mode === "empty") && <div className="panel-empty"><MessageSquare /><p>{mode === "loading" ? t('chat.loadingActivity') : session.status === "running" ? t('chat.connectingActivity') : t('chat.activityEmpty')}</p></div>}
+            {(mode === "ready" || mode === "stale") && displayedActivity.map(item => <ActivityRow key={item.id} item={item}
+              onOpen={item.kind === "call" && view.turns[0] ? () => openAction({ sessionId: id, turnId: liveText.turnId || view.turns[0].id, toolId: item.id, name: item.name }) : undefined} />)}
+             <details className="activity-diagnostics" onKeyDown={closeDetailsOnEscape}>
+              <summary>{t('chat.activityDiagnostics')}</summary>
+              {view.turns[0] && <ModelEvidence turn={view.turns[0]} />}
+              <div className="activity-toolbar">
+                <Button type="button" variant="ghost" size="sm" disabled={traceBusy} aria-busy={traceBusy} onClick={exportTrace}><Download size={15} />{traceBusy ? t('nav.preparingTrace') : t('nav.getTrace')}</Button>
+              </div>
+              {Boolean(traceError) && <p className="error" role="alert">{issueText(traceError)}</p>}
+            </details>
+          </>
+        }
+        if (tab.kind === "plan") {
+          const mode = auxiliaryPanelMode(planRead, plan.length > 0)
+          return <>
+            <AuxiliaryPanelNotice mode={mode} errorText={issueText(planRead.error)}
+              retrying={planRead.loading} onRetry={() => setPlanRetry(value => value + 1)} />
+            {(mode === "loading" || mode === "empty") && <div className="panel-empty"><Check /><p>{mode === "loading" ? t('chat.loadingPlan') : t('chat.planEmpty')}</p></div>}
+            {(mode === "ready" || mode === "stale") && plan.map(task => <div className="plan-row" key={task.id}><span className={`plan-mark ${task.status}`}>{task.status === "completed" ? "✓" : "○"}</span><div>{task.content}<small>{task.status === 'pending' ? t('chat.planPending') : task.status === 'in_progress' ? t('chat.planInProgress') : task.status === 'completed' ? t('chat.planCompleted') : task.status === 'cancelled' ? t('chat.planCancelled') : t('chat.planBlocked')}</small></div></div>)}
+          </>
+        }
         if (tab.kind === "side-chat") return tab.sessionId
            ? <Conversation key={`${me.user.id}:${tab.sessionId}`} id={tab.sessionId} me={me} connectionVersion={connectionVersion} refreshList={refreshList} workspaceRequest={null} pullRequests={[]} onPRUpdated={onPRUpdated} sideMode visible={activeTab} onOpenFile={openOutput} onOpenAction={openAction} onOpenRelatedTab={openTab} onTitle={title => dispatchPanel({ type: "rename", id: tab.id, title })} />
           : <SideChatPicker parentId={id} individual={me.user.individual !== false} onCreated={refreshList} onSelect={selected => dispatchPanel({ type: "replace", id: tab.id, tab: { id: `side-chat:${selected.id}`, kind: "side-chat", sessionId: selected.id, title: selected.title } })} />
@@ -1453,6 +1708,30 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
 function SideChatPicker({ parentId, individual, onCreated, onSelect }: { parentId: string; individual: boolean; onCreated: () => Promise<void>; onSelect: (session: Session) => void }) {
   const { t } = useI18n()
   const [sessions, setSessions] = useState<Session[]>([])
+  const previousStatuses = useRef<Map<string, string>>(new Map())
+  useEffect(() => {
+    const prev = previousStatuses.current
+    if (prev.size > 0) {
+      for (const row of sessions) {
+        const before = prev.get(row.id)
+        if (!before || before === row.status) continue
+        if (before === "running" && (row.status === "waiting" || row.status === "idle" || row.status === "failed")) {
+          const titleKey = row.status === "waiting"
+            ? "notifications.waitingTitle"
+            : row.status === "failed" ? "notifications.failedTitle" : "notifications.completedTitle"
+          notifyRunState({
+            title: t(titleKey),
+            body: row.title || row.id,
+            sessionId: row.id,
+            tag: `taskonaut-run-${row.id}-${row.status}`,
+          })
+        }
+      }
+    }
+    const next = new Map<string, string>()
+    for (const row of sessions) next.set(row.id, row.status)
+    previousStatuses.current = next
+  }, [sessions])
   const [query, setQuery] = useState("")
   const [error, setError] = useState<unknown>(null)
   const [loading, setLoading] = useState(true)
@@ -1632,7 +1911,14 @@ function PendingRequests({ pending, turnId, sessionId, submitted, textReply, onA
         <legend>{waitAcknowledgement ? t('chat.acknowledgeWaitQuestion') : t('chat.allowTool', { name: toolLabel(call.tool_name) })}</legend>
         {waitAcknowledgement && <p>{t('chat.acknowledgeWaitDescription')}</p>}
         <pre>{jsonText(call.args)}</pre>
-        <div className="question-options">{[true, false].map(value => <Button key={String(value)} type="button" disabled={disabled} variant={approvals[call.tool_call_id] === value ? "secondary" : "outline"} onClick={() => setApprovals(previous => ({ ...previous, [call.tool_call_id]: value }))}>{t(value ? waitAcknowledgement ? 'chat.acknowledgeWait' : 'chat.allowAction' : 'chat.decline')}</Button>)}</div>
+         <div className="question-options">{[true, false].map(value => {
+           const selected = approvals[call.tool_call_id] === value
+           return <Button key={String(value)} type="button" disabled={disabled} aria-pressed={selected}
+             variant={selected ? "secondary" : "outline"} onClick={() => setApprovals(previous => ({ ...previous, [call.tool_call_id]: value }))}>
+             <Check size={14} aria-hidden="true" />
+             <span>{t(value ? waitAcknowledgement ? 'chat.acknowledgeWait' : 'chat.allowAction' : 'chat.decline')}</span>
+           </Button>
+         })}</div>
       </fieldset>
     })}
     {credentials.length > 0 && <p>{t('chat.resolveSecureAccess')}</p>}
@@ -1641,11 +1927,11 @@ function PendingRequests({ pending, turnId, sessionId, submitted, textReply, onA
       {'failure' in error && error.failure && <>
         <p><strong>{t(`status.reason.${error.failure}.title`)}</strong></p>
         <p>{t(`status.reason.${error.failure}.body`)}</p>
-        {error.failure === "stale_approval" && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void refreshSubmitted()}>{t('chat.refreshConversation')}</Button>}
+         {error.failure === "stale_approval" && <Button className="pending-action" type="button" variant="outline" size="sm" disabled={busy} onClick={() => void refreshSubmitted()}>{t('chat.refreshConversation')}</Button>}
       </>}
     </div>}
-    {submitted && <div className={questions.length ? "question-form-actions" : undefined}><Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void refreshSubmitted()}>{t('chat.refreshConversation')}</Button></div>}
-    {requiresContinue && <div className={questions.length ? "question-form-actions" : undefined}><Button type="submit" disabled={disabled || unknown || !isComplete(values, custom)}>{submitted ? t('chat.submitted') : busy ? t('chat.submitting') : t('chat.continue')}</Button></div>}
+     {submitted && <div className={questions.length ? "question-form-actions" : undefined}><Button className="pending-action" type="button" variant="outline" size="sm" disabled={busy} onClick={() => void refreshSubmitted()}>{t('chat.refreshConversation')}</Button></div>}
+     {requiresContinue && <div className={questions.length ? "question-form-actions" : undefined}><Button className="pending-action" type="submit" disabled={disabled || unknown || !isComplete(values, custom)}>{submitted ? t('chat.submitted') : busy ? t('chat.submitting') : t('chat.continue')}</Button></div>}
   </form>}
   </>
 }

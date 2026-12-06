@@ -5,8 +5,8 @@ import { formatNumber, useI18n } from "./i18n"
 import type { ProductStatusTone, ProductStatusValue } from "./product-list-status"
 import "./product-list.css"
 
-export type { ProductStatusTone, ProductStatusValue, ConnectionStatusInput, ConnectionStatusKey, PersonalSlackStatusInput, PersonalSlackStatusKey } from "./product-list-status"
-export { connectionStatus, personalSlackStatus, credentialStatus, automationConditionTone, automationRunTone, automationStatusValue, settingsAutomationCondition } from "./product-list-status"
+export type { ProductStatusTone, ProductStatusValue, ConnectionStatusInput, ConnectionStatusKey } from "./product-list-status"
+export { connectionStatus, credentialStatus, automationConditionTone, automationRunTone, automationStatusValue, settingsAutomationCondition } from "./product-list-status"
 export type { AutomationCondition } from "./product-list-status"
 
 const statusIcons: Record<ProductStatusTone, LucideIcon> = {
@@ -82,8 +82,8 @@ export function ProductListCount({ shown, note }: { shown: number; note?: string
 }
 
 /** One keyboard-focusable table region for product records and run history. */
-export function ProductRecordTable({ label, headings, children }: { label: string; headings: string[]; children: React.ReactNode }) {
-  return <TableRegion className="ns-table" aria-label={label}><Table>
+export function ProductRecordTable({ label, headings, children, className = "ns-table" }: { label: string; headings: string[]; children: React.ReactNode; className?: string }) {
+  return <TableRegion className={className} aria-label={label}><Table>
     <TableHeader><TableRow>{headings.map(heading => <TableHead key={heading} scope="col">{heading}</TableHead>)}</TableRow></TableHeader>
     <TableBody>{children}</TableBody>
   </Table></TableRegion>
@@ -100,7 +100,7 @@ export interface ProductRunRow {
 /** One run-history table for settings and product automations: same columns, tone and session link. */
 export function ProductRunHistory({ label, rows }: { label: string; rows: ProductRunRow[] }) {
   const { t } = useI18n()
-  return <ProductRecordTable label={label} headings={[t("automation.started"), t("automation.state"), t("settings.session")]}>
+  return <ProductRecordTable label={label} className="ns-table ns-run-history" headings={[t("automation.started"), t("automation.state"), t("settings.session")]}>
     {rows.map(row => <TableRow key={row.key}>
       <TableCell>{row.at}</TableCell>
       <TableCell><ProductStatus value={row.status} />{row.detail && <small>{row.detail}</small>}</TableCell>

@@ -19,7 +19,7 @@ paid Decisions POST.
 import hashlib
 import json
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,24 +40,35 @@ from temporalio.exceptions import ApplicationError
 from taskonaut.agent_graph_contracts import (
     AgentEdge,
     AgentGraphDefinition,
+    AgentNode,
     ConditionNode,
     DecisionNode,
+    EvidenceGateNode,
+    EvidenceReworkPolicy,
+    EvidenceVerdict,
+    GraphArtifactOutput,
+    GraphAuthorityPolicy,
+    GraphNeed,
     ModelSelection,
     NodeResult,
+    persisted_content_digest,
 )
 from taskonaut.agent_graph_models import (
+    AgentGraphAdmission,
+    AgentGraphDraft,
     AgentGraphRevision,
     AgentGraphRun,
     AgentGraphVisit,
 )
 from taskonaut.agent_graph_runtime import execute_decision_node
 from taskonaut.agent_graph_service import AgentGraphs
-from taskonaut.contracts import RunScope
+from taskonaut.contracts import ExecutionContext, RunScope
 from taskonaut.inference_budget import InferenceBudget, RouteTariff
-from taskonaut.inference_routes import DecisionOutputBound, InferenceRoute
+from taskonaut.inference_routes import DecisionBound, InferenceRoute
 from taskonaut.inference_usage import INFERENCE_ACTIVITY, InferenceActivity, InferenceUsage
-from taskonaut.models import Base, Session, Turn, User
+from taskonaut.models import Base, Event, Session, Turn, User
 from taskonaut.product_continuation_errors import PREPARATION_BLOCKED_TYPE
+from taskonaut.product_identity import ProductGrant
 from taskonaut.product_inference import (
     ProductInferenceRequest,
     ProductInferenceService,
@@ -72,6 +83,10 @@ KEY_HASH = digest(KEY)
 PROMPT = "The customer cannot open the invoice."
 INSTRUCTIONS = "Choose the handling branch."
 CHOICES = {"billing": "Invoices", "technical": "Product failure"}
+FLASH_ALIAS = "flash"
+FLASH_MODEL = "flash-model"
+ACCEPTED_REASON = "The plan satisfies the authored criteria."
+REJECTED_REASON = "The plan misses an authored check."
 EXPECTED_QUESTION = [{
     "type": "choice", "name": "route", "instructions": INSTRUCTIONS,
     "choices": [{"value": key, "description": value} for key, value in sorted(CHOICES.items())],
@@ -87,7 +102,20 @@ def bound(**overrides):
         "evidence": "https://gateway.test/docs/decisions-output-bound",
     }
     values.update(overrides)
-    return DecisionOutputBound(**values)
+    return DecisionBound(**values)
+
+
+def input_bound(**overrides):
+    values = {
+        "gateway_sha256": GATEWAY,
+        "key_sha256": KEY_HASH,
+        "model": MODEL,
+        "response_model": "jev-1.14.0",
+        "max_input_tokens": 65536,
+        "evidence": "https://docs.example/models#free-output",
+    }
+    values.update(overrides)
+    return DecisionBound(**values)
 
 
 _MISSING = object()
@@ -102,7 +130,7 @@ def route(*, decision_bound=_MISSING):
     )
 
 
-def recorded(answer=None):
+def recorded(answer=None, *, model=MODEL, output_tokens=5, input_tokens=10):
     values = answer or {
         "type": "choice", "name": "route", "choice": "billing", "confidence": 0.9,
         "probabilities": [
@@ -112,13 +140,13 @@ def recorded(answer=None):
     }
     return {
         "answers": [values],
-        "model": MODEL,
+        "model": model,
         "usage": {
-            "input_tokens": 10,
+            "input_tokens": input_tokens,
             "input_tokens_details": {"cache_write_tokens": 0, "cached_tokens": 0},
-            "output_tokens": 5,
+            "output_tokens": output_tokens,
             "output_tokens_details": {"reasoning_tokens": 0},
-            "total_tokens": 15,
+            "total_tokens": input_tokens + output_tokens,
         },
     }
 
@@ -301,6 +329,8 @@ class DecisionNodeProof(unittest.IsolatedAsyncioTestCase):
             async with self.sessions.begin() as db:
                 turn = await db.get(Turn, "turn")
                 assert turn is not None
+                db.add(AgentGraphDraft(id=manifest.id, version=1, definition=manifest.model_dump_json(), published_revision=1))
+                await db.flush()
                 await self.graphs.admit(db, turn, revision, manifest, grants=[])
                 binding, node = await self.graphs.binding(db, "turn")
                 self.assertIsInstance(node, DecisionNode)
@@ -325,20 +355,165 @@ class DecisionNodeProof(unittest.IsolatedAsyncioTestCase):
 
         return handle
 
-    async def run_activity(self):
+    async def run_activity(self, prompt=PROMPT):
         token = INFERENCE_ACTIVITY.set(self.activity())
         try:
             with (
                 patch.object(httpx2.AsyncHTTPTransport, "handle_async_request", self.transport_handler()),
                 patch("taskonaut.runtime.current", return_value=self.runtime),
             ):
-                return await execute_decision_node(self.scope, "turn", PROMPT)
+                return await execute_decision_node(self.scope, "turn", prompt)
         finally:
             INFERENCE_ACTIVITY.reset(token)
 
     async def settle(self, result):
         conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id="session")).decode()
         return await self.graphs.complete(self.scope, result, conversation, self.objects)
+
+    def use_typed_routes(self):
+        author_route = InferenceRoute(alias=FLASH_ALIAS, model=FLASH_MODEL, transport="litellm")
+
+        def route_for(alias):
+            return author_route if alias == FLASH_ALIAS else self.route
+
+        self.database_settings.route_for = route_for
+        self.database_settings.models = [ALIAS, FLASH_ALIAS]
+        self.service_settings.route_for = route_for
+        self.service_settings.models = self.database_settings.models
+
+    def evidence_manifest(self):
+        return AgentGraphDefinition(
+            id="typed-evidence", name="Typed evidence", entry_node_id="author",
+            nodes=(
+                AgentNode(
+                    id="author", label="Flash author",
+                    selection=ModelSelection(model=FLASH_ALIAS),
+                    instructions="Write the implementation plan.",
+                    outcomes=("ready",), outputs=("plan",),
+                ),
+                DecisionNode(
+                    id="typed", label="Typed reviewer",
+                    selection=ModelSelection(model=ALIAS),
+                    instructions="Judge the exact plan against the authored criteria.",
+                    choices={"accepted": "Accept the plan.", "changes_requested": "Return the plan."},
+                    outcomes=("accepted", "changes_requested"),
+                ),
+                EvidenceGateNode(
+                    id="gate", label="Gate", outcomes=("approved", "blocked"),
+                    subject=("plan",), deciders=("typed",), required_decisions=1,
+                    distinct_model=True,
+                    verdicts=(
+                        EvidenceVerdict(
+                            decider="typed", choice="accepted", outcome="accepted",
+                            explanation=ACCEPTED_REASON,
+                        ),
+                        EvidenceVerdict(
+                            decider="typed", choice="changes_requested", outcome="changes_requested",
+                            explanation=REJECTED_REASON, step="author",
+                        ),
+                    ),
+                    rework=EvidenceReworkPolicy(from_nodes=("author",), max_attempts=2),
+                ),
+            ),
+            edges=(
+                AgentEdge(id="author-typed", source_node_id="author", on_outcome="ready",
+                          target_node_id="typed"),
+                AgentEdge(id="typed-accepted", source_node_id="typed", on_outcome="accepted",
+                          target_node_id="gate"),
+                AgentEdge(id="typed-changes", source_node_id="typed", on_outcome="changes_requested",
+                          target_node_id="gate"),
+                AgentEdge(id="gate-approved", source_node_id="gate", on_outcome="approved",
+                          target_node_id=None),
+                AgentEdge(id="gate-blocked", source_node_id="gate", on_outcome="blocked",
+                          target_node_id=None),
+            ),
+            artifact_outputs=(
+                GraphArtifactOutput(id="plan", node_id="author", name="plan.txt", type="text"),
+            ),
+            needs=(
+                GraphNeed(node_id="typed", source_node_id="author", artifact_ids=("plan",)),
+                GraphNeed(node_id="gate", source_node_id="typed", artifact_ids=()),
+            ),
+        )
+
+    async def admit_evidence_graph(self):
+        self.use_typed_routes()
+        self.database.execution_context = AsyncMock(
+            return_value=ExecutionContext("private", "web"),
+        )
+        self.database_settings.authorize_model = (
+            lambda alias, _role: self.database_settings.route_for(alias)
+        )
+        self.database_settings.model_request_limit = 1024
+        manifest = self.evidence_manifest()
+        async with self.sessions.begin() as db:
+            turn = await db.get(Turn, "turn")
+            turn.model = FLASH_ALIAS
+            turn.status = "queued"
+            db.add(AgentGraphDraft(
+                id=manifest.id, version=1, definition=manifest.model_dump_json(), published_revision=1,
+            ))
+            await db.flush()
+            revision = AgentGraphRevision(
+                graph_id=manifest.id, revision=1, definition="{}", digest="a" * 64, author_id="actor",
+            )
+            await self.graphs.admit(db, turn, revision, manifest, grants=[])
+            binding, node = await self.graphs.binding(db, "turn")
+            admission = await db.get(AgentGraphAdmission, "turn")
+            models, tools = await self.graphs.authority_footprint(db, admission)
+            # The gate footprint reserves the agent submission tool even when
+            # this graph has only a typed decider. This harness does not build
+            # native agent toolsets, and the typed path never calls that tool.
+            tools = {tool for tool in tools if tool != "submit_evidence_decision"}
+            policy = GraphAuthorityPolicy(
+                models=tuple(sorted(models)), tools=tuple(sorted(tools)), grants=(),
+                capability_pins=self.graphs.capability_pins(tuple(sorted(tools))),
+                deadline=min(
+                    datetime.fromisoformat(admission.deadline),
+                    datetime.now(UTC) + timedelta(minutes=30),
+                ),
+                visits=32, transitions=32, model_steps=32, inference_requests=32,
+                tool_calls=32, output_bytes=262144,
+            )
+            await self.graphs.admit_root_authority(
+                db, admission, self.scope_for(binding), policy,
+            )
+            turn.status = "running"
+        self.binding = binding
+        self.manifest_value = manifest
+        self.scope = self.scope_for(binding)
+        return binding, node
+
+    def scope_for(self, binding):
+        return RunScope(
+            "session", "turn", "actor",
+            binding.selection.model if binding.selection is not None else ALIAS,
+            graph=binding, product_grant=ProductGrant("actor", "v1"),
+        )
+
+    async def settle_author(self):
+        self.scope = self.scope_for(self.binding)
+        await self.settle(NodeResult(outcome="ready", summary="Plan ready.", data={"plan": "Plan v1"}))
+        frontier = await self.graphs.frontier("turn", self.objects)
+        [ordinal] = frontier.ready_visits
+        async with self.sessions() as db:
+            binding, node = await self.graphs.binding(db, "turn", root_visit=ordinal)
+        self.binding = binding
+        self.scope = self.scope_for(binding)
+        return binding, node
+
+    async def node_prompt_for(self, scope):
+        async with self.sessions() as db:
+            _admission, definition, _routes = await self.graphs.definition_for(db, "turn")
+            node = definition.node(scope.graph.node_id)
+            return await self.graphs.node_prompt(db, scope, definition, node)
+
+    async def decision_rows(self):
+        from taskonaut.agent_graph_evidence import EVIDENCE_EVENT_KIND, DecisionRecord
+
+        async with self.sessions() as db:
+            rows = list((await db.scalars(select(Event).where(Event.kind == EVIDENCE_EVENT_KIND))).all())
+        return [DecisionRecord.model_validate_json(self.database.security.unseal(row.content)) for row in rows]
 
     async def assert_blocked(self):
         with self.assertRaises(ApplicationError) as caught:
@@ -418,6 +593,29 @@ class DecisionNodeProof(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(await self.settle(result))
         await self.assert_billing_settled()
+
+    async def test_free_output_route_settles_input_only_and_records_output(self):
+        self.route = route(decision_bound=input_bound())
+        self.budget = InferenceBudget(
+            max_input_tokens=131072, request_bytes=131072, max_cost_usd=Decimal(10),
+            tariffs=(RouteTariff(
+                alias=ALIAS, input_usd_per_million=Decimal("0.042"),
+                output_usd_per_million=Decimal(0),
+            ),),
+        )
+        self.database_settings.inference_budget = self.budget
+        self.response = recorded(model="jev-1.14.0", input_tokens=327, output_tokens=31)
+        await self.admit_graph()
+        result = await self.run_activity()
+        self.assertEqual(result.outcome, "billing")
+        self.assertFalse(await self.settle(result))
+        async with self.sessions() as db:
+            request = (await db.scalars(select(ProductInferenceRequest))).one()
+            expected = Decimal(65536) * Decimal("0.042") / Decimal(1_000_000)
+            self.assertEqual(request.reserved_usd, str(expected))
+            usage = await db.get(InferenceUsage, request.request_key)
+            assert usage is not None
+            self.assertEqual((usage.input_tokens, usage.output_tokens), (327, 31))
 
     async def test_publication_rejects_a_decision_without_a_bound(self):
         self.set_route(route(decision_bound=None))
@@ -503,6 +701,178 @@ class DecisionNodeProof(unittest.IsolatedAsyncioTestCase):
                         db, self.scope, request, {"request_key": "refused"},
                         logical_identity="decisions/turn/1", fingerprint="f",
                     )
+
+    async def test_typed_reviewer_records_the_authored_verdict_and_gate_approves(self):
+        from taskonaut.agent_graph_evidence import subject_version
+
+        self.response = recorded({
+            "type": "choice", "name": "route", "choice": "accepted", "confidence": 0.9,
+            "probabilities": [
+                {"value": "accepted", "probability": 0.9},
+                {"value": "changes_requested", "probability": 0.1},
+            ],
+        })
+        await self.admit_evidence_graph()
+        binding, node = await self.settle_author()
+        self.assertIsInstance(node, DecisionNode)
+        self.scope = self.scope_for(binding)
+        prompt = await self.node_prompt_for(self.scope)
+        self.assertNotIn(PROMPT, prompt)
+        self.assertIn("Plan v1", prompt)
+
+        result = await self.run_activity(prompt)
+        self.assertEqual(result.outcome, "accepted")
+        wire = json.loads(self.sent[0].content)
+        self.assertEqual(wire["input"], prompt)
+        self.assertNotIn("tools", wire)
+        self.assertEqual(wire["questions"], [{
+            "type": "choice", "name": "route",
+            "instructions": "Judge the exact plan against the authored criteria.",
+            "choices": [
+                {"value": "accepted", "description": "Accept the plan."},
+                {"value": "changes_requested", "description": "Return the plan."},
+            ],
+        }])
+
+        rows = await self.decision_rows()
+        self.assertEqual(len(rows), 1)
+        record = rows[0]
+        self.assertEqual(
+            (record.decider, record.outcome, record.reason, record.step),
+            ("typed", "accepted", ACCEPTED_REASON, None),
+        )
+        async with self.sessions() as db:
+            _admission, definition, _routes = await self.graphs.definition_for(db, "turn")
+            gate = next(item for item in definition.nodes if isinstance(item, EvidenceGateNode))
+            version = await subject_version(db, self.database, self.scope, definition, gate)
+        self.assertEqual(record.version_digest, version.digest)
+
+        # A retry after a lost completion keeps the first retained verdict and
+        # cannot be overwritten by a later, different choice.
+        from taskonaut.agent_graph_evidence import record_verdict
+
+        async with self.sessions.begin() as db:
+            _identity, again = await record_verdict(
+                db, self.database, self.scope, definition, gate, version, "accepted",
+            )
+        self.assertEqual((again.outcome, again.reason, again.step), ("accepted", ACCEPTED_REASON, None))
+        async with self.sessions.begin() as db:
+            with self.assertRaises(PermissionError):
+                await record_verdict(
+                    db, self.database, self.scope, definition, gate, version, "changes_requested",
+                )
+        self.assertEqual(len(await self.decision_rows()), 1)
+
+        await self.settle(result)
+        frontier = await self.graphs.frontier("turn", self.objects)
+        [ordinal] = frontier.ready_visits
+        async with self.sessions() as db:
+            gate_binding, gate_node = await self.graphs.binding(db, "turn", root_visit=ordinal)
+        self.assertEqual(gate_node.id, "gate")
+        gate_result = await self.graphs.execute_evidence_gate(self.scope_for(gate_binding), "turn")
+        self.assertEqual(gate_result.outcome, "approved")
+        self.assertEqual(
+            gate_result.data["decisions"],
+            [record.model_dump(mode="json")],
+        )
+
+    async def test_typed_rejection_retains_the_authored_reason_and_repair_step(self):
+        await self.admit_evidence_graph()
+        binding, _node = await self.settle_author()
+        self.scope = self.scope_for(binding)
+        prompt = await self.node_prompt_for(self.scope)
+        self.response = recorded({
+            "type": "choice", "name": "route", "choice": "changes_requested", "confidence": 0.9,
+            "probabilities": [
+                {"value": "changes_requested", "probability": 0.9},
+                {"value": "accepted", "probability": 0.1},
+            ],
+        })
+
+        result = await self.run_activity(prompt)
+        self.assertEqual(result.outcome, "changes_requested")
+        [record] = await self.decision_rows()
+        self.assertEqual((record.outcome, record.reason, record.step),
+                         ("changes_requested", REJECTED_REASON, "author"))
+
+        await self.settle(result)
+        frontier = await self.graphs.frontier("turn", self.objects)
+        [ordinal] = frontier.ready_visits
+        async with self.sessions() as db:
+            gate_binding, gate_node = await self.graphs.binding(db, "turn", root_visit=ordinal)
+        self.assertEqual(gate_node.id, "gate")
+        gate_result = await self.graphs.execute_evidence_gate(self.scope_for(gate_binding), "turn")
+        self.assertEqual(gate_result.outcome, "blocked")
+        self.assertEqual(gate_result.data["reasons"][0]["reason"], REJECTED_REASON)
+        self.assertEqual(gate_result.data["decisions"][0]["step"], "author")
+
+    async def test_typed_reviewer_refuses_a_changed_version_before_the_provider(self):
+        await self.admit_evidence_graph()
+        binding, _node = await self.settle_author()
+        self.scope = self.scope_for(binding)
+        prompt = await self.node_prompt_for(self.scope)
+        async with self.sessions.begin() as db:
+            visit = await db.get(AgentGraphVisit, ("turn", 1))
+            visit.output = self.database.security.seal(NodeResult(
+                outcome="ready", summary="Plan v2.", data={"plan": "Plan v2"},
+            ).model_dump_json())
+            visit.output_digest = persisted_content_digest(self.database.security.unseal(visit.output))
+
+        with self.assertRaises(ApplicationError) as caught:
+            await self.run_activity(prompt)
+        self.assertEqual(caught.exception.type, PREPARATION_BLOCKED_TYPE)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(await self.decision_rows(), [])
+
+    async def test_typed_reviewer_refuses_an_unauthored_choice_without_a_record(self):
+        await self.admit_evidence_graph()
+        binding, _node = await self.settle_author()
+        self.scope = self.scope_for(binding)
+        prompt = await self.node_prompt_for(self.scope)
+        self.response = recorded({
+            "type": "choice", "name": "route", "choice": "refund", "confidence": 0.9,
+            "probabilities": [
+                {"value": "refund", "probability": 0.9},
+                {"value": "accepted", "probability": 0.1},
+            ],
+        })
+
+        with self.assertRaises(ApplicationError) as caught:
+            await self.run_activity(prompt)
+        self.assertEqual(caught.exception.type, PREPARATION_BLOCKED_TYPE)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(await self.decision_rows(), [])
+
+    async def test_typed_verdict_does_not_approve_after_the_subject_changes(self):
+        self.response = recorded({
+            "type": "choice", "name": "route", "choice": "accepted", "confidence": 0.9,
+            "probabilities": [
+                {"value": "accepted", "probability": 0.9},
+                {"value": "changes_requested", "probability": 0.1},
+            ],
+        })
+        await self.admit_evidence_graph()
+        binding, _node = await self.settle_author()
+        self.scope = self.scope_for(binding)
+        prompt = await self.node_prompt_for(self.scope)
+        result = await self.run_activity(prompt)
+        await self.settle(result)
+
+        async with self.sessions.begin() as db:
+            visit = await db.get(AgentGraphVisit, ("turn", 1))
+            visit.output = self.database.security.seal(NodeResult(
+                outcome="ready", summary="Plan v2.", data={"plan": "Plan v2"},
+            ).model_dump_json())
+            visit.output_digest = persisted_content_digest(self.database.security.unseal(visit.output))
+        frontier = await self.graphs.frontier("turn", self.objects)
+        [ordinal] = frontier.ready_visits
+        async with self.sessions() as db:
+            gate_binding, gate_node = await self.graphs.binding(db, "turn", root_visit=ordinal)
+        self.assertEqual(gate_node.id, "gate")
+        gate_result = await self.graphs.execute_evidence_gate(self.scope_for(gate_binding), "turn")
+        self.assertEqual(gate_result.outcome, "blocked")
+        self.assertEqual(gate_result.data["decisions"], [])
+        self.assertIn("decision_missing", [item["code"] for item in gate_result.data["reasons"]])
 
 
 if __name__ == "__main__":

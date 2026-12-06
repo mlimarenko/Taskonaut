@@ -348,7 +348,9 @@ class ProductDrainService:
         }
 
     @staticmethod
-    async def _unsettled(db: AsyncSession, turn_id: str | None = None, tables=None) -> tuple[int, int]:
+    async def _unsettled(
+        db: AsyncSession, turn_id: str | None = None, tables=None, *, for_maintenance: bool = False,
+    ) -> tuple[int, int]:
         from .failed_action_attempts import failed_action_attempt
 
         effect, turn, operation, request, usage = tables or tuple(
@@ -372,7 +374,10 @@ class ProductDrainService:
             effects = effects.where(e.turn_id == turn_id)
         request_count = 0
         for model in (request, usage):
-            query = select(func.count()).select_from(model).where(model.c.status.not_in(SETTLED_REQUESTS))
+            terminal = SETTLED_REQUESTS
+            if for_maintenance:
+                terminal += ("unknown",) if model is request else ("interrupted",)
+            query = select(func.count()).select_from(model).where(model.c.status.not_in(terminal))
             if turn_id is not None:
                 query = query.where(model.c.turn_id == turn_id)
             request_count += (await db.scalar(query)) or 0
@@ -512,7 +517,7 @@ class ProductDrainService:
         effects, requests = await self._unsettled(db, tables=tuple(
             self._observation_table(model)
             for model in (Effect, Turn, ComputerOperation, ProductInferenceRequest, InferenceUsage)
-        ))
+        ), for_maintenance=True)
         return {
             "queued": queued, "parked": len(safe),
             "unsafe_turns": len(turns) - queued - len(safe) - safe_inputs,

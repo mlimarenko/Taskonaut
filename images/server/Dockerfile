@@ -5,6 +5,9 @@ ARG TASKONAUT_RUST_IMAGE
 FROM ${TASKONAUT_UV_IMAGE} AS uv-source
 FROM ${TASKONAUT_RUST_IMAGE} AS rust-source
 FROM node:22-bookworm-slim@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392 AS ui
+# The release version is part of the footer and of the update comparison.
+ARG VERSION=""
+ENV VITE_APP_VERSION=${VERSION}
 WORKDIR /build/server
 COPY server/package.json server/package-lock.json server/.npmrc ./
 RUN npm ci
@@ -66,17 +69,20 @@ RUN --mount=type=bind,from=uv-source,source=/uv,target=/usr/local/bin/uv \
 COPY server/render_start.py server/docker_start.py server/docker_healthcheck.py ./
 COPY images/server/verify_runtime.py ./verify_runtime.py
 RUN /app/.venv/bin/python -c "from taskonaut.product_deployment import check_runtime_dependencies; check_runtime_dependencies()"
-RUN useradd --uid 10001 --create-home workspace && mkdir /data && chown workspace:workspace /data
+RUN useradd --uid 10001 --create-home workspace && mkdir -m 0700 /data && chown workspace:workspace /data
 ARG VERSION=""
 ARG TASKONAUT_BUILD_SHA
 ARG TASKONAUT_SOURCE_URL
 RUN test -n "$TASKONAUT_BUILD_SHA" && test -n "$TASKONAUT_SOURCE_URL" \
     && printf '%s\n' "$TASKONAUT_BUILD_SHA" > /app/build-revision
+# The serving process runs as UID 10001. A checkout with a restrictive umask
+# must not leave the application tree unreadable after the privilege drop.
+RUN chmod -R a+rX /app
 LABEL org.opencontainers.image.title="Taskonaut server" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.source="${TASKONAUT_SOURCE_URL}" \
       org.opencontainers.image.revision="${TASKONAUT_BUILD_SHA}"
-ENV DATA_DIR=/data PYTHONUNBUFFERED=1 TASKONAUT_CORE=pydantic PATH="/app/.venv/bin:${PATH}"
+ENV DATA_DIR=/data PYTHONUNBUFFERED=1 TASKONAUT_CORE=pydantic TASKONAUT_VERSION=${VERSION} PATH="/app/.venv/bin:${PATH}"
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s CMD /app/.venv/bin/python /app/docker_healthcheck.py
 # Root adopts dedicated /data at bootstrap. docker_start.py clears supplementary

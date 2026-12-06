@@ -251,7 +251,7 @@ async def start_return(
         )
         new_session = await database.create_session(actor, NewSession(title="Returned delivery", visibility="private"), db=db)
         await db.flush()
-        turn = await database.submit(actor, new_session.id, turn_input, db=db, entry_source="api")
+        turn = await database.submit(actor, new_session.id, turn_input, db=db, entry_source="api", trusted_graph=True)
         result = DeliveryReturnReceipt(session_id=new_session.id, turn_id=turn.id)
         db.add(Event(
             session_id=source.root.session_id, turn_id=source.root.id, kind=RETURN, identity=identity,

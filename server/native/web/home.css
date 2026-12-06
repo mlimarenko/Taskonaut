@@ -6,7 +6,7 @@
 .home-header h1:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 4px; border-radius: var(--ui-radius-detail); }
 .home-privacy-toggle { color: var(--ui-muted); font-size: 13px; min-height: 36px; padding-inline: 8px; }
 .home-privacy-toggle:hover { color: var(--ui-foreground); }
-.home-privacy-toggle[aria-pressed="true"] { color: var(--ui-primary); background: var(--ui-secondary); }
+.home-privacy-toggle[data-private="true"] { color: var(--ui-primary); background: var(--ui-secondary); }
 .home-starters { display: flex; flex-wrap: wrap; gap: 2px 6px; margin-block-start: 10px; }
 .home-starters[hidden] { display: none; }
 .home-starters > button {

@@ -12,6 +12,7 @@ import type { catalogs } from "./i18n"
 /** Route segment of a section: `#settings/<id>`. */
 export type SettingsPageId =
   | "general"
+  | "appearance"
   | "authentication"
   | "agent-graphs"
   | "skills"
@@ -53,6 +54,7 @@ export interface SettingsSection {
  */
 export const SETTINGS_SECTIONS = [
   { id: "general", labelKey: "settings.navGeneral", descriptionKey: "settings.navGeneralDescription", group: "Workspace", layout: "form" },
+  { id: "appearance", labelKey: "settings.appearance", descriptionKey: "settings.navAppearanceDescription", group: "Workspace", layout: "list" },
   { id: "connections", labelKey: "settings.connections", descriptionKey: "settings.navConnectionsDescription", group: "Workspace", layout: "list", primary: true },
   { id: "secrets", labelKey: "settings.navSecrets", descriptionKey: "settings.navSecretsDescription", group: "Workspace", layout: "list" },
   { id: "users", labelKey: "settings.navUsers", descriptionKey: "settings.navUsersDescription", group: "Access", layout: "list", adminOnly: true },
@@ -116,13 +118,11 @@ export function settingsPageTarget(page: string | undefined): SettingsPageTarget
   return { id: section?.id ?? name, section, path }
 }
 
-export function connectionViews(mode: "standalone" | "existing", individual: boolean) {
-  const views: { path: string; labelKey: TranslationKey }[] = [
+export function connectionViews(mode: "standalone" | "existing") {
+  return [
     { path: "", labelKey: mode === "existing" ? "connections.workspaceAccounts" : "connections.accounts" },
-  ]
-  if (mode === "existing" && individual) views.push({ path: "personal", labelKey: "connections.myAccounts" })
-  views.push({ path: "channels", labelKey: "connections.inputChannels" })
-  return views
+    { path: "channels", labelKey: "connections.inputChannels" },
+  ] as const
 }
 
 /** Navigation visibility of one entry for one viewer; it neither grants nor withholds the page. */

@@ -3,7 +3,7 @@ import test from "node:test"
 import { exportAgentGraph, importAgentGraph, validateAgentGraph } from "./generated/api"
 import { ApiError, validationIssues } from "./api"
 import { parsePortableDocument, portableImportBody } from "./agent-graph-editor-state"
-import { exportGraphDocument } from "./agent-graph-portable-data"
+import { exportGraphDocument, readGraphPublication } from "./agent-graph-portable-data"
 import { client } from "./generated/api/client.gen"
 
 test("portable download preserves integers outside JavaScript precision byte for byte", async () => {
@@ -15,6 +15,26 @@ test("portable download preserves integers outside JavaScript precision byte for
     const file = await exportGraphDocument({ id: "precise", revision: 1 })
     assert.equal(await file.text(), raw)
     assert.notEqual(JSON.stringify(JSON.parse(raw)), raw)
+  } finally { globalThis.fetch = previous; client.setConfig({ baseUrl: previousBase }) }
+})
+
+test("internal publication view and export use direct revision endpoints", async () => {
+  const previous = globalThis.fetch, previousBase = client.getConfig().baseUrl, requests: string[] = []
+  client.setConfig({ baseUrl: "http://preview.test" })
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init)
+    requests.push(new URL(request.url).pathname)
+    return new Response(JSON.stringify(requests.length === 1
+      ? { graph: { id: "internal", revision: 3 }, definition: { id: "internal", internal: true }, digest: "a".repeat(64), author_id: "actor", created_at: "2026-01-01" }
+      : { definition: { id: "internal", internal: true }, digest: "a".repeat(64) }),
+    { headers: { "Content-Type": "application/json" } })
+  }
+  try {
+    const graph = { id: "internal", revision: 3 }
+    const publication = await readGraphPublication(graph)
+    assert.equal(publication.definition.internal, true)
+    await exportGraphDocument(graph)
+    assert.deepEqual(requests, ["/api/settings/agent-graphs/internal/revisions/3", "/api/settings/agent-graphs/internal/revisions/3/export"])
   } finally { globalThis.fetch = previous; client.setConfig({ baseUrl: previousBase }) }
 })
 

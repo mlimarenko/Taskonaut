@@ -17,7 +17,7 @@ export function selectGraphEntry(publication: GraphPublication | undefined, mode
     || entry?.kind === "condition" || entry?.kind === "workspace" || entry?.kind === "wait" || entry?.kind === "decision"
   // Keep the two agent blockers apart so the request notice can name the real one.
   const modelAvailable = entry?.kind === "agent" ? Boolean(descriptor && descriptor.protocol !== "decisions")
-    : entry?.kind === "decision" ? Boolean(descriptor && descriptor.protocol === "decisions" && (descriptor.decision_output_tokens ?? 0) > 0)
+    : entry?.kind === "decision" ? Boolean(descriptor?.protocol === "decisions" && descriptor.decision_bound_configured)
     : true
   const ready = Boolean(publication && supportedEntry && modelAvailable && supportedEffort)
   const configuration: GraphConfigurationOutput | null = ready && publication ? {

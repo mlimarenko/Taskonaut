@@ -3,7 +3,6 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import type { ModelDescriptor, ModelSelectionInput, ReasoningEffort } from "./generated/api"
 import { useI18n, t } from "./i18n"
-import "./model-selection.css"
 
 export function effortLabel(effort: ReasoningEffort): string {
   return effort === 'none' ? t('chat.effortNone') : effort === 'minimal' ? t('chat.effortMinimal')

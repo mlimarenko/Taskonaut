@@ -95,8 +95,9 @@ function ToolGroup({ tools, ...controls }: { tools: ToolProgress[] } & ActionCon
   </Collapsible>
 }
 
-function AgentWork({ agent, now, onOpen, ...controls }: {
+function AgentWork({ agent, now, onOpen, onOpenVisit, ...controls }: {
   agent: AgentProgress; now: number; onOpen?: (agent: AgentProgress) => void
+  onOpenVisit?: (turnId: string, ordinal: number) => void
 } & ActionControls) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
@@ -104,6 +105,13 @@ function AgentWork({ agent, now, onOpen, ...controls }: {
   const working = ["running", "starting", "stopping"].includes(agent.status)
   const elapsed = duration(agent.created_at, working ? now : agent.updated_at)
   const currentTool = agent.tools.filter(tool => tool.status === "running").at(-1)
+  const stepOrdinal = agent.source_step_ordinal ?? null
+  const stepLabel = stepOrdinal !== null
+    ? agent.source_node_name
+      ? t("graphRun.spawnedByStep", { number: formatNumber(stepOrdinal), node: agent.source_node_name })
+      : t("graphRun.spawnedByStepShort", { number: formatNumber(stepOrdinal) })
+    : null
+  const stepTurnId = agent.source_turn_id ?? controls.turnId
   return <Collapsible open={open} onOpenChange={setOpen} className="work-agent" data-agent-id={agent.id} onKeyDown={event => {
     if (open) closeLayerOnEscape(event, () => { setOpen(false); trigger.current?.focus({ preventScroll: true }) })
   }}>
@@ -111,6 +119,7 @@ function AgentWork({ agent, now, onOpen, ...controls }: {
       <CollapsibleTrigger asChild><Button ref={trigger} type="button" variant="ghost" className="work-detail-toggle">
         <AgentAvatar avatar={agent.avatar} />
         <strong>{agent.name}</strong>
+        {stepLabel && <span className="work-agent-step-badge">{stepLabel}</span>}
         <span className="work-agent-state">{statusLabel(agent.status)}{elapsed ? ` · ${elapsed}` : ""}</span>
         {working && <span className="running-dot" aria-hidden="true" />}
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -119,6 +128,15 @@ function AgentWork({ agent, now, onOpen, ...controls }: {
         aria-label={t("workspace.openAgentDetails", { name: agent.name })} onClick={() => onOpen(agent)}><ExternalLink size={13} /></Button>}
     </div>
     <CollapsibleContent className="work-agent-history">
+      {stepOrdinal !== null
+        ? <p className="work-agent-step">
+          <span>{stepLabel}</span>
+          {onOpenVisit && <Button type="button" variant="ghost" size="xs"
+            onClick={() => onOpenVisit(stepTurnId, stepOrdinal)}>
+            {t("graphRun.openSpawningStep", { number: formatNumber(stepOrdinal) })}
+          </Button>}
+        </p>
+        : <p className="work-agent-step muted">{t("graphRun.stepNotRecorded")}</p>}
       {agent.parent_name && <p className="work-agent-parent">{t("workspace.delegatedBy", { name: agent.parent_name })}</p>}
       {!agent.messages.length && <p className="muted">{working ? t("workspace.waitingFirstUpdate") : t("workspace.noPublicUpdateRecorded")}</p>}
       {currentTool && <p className="work-agent-action" role="status">{toolLabel(currentTool.name)}…</p>}
@@ -133,7 +151,7 @@ function AgentWork({ agent, now, onOpen, ...controls }: {
 }
 
 /** Show the live preview in the thread and the saved activity on demand. */
-export function TurnProgress({ segment, runNumber, entry, live, visible, request, onSubagent, canOpenChildChat, onContentChange, onAction, selectedAction, runStatusInBar = false, failure, trace, currentTrace, linkedVisit }: {
+export function TurnProgress({ segment, runNumber, entry, live, visible, request, onSubagent, canOpenChildChat, onContentChange, onAction, selectedAction, runStatusInBar = false, failure, trace, currentTrace, linkedVisit, onOpenVisit, onOpenRunInspector }: {
   segment: WorkSegment; entry?: WorkEntry; live?: LiveTranscript; visible: boolean
   runNumber: number
   request: (turn: Turn) => Promise<void>
@@ -145,9 +163,11 @@ export function TurnProgress({ segment, runNumber, entry, live, visible, request
   runStatusInBar?: boolean
   /** The failed turn this segment belongs to, with its diagnostics entry. */
   failure?: TurnFailureInput
-  trace?: React.ReactNode
+  trace?: (show: boolean, onHideFocus: () => void) => React.ReactNode
   currentTrace: boolean
   linkedVisit: number | null
+  onOpenVisit?: (turnId: string, ordinal: number) => void
+  onOpenRunInspector?: () => void
 }) {
   const { t } = useI18n()
   const { turn, earlier, hasFinalAnswer } = segment
@@ -226,15 +246,18 @@ export function TurnProgress({ segment, runNumber, entry, live, visible, request
         </span>
       </Button>
     </CollapsibleTrigger>
+    {trace && (currentTrace || open) && trace(running || open, () => trigger.current?.focus({ preventScroll: true }))}
+    {!trace && onOpenRunInspector && open && <div className="turn-progress-inspector-link">
+      <Button type="button" variant="outline" size="sm" onClick={onOpenRunInspector}>{t("graphRun.openRunInspector")}</Button>
+    </div>}
     <CollapsibleContent forceMount hidden={!open} className="turn-progress-history" id={`${disclosureId}-log`}>
-        {trace && (currentTrace || open) && trace}
         {open && <>
         {items.map(item => item.kind === "message"
           ? <div className="turn-progress-entry message-content" key={item.id}>
             <SkillMarkdown>{item.message.text}</SkillMarkdown>
           </div>
           : item.kind === "tools" ? <ToolGroup key={item.id} tools={item.tools} turnId={turn.id} onAction={onAction} selectedAction={selectedAction} />
-            : <AgentWork key={item.id} agent={item.agent} now={running ? now : Date.now()} onOpen={item.agent.session_id && !canOpenChildChat ? undefined : onSubagent} turnId={turn.id} onAction={onAction} selectedAction={selectedAction} />)}
+            : <AgentWork key={item.id} agent={item.agent} now={running ? now : Date.now()} onOpen={item.agent.session_id && !canOpenChildChat ? undefined : onSubagent} onOpenVisit={onOpenVisit} turnId={turn.id} onAction={onAction} selectedAction={selectedAction} />)}
         {activeWork && <p className="muted" role="status">{activeWork}</p>}
         {!items.length && !activeWork && !entry?.error && <p className="muted" role="status">{entry?.loading || !entry?.data && !running
           ? t("workspace.loadingSavedActivity") : running

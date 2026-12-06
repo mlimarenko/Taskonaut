@@ -185,18 +185,53 @@ approved period; `since: null` includes all recorded API history. Subscription
 requests are excluded only with matching immutable native usage evidence, and
 their missing costs remain visible in historical reports. A non-null `since`
 must be a past aware UTC instant covered by a protected operating grant. Earlier
-unknown costs are not settled or forgiven by a new allowance. Each admitted gateway request reserves
+unknown costs are not settled or forgiven by a new allowance. Each admitted
+Responses request reserves
 `(max_input_tokens × input_usd_per_million + output_limit × output_usd_per_million) / 1000000`
-and keeps that reservation until a recorded receipt replaces it. Failed and
-unknown attempts are never refunded; only a proven pre-dispatch `not_dispatched`
-attempt releases the reservation.
+and keeps that reservation until a recorded receipt replaces it. A Decisions
+route reserves its own declared ceiling: the documented output bound for an
+output-priced model, or the documented `max_input_tokens` for a free-output
+model, which must fit the budget's input ceiling. A free-output Decisions route
+requires `output_usd_per_million` to be 0; its reported output tokens are still
+recorded. Failed and unknown attempts are never refunded; only a proven
+pre-dispatch `not_dispatched` attempt releases the reservation.
 
 Only routes with a tariff are admitted. A `litellm` route with a declared tariff
 is the only admissible shape; the product configures no subscription route, and
 runtime startup refuses one rather than admitting it without an output ceiling.
 Set the two prices from the provider's current tariff for that alias; the budget
 does not discover vendor prices, so a wrong quote either blocks work or admits
-more spend than intended.
+more spend than intended. A provider that bills input only, such as TypeSafe
+Jev, declares its current input price and a zero output price, for example
+`{"alias": "jev", "input_usd_per_million": "0.042", "output_usd_per_million": "0"}`
+for `jev-1.14.0` at the documented `$0.042` per million input tokens. Its
+`decision_bound` then declares `max_input_tokens: 65536` and no
+`max_output_tokens`; see [Decisions routes](../../docs/model-routes.md#decisions-routes).
+A new alias is added only by the protected amendment below; never rewrite the
+running variable or an existing alias price.
+
+For TypeSafe Jev 1.14 through LiteLLM (`typesafe/jev-1.14.0`, `/v1/decisions`),
+the exact operator input is:
+
+```json
+{"alias": "jev", "model": "typesafe/jev-1.14.0", "transport": "litellm",
+ "protocol": "decisions", "roles": ["admin"],
+ "decision_bound": {"gateway_sha256": "GATEWAY_SHA256", "key_sha256": "KEY_SHA256",
+                    "model": "typesafe/jev-1.14.0", "response_model": "jev-1.14.0",
+                    "max_input_tokens": 65536,
+                    "evidence": "https://docs.typesafe.ai/models.md"}}
+```
+
+and the matching tariff
+`{"alias": "jev", "input_usd_per_million": "0.042", "output_usd_per_million": "0"}`.
+`65536` is the provider's documented per-request context without the long-context
+opt-in, which this product never sends. The current protected budget must already
+have `max_input_tokens >= 65536` and `request_bytes >= 131072`; an amendment may
+only decrease those bounds, so a smaller existing grant cannot be widened in
+place. Adding the alias keeps every existing tariff at its exact price, then
+follows [Amend one operating API allowance](#amend-one-operating-api-allowance)
+with the complete amended `OperatingInferenceGrant`; do not edit the running
+environment or the protected state directly.
 The worker and broker sign and compare the complete budget digest, so a partial
 rollout fails closed rather than using two different ceilings. A different digest
 identifies different configuration, not permission to replenish an allowance.
@@ -639,7 +674,8 @@ The strict `OperatingInferenceGrant` manifest contains `version: 1`, a stable
 `budget_digest`, `predecessor_budget` and `predecessor_digest`,
 `predecessor_configuration_sha256`, `source_state_sha256`, `source_revision` and
 the recorded upgrade's `target_revision`. The prospective grant has a ceiling
-no greater than USD 10, output limit 1024, conservative input bounds and explicit
+no greater than USD 10, a per-response output limit of at most 8192 tokens,
+conservative input bounds and explicit
 tariff ceilings. File hashes bind reviewed inputs; they do not establish financial
 authority or prove that a supplied snapshot matches the stopped installation.
 Independent acceptance must check those facts before approval.
@@ -727,8 +763,16 @@ Back up application data, objects, `.env`, and installation state. Keep the old 
 digest and current bundle for recovery.
 
 ```sh
-sh taskonaut.sh upgrade registry.example/taskonaut@sha256:THE_CANDIDATE_DIGEST
+sh taskonaut.sh upgrade registry.example/taskonaut:1.2.3-rc.1 sha256:RELEASE_MANIFEST_DIGEST FULL_SOURCE_SHA
 ```
+
+Supply the image manifest digest and full source SHA from the trusted release receipt;
+they are checked against the pulled tag before any stop or configuration write.
+The managed start never re-pulls: it creates each server container without starting
+it, checks its image ID and configured tag, and starts that verified container.
+It checks identity and health again before resuming. Do not retag local images
+during the upgrade. The existing runner image,
+slot, receipts, volumes and secrets are unchanged; runner upgrades are separate.
 
 For split mode, the helper requests a generation-bound drain from the live worker, waits for
 safe saved boundaries, stops ingress and the four old owners, prepares schemas
@@ -876,7 +920,7 @@ metadata in the installed `taskonaut/resources/legal` package directory. Emitted
 dependency notices ship beside the installed static assets.
 
 After publishing an image to an approved registry, set `TASKONAUT_IMAGE` to its
-immutable digest reference and create an installation bundle from the same clean
+versioned tag-only reference and create an installation bundle from the same clean
 source revision:
 
 ```sh

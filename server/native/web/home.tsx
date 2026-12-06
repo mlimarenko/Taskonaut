@@ -1,44 +1,76 @@
 import React, { useEffect, useRef, useState } from "react"
-import { Bug, Code2, Globe, ListChecks, LockKeyhole } from "lucide-react"
+import { Globe, LockKeyhole } from "lucide-react"
 import { Button } from "@piping-space/ui"
 import { SkillComposer } from "./skill-composer"
 import { Composer, ComposerSubmit } from "./composer"
 import { useDocumentTitle } from "./brand"
 import { GoalChip, goalCommandAction } from "./goal"
 import "./home.css"
-import { csrfToken } from "./api"
-import { AttachButton, AttachmentPreviews, useAttachments, useFileDrop, FileDropOverlay } from "./attachments"
+import { csrfToken, SendFailure } from "./api"
+import { AttachButton, AttachmentPreviews, useFileDrop, FileDropOverlay, type useAttachments } from "./attachments"
 import type { GeneralPreferences } from "./general-preferences"
 import type { NewConversation, Session } from "./conversation-state"
 import { createSession, createSessionMessage, type NewSession } from "./generated/api"
 import { AgentGraphSelectionNotice, useAgentGraphSelection } from "./agent-graph-selection"
-import { ProcessLaunchControl, useLaunchParameters } from "./process-launch"
-import { TaskConnectionsNotice, taskConnectionsReady, useTaskConnections } from "./task-connections"
-import { homeSubmission } from "./process-launch-state"
+import { graphDraftStorageKey } from "./agent-graph-selection-state"
+import { clearHomeDraft, emptyHomeDraft, homeSessionStorage, readHomeDraft, writeHomeDraft, type HomeDraft, type ScopedIssueDraft, type ScopedParametersDraft } from "./home-draft"
+import { LaunchBlockerNotice, ProcessLaunchControl, useLaunchBlocker, useLaunchParameters, type LaunchFocusTarget } from "./process-launch"
+import { useTaskConnections } from "./task-connections"
+import { homeSubmission, isLaunchBlockerError, launchBlockerError, processStarters } from "./process-launch-state"
 import { useI18n, InterfaceError, localizedError } from "./i18n"
-const starters = [
-  { label: "chat.reviewCode", prompt: "chat.reviewCodePrompt", Icon: Code2 },
-  { label: "chat.fixBug", prompt: "chat.fixBugPrompt", Icon: Bug },
-  { label: "chat.planFeature", prompt: "chat.planFeaturePrompt", Icon: ListChecks },
-] as const
-export function Home({ authScope, admin = false, initiallyPrivate = false, individual = true, connectionVersion = "", preferences, workspaceError, onRetryWorkspace, onCreated, onStarted }: {
-  authScope: string; admin?: boolean; initiallyPrivate?: boolean; individual?: boolean; connectionVersion?: string; preferences?: GeneralPreferences
-  workspaceError?: unknown; onRetryWorkspace: () => void
+
+export function Home({ userId, authScope, admin = false, initiallyPrivate = false, individual = true, connectionVersion = "", preferences, workspaceError, attachments: pictures, onRegisterAttachmentError, onRetryWorkspace, onCreated, onStarted }: {
+  userId: string; authScope: string; admin?: boolean; initiallyPrivate?: boolean; individual?: boolean; connectionVersion?: string; preferences?: GeneralPreferences
+  workspaceError?: unknown; attachments: ReturnType<typeof useAttachments>; onRegisterAttachmentError: (handler: ((reason: unknown) => void) | null) => void
+  onRetryWorkspace: () => void
   onCreated: () => Promise<void>; onStarted: (conversation: NewConversation) => void
 }) {
   const { t } = useI18n()
   const heading = useRef<HTMLHeadingElement>(null)
-  const [draft, setDraft] = useState("")
-  const graph = useAgentGraphSelection(`${authScope}:${connectionVersion}`)
-  const parameters = useLaunchParameters(graph, authScope)
-  const [privateSession, setPrivateSession] = useState(initiallyPrivate)
+  const initialDraft = useRef<HomeDraft | null>(null)
+  if (initialDraft.current === null) {
+    initialDraft.current = readHomeDraft(homeSessionStorage(), userId) ?? emptyHomeDraft()
+  }
+  const [draft, setDraft] = useState(() => initialDraft.current!.text)
+  const [goalMode, setGoalMode] = useState(() => initialDraft.current!.goalMode)
+  const [privateOverride, setPrivateOverride] = useState<boolean | null>(() => initialDraft.current!.privateSession)
+  const [savedParams, setSavedParams] = useState<ScopedParametersDraft | null>(() => initialDraft.current!.parameters)
+  const [savedIssue, setSavedIssue] = useState<ScopedIssueDraft | null>(() => initialDraft.current!.youtrackIssue)
+  const sentRef = useRef(false)
+  const graph = useAgentGraphSelection(`${authScope}:${connectionVersion}`, undefined, true, null, graphDraftStorageKey(userId))
+  const parameters = useLaunchParameters(graph, authScope, { initial: initialDraft.current.parameters, onChange: setSavedParams })
+  const privateSession = privateOverride ?? initiallyPrivate
   const isPrivate = individual && privateSession
-  const connections = useTaskConnections(authScope, graph.reference, isPrivate ? "private" : "shared")
+  const connections = useTaskConnections(authScope, graph.reference, isPrivate ? "private" : "shared", undefined, {
+    initial: initialDraft.current.youtrackIssue,
+    onChange: setSavedIssue,
+  })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>(null)
-  const [goalMode, setGoalMode] = useState(false)
-  const pictures = useAttachments(setError)
-  const accountsReady = parameters.valid && taskConnectionsReady(connections)
+  const [launchSettingsOpen, setLaunchSettingsOpen] = useState(false)
+  const [launchFocus, setLaunchFocus] = useState<LaunchFocusTarget | null>(null)
+  const openLaunchSettings = (field?: string) => {
+    if (field) setLaunchFocus(previous => ({ field, seq: (previous?.seq ?? 0) + 1 }))
+    setLaunchSettingsOpen(true)
+  }
+  useEffect(() => {
+    onRegisterAttachmentError(setError)
+    return () => onRegisterAttachmentError(null)
+  }, [onRegisterAttachmentError])
+  useEffect(() => {
+    if (sentRef.current) return
+    writeHomeDraft(homeSessionStorage(), userId, {
+      text: draft,
+      goalMode,
+      privateSession: privateOverride,
+      parameters: savedParams,
+      youtrackIssue: savedIssue,
+    })
+  }, [userId, draft, goalMode, privateOverride, savedParams, savedIssue])
+  const attachFocus = useRef<HTMLButtonElement>(null)
+  const blocker = useLaunchBlocker(parameters, connections)
+  const accountsReady = blocker === null
+  const starters = processStarters(graph.publication)
   // A failure of the next-request parameters is reported by their own control,
   // so it must not claim the whole workspace is unavailable.
   const workspaceUnavailable = Boolean(workspaceError)
@@ -67,8 +99,8 @@ export function Home({ authScope, admin = false, initiallyPrivate = false, indiv
     heading.current?.focus({ preventScroll: true })
   }, [])
   useEffect(() => {
-    // A stale connection error must not outlive the state it describes.
-    if (accountsReady && error instanceof InterfaceError && error.key === 'chat.reviewConnections') setError(null)
+    // A stale launch blocker error must not outlive the state it describes.
+    if (accountsReady && isLaunchBlockerError(error)) setError(null)
   }, [accountsReady, error])
 
   async function send(prompt = draft) {
@@ -80,7 +112,9 @@ export function Home({ authScope, admin = false, initiallyPrivate = false, indiv
     if (!graph.ready) return
     const auth = csrfToken()
     try { await submit(goalMode ? `/goal --budget none ${prompt}` : prompt) }
-    catch (reason) { if (mounted.current && csrfToken() === auth) setError(reason) }
+    catch (reason) {
+      if (mounted.current && csrfToken() === auth) setError(reason instanceof InterfaceError ? reason : new SendFailure(reason))
+    }
   }
 
   async function submit(prompt: string): Promise<void> {
@@ -89,7 +123,7 @@ export function Home({ authScope, admin = false, initiallyPrivate = false, indiv
     if (submitting.current) throw new InterfaceError('chat.alreadySending')
     if (pictures.uploading) throw new InterfaceError('chat.waitUploads')
     if (pictures.hasErrors) throw new InterfaceError('chat.failedAttachments')
-    if (!accountsReady) throw new InterfaceError('chat.reviewConnections')
+    if (blocker) throw launchBlockerError(blocker)
     if (!prompt.trim() && !pictures.files.length) throw new InterfaceError('chat.enterMessage')
     submitting.current = true
     setBusy(true); setError(null)
@@ -115,7 +149,10 @@ export function Home({ authScope, admin = false, initiallyPrivate = false, indiv
       requireCurrent()
       if (!("id" in turn)) throw new InterfaceError('chat.conversationNotStarted')
       // The turn has its own revision now; the next new chat should use the workspace default.
+      sentRef.current = true
+      clearHomeDraft(homeSessionStorage(), userId)
       graph.consumeDraft()
+      pictures.clear()
       onStarted({ session: attempt.session, turn, prompt, attachments })
       // Admission succeeded. A list refresh failure must not invite a second start.
       try { await onCreated() }
@@ -129,9 +166,9 @@ export function Home({ authScope, admin = false, initiallyPrivate = false, indiv
     <div className="home-content">
       <header className="home-header">
         <h1 ref={heading} tabIndex={-1}>{t('nav.newSession')}</h1>
-        <Button type="button" variant="ghost" size="sm" className="home-privacy-toggle" aria-label={t('chat.privateSession')} aria-pressed={isPrivate} disabled={!individual || busy}
+        <Button type="button" variant="ghost" size="sm" className="home-privacy-toggle" data-private={isPrivate} disabled={!individual || busy}
           title={!individual ? t('chat.privateRequiresSignIn') : isPrivate ? t('chat.privateHint') : t('chat.publicHint')}
-          onClick={() => setPrivateSession(value => !value)}>
+          onClick={() => setPrivateOverride(!privateSession)}>
           {isPrivate ? <LockKeyhole aria-hidden="true" /> : <Globe aria-hidden="true" />}{isPrivate ? t('chat.private') : t('chat.public')}
         </Button>
       </header>
@@ -139,32 +176,38 @@ export function Home({ authScope, admin = false, initiallyPrivate = false, indiv
         {workspaceError ? <div className="error" role="alert">
           <span>{t('chat.workspaceUnavailable')}</span>
           <Button type="button" variant="ghost" onClick={retryAvailability}>{t('chat.retry')}</Button>
-        </div> : error != null && <p className="error" role="alert">{localizedError(error)}</p>}
+        </div> : error != null && (blocker && "focusField" in blocker && isLaunchBlockerError(error)
+          ? <div className="error launch-blocker-notice" role="alert">
+            <span>{localizedError(error)}</span>
+            <Button type="button" size="sm" variant="outline" onClick={() => openLaunchSettings(blocker.focusField)}>{t("graphs.openLaunchSettings")}</Button>
+          </div>
+          : <p className="error" role="alert">{localizedError(error)}</p>)}
         <Composer
-           attachments={<AttachmentPreviews files={pictures.files} remove={busy ? undefined : pictures.remove} retry={busy ? undefined : pictures.retry} draft />}
+           attachments={<AttachmentPreviews files={pictures.files} remove={busy ? undefined : pictures.remove} retry={busy ? undefined : pictures.retry} draft fallbackFocus={attachFocus} />}
            editor={<SkillComposer focusRequest={composerFocus} value={draft} onChange={setDraft} onSend={prompt => void send(prompt)} onGoalSelect={() => { setGoalMode(true); setDraft("") }} shared={!isPrivate} disabled={busy || workspaceUnavailable} placeholder={goalMode ? t('chat.goalPlaceholder') : t('chat.homePlaceholder')} onPaste={pictures.paste} />}
-           attach={<AttachButton add={pictures.add} disabled={busy || workspaceUnavailable} compact />}
-           process={<ProcessLaunchControl graph={graph} parameters={parameters} connections={connections} disabled={busy} hiddenGraphIds={preferences?.hidden_graph_ids} />}
+           attach={<AttachButton add={pictures.add} disabled={busy || workspaceUnavailable} compact focusRef={attachFocus} />}
+           process={<ProcessLaunchControl graph={graph} parameters={parameters} connections={connections} disabled={busy} hiddenGraphIds={preferences?.hidden_graph_ids}
+             open={launchSettingsOpen} onOpenChange={setLaunchSettingsOpen} focusTarget={launchFocus} />}
            mode={goalMode ? <GoalChip disabled={busy} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} /> : undefined}
            send={<ComposerSubmit disabled={busy || unavailable || !graph.ready || pictures.uploading || pictures.hasErrors || !accountsReady || (!draft.trim() && (goalMode || !pictures.files.length))} />}
            notice={<>
              {!workspaceUnavailable && <>
                <AgentGraphSelectionNotice state={graph} admin={admin} hiddenGraphIds={preferences?.hidden_graph_ids} />
-               {!parameters.valid && <p role="status">{t("graphs.parametersRequired")}</p>}
-               <TaskConnectionsNotice state={connections} />
+               <LaunchBlockerNotice blocker={blocker} connections={connections} onOpenSettings={openLaunchSettings} />
              </>}
              {busy && <p role="status">{t('chat.sending')}</p>}
              {pictures.uploading && <p role="status">{t('chat.uploadingFiles')}</p>}
            </>}
         />
       </form>
-      <div className="home-starters" role="group" aria-label={t('chat.startPrompt')} hidden={Boolean(draft.trim())}>
-        {starters.map(({ label, prompt, Icon }) => <Button key={label} type="button" variant="ghost" disabled={busy || unavailable}
+      {starters.length > 0 && !draft.trim() && !goalMode && <div className="home-starters" role="group" aria-label={t('chat.startPrompt')}>
+        {starters.map((starter, index) => <Button key={`${index}:${starter.label}`} type="button" variant="ghost" disabled={busy || unavailable}
           onClick={() => {
-            setDraft(t(prompt))
+            if (draft.trim()) return
+            setDraft(starter.prompt)
             setComposerFocus(value => value + 1)
-          }}><Icon aria-hidden="true" /><span>{t(label)}</span></Button>)}
-      </div>
+          }}><span>{starter.label}</span></Button>)}
+      </div>}
     </div>
   </section>
 }

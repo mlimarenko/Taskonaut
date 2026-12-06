@@ -1,4 +1,4 @@
-import type { ApiConnectionBody, ConnectionSettingsChangeWritable, KubernetesConnectionBody, PlanfixTokenConnectionWritable, SshConnectionBody } from "./generated/api"
+import type { ApiConnectionBody, ConnectionSettings, ConnectionSettingsChangeWritable, KubernetesConnectionBody, PlanfixTokenConnectionWritable, SshConnectionBody } from "./generated/api"
 import { InterfaceError } from "./i18n"
 
 export type ScopedProvider = "ssh" | "kubernetes" | "api"
@@ -187,4 +187,33 @@ export function apiConnectionBody(enrollment: ApiEnrollment): ApiConnectionBody 
     throw new InterfaceError("connections.apiPathInvalid")
   }
   return { base_url: baseUrl, token: token(enrollment.token), paths: [prefix] }
+}
+
+/**
+ * Non-secret settings carried into the credential replacement form for an already
+ * configured connection. New/unconnected instances start empty; secrets are never read.
+ */
+export function credentialReplacementSettings<T extends Partial<ConnectionSettings>>(
+  connected: boolean,
+  settings?: T | null,
+): T | undefined {
+  return connected && settings ? settings : undefined
+}
+
+export function productConnectionInitialState(
+  initial?: Partial<ConnectionSettings> | null,
+  editing = false,
+) {
+  return {
+    token: "",
+    baseUrl: initial?.base_url ?? "",
+    projectIds: initial?.project_ids?.join("\n") ?? "",
+    projectNumbers: initial?.project_numbers?.join("\n") ?? "",
+    libraryRefs: initial?.library_refs?.join("\n") ?? "",
+    projectRefs: initial?.project_refs?.join("\n") ?? "",
+    projectScope: (initial?.account_scope === "full" ? "all" : "projects") as "projects" | "all",
+    accountConsent: editing,
+    // Never auto-enable write scope when replacing credentials or enrolling anew.
+    writeConsent: editing ? initial?.write === true : false,
+  }
 }

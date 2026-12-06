@@ -18,7 +18,13 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.exceptions import AgentRunError, ModelRetry, UserError
 from pydantic_ai.messages import ModelMessage, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
-from pydantic_ai.models.decision import ChoiceAnswer, ChoiceQuestion, DecisionModelSettings, DecisionRequest
+from pydantic_ai.models.decision import (
+    ChoiceAnswer,
+    ChoiceQuestion,
+    DecisionModelSettings,
+    DecisionRequest,
+    DecisionResponse,
+)
 from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
@@ -39,6 +45,7 @@ from .contracts import PreparedTurn, RunScope
 from .database import Database
 from .goal_contracts import connector_goal_effect
 from .graph_frontier import GraphFrontier, GraphTerminalReceipt
+from .inference_routes import DecisionBound
 from .inference_usage import INFERENCE_ACTIVITY
 from .model_catalog import SDKReasoningEffort
 from .telemetry import scope_attributes
@@ -114,6 +121,20 @@ def permits_wire_tool(
     if any(ref.kind == "builtin" and ref.name == name for ref in node.tools):
         return policy is None or name in policy.tools
     return permits_scoped_connector(node, scope, policy, name)
+
+
+def require_decision_answer(response: DecisionResponse, node: DecisionNode, bound: DecisionBound) -> ChoiceAnswer:
+    """Validate the choice, model identity and usage before settling the visit."""
+    answer = response.answers.get("route") if set(response.answers) == {"route"} else None
+    usage = response.usage
+    if (
+        response.model_name != bound.response_identity
+        or not isinstance(answer, ChoiceAnswer)
+        or answer.choice not in node.choices
+        or not bound.permits_usage(usage.input_tokens, usage.output_tokens)
+    ):
+        raise ValueError("The Decisions response does not satisfy its admitted node and bound.")
+    return answer
 
 
 def permits_scoped_connector(
@@ -479,26 +500,51 @@ async def execute_decision_node(scope: RunScope, input_id: str, prompt: str) -> 
     usage = INFERENCE_ACTIVITY.get()
     if service is None or usage is None or usage.database is not runtime.database or usage.scope != scope or usage.requests:
         raise decision_blocked()
+    typed_gate = None
+    typed_version = None
+    state = prompt
     async with runtime.database.sessions() as db:
         await runtime.database.authorize_scope(scope, input_id=input_id, db=db)
         node = await runtime.database.graphs.authorize(db, scope)
-    if (
-        not isinstance(node, DecisionNode)
-        or scope.graph is None
-        or node.selection.model != scope.model
-    ):
+        if not isinstance(node, DecisionNode) or scope.graph is None:
+            raise decision_blocked()
+        _admission, definition, _routes = await runtime.database.graphs.definition_for(
+            db, scope.turn_id, invocation_id=scope.graph.invocation_id,
+        )
+        from .agent_graph_evidence import (
+            decider_gate,
+            decision_state,
+            is_evidence_decider,
+            subject_version,
+        )
+
+        if is_evidence_decider(definition, node.id):
+            try:
+                typed_gate = decider_gate(definition, node.id)
+                if set(typed_gate.verdicts_for(node.id)) != set(node.choices):
+                    raise PermissionError("The gate does not declare a verdict for every choice.")
+                typed_version = await subject_version(
+                    db, runtime.database, scope, definition, typed_gate,
+                )
+                state = decision_state(typed_version)
+            except (PermissionError, ValueError):
+                raise decision_blocked() from None
+            # A stale preparation never reaches the provider or records a verdict.
+            if state != prompt:
+                raise decision_blocked()
+    if node.selection.model != scope.model:
         raise decision_blocked()
     try:
         route = runtime.database.settings.route_for(node.selection.model)
         if route.alias != scope.model:
             raise ValueError("The decision route does not match the admitted node.")
-        # Budget, tariff, gateway scope and the output ceiling are rechecked
+        # Budget, tariff, gateway scope and the paid ceiling are rechecked
         # against the live service before the SDK can build a request.
         bound = service.decision_bound(route)
     except (InferenceAdmissionError, PermissionError, ValueError):
         raise decision_blocked() from None
     request = DecisionRequest(
-        state=prompt,
+        state=state,
         questions={
             "route": ChoiceQuestion(
                 instructions=node.instructions,
@@ -517,14 +563,35 @@ async def execute_decision_node(scope: RunScope, input_id: str, prompt: str) -> 
     finally:
         with suppress(Exception):
             await model.client.close()
-    answer = response.answers.get("route") if set(response.answers) == {"route"} else None
-    if (
-        response.model_name != route.model
-        or not isinstance(answer, ChoiceAnswer)
-        or answer.choice not in node.choices
-        or response.usage.output_tokens > bound.max_output_tokens
-    ):
-        raise decision_blocked()
+    try:
+        answer = require_decision_answer(response, node, bound)
+    except ValueError:
+        raise decision_blocked() from None
+    if typed_gate is not None and typed_version is not None:
+        from .agent_graph_evidence import decider_gate, record_verdict, subject_version
+
+        try:
+            async with runtime.database.sessions.begin() as db:
+                await runtime.database.authorize_scope(scope, input_id=input_id, db=db)
+                _admission, current_definition, _routes = await runtime.database.graphs.definition_for(
+                    db, scope.turn_id, invocation_id=scope.graph.invocation_id,
+                )
+                current_gate = decider_gate(current_definition, node.id)
+                current_version = await subject_version(
+                    db, runtime.database, scope, current_definition, current_gate,
+                )
+                if current_version.digest != typed_version.digest:
+                    raise PermissionError("The reviewed evidence version changed before recording.")
+                await record_verdict(
+                    db, runtime.database, scope, current_definition, current_gate,
+                    current_version, answer.choice,
+                )
+        except (PermissionError, ValueError):
+            raise decision_blocked() from None
+        return NodeResult(
+            outcome=answer.choice,
+            summary=f"Recorded evidence verdict {answer.choice} for gate '{typed_gate.id}'.",
+        )
     return NodeResult(
         outcome=answer.choice,
         summary=f"Selected route {answer.choice}.",

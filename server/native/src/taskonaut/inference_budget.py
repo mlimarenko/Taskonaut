@@ -24,7 +24,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .inference_wire import MAX_DECISION_REQUEST_BYTES, validate_decision_wire, validate_wire
 
-DEFAULT_OUTPUT_LIMIT = 1024
+# One response must be able to carry a bounded file-writing tool call: the
+# connector commit schema embeds the complete new file bodies, which exceeds
+# 1024 tokens for any non-trivial source change. The request ceiling still
+# bounds every response; the standing cost ceiling is unchanged.
+DEFAULT_OUTPUT_LIMIT = 8192
 MAX_OPERATING_COST_USD = Decimal(10)
 
 
@@ -54,7 +58,9 @@ class RouteTariff(BaseModel):
 
     alias: str = Field(min_length=1, max_length=200, pattern=r"^[!-~]+$")
     input_usd_per_million: Decimal = Field(gt=0, allow_inf_nan=False)
-    output_usd_per_million: Decimal = Field(gt=0, allow_inf_nan=False)
+    # A provider may charge only input and report free output tokens. Zero is
+    # admitted only where the route's bound and reservation reserve input alone.
+    output_usd_per_million: Decimal = Field(ge=0, allow_inf_nan=False)
 
 
 class InferenceBudget(BaseModel):
@@ -91,21 +97,32 @@ class InferenceBudget(BaseModel):
     def tariff(self, alias: str) -> RouteTariff | None:
         return next((tariff for tariff in self.tariffs if tariff.alias == alias), None)
 
-    def reservation(self, alias: str, *, output_tokens: int | None = None) -> Decimal | None:
+    def reservation(
+        self, alias: str, *, input_tokens: int | None = None, output_tokens: int | None = None,
+    ) -> Decimal | None:
         """Worst-case USD charge for one admitted request; None without a tariff.
 
-        A Decisions route reserves its documented gateway bound; the bound may
-        not exceed the installation's own output ceiling.
+        An output-priced route reserves the installation's input ceiling plus
+        its documented output bound. A free-output route reserves the
+        documented input ceiling only; its reported output tokens cost nothing
+        but are still recorded. A zero output reservation is refused when the
+        tariff charges output, so a missing bound cannot hide spend.
         """
         tariff = self.tariff(alias)
         if tariff is None:
             return None
+        if input_tokens is None:
+            input_tokens = self.max_input_tokens
+        if type(input_tokens) is not int or not 1 <= input_tokens <= self.max_input_tokens:
+            raise ValueError("The reserved input bound is outside the admitted ceiling.")
         if output_tokens is None:
             output_tokens = self.output_limit
-        if type(output_tokens) is not int or not 1 <= output_tokens <= self.output_limit:
+        if type(output_tokens) is not int or not 0 <= output_tokens <= self.output_limit:
             raise ValueError("The reserved output bound is outside the admitted ceiling.")
+        if output_tokens == 0 and tariff.output_usd_per_million != 0:
+            raise ValueError("A zero output reservation needs a free output tariff.")
         return (
-            Decimal(self.max_input_tokens) * tariff.input_usd_per_million
+            Decimal(input_tokens) * tariff.input_usd_per_million
             + Decimal(output_tokens) * tariff.output_usd_per_million
         ) / Decimal(1_000_000)
 
@@ -124,13 +141,30 @@ class InferenceBudget(BaseModel):
             raise ValueError("Gateway retries and fallbacks are not admitted.")
 
     def validate_decision_wire(
-        self, alias: str, body: dict[str, Any], byte_count: int, *, output_tokens: int,
+        self, alias: str, body: dict[str, Any], byte_count: int, *,
+        input_tokens: int | None = None, output_tokens: int | None = None,
     ) -> None:
-        """Admit one Decisions request only under its documented output bound."""
-        if self.tariff(alias) is None:
+        """Admit one Decisions request only under its documented paid ceiling.
+
+        Exactly one paid side is stated: an output-priced route passes its
+        documented output bound, a free-output route passes its documented
+        input ceiling and no output bound.
+        """
+        tariff = self.tariff(alias)
+        if tariff is None:
             raise ValueError("This model route has no admitted tariff.")
-        if type(output_tokens) is not int or not 1 <= output_tokens <= self.output_limit:
-            raise ValueError("The Decisions bound is outside the admitted output ceiling.")
+        if (input_tokens is None) == (output_tokens is None):
+            raise ValueError("A Decisions request states exactly one paid token ceiling.")
+        if input_tokens is not None:
+            if tariff.output_usd_per_million != 0:
+                raise ValueError("An input-only Decisions bound needs a free output tariff.")
+            if type(input_tokens) is not int or not 1 <= input_tokens <= self.max_input_tokens:
+                raise ValueError("The Decisions input bound is outside the admitted ceiling.")
+        else:
+            if tariff.output_usd_per_million <= 0:
+                raise ValueError("An output-bound Decisions route needs an output tariff.")
+            if type(output_tokens) is not int or not 1 <= output_tokens <= self.output_limit:
+                raise ValueError("The Decisions bound is outside the admitted output ceiling.")
         if byte_count > min(self.request_bytes, MAX_DECISION_REQUEST_BYTES):
             raise ValueError("The Decisions request exceeds the admitted input bound.")
         validate_decision_wire(body, output_tokens=output_tokens)
@@ -159,7 +193,6 @@ class OperatingInferenceGrant(BaseModel):
         if (
             self.budget.since is None
             or self.budget.since.utcoffset() != timedelta(0)
-            or self.budget.output_limit != DEFAULT_OUTPUT_LIMIT
             or self.budget.max_cost_usd > MAX_OPERATING_COST_USD
             or self.budget.max_input_tokens < self.budget.request_bytes * 4
             or not self.budget.tariffs
@@ -208,7 +241,9 @@ def validate_amendment(previous: OperatingInferenceGrant, amended: OperatingInfe
         or amended.acceptance_reference == previous.acceptance_reference
         or amended_budget.since != previous_budget.since
         or amended_budget.max_cost_usd != previous_budget.max_cost_usd
-        or amended_budget.output_limit != previous_budget.output_limit
+        # An owner amendment may raise the per-response output ceiling up to
+        # the hard cap; it may never lower or otherwise rewrite it implicitly.
+        or amended_budget.output_limit < previous_budget.output_limit
         or amended.predecessor_digest != previous.budget_digest
         or amended.predecessor_budget != previous_budget
         or amended_budget.max_input_tokens > previous_budget.max_input_tokens

@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.gitlab import GitLab, redacted_evidence, source_capture
+from app.gitlab import GitLab, redacted_evidence, repository_file, repository_file_text, source_capture
 from pydantic import ValidationError
 
 from taskonaut.agent_graph_contracts import DeterministicNode
@@ -47,7 +47,71 @@ def repository_file_response(content, *, file_path='readme.txt', ref='main', com
     return value
 
 
+class RepositoryFileTextTests(unittest.TestCase):
+    def test_exact_ref_rejects_file_from_a_different_commit(self):
+        ref = 'a' * 40
+        with self.assertRaisesRegex(ConnectorError, 'another pinned commit'):
+            repository_file(repository_file_response('wrong bytes', ref=ref, commit='b' * 40),
+                            {'file_path': 'readme.txt', 'ref': ref}, '')
+
+    def test_readable_file_text_carries_identity_and_exact_body(self):
+        value = repository_file(
+            repository_file_response('first\nsecond', file_path='notes.txt'),
+            {'file_path': 'notes.txt', 'ref': 'main'}, '',
+        )
+        text = repository_file_text(value)
+        self.assertIn('File: notes.txt', text)
+        self.assertIn('Commit at ref: ' + 'a' * 40, text)
+        self.assertIn('File last commit: ' + 'a' * 40, text)
+        self.assertIn('Content SHA-256: ' + hashlib.sha256(b'first\nsecond').hexdigest(), text)
+        self.assertTrue(text.endswith('---\nfirst\nsecond'))
+
+    def test_unavailable_file_text_omits_the_body(self):
+        value = repository_file(
+            repository_file_response(b'\xff\xfe binary\x00 body'), {'file_path': 'readme.txt', 'ref': 'main'}, '',
+        )
+        text = repository_file_text(value)
+        self.assertIn('Readability: unavailable', text)
+        self.assertNotIn('---', text)
+        self.assertNotIn('binary', text)
+
+    def test_foreign_values_pass_through(self):
+        self.assertEqual(repository_file_text('unchanged'), 'unchanged')
+
+
 class AccountClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_read_retries_a_transport_failure(self):
+        attempts = []
+
+        def respond(request):
+            attempts.append(request)
+            if len(attempts) == 1:
+                raise httpx.ConnectError('connection reset')
+            return httpx.Response(200, json={'version': '19.5.3'})
+
+        original = httpx.AsyncClient
+        credentials = {'base_url': 'https://git.example', 'token': 'fixture', 'account_scope': 'full'}
+        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
+            value, _ = await GitLab(SimpleNamespace()).request('GET', '/version', credentials=credentials)
+        self.assertEqual(value, {'version': '19.5.3'})
+        self.assertEqual(len(attempts), 2)
+
+    async def test_read_reports_the_transport_cause_and_stops_after_two_attempts(self):
+        attempts = []
+
+        def respond(request):
+            attempts.append(request)
+            raise httpx.ReadError('body reset')
+
+        original = httpx.AsyncClient
+        credentials = {'base_url': 'https://git.example', 'token': 'fixture', 'account_scope': 'full'}
+        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
+            with self.assertRaises(ConnectorError) as caught:
+                await GitLab(SimpleNamespace()).request('GET', '/version', credentials=credentials)
+        self.assertIn('ReadError', str(caught.exception))
+        self.assertTrue(caught.exception.retryable)
+        self.assertEqual(len(attempts), 2)
+
     async def test_raw_job_play_is_refused_before_dispatch(self):
         async def credentials(_):
             return {'base_url': 'https://git.example', 'token': 'fixture-token', 'account_scope': 'full'}

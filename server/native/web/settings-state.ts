@@ -47,5 +47,6 @@ export function useMutation() {
     }
     finally { pending.current = false; if (alive.current && csrfToken() === requestAuth) setBusy(false) }
   }
-  return { busy, error: error ? errorText(error) : "", reason: error, run }
+  const reset = () => setError(null)
+  return { busy, error: error ? errorText(error) : "", reason: error, run, reset }
 }

@@ -11,7 +11,9 @@
 }
 .native-settings .ns-breadcrumb { display: flex; align-items: center; gap: 10px; min-height: var(--ui-toolbar-height); flex: none; padding: 8px var(--ui-page-gutter); border-bottom: 1px solid var(--ui-border); color: var(--ui-foreground); font-size: var(--ui-text-control); background: var(--ui-background); }
 .ns-breadcrumb-path { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--ui-muted); font-size: 12px; }
+.ns-breadcrumb-path a { display: inline-flex; align-items: center; flex: none; white-space: nowrap; border-radius: var(--ui-radius-field); }
 .ns-breadcrumb-path a:hover { color: var(--ui-foreground); }
+.ns-breadcrumb-path a:focus-visible { outline: 2px solid var(--pui-focus); outline-offset: 2px; color: var(--ui-foreground); }
 .ns-breadcrumb-path > svg { flex: none; }
 .ns-breadcrumb-path > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .native-settings .ns-appearance { margin-bottom: 16px; }
@@ -53,10 +55,10 @@
 .ns-capability-details > p { margin: 4px 0 0; }
 .native-settings .ns-error, .native-settings-dialog .ns-error { margin-block: 16px; padding: 12px 16px; background: var(--ui-subtle); color: var(--ui-foreground); border-inline-start: 2px solid var(--ui-danger); border-radius: 0 var(--ui-radius-surface) var(--ui-radius-surface) 0; overflow-wrap: anywhere; }
 .native-settings .ns-error > button, .native-settings-dialog .ns-error > button { margin-inline-start: 8px; }
+.native-settings-dialog .ns-field > .ns-error { margin: 0; }
 .native-settings .ns-authentication, .native-settings .ns-authentication-form { display: grid; gap: 16px; max-width: 680px; }
 .native-settings .ns-authentication .ns-notice { margin: 0; }
 .native-settings .ns-authentication [data-slot="select-trigger"] { max-width: 320px; }
-.native-settings .ns-personal-slack { max-width: 720px; }
 .native-settings .ns-connection-card { display: grid; gap: 20px; padding: 24px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); background: var(--ui-subtle); }
 .native-settings .ns-connection-heading { display: flex; align-items: center; gap: 16px; }
 .native-settings .ns-provider-icon { display: grid; place-items: center; flex: none; width: 48px; height: 48px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); background: var(--ui-reading-surface); }
@@ -80,6 +82,8 @@
 .native-settings .ns-search input { min-width: 0; width: 100%; border: 0; box-shadow: none; background: transparent; padding-inline-start: 0; }
 .native-settings .ns-search:has(input:focus-visible) { outline: 2px solid var(--ui-focus-color, var(--ui-primary)); outline-offset: 2px; }
 .native-settings .ns-search input:focus-visible { outline: none; box-shadow: none; }
+/* Only search fields with their own visible clear hide the browser button. */
+.native-settings .ns-search-clearable input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
 .native-settings .ns-toolbar > [data-slot="select-trigger"] { max-width: 200px; }
 .native-settings .ns-records { border-top: 1px solid var(--ui-border); }
 .native-settings .ns-record { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 16px; padding: 8px 0; border-bottom: 1px solid var(--ui-border); }
@@ -89,9 +93,14 @@
 .native-settings .ns-record-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .native-settings .ns-record h2 { overflow-wrap: anywhere; }
 .native-settings .ns-record small { display: block; color: var(--ui-muted); margin-top: 6px; font-size: 12px; }
-.native-settings .ns-badge { display: inline-flex; align-items: center; font-size: var(--ui-text-meta); font-weight: 400; padding: 2px 8px; border-radius: var(--ui-radius-action); background: var(--ui-secondary); color: var(--ui-foreground); }
+:is(.native-settings, .native-settings-dialog) .ns-badge { display: inline-flex; align-items: center; font-size: var(--ui-text-meta); font-weight: 400; padding: 2px 8px; border-radius: var(--ui-radius-action); background: var(--ui-secondary); color: var(--ui-foreground); }
 .native-settings .ns-badge.ns-success { background: var(--ui-success-bg); color: var(--ui-success); }
+.native-settings-dialog .ns-fields > .ns-status { justify-self: start; max-inline-size: 100%; }
 .native-settings .ns-row-actions, .native-settings-dialog .ns-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; max-width: 100%; flex: 0 1 auto; }
+/* Settings table actions keep a label whole; a constrained table column
+   switches every table to the same named 44px icon pattern below. */
+.native-settings :is(.ns-users-table, .ns-registry-table) .ns-row-actions > .pui-button { flex: none; white-space: nowrap; overflow-wrap: normal; hyphens: manual; }
+.native-settings :is(.ns-users-table, .ns-registry-table) .ns-row-action-label { white-space: nowrap; }
 .native-settings details > summary, .native-settings-dialog details > summary { cursor: pointer; min-height: 36px; padding-block: 8px; color: var(--ui-primary); font-size: var(--ui-text-control); }
 .native-settings details pre { max-height: 360px; overflow: auto; padding: 16px; border-radius: var(--ui-radius-surface); border: 1px solid var(--ui-border); background: var(--ui-subtle); white-space: pre-wrap; overflow-wrap: anywhere; }
 .native-settings .ns-table, .native-settings-dialog .ns-table { max-width: 100%; overflow: auto; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); }
@@ -106,14 +115,16 @@
 .native-settings .ns-table .ns-row-actions { justify-content: flex-end; }
 
 .native-settings .ns-users-table table { min-inline-size: 30rem; font-size: var(--ui-text-control); }
-.native-settings .ns-users-table td:first-child { overflow-wrap: anywhere; }
-.native-settings .ns-users-table td small { display: block; margin-block-start: 4px; color: var(--ui-muted); font-size: var(--ui-text-meta); }
-.native-settings .ns-users-table .ns-row-actions { justify-content: flex-end; }
-.native-settings .ns-user-inline-meta { display: none; }
-.native-settings .ns-registry-table td small { display: block; margin-block-start: 4px; color: var(--ui-muted); font-size: var(--ui-text-meta); }
-.native-settings .ns-registry-table .ns-row-actions { justify-content: flex-end; }
+.native-settings .ns-users-table td:first-child, .native-settings .ns-registry-table td:first-child { overflow-wrap: anywhere; }
+.native-settings .ns-users-table td small, .native-settings .ns-registry-table td small { display: block; margin-block-start: 4px; color: var(--ui-muted); font-size: var(--ui-text-meta); }
+.native-settings .ns-users-table .ns-row-actions, .native-settings .ns-registry-table .ns-row-actions { justify-content: flex-end; }
+.native-settings :is(.ns-users-table, .ns-registry-table) td :is(.ns-user-inline-meta, .ns-connection-inline-status) { display: none; }
 
-@media (max-width: 639px) {
+/* An open desktop navigation can leave a 768px viewport with a 320px table,
+   so the compact action pattern follows the table's own inline size. */
+.native-settings :is(.ns-users-table, .ns-registry-table) { container: settings-table / inline-size; }
+
+@container settings-table (max-width: 780px) {
   .native-settings .ns-secrets-table :is(th, td):is(:nth-child(2), :nth-child(3), :nth-child(4)),
   .native-settings .ns-credentials-table :is(th, td):is(:nth-child(2), :nth-child(3), :nth-child(5)),
   .native-settings .ns-skills-table :is(th, td):is(:nth-child(2), :nth-child(3)),
@@ -123,13 +134,14 @@
   .native-settings .ns-secrets-table table,
   .native-settings .ns-credentials-table table,
   .native-settings .ns-connections-table table { min-inline-size: 0; min-width: 0; }
-  .native-settings .ns-user-inline-meta { display: block; }
-  .native-settings :is(.ns-users-table, .ns-secrets-table, .ns-connections-table) .ns-row-actions > button:first-child { width: 44px; min-width: 44px; padding-inline: 0; gap: 0; }
-  .native-settings :is(.ns-users-table, .ns-secrets-table, .ns-connections-table) .ns-row-actions > button:first-child span { display: none; }
-  .native-settings .ns-connections-table td:last-child > button { width: 44px; min-width: 44px; padding-inline: 0; gap: 0; }
-  .native-settings .ns-connections-table td:last-child > button span { display: none; }
-  .native-settings .ns-icon-action { width: 44px; min-width: 44px; padding-inline: 0; gap: 0; }
-  .native-settings .ns-icon-action span { display: none; }
+  .native-settings :is(.ns-users-table, .ns-registry-table) .pui-data-table__table :is(th, td) { padding-inline: 8px; }
+  .native-settings :is(.ns-users-table, .ns-registry-table) .pui-data-table__table th { white-space: normal; overflow-wrap: normal; }
+  .native-settings :is(.ns-users-table, .ns-registry-table) .pui-data-table__table th .pui-data-table__heading > span { overflow-wrap: normal; }
+  .native-settings :is(.ns-users-table, .ns-registry-table) .pui-data-table__table td:has(.ns-row-actions) { inline-size: 1%; white-space: nowrap; }
+  .native-settings .ns-row-actions { justify-content: center; gap: 4px; }
+  .native-settings .ns-row-actions > .pui-button { inline-size: 44px; min-inline-size: 44px; min-block-size: 44px; padding-inline: 0; gap: 0; }
+  .native-settings .ns-row-action-label { display: none; }
+  .native-settings :is(.ns-users-table, .ns-registry-table) td :is(.ns-user-inline-meta, .ns-connection-inline-status) { display: block; }
 }
 .native-settings .ns-skills-table pre { max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .native-settings .ns-scope-picker { display: grid; gap: 8px; max-width: 460px; margin-block: 20px; }
@@ -203,6 +215,11 @@
   .native-settings .ns-breadcrumb { min-height: 48px; padding: 10px 20px; }
   .native-settings .ns-content { padding: 28px 20px 48px; }
 }
+@media (max-width: 600px), (pointer: coarse) {
+  .native-settings .ns-search-clearable > .pui-button { min-inline-size: 44px; min-block-size: 44px; }
+  .ns-breadcrumb-path { gap: 4px; }
+  .ns-breadcrumb-path a { min-inline-size: 44px; min-block-size: 44px; padding-inline: 6px; justify-content: center; }
+}
 @media (max-width: 600px) {
   .native-settings-dialog .ns-kind-grid .check-label { min-height: 44px; }
   .native-settings-dialog .ns-credential-variable { grid-template-columns: minmax(0, 1fr); gap: 8px; }
@@ -221,6 +238,36 @@
   .native-settings .ns-connection-card button { min-height: 44px; }
   .native-settings .ns-connection-heading { gap: 12px; }
   .native-settings .ns-table table, .native-settings-dialog .ns-table table { min-width: 560px; }
+  /* Keep the run status and its session link visible with the time at 320px. */
+  :is(.native-settings, .native-settings-dialog) .ns-table.ns-run-history table { min-inline-size: 0; }
+  :is(.native-settings, .native-settings-dialog) .ns-table.ns-run-history :is(th, td) {
+    padding: 8px 6px;
+    font-size: var(--ui-text-meta);
+    overflow-wrap: break-word;
+    word-break: normal;
+  }
+  :is(.native-settings, .native-settings-dialog) .ns-table.ns-run-history :is(th, td):first-child { padding-inline: 3px; }
+  :is(.native-settings, .native-settings-dialog) .ns-table.ns-run-history :is(th, td):nth-child(2) { padding-inline: 2px; }
+  :is(.native-settings, .native-settings-dialog) .ns-table.ns-run-history .ns-link {
+    display: inline-flex;
+    min-inline-size: var(--ui-utility-size);
+    min-block-size: var(--ui-utility-size);
+    border-radius: var(--pui-radius);
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    overflow-wrap: break-word;
+  }
+  :is(.native-settings, .native-settings-dialog) .ns-table.ns-run-history .ns-status {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: 1px;
+    column-gap: 2px;
+    font-size: var(--ui-text-meta);
+  }
+  :is(.native-settings, .native-settings-dialog) .ns-table.ns-run-history .ns-status-icon { width: 10px; height: 10px; }
+  :is(.native-settings, .native-settings-dialog) .ns-table.ns-run-history small { overflow-wrap: break-word; hyphens: auto; }
   .native-settings .ns-skills-table-readonly table { min-inline-size: 0; min-width: 0; }
   .native-settings :is(button, [data-slot="button"], [data-slot="select-trigger"]), .native-settings-dialog :is(button, [data-slot="button"], [data-slot="select-trigger"]) { min-height: 44px; }
   .native-settings-dialog :is(.ns-check label, .ns-field .check-label) { display: flex; align-items: center; min-height: 44px; }

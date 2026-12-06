@@ -3,6 +3,7 @@ import { AlertCircle, Check, Copy, Download } from "lucide-react"
 import { ActionGroup, Button } from "@piping-space/ui"
 import { ApiError, csrfToken } from "./api"
 import type { Turn } from "./conversation-state"
+import { rootTurn } from "./work-timeline"
 import { downloadDebugTrace } from "./debug-trace"
 import { getTurnFailureDetails, type TurnFailureDetails as FailureDetails } from "./generated/api"
 import { useI18n, t, formatDate, formatNumber, localizedError, localizedTurnError, turnFailureNotice, InterfaceError } from "./i18n"
@@ -21,6 +22,21 @@ export type TurnFailureInput = {
 /** A newer queued turn does not erase the failure details of the last failed turn. */
 export function newestFailedTurn(turns: readonly Turn[]): Turn | undefined {
   return turns.find(turn => turn.status === "failed")
+}
+
+/**
+ * Every failed root turn keeps its own failure record inline in the transcript (TSK-944).
+ * A later failed or successful turn never erases or overwrites an earlier turn's failure.
+ */
+export function failedTurnsByRoot(turns: readonly Turn[]): Map<string, Turn> {
+  const byRoot = new Map<string, Turn>()
+  const list = turns as Turn[]
+  for (const turn of turns) {
+    if (turn.status !== "failed") continue
+    const rootId = rootTurn(turn, list)?.id ?? turn.id
+    if (!byRoot.has(rootId)) byRoot.set(rootId, turn)
+  }
+  return byRoot
 }
 
 export function TurnFailure({ sessionId, turn, canInspect, onDenied, noSavedAnswer }: TurnFailureInput) {

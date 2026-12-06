@@ -2,13 +2,14 @@ import React, { useLayoutEffect, useState, useSyncExternalStore } from "react"
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react"
 import { Button } from "@piping-space/ui"
 import "./brand.css"
+import { getBranding, resetSettingsBranding, updateSettingsBranding, type WorkspaceBrandingView } from "./generated/api"
 import { useI18n } from "./i18n"
 import {
-  brandMonogram, brandPreviewTabIcon, isBrandAccent, readStoredBrandPreview, resetStoredBrandPreview,
-  sanitizeBrandPreview, storeBrandPreview, type BrandAccent, type BrandPreviewValue,
+  applyBrandOverrideStyle, brandMonogram, brandPreviewMarkIcon, brandPreviewTabIcon, isBrandAccent,
+  sanitizeBrandPreview, type BrandAccent, type BrandPreviewValue,
 } from "./brand-preview"
 
-export { BRAND_ACCENTS, isBrandAccent, type BrandAccent, type BrandPreviewValue } from "./brand-preview"
+export { BRAND_ACCENTS, BRAND_PRESETS, isBrandAccent, type BrandAccent, type BrandPreset, type BrandPresetId, type BrandPreviewValue } from "./brand-preview"
 
 export interface AppBrand {
   name: string
@@ -35,13 +36,33 @@ export const appBrand: AppBrand = typeof document === "undefined"
   ? Object.freeze({ name: "Taskonaut", icon: "", iconType: "image/png", accent: "blue" })
   : readBrand()
 
-/* A browser-local identity preview. It is applied to this tab only and never
-   written to the installation, its configuration or another user's session. */
-let appliedPreview: BrandPreviewValue | null = typeof document === "undefined" ? null : readStoredBrandPreview()
+function viewToValue(view: WorkspaceBrandingView): BrandPreviewValue {
+  return {
+    name: view.name,
+    monogram: view.monogram,
+    accent: view.accent,
+    logoDataUrl: view.logo_data_url ?? null,
+    faviconDataUrl: view.favicon_data_url ?? null,
+  }
+}
+
+/* Server-persisted workspace branding hydrated via GET /api/branding, plus an
+   ephemeral live preview while an administrator is editing the form. */
+let serverBranding: WorkspaceBrandingView | null = null
+let serverBrandValue: BrandPreviewValue | null = null
+let livePreview: BrandPreviewValue | null = null
 const previewListeners = new Set<() => void>()
 
+export function currentWorkspaceBranding(): WorkspaceBrandingView | null {
+  return serverBranding
+}
+
 export function currentBrandPreview(): BrandPreviewValue | null {
-  return appliedPreview
+  return serverBrandValue
+}
+
+export function effectiveBrandPreview(): BrandPreviewValue | null {
+  return livePreview ?? serverBrandValue
 }
 
 export function subscribeBrandPreview(listener: () => void): () => void {
@@ -49,20 +70,23 @@ export function subscribeBrandPreview(listener: () => void): () => void {
   return () => { previewListeners.delete(listener) }
 }
 
-function syncDocumentBrand(preview: BrandPreviewValue | null) {
+function syncDocumentBrand(active: BrandPreviewValue | null) {
   if (typeof document === "undefined") return
   const root = document.documentElement
-  root.dataset.brandAccent = preview?.accent ?? appBrand.accent
+  const accent = active?.accent ?? serverBranding?.accent ?? appBrand.accent
+  root.dataset.brandAccent = accent
+  applyBrandOverrideStyle(accent)
   const link = document.querySelector<HTMLLinkElement>("#app-icon")
   if (!link) return
-  if (!preview) {
+  if (!active) {
     link.setAttribute("type", appBrand.iconType)
     link.setAttribute("href", appBrand.icon)
     return
   }
-  const icon = brandPreviewTabIcon(preview)
+  const icon = brandPreviewTabIcon(active)
   if (icon) {
-    link.setAttribute("type", "image/svg+xml")
+    const isSvg = icon.startsWith("data:image/svg+xml")
+    link.setAttribute("type", isSvg ? "image/svg+xml" : "image/png")
     link.setAttribute("href", icon)
     return
   }
@@ -74,27 +98,65 @@ function notifyPreview() {
   for (const listener of previewListeners) listener()
 }
 
-export function applyBrandPreview(value: BrandPreviewValue): boolean {
+function applyServerView(view: WorkspaceBrandingView) {
+  serverBranding = view
+  serverBrandValue = view.customized ? viewToValue(view) : null
+  syncDocumentBrand(livePreview ?? serverBrandValue)
+  notifyPreview()
+}
+
+export async function refreshWorkspaceBranding(signal?: AbortSignal): Promise<WorkspaceBrandingView | null> {
+  try {
+    const { data } = await getBranding({ signal })
+    applyServerView(data)
+    return data
+  } catch {
+    return null
+  }
+}
+
+/** Temporarily preview an unsaved white-label draft in the live shell; pass null to restore saved state. */
+export function setLiveBrandPreview(value: BrandPreviewValue | null): void {
+  livePreview = value ? sanitizeBrandPreview(value) : null
+  syncDocumentBrand(livePreview ?? serverBrandValue)
+  notifyPreview()
+}
+
+/** Persist workspace branding on the server for all users (admin only). */
+export async function saveWorkspaceBranding(value: BrandPreviewValue): Promise<WorkspaceBrandingView> {
   const clean = sanitizeBrandPreview(value)
-  if (!clean || !storeBrandPreview(clean)) return false
-  appliedPreview = clean
-  syncDocumentBrand(clean)
-  notifyPreview()
-  return true
+  if (!clean) throw new Error("Invalid branding payload.")
+  const { data } = await updateSettingsBranding({
+    body: {
+      name: clean.name,
+      monogram: clean.monogram,
+      accent: clean.accent,
+      logo_data_url: clean.logoDataUrl ?? null,
+      favicon_data_url: clean.faviconDataUrl ?? null,
+    },
+  })
+  livePreview = null
+  applyServerView(data)
+  return data
 }
 
-export function resetBrandPreview(): void {
-  resetStoredBrandPreview()
-  appliedPreview = null
-  syncDocumentBrand(null)
-  notifyPreview()
+/** Reset workspace branding on the server back to installation defaults (admin only). */
+export async function resetWorkspaceBranding(): Promise<WorkspaceBrandingView> {
+  const { data } = await resetSettingsBranding()
+  livePreview = null
+  applyServerView(data)
+  return data
 }
 
-if (typeof document !== "undefined") syncDocumentBrand(appliedPreview)
+if (typeof document !== "undefined") {
+  // Apply custom/non-blue accent immediately from SSR data-brand-accent before first paint.
+  applyBrandOverrideStyle(appBrand.accent)
+  void refreshWorkspaceBranding()
+}
 
 export function useDocumentTitle(section?: string | null) {
-  const preview = useSyncExternalStore(subscribeBrandPreview, currentBrandPreview, () => null)
-  const name = preview?.name ?? appBrand.name
+  const preview = useSyncExternalStore(subscribeBrandPreview, effectiveBrandPreview, () => null)
+  const name = preview?.name ?? serverBranding?.name ?? appBrand.name
   useLayoutEffect(() => {
     if (section === null) return
     const title = section ? `${section} · ${name}` : name
@@ -118,15 +180,15 @@ export function BrandMark({ size, className, icon = appBrand.icon, name = appBra
 }
 
 export function BrandIdentity({ size = 24 }: { size?: number }) {
-  const preview = useSyncExternalStore(subscribeBrandPreview, currentBrandPreview, () => null)
-  const name = preview?.name ?? appBrand.name
-  const icon = preview ? brandPreviewTabIcon(preview) : appBrand.icon
+  const preview = useSyncExternalStore(subscribeBrandPreview, effectiveBrandPreview, () => null)
+  const name = preview?.name ?? serverBranding?.name ?? appBrand.name
+  const icon = preview ? brandPreviewMarkIcon(preview) : appBrand.icon
   return <span className="brand-identity"><BrandMark size={size} icon={icon} name={name} /><span className="brand-name">{name}</span></span>
 }
 
 export function BrandLink({ onClick }: { onClick?: React.MouseEventHandler<HTMLAnchorElement> }) {
-  const preview = useSyncExternalStore(subscribeBrandPreview, currentBrandPreview, () => null)
-  return <a href="#" className="brand-link" title={preview?.name ?? appBrand.name} onClick={onClick}><BrandIdentity /></a>
+  const preview = useSyncExternalStore(subscribeBrandPreview, effectiveBrandPreview, () => null)
+  return <a href="#" className="brand-link" title={preview?.name ?? serverBranding?.name ?? appBrand.name} onClick={onClick}><BrandIdentity /></a>
 }
 
 export function SidebarToggle({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => void }) {

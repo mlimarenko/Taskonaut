@@ -15,19 +15,22 @@ import tempfile
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
+import httpx2
 from app import api_operations
 from app.api_operations import API, APIResult
 from app.connector_errors import ConnectorError
 from app.connectors import SCOPED_ADAPTERS
 from app.gitlab import GitLab
+from app.spend import gateway_scope
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from pydantic_ai import RunContext
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.usage import RunUsage
@@ -50,9 +53,12 @@ from taskonaut.database import Database
 from taskonaut.delegation import DelegationService
 from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
 from taskonaut.goal_models import Goal, GoalReceipt, GoalTurn
+from taskonaut.inference_budget import InferenceBudget, RouteTariff
+from taskonaut.inference_routes import DecisionBound, InferenceRoute
 from taskonaut.models import Base, Connection, ProductTurnAuthority, Session, Turn, User
 from taskonaut.product_connector_execution import CanonicalConnectorExecution
 from taskonaut.product_identity import ProductGrant
+from taskonaut.product_inference import ProductInferenceRequest, ProductInferenceService
 from taskonaut.security import Security
 from taskonaut.settings import Settings
 
@@ -345,6 +351,7 @@ class ReviewedDelivery(unittest.IsolatedAsyncioTestCase):
         self.settings = Settings(
             _env_file=None, data_dir=Path(directory.name), database_url=database_url,
             product_mode="standalone", database_schema=database_schema, default_model="test",
+            model_routes=[InferenceRoute(alias="test", model="test", transport="litellm")],
         )
         self.settings.provision_models(("test",))
         self.database = Database(self.settings, self.security)
@@ -469,17 +476,22 @@ class ReviewedDelivery(unittest.IsolatedAsyncioTestCase):
         scope.delegation_depth = 1
         return scope
 
-    async def read_and_accept(self, reviewer_scope: RunScope, judgments=()) -> None:
+    async def read_review_file(self, reviewer_scope: RunScope, path=FILE_PATH) -> None:
         ctx = RunContext(
             deps=reviewer_scope, model=FunctionModel(lambda *_: None), usage=RunUsage(),
             run_id="review", tool_call_id="read-1",
         )
-        material = await self.service.git_read(reviewer_scope, FILE_PATH, tree=False, ctx=ctx)
+        material = await self.service.git_read(reviewer_scope, path, tree=False, ctx=ctx)
         self.assertEqual(material["content"], FILE_TEXT)
-        outcome = "accepted" if all(item.verdict == "accepted" for item in judgments) else "changes_requested"
-        await self.finish_review(reviewer_scope, ReviewOpinion(
-            outcome=outcome, reason="read the pinned change", judgments=tuple(judgments),
-        ))
+
+    async def read_and_accept(self, reviewer_scope: RunScope, judgments=()) -> None:
+        await self.read_review_file(reviewer_scope)
+        observation = ReviewOpinion(outcome="accepted", reason="read the pinned change")
+        if judgments:
+            with patch.object(self.service, "review_decision", AsyncMock(return_value=tuple(judgments))):
+                await self.finish_review(reviewer_scope, observation)
+        else:
+            await self.finish_review(reviewer_scope, observation)
 
     async def finish_review(self, scope: RunScope, opinion: ReviewOpinion) -> None:
         await self.service.opinion(scope, opinion, input_id="review")
@@ -1402,11 +1414,15 @@ class ReviewedDeliveryTests(ReviewedDelivery):
         await self.enable_external_decision()
         submission_id = await self.prepare_reviewed_delivery()
         self.transport.notes = [self.decision_note("accepted")]
-        self.transport.job_status = "running"
-
-        self.assertFalse(await self.service.advance(submission_id))
-
-        self.assertIsNone(await self.external_record(submission_id, "receipt"))
+        for status, expected in (("manual", "pending"), ("running", "running")):
+            with self.subTest(status=status):
+                self.transport.job_status = status
+                self.assertFalse(await self.service.advance(submission_id))
+                summary = await self.service.settlement(submission_id)
+                self.assertTrue(summary.pending)
+                self.assertIsNone(summary.decision_id)
+                self.assertEqual({check.name: check.state for check in summary.required_checks}["test"], expected)
+                self.assertIsNone(await self.external_record(submission_id, "receipt"))
         self.transport.job_status = "success"
         self.assertTrue(await self.service.advance(submission_id))
         receipt = await self.external_record(submission_id, "receipt")
@@ -1643,20 +1659,115 @@ class ReviewedDeliveryTests(ReviewedDelivery):
         with self.assertRaisesRegex(ValueError, "nonblank"):
             ReviewJudgment(area="technical", verdict="accepted", rationale="   ")
 
-    async def test_structured_review_missing_judgment_is_not_recorded(self):
+    async def test_structured_review_refuses_caller_verdicts(self):
         await self.enable_structured_review()
         submission_id = await self.submit()
         scope = await self.open_review(submission_id)
 
-        with self.assertRaisesRegex(ValueError, "requires one technical and one product judgment"):
+        with self.assertRaisesRegex(ValueError, "verdicts come from"):
             await self.service.opinion(
-                scope, ReviewOpinion(outcome="accepted", reason="The change looks sufficient."), input_id="review",
+                scope, ReviewOpinion(outcome="accepted", reason="The change looks sufficient.",
+                                     judgments=self.judgments()), input_id="review",
             )
 
         async with self.database.sessions() as db:
             self.assertIsNone(await db.get(AcceptanceRecord, identity(submission_id, "opinion", "review")))
         self.assertFalse(await self.service.advance(submission_id))
         self.assertEqual((self.transport.note_reads, self.transport.merge_calls), (0, 0))
+
+    async def start_synthetic_decision_broker(self):
+        gateway, key = "https://gateway.test/v1", "synthetic-virtual-key"
+        model = "typesafe/jev-1.14.0"
+        route = InferenceRoute(alias="jev", model=model, transport="litellm", protocol="decisions",
+                               decision_bound=DecisionBound(
+                                   gateway_sha256=gateway_scope(gateway), key_sha256=hashlib.sha256(key.encode()).hexdigest(),
+                                   model=model, response_model="jev-1.14.0", max_input_tokens=65536,
+                                   evidence="https://gateway.test/models",
+                               ))
+        self.settings.gateway_url, self.settings.gateway_key = gateway, SecretStr(key)
+        self.settings.model_routes.append(route)
+        self.settings.provision_models(("test", model))
+        self.settings.inference_budget = InferenceBudget(
+            max_cost_usd=Decimal(10), max_input_tokens=131072, request_bytes=131072,
+            tariffs=(RouteTariff(alias="jev", input_usd_per_million=Decimal("0.042"),
+                                output_usd_per_million=Decimal(0)),),
+        )
+        service = ProductInferenceService(self.database, SimpleNamespace(
+            taskonaut_separate_broker=False, taskonaut_runtime_role="broker", litellm_api_base=gateway,
+            litellm_api_key=key, max_concurrent_model_requests=1, max_agent_iterations=0,
+        ), None)
+        service.started = True
+        service.verify_gateway_model = AsyncMock()
+        service.slots = SimpleNamespace(
+            capacity=1, acquire=AsyncMock(return_value=object()), release_async=AsyncMock(),
+            ownership=lambda: (1, datetime.now(UTC).isoformat()),
+        )
+        self.database.product_inference = service
+        async with self.database.engine.begin() as connection:
+            real = (await connection.get_raw_connection()).driver_connection
+            await real.create_function("hashtextextended", 2, lambda _text, _seed: 1)
+            await real.create_function("pg_advisory_xact_lock", 1, lambda _lock: 1)
+
+    async def test_structured_review_pins_git_bytes_and_meters_one_decision(self):
+        await self.enable_structured_review()
+        submission_id = await self.submit()
+        scope = await self.open_review(submission_id)
+        await self.start_synthetic_decision_broker()
+        opinion = ReviewOpinion(outcome="changes_requested", reason="Unauthenticated model note.")
+        with self.assertRaisesRegex(PermissionError, "requires a pinned Git observation"):
+            await self.service.opinion(scope, opinion, input_id="review")
+        await self.read_review_file(scope)
+        sent = []
+
+        async def decide(_transport, request):
+            sent.append(json.loads(request.content))
+            answers = [{
+                "type": "choice", "name": area, "choice": "accepted", "confidence": 0.9,
+                "probabilities": [{"value": "accepted", "probability": 0.9},
+                                  {"value": "changes_requested", "probability": 0.1}],
+            } for area in ("technical", "product")]
+            payload = {"answers": answers, "model": "jev-1.14.0", "usage": {
+                "input_tokens": 100, "input_tokens_details": {"cache_write_tokens": 0, "cached_tokens": 0},
+                "output_tokens": 31, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 131,
+            }}
+            return httpx2.Response(200, headers={
+                "content-type": "application/json", "x-litellm-response-cost": "0.0000042",
+            }, stream=httpx2.ByteStream(json.dumps(payload).encode()))
+
+        with patch.object(httpx2.AsyncHTTPTransport, "handle_async_request", decide):
+            await self.service.opinion(scope, opinion, input_id="review")
+            with self.assertRaisesRegex(PermissionError, "evidence is closed"):
+                await self.read_review_file(scope, "src/second.py")
+            async with self.database.sessions() as db:
+                dispatch = await db.get(AcceptanceDispatch, submission_id)
+                assert dispatch is not None
+                judge = replace(scope, model="jev")
+                key = self.service.review_decision_identity(submission_id, scope.turn_id)
+                forged = {**sent[0], "input": sent[0]["input"].replace(HEAD, NEW)}
+                with self.assertRaisesRegex(PermissionError, "does not match the retained material"):
+                    await self.service.authorize_review_decision(db, judge, dispatch, forged, key, 1)
+                with self.assertRaisesRegex(PermissionError, "not the assigned operation"):
+                    await self.service.authorize_review_decision(db, judge, dispatch, sent[0], key, 2)
+            await self.finish_review(scope, opinion.model_copy(update={"reason": "A different Flash note."}))
+        self.assertEqual(len(sent), 1)
+        wire = sent[0]
+        self.assertEqual([x["name"] for x in wire["questions"]], ["technical", "product"])
+        state = json.loads(wire["input"])
+        self.assertEqual(state["candidate"]["subject"]["sha"], HEAD)
+        self.assertEqual(state["git_observations"][0]["result"]["content"], FILE_TEXT)
+        self.assertNotIn(opinion.reason, wire["input"])
+        async with self.database.sessions() as db:
+            charges = (await db.scalars(select(ProductInferenceRequest))).all()
+            self.assertEqual(len(charges), 1)
+            self.assertEqual((charges[0].model, charges[0].cost_source), ("jev", "response_header"))
+            self.assertEqual(Decimal(charges[0].cost_usd), Decimal("0.0000042"))
+        self.assertFalse(await self.service.advance(submission_id))
+        pending = await self.service.settlement(submission_id)
+        self.assertEqual([gap.code for gap in pending.gaps], ["external_decision_pending"])
+        self.assertIsNone(pending.decision_id)
+        self.assertEqual([(item.area, item.verdict) for item in pending.review_judgments],
+                         [("technical", "accepted"), ("product", "accepted")])
+        self.assertEqual(self.transport.merge_calls, 0)
 
     async def test_structured_review_negative_part_is_failed_without_human_note(self):
         await self.enable_structured_review()
@@ -1686,6 +1797,14 @@ class ReviewedDeliveryTests(ReviewedDelivery):
 
         self.assertFalse(await self.service.advance(submission_id))
         self.assertIsNone(await self.final_acceptance(submission_id))
+        pending = await self.service.settlement(submission_id)
+        self.assertTrue(pending.pending)
+        self.assertIsNone(pending.decision_id)
+        self.assertEqual([gap.code for gap in pending.gaps], ["external_decision_pending"])
+        self.assertEqual(pending.review_judgments, self.judgments())
+        self.assertEqual([(check.name, check.state) for check in pending.required_checks],
+                         [("extra", "success"), ("test", "success")])
+        self.assertEqual(self.transport.merge_calls, 0)
         self.transport.notes = [self.decision_note("accepted")]
         self.assertTrue(await self.service.advance(submission_id))
 

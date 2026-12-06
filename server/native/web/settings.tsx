@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from "react"
+import { FilePicker, type FilePickerHandle } from "./file-picker"
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { Button, Checkbox, DataTable, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, ErrorState, Input, TextField, Textarea, type DataTableColumn, type DataTableLabels, type TableSort } from "@piping-space/ui"
-import { AlertTriangle, ArrowRight, CalendarClock, ChevronRight, Gauge, GitBranch, KeyRound, Link2, LockKeyhole, MessageSquare, Pencil, Plus, RefreshCw, Search, Shield, SlidersHorizontal, FileText, Trash2, Users, Wallet, X } from "lucide-react"
+import { AlertTriangle, ArrowRight, Ban, CalendarClock, ChevronRight, Eye, Gauge, GitBranch, KeyRound, Link2, LockKeyhole, MessageSquare, Palette, Pencil, Plus, RefreshCw, Search, Shield, SlidersHorizontal, FileText, Trash2, Users, Wallet, X } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import { Switch } from "@/components/ui/switch"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ApiError, csrfToken } from "./api"
 import { createConnection, listConnections, listSessions, updateConnection, type ConnectionInputWritable, type ConnectionPolicy, type ConnectionView } from "./generated/api"
@@ -11,17 +13,17 @@ import { ProductAutomationsPage } from "./product-automations"
 import { onceUtcInput, onceUtcInstant } from "./product-automation-data"
 import { listSettingsInputChannels, listSettingsUsers, updateProductUserRole, type ProductDirectoryUser, type SettingsAccount } from "./generated/api"
 import {
-  checkPersonalSlack, connectExistingGitHubApp, createPersonalSlack, disconnectPersonalSlack, getMe, getPersonalSlack, listGitHubRepositories,
-  renamePersonalSlack, selectGitHubRepositories, startGitHubConnection, startPersonalSlackOAuth,
-  type PersonalSlackCatalog, type PersonalSlackInstance,
+  connectExistingGitHubApp, listGitHubRepositories,
+  selectGitHubRepositories, startGitHubConnection,
 } from "./generated/api"
 import { useDocumentTitle } from "./brand"
-import { ProductList, ProductListCount, ProductListEmpty, ProductListRow, ProductRunHistory, ProductStatus, automationRunTone, automationStatusValue, connectionStatus, credentialStatus, personalSlackStatus, settingsAutomationCondition } from "./product-list"
+import { ProductList, ProductListCount, ProductListEmpty, ProductListRow, ProductRunHistory, ProductStatus, automationRunTone, automationStatusValue, connectionStatus, credentialStatus, settingsAutomationCondition } from "./product-list"
 import { automationRunStatus } from "./automation-helpers.js"
 import { LanguageSelector } from "./language-selector"
 import { formatDate, formatNumber, InterfaceError, t, useI18n } from "./i18n"
 import type { GeneralPreferences } from "./general-preferences"
 import { rumConsent, setRumConsent } from "./rum"
+import { notificationSupportState, setNotificationsEnabled, type NotificationSupportState } from "./browser-notifications"
 import {
   checkOrganizationConnection, connectOrganizationConnection, createConnectionInstance, createCredential,
   disconnectOrganizationConnection, getProductSkill, listConnectionTypes, listCredentials, listOrganizationConnections,
@@ -40,8 +42,8 @@ import { listHistorySessions, type HistorySessionList, type SourcedHistorySessio
 import "./settings.css"
 import { errorText, useMutation, useResource, type Resource } from "./settings-state"
 import {
-  accountSettingsBody, apiConnectionBody, isScopedProvider, kubernetesConnectionBody, kubernetesKinds, MAX_PRIVATE_KEY_BYTES,
-  planfixConnectionBody, planfixProjectNumbers, planfixSettingsBody, sshConnectionBody, sshSettingsBody,
+  accountSettingsBody, apiConnectionBody, credentialReplacementSettings, isScopedProvider, kubernetesConnectionBody, kubernetesKinds, MAX_PRIVATE_KEY_BYTES,
+  planfixConnectionBody, planfixProjectNumbers, planfixSettingsBody, productConnectionInitialState, sshConnectionBody, sshSettingsBody,
   type KubernetesKind, type ScopedProvider,
 } from "./connection-enrollment"
 import { connectionProviderLabel } from "./connection-instances"
@@ -49,7 +51,7 @@ import { AgentGraphsPage } from "./agent-graphs"
 import { AgentGraphSelectionControl, AgentGraphSelectionNotice, loadGraphChoices, useAgentGraphSelection } from "./agent-graph-selection"
 import type { GraphChoice } from "./agent-graph-selection-state"
 import { connectionViews, settingsNavigation, settingsPageTarget, type SettingsPageId, type SettingsSection } from "./settings-navigation"
-import { BrandPreview } from "./brand-picker"
+import { AppearancePage, BrandPreview } from "./brand-picker"
 
 type SettingsUser = { id: string; name: string; role: string; individual?: boolean }
 type SettingsPageProps = { user: SettingsUser; page: string; productMode?: "standalone" | "existing"; onNavigate: (page: string) => void; onStartChat: (privateChat: boolean) => void; onPreferences: (preferences: Partial<GeneralPreferences>) => void }
@@ -85,7 +87,7 @@ type FormValues = Record<string, string | number | boolean>
 type Field = { name: string; label: string; type?: "text" | "password" | "textarea" | "select" | "checkbox" | "number" | "url"; required?: boolean; hint?: string; options?: Option[]; disabled?: boolean; min?: number; max?: number; minLength?: number; maxLength?: number; pattern?: string }
 
 const sectionIcons: Record<SettingsPageId, LucideIcon> = {
-  general: SlidersHorizontal, authentication: LockKeyhole, "agent-graphs": GitBranch, skills: FileText,
+  general: SlidersHorizontal, appearance: Palette, authentication: LockKeyhole, "agent-graphs": GitBranch, skills: FileText,
   automations: CalendarClock, connections: Link2,
   secrets: KeyRound, users: Users, performance: Gauge, usage: Wallet,
 }
@@ -145,10 +147,11 @@ function Toolbar({ search, setSearch, count: total, resource, filter, action, se
   filter?: React.ReactNode; action?: React.ReactNode; searchLabel?: string; searchPlaceholder?: string
 }) {
   const { t } = useI18n()
+  const input = useRef<HTMLInputElement>(null)
   const label = searchLabel ?? t("settings.searchList"), placeholder = searchPlaceholder ?? t("settings.searchPlaceholder")
   return <div className="ns-toolbar">
-    <div className="ns-search"><Search size={16} aria-hidden="true" /><TextField label={label} type="search" aria-label={label} placeholder={placeholder} value={search} onChange={event => setSearch(event.target.value)} />
-      {search && <Button type="button" variant="ghost" size="icon-sm" aria-label={t("settings.clearSearch")} onClick={() => setSearch("")}><X /></Button>}</div>
+    <div className="ns-search ns-search-clearable"><Search size={16} aria-hidden="true" /><TextField ref={input} label={label} type="search" aria-label={label} placeholder={placeholder} value={search} onChange={event => setSearch(event.target.value)} />
+      {search && <Button type="button" variant="ghost" size="icon-sm" aria-label={t("settings.clearSearch")} onClick={() => { setSearch(""); input.current?.focus() }}><X /></Button>}</div>
     {filter}{total !== undefined && <ProductListCount shown={total} />}
     <Button type="button" variant="outline" disabled={resource.loading} onClick={resource.refresh} aria-label={t("settings.refreshSettings")}><RefreshCw size={16} /><span>{t("automation.refresh")}</span></Button>
     {action}
@@ -194,6 +197,26 @@ function useTableLabels(): DataTableLabels {
     pagination: t("table.pagination"), selectPage: t("table.selectPage"),
     selectRow: row => t("table.selectRow", { row }),
   }
+}
+
+/** One action markup for every settings table: the label stays whole on wide
+ *  tables, collapses to a 44px named icon on a constrained table area, and the
+ *  accessible name remains the trigger for the tooltip and screen readers. */
+function RowAction({ name, label, icon: Icon, onClick, variant = "outline" }: {
+  name: string; label?: string; icon: LucideIcon; onClick: () => void; variant?: "outline" | "ghost"
+}) {
+  return <Tooltip>
+    <TooltipTrigger asChild>
+      <Button size={label ? "sm" : "icon-sm"} variant={variant} className="ns-row-action" aria-label={name} onClick={onClick}>
+        <Icon aria-hidden="true" />{label && <span className="ns-row-action-label">{label}</span>}
+      </Button>
+    </TooltipTrigger>
+    <TooltipContent sideOffset={6} collisionPadding={8}>{name}</TooltipContent>
+  </Tooltip>
+}
+
+function RowActions({ children }: { children: React.ReactNode }) {
+  return <div className="ns-row-actions">{children}</div>
 }
 
 function Editor({ title, description, fields, initial, onSave, onClose, submitLabel, canSave = true, children, confirmSave }: {
@@ -258,8 +281,10 @@ function SkillsPage({ user }: { user: SettingsUser }) {
       { id: "scope", header: t("settings.scope"), cell: row => scopeLabel(row.scope) },
       { id: "updated", header: t("settings.updated"), cell: row => dateTime(row.updated_at) },
     ]
-    if (hasActions) columns.push({ id: "actions", header: t("settings.actions"), align: "end", cell: row => <div className="ns-row-actions">{row.editable && data.capabilities?.update && <Button className="ns-icon-action" variant="outline" size="sm" onClick={() => setEditor(row)} aria-label={t("settings.editNamed", { name: row.name })}><Pencil /><span>{t("settings.edit")}</span></Button>}
-      {row.editable && data.capabilities?.delete && <Button variant="ghost" size="icon-sm" aria-label={t("settings.deleteNamed", { name: row.name })} onClick={() => setRemove(row)}><Trash2 /></Button>}</div> })
+    if (hasActions) columns.push({ id: "actions", header: t("settings.actions"), align: "end", cell: row => <RowActions>
+      {row.editable && data.capabilities?.update && <RowAction name={t("settings.editNamed", { name: row.name })} label={t("settings.edit")} icon={Pencil} onClick={() => setEditor(row)} />}
+      {row.editable && data.capabilities?.delete && <RowAction name={t("settings.deleteNamed", { name: row.name })} icon={Trash2} variant="ghost" onClick={() => setRemove(row)} />}
+    </RowActions> })
     return <><CapabilityNote {...data} />
       <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource} searchLabel={t("settings.searchSkills")} searchPlaceholder={t("settings.searchSkillsPlaceholder")} filter={<Choice label={t("settings.skillScope")} value={scope} onChange={setScope} options={scopeOptions()} />}
         action={data.capabilities?.create && <Button onClick={() => setEditor("new")}><Plus />{t("settings.newSkill")}</Button>} />
@@ -304,8 +329,10 @@ function SecretsPage({ user }: { user: SettingsUser }) {
           { id: "scope", header: t("settings.scope"), cell: row => scopeLabel(row.scope) },
           { id: "value", header: t("settings.value"), cell: () => <span aria-label={t("settings.valueHidden")}>••••••••</span> },
           { id: "updated", header: t("settings.updated"), cell: row => dateTime(row.updated_at) },
-          { id: "actions", header: t("settings.actions"), align: "end", cell: row => <div className="ns-row-actions">{editable(row) && data.capabilities?.update && <Button variant="outline" size="sm" aria-label={t("settings.editNamed", { name: row.name })} onClick={() => setEditor(row)}><Pencil /><span>{t("settings.edit")}</span></Button>}
-            {editable(row) && data.capabilities?.delete && <Button variant="ghost" size="icon-sm" aria-label={t("settings.deleteNamed", { name: row.name })} onClick={() => setRemove(row)}><Trash2 /></Button>}</div> },
+          { id: "actions", header: t("settings.actions"), align: "end", cell: row => <RowActions>
+            {editable(row) && data.capabilities?.update && <RowAction name={t("settings.editNamed", { name: row.name })} label={t("settings.edit")} icon={Pencil} onClick={() => setEditor(row)} />}
+            {editable(row) && data.capabilities?.delete && <RowAction name={t("settings.deleteNamed", { name: row.name })} icon={Trash2} variant="ghost" onClick={() => setRemove(row)} />}
+          </RowActions> },
         ]} empty={null} />
         : <Empty filtered={Boolean(search) || scope !== "all"} noun="secrets" onClear={() => { setSearch(""); setScope("all") }} description={t("settings.secretsEmptyHelp")} action={data.capabilities?.create ? <Button onClick={() => setEditor("new")}><Plus />{t("settings.addSecret")}</Button> : undefined} />}
       {editor && <Editor title={editor === "new" ? t("settings.addSecret") : t("settings.editSecret")} description={t("settings.secretStorageHelp")} initial={editor === "new" ? { name: "", description: "", scope: "personal", value: "" } : { name: editor.name, description: editor.description, scope: editor.scope, value: "" }} fields={[
@@ -332,19 +359,25 @@ export function ProductSecretRows({ secrets, providers, capabilities, onEdit, on
 }) {
   const { t } = useI18n()
   const labels = useTableLabels()
-  return <DataTable<CredentialSecretMetadata> className="ns-registry-table ns-credentials-table" label={t("settings.savedCredentials")} labels={labels} rows={secrets} rowKey={secret => secret.id} empty={null} columns={[
+  const canEdit = (secret: CredentialSecretMetadata) => Boolean(capabilities?.update && secret.can_manage && secret.format !== "aws-sso" && onEdit)
+  const canRevoke = (secret: CredentialSecretMetadata) => Boolean(capabilities?.delete && secret.can_manage && onRevoke)
+  const columns: DataTableColumn<CredentialSecretMetadata>[] = [
     { id: "credential", header: t("settings.credential"), cell: secret => <><strong>{secret.label}</strong><small>{secret.provider === "generic" ? secret.name : providers.find(provider => provider.id === secret.provider)?.name || secret.provider}</small>
       <small>{secret.scope === "organization" ? t("settings.organization") : t("settings.personal")} · {secret.lifetime === "session" || secret.scope === "session" ? t("settings.thisSession") : t("settings.futureSessions")} · {secret.format === "aws-sso" ? t("settings.awsSsoLogin") : secret.format === "file" ? t("settings.credentialFile") : secret.provider === "generic" ? t("settings.environmentVariables") : t("settings.providerAccess")} · {t("settings.addedAt", { date: dateTime(secret.created_at) })}{secret.expires_at && <> · {t("settings.expiresAt", { date: dateTime(secret.expires_at) })}</>}</small>
+      {secret.format === "aws-sso" && <small>{t("settings.ssoRenewalHelp")}</small>}
     </> },
     { id: "scope", header: t("settings.scope"), cell: secret => secret.scope === "organization" ? t("settings.organization") : t("settings.personal") },
     { id: "lifetime", header: t("settings.lifetime"), cell: secret => <>{secret.lifetime === "session" || secret.scope === "session" ? t("settings.thisSession") : t("settings.futureSessions")}{secret.expires_at && <small>{t("settings.expiresAt", { date: dateTime(secret.expires_at) })}</small>}</> },
     { id: "status", header: t("settings.status"), cell: secret => <ProductStatus value={credentialStatus(secret.status, ({ active: t("settings.active"), expired: t("settings.expired"), invalid: t("settings.needsUpdating"), revoked: t("settings.revoked") } as Record<string, string>))} /> },
     { id: "value", header: t("settings.value"), cell: () => <span aria-label={t("settings.valueHidden")}>••••••••</span> },
-    { id: "actions", header: t("settings.actions"), align: "end", cell: secret => <><div className="ns-row-actions">
-      {capabilities?.update && secret.can_manage && secret.format !== "aws-sso" && onEdit && <Button variant="outline" size="sm" aria-label={t("settings.editNamed", { name: secret.label })} onClick={() => onEdit(secret)}><Pencil /><span>{t("settings.edit")}</span></Button>}
-      {capabilities?.delete && secret.can_manage && onRevoke && <Button variant="ghost" size="sm" aria-label={t("settings.revokeNamed", { name: secret.label })} onClick={() => onRevoke(secret)}>{t("settings.revokeAccess")}</Button>}
-    </div>{secret.format === "aws-sso" && <small>{t("settings.ssoRenewalHelp")}</small>}</> },
-  ]} />
+  ]
+  if (secrets.some(secret => canEdit(secret) || canRevoke(secret))) columns.push(
+    { id: "actions", header: t("settings.actions"), align: "end", cell: secret => <RowActions>
+      {canEdit(secret) && <RowAction name={t("settings.editNamed", { name: secret.label })} label={t("settings.edit")} icon={Pencil} onClick={() => onEdit?.(secret)} />}
+      {canRevoke(secret) && <RowAction name={t("settings.revokeNamed", { name: secret.label })} label={t("settings.revokeAccess")} icon={Trash2} variant="ghost" onClick={() => onRevoke?.(secret)} />}
+    </RowActions> },
+  )
+  return <DataTable<CredentialSecretMetadata> className="ns-registry-table ns-credentials-table" label={t("settings.savedCredentials")} labels={labels} rows={secrets} rowKey={secret => secret.id} empty={null} columns={columns} />
 }
 type CredentialRootSession = Pick<SourcedHistorySession, "id" | "source" | "title" | "parent_session_id" | "deleted" | "deleting">
 /** One page of session-lifetime credential roots from the history listing. */
@@ -429,7 +462,7 @@ function ProductCredentialEditor({ user, inventory, existing, onePassword, onClo
   })
   const [expiry, setExpiry] = useState(onceUtcInput(existing?.expires_at || null))
   const [variables, setVariables] = useState<{ key: string; value: string; id: string }[]>([{ key: onePassword ? "OP_SERVICE_ACCOUNT_TOKEN" : "", value: "", id: crypto.randomUUID() }])
-  const file = useRef<HTMLInputElement>(null)
+  const file = useRef<FilePickerHandle>(null)
   const [cursor, setCursor] = useState<string | null>(null), [savedRoots, setSavedRoots] = useState<CredentialRootSession[]>([])
   const roots = useHistoryRoots(draft.lifetime === "session", cursor)
   useEffect(() => { if (roots.error) setSavedRoots([]) }, [roots.error])
@@ -457,7 +490,7 @@ function ProductCredentialEditor({ user, inventory, existing, onePassword, onClo
         } else value = ""
       }
       if (generic && draft.format === "file") {
-        const selected = file.current?.files?.[0]
+        const selected = file.current?.input?.files?.[0]
         if (selected && selected.size > 131072) throw new InterfaceError("settings.credentialFileSize")
         value = selected ? await selected.text() : ""
         if (value.includes("\0")) throw new InterfaceError("settings.credentialFileEncoding")
@@ -474,7 +507,7 @@ function ProductCredentialEditor({ user, inventory, existing, onePassword, onClo
       if (!supportedScopes.includes(draft.scope) || (draft.scope === "organization" && user.role !== "admin")) throw new InterfaceError("settings.credentialScopeDenied")
       if (!inventory.capabilities?.lifetimes.includes(draft.lifetime)) throw new InterfaceError("settings.credentialLifetimeUnsupported")
       await save()
-    }, () => { setDraft(previous => ({ ...previous, value: "" })); setVariables([]); if (file.current) file.current.value = ""; onSaved(); onClose() }) }}>
+    }, () => { setDraft(previous => ({ ...previous, value: "" })); setVariables([]); file.current?.clear(); onSaved(); onClose() }) }}>
       {onePassword && <p className="ns-help">{t("settings.onePasswordHelp")}</p>}
       <div className="ns-field"><label htmlFor={`${id}-provider`}>{t("connections.service")}</label><Choice id={`${id}-provider`} label={t("settings.credentialService")} value={draft.provider} disabled={mutation.busy || Boolean(existing) || Boolean(onePassword)} options={inventory.providers.map(item => ({ value: item.id, label: item.name }))} onChange={value => { const selected = inventory.providers.find(item => item.id === value); if (!selected) return; change({ provider: selected.id, value: "", name: "", format: "env", env_var: "" }); setVariables([{ key: "", value: "", id: crypto.randomUUID() }]) }} /></div>
       {setup && <a className="ns-link" href={setup} target="_blank" rel="noreferrer">{t("settings.providerSetupGuide")}</a>}
@@ -484,7 +517,7 @@ function ProductCredentialEditor({ user, inventory, existing, onePassword, onClo
         <div className="ns-field"><label htmlFor={`${id}-format`}>{t("settings.credentialFormat")}</label><Choice id={`${id}-format`} label={t("settings.credentialFormat")} value={draft.format} disabled={mutation.busy || Boolean(existing) || Boolean(onePassword)} onChange={value => { change({ format: value as "env" | "file", value: "" }); setVariables([{ key: "", value: "", id: crypto.randomUUID() }]) }} options={[{ value: "env", label: t("settings.environmentVariables") }, { value: "file", label: t("settings.credentialFile") }]} /></div>
         {draft.format === "file" ? <>
           <div className="ns-field"><label htmlFor={`${id}-envvar`}>{t("settings.filePathVariable")}</label><Input id={`${id}-envvar`} required maxLength={128} pattern="[A-Z_][A-Z0-9_]*" disabled={mutation.busy || Boolean(existing)} value={draft.env_var} onChange={event => change({ env_var: event.target.value })} /></div>
-          <div className="ns-field"><label htmlFor={`${id}-file`}>{existing ? t("settings.replacementCredentialFile") : t("settings.credentialFile")}</label><Input id={`${id}-file`} ref={file} type="file" required={!existing} disabled={mutation.busy} /><p className="ns-field-hint">{t("settings.credentialFileHelp")}</p></div>
+          <div className="ns-field"><FilePicker id={`${id}-file`} label={existing ? t("settings.replacementCredentialFile") : t("settings.credentialFile")} ref={file} required={!existing} disabled={mutation.busy} /><p className="ns-field-hint">{t("settings.credentialFileHelp")}</p></div>
         </> : <fieldset className="ns-fields"><legend>{existing ? t("settings.replacementVariables") : t("settings.environmentVariables")}</legend>
           {variables.map((variable, index) => <div className="ns-credential-variable" key={variable.id}>
             <div className="ns-field"><label htmlFor={`${id}-key-${index}`}>{t("settings.variableName")}</label><Input id={`${id}-key-${index}`} value={variable.key} maxLength={128} autoComplete="off" disabled={mutation.busy || Boolean(onePassword)} onChange={event => setVariables(previous => previous.map(item => item.id === variable.id ? { ...item, key: event.target.value } : item))} /></div>
@@ -523,7 +556,7 @@ export function ProductSkillRows({ skills, onView }: { skills: ProductSkillSumma
     { id: "name", header: t("settings.name"), cell: skill => <><strong>{skill.name}</strong>{skill.archived && <ProductStatus value={{ tone: "disabled", label: t("settings.archived") }} />}<small>{skill.scope === "organization" ? t("settings.organization") : t("settings.personal")} · {skill.description}</small><small>{t("settings.skillReference", { reference: skill.reference, date: dateTime(skill.updated_at) })}</small></> },
     { id: "scope", header: t("settings.scope"), cell: skill => skill.scope === "organization" ? t("settings.organization") : t("settings.personal") },
     { id: "updated", header: t("settings.updated"), cell: skill => dateTime(skill.updated_at) },
-    { id: "actions", header: t("settings.actions"), align: "end", cell: skill => <Button size="sm" variant="outline" aria-label={t("settings.viewSkillNamed", { name: skill.name })} onClick={() => onView(skill)}>{t("settings.viewInstructions")}</Button> },
+    { id: "actions", header: t("settings.actions"), align: "end", cell: skill => <RowActions><RowAction name={t("settings.viewSkillNamed", { name: skill.name })} label={t("settings.viewInstructions")} icon={FileText} onClick={() => onView(skill)} /></RowActions> },
   ]} />
 }
 function ProductSkillDialog({ skill, onClose }: { skill: ProductSkillSummary; onClose: () => void }) {
@@ -541,54 +574,136 @@ function ProductSkillDialog({ skill, onClose }: { skill: ProductSkillSummary; on
 }
 function ProductSkillsPage() {
   const { t } = useI18n()
-  const [archived, setArchived] = useState(false), [search, setSearch] = useState(""), [scope, setScope] = useState("all")
-  const [pages, setPages] = useState(1), [revision, setRevision] = useState(0)
-  const [state, setState] = useState<{ archived: boolean; data?: ProductSkillLibrary; loading: boolean; error: unknown }>({ archived, loading: true, error: null })
+  const [archived, setArchived] = useState(false), [search, setSearch] = useState(""), [debouncedSearch, setDebouncedSearch] = useState("")
+  const [scope, setScope] = useState<"all" | "personal" | "organization">("all")
+  const [revision, setRevision] = useState(0)
+  const [state, setState] = useState<{
+    queryKey: string; data?: ProductSkillLibrary; loading: boolean; loadingMore: boolean; error: unknown; loadMoreError: unknown
+  }>({ queryKey: "", loading: true, loadingMore: false, error: null, loadMoreError: null })
   const [selected, setSelected] = useState<ProductSkillSummary | null>(null)
+  const generation = useRef(0)
+  const loadMoreController = useRef<AbortController | null>(null)
   useEffect(() => {
+    const trimmed = search.trim()
+    if (!trimmed) { setDebouncedSearch(""); return }
+    const timer = setTimeout(() => setDebouncedSearch(trimmed), 200)
+    return () => clearTimeout(timer)
+  }, [search])
+  const queryKey = JSON.stringify([archived, debouncedSearch, scope])
+  useEffect(() => {
+    loadMoreController.current?.abort()
+    loadMoreController.current = null
+    const version = ++generation.current
     const controller = new AbortController()
-    setState(previous => ({ archived, data: previous.archived === archived ? previous.data : undefined, loading: true, error: "" }))
+    const requestAuth = csrfToken()
+    setState(previous => ({
+      queryKey,
+      data: previous.queryKey === queryKey ? previous.data : undefined,
+      loading: true,
+      loadingMore: false,
+      error: null,
+      loadMoreError: null,
+    }))
     void (async () => {
       try {
-        let offset = 0, result: ProductSkillLibrary | undefined
-        const rows = new Map<string, ProductSkillSummary>()
-        for (let page = 0; page < pages; page++) {
-          const { data: next } = await listProductSkills({ query: { archived, limit: 100, offset }, signal: controller.signal })
-          if (controller.signal.aborted) return
-          if (next.source !== "canonical") throw new Error("invalid-skill-source")
-          for (const skill of next.skills) rows.set(skill.id, skill)
-          result = { ...next, skills: [...rows.values()] }
-          if (!next.has_more || next.next_offset === null || next.next_offset <= offset) break
-          offset = next.next_offset
+        const { data: next } = await listProductSkills({
+          query: { archived, limit: 100, offset: 0, q: debouncedSearch || undefined, scope },
+          signal: controller.signal,
+        })
+        if (controller.signal.aborted || version !== generation.current || csrfToken() !== requestAuth) return
+        if (next.source !== "canonical") throw new Error("invalid-skill-source")
+        setState({ queryKey, data: next, loading: false, loadingMore: false, error: null, loadMoreError: null })
+      } catch (reason) {
+        if (!controller.signal.aborted && version === generation.current && csrfToken() === requestAuth) {
+          setState({ queryKey, loading: false, loadingMore: false, error: reason, loadMoreError: null })
+          setSelected(null)
         }
-        if (!controller.signal.aborted) setState({ archived, data: result, loading: false, error: "" })
-      } catch (reason) { if (!controller.signal.aborted) { setState({ archived, loading: false, error: reason }); setSelected(null) } }
+      }
     })()
-    return () => controller.abort()
-  }, [archived, pages, revision])
-  const resource: Resource<ProductSkillLibrary> = {
-    data: state.archived === archived ? state.data : undefined, loading: state.archived !== archived || state.loading,
-    error: state.archived === archived && state.error ? state.error instanceof Error && state.error.message === "invalid-skill-source" ? t("settings.skillsLoadFailed") : errorText(state.error) : "", refresh: () => setRevision(value => value + 1),
+    return () => { controller.abort(); loadMoreController.current?.abort(); ++generation.current }
+  }, [archived, debouncedSearch, scope, queryKey, revision])
+  async function loadMore() {
+    const currentData = state.queryKey === queryKey ? state.data : undefined
+    if (!currentData?.has_more || currentData.next_offset === null || state.loading || state.loadingMore) return
+    const nextOffset = currentData.next_offset
+    const version = generation.current
+    const requestAuth = csrfToken()
+    loadMoreController.current?.abort()
+    const controller = new AbortController()
+    loadMoreController.current = controller
+    setState(previous => previous.queryKey === queryKey ? { ...previous, loadingMore: true, loadMoreError: null } : previous)
+    try {
+      const { data: next } = await listProductSkills({
+        query: { archived, limit: 100, offset: nextOffset, q: debouncedSearch || undefined, scope },
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted || version !== generation.current || csrfToken() !== requestAuth) return
+      if (next.source !== "canonical") throw new Error("invalid-skill-source")
+      setState(previous => {
+        if (previous.queryKey !== queryKey || !previous.data) return previous
+        const rows = new Map<string, ProductSkillSummary>(previous.data.skills.map(skill => [skill.id, skill]))
+        for (const skill of next.skills) rows.set(skill.id, skill)
+        const hasMore = Boolean(next.has_more && next.next_offset !== null && next.next_offset > nextOffset)
+        return {
+          ...previous,
+          data: { ...next, skills: [...rows.values()], has_more: hasMore, next_offset: hasMore ? next.next_offset : null },
+          loadingMore: false,
+          loadMoreError: null,
+        }
+      })
+    } catch (reason) {
+      if (!controller.signal.aborted && version === generation.current && csrfToken() === requestAuth) {
+        // Keep already-loaded partial results visible on continuation failure; clear only on 401/403.
+        const denied = reason instanceof ApiError && [401, 403].includes(reason.status)
+        if (denied) {
+          setState({ queryKey, loading: false, loadingMore: false, error: reason, loadMoreError: null })
+          setSelected(null)
+        } else {
+          setState(previous => previous.queryKey === queryKey ? { ...previous, loadingMore: false, loadMoreError: reason } : previous)
+        }
+      }
+    }
   }
-  return <LoadState resource={resource}>{data => {
-    if (data.capabilities?.read !== true) return <ProductListEmpty kind="unavailable" title={t("settings.skillsUnavailable")} description={data.note || t("settings.skillsLoadFailed")}
-      action={<Button variant="outline" onClick={resource.refresh}>{t("settings.tryAgain")}</Button>} />
-    const rows = data.skills.filter(row => contains(search, row.name, row.description, row.reference) && (scope === "all" || row.scope === scope))
-    return <><p className="ns-help">{t("settings.skillChatHelp")}</p>
-      <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource} searchLabel={t("settings.searchSkills")} searchPlaceholder={t("settings.searchSkillsPlaceholder")}
-        filter={<Choice label={t("settings.skillScope")} value={scope} onChange={setScope} options={[{ value: "all", label: t("settings.allScopes") }, { value: "personal", label: t("settings.personal") }, { value: "organization", label: t("settings.organization") }]} />} />
-      <label className="check-label"><Checkbox checked={archived} onChange={event => { setArchived(event.target.checked); setPages(1); setSelected(null) }} />{t("settings.includeArchivedSkills")}</label>
-      {rows.length ? <ProductSkillRows skills={rows} onView={setSelected} /> : <Empty filtered={Boolean(search) || scope !== "all"} noun="skills" onClear={() => { setSearch(""); setScope("all") }} />}
-      {data.has_more && <><p className="ns-muted">{t("settings.moreSkills")}</p><Button variant="outline" disabled={resource.loading} onClick={() => setPages(value => value + 1)}>{t("settings.loadMoreSkills")}</Button></>}
-      {selected && <ProductSkillDialog skill={selected} onClose={() => setSelected(null)} />}
-    </>
-  }}</LoadState>
+  const activeData = state.queryKey === queryKey ? state.data : undefined
+  const loading = state.queryKey !== queryKey || state.loading
+  const loadError = state.queryKey === queryKey && state.error
+    ? state.error instanceof Error && state.error.message === "invalid-skill-source" ? t("settings.skillsLoadFailed") : errorText(state.error)
+    : ""
+  const refresh = () => setRevision(value => value + 1)
+  const resource: Resource<ProductSkillLibrary> = { data: activeData, loading, error: loadError, refresh }
+  const rows = activeData?.skills ?? []
+  const filtered = Boolean(debouncedSearch) || scope !== "all"
+  if (activeData && activeData.capabilities?.read !== true) {
+    return <ProductListEmpty kind="unavailable" title={t("settings.skillsUnavailable")} description={activeData.note || t("settings.skillsLoadFailed")}
+      action={<Button variant="outline" onClick={refresh}>{t("settings.tryAgain")}</Button>} />
+  }
+  return <><p className="ns-help">{t("settings.skillChatHelp")}</p>
+    <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource} searchLabel={t("settings.searchSkills")} searchPlaceholder={t("settings.searchSkillsPlaceholder")}
+      filter={<Choice label={t("settings.skillScope")} value={scope} onChange={value => { if (value === "all" || value === "personal" || value === "organization") { setScope(value); setSelected(null) } }} options={[{ value: "all", label: t("settings.allScopes") }, { value: "personal", label: t("settings.personal") }, { value: "organization", label: t("settings.organization") }]} />} />
+    <label className="check-label"><Checkbox checked={archived} onChange={event => { setArchived(event.target.checked); setSelected(null) }} />{t("settings.includeArchivedSkills")}</label>
+    {loading && <p className="ns-muted" role="status">{debouncedSearch ? t("settings.searchingSkills") : t("settings.loading")}</p>}
+    {loadError ? <ProductListEmpty kind="unavailable" title={t("settings.skillsUnavailable")} description={loadError} action={<Button variant="outline" onClick={refresh}>{t("settings.tryAgain")}</Button>} />
+      : activeData && <>
+        {rows.length ? <ProductSkillRows skills={rows} onView={setSelected} />
+          : !loading && <Empty filtered={filtered} noun="skills" onClear={() => { setSearch(""); setDebouncedSearch(""); setScope("all") }} />}
+        {activeData.has_more && <>
+          <p className="ns-muted" role="status">{t("settings.moreSkills")}</p>
+          {Boolean(state.loadMoreError) && <p className="ns-error" role="alert">{t("settings.loadMoreSkillsFailed")}</p>}
+          <Button variant="outline" disabled={loading || state.loadingMore} onClick={() => void loadMore()}>
+            {state.loadingMore ? t("settings.loadingMoreSkills") : t("settings.loadMoreSkills")}
+          </Button>
+        </>}
+      </>}
+    {selected && <ProductSkillDialog skill={selected} onClose={() => setSelected(null)} />}
+  </>
 }
 
 /** Providers whose credential form this page owns; a provider outside it needs configured OAuth. */
 const productCredentialProviders: readonly string[] = ["github", "gitlab", "youtrack", "ironrag", "piping", "sonarqube", "glitchtip", "planfix", "linear", "notion", "slack"]
 /** Providers whose non-secret connection settings can be edited after enrollment. */
 const editableConnectionSettings: readonly string[] = ["gitlab", "youtrack", "ironrag", "piping", "sonarqube", "glitchtip", "planfix", "ssh", "kubernetes", "api"]
+const glitchtipProjectsEmpty = (settings?: ConnectionSettings | null) => settings?.project_refs?.length === 0
+
 export function connectionSettingsRows(provider: string, settings: ConnectionSettings): { label: string; value: string }[] {
   const rows: { label: string; value: string }[] = []
   const add = (label: string, value: string | null | undefined, join = false) => {
@@ -608,7 +723,7 @@ export function connectionSettingsRows(provider: string, settings: ConnectionSet
     if (provider === "sonarqube") add(t("connections.allowedActions"), settings.write ? t("connections.readWrite") : t("settings.readOnly"))
   } else if (provider === "glitchtip") {
     add(t("connections.installationUrl"), settings.base_url)
-    add(t("connections.glitchtipProjects"), settings.project_refs?.join(", "), true)
+    add(t("connections.glitchtipProjects"), glitchtipProjectsEmpty(settings) ? t("connections.glitchtipNoProjects") : settings.project_refs?.join(", "))
   } else if (provider === "planfix") {
     add(t("connections.planfixUrl"), settings.base_url)
     add(t("connections.planfixProjects"), settings.project_numbers?.join(", "), true)
@@ -647,11 +762,13 @@ export function ProductConnectionRows({ connections, admin, onManage }: { connec
       : isScopedProvider(connection.provider) && !connection.connected
       ? t("connections.enrollmentReadOnly")
       : connection.read_only ? t("connections.readOnlyPolicy") : t("connections.readWritePolicy")
-      return <><strong>{connection.name}</strong><small>{connectionProviderLabel(connection.provider)} · {connection.label || t("connections.noAccount")} · {connection.identity || t("connections.noIdentity")} · {access}{connection.checked_at ? ` · ${t("connections.lastChecked", { date: dateTime(connection.checked_at) })}` : ""}</small></>
+      const account = connection.provider === "glitchtip" ? "" : ` · ${connection.label || t("connections.noAccount")} · ${connection.identity || t("connections.noIdentity")}`
+      const noProjects = connection.provider === "glitchtip" && connection.connected && glitchtipProjectsEmpty(connection.settings)
+      return <><strong>{connection.name}</strong><small>{connectionProviderLabel(connection.provider)}{account} · {access}{noProjects ? ` · ${t("connections.glitchtipNoProjects")}` : ""}{connection.checked_at ? ` · ${t("connections.lastChecked", { date: dateTime(connection.checked_at) })}` : ""}</small><small className="ns-connection-inline-status"><ProductStatus value={connectionStatus(connection, t)} /></small></>
     } },
     { id: "provider", header: t("connections.service"), cell: connection => connectionProviderLabel(connection.provider) },
     { id: "status", header: t("settings.status"), cell: connection => <ProductStatus value={connectionStatus(connection, t)} /> },
-    { id: "actions", header: t("settings.actions"), align: "end", cell: connection => <Button size="sm" variant="outline" aria-label={admin ? t("connections.manageNamed", { name: connection.name }) : t("connections.viewNamed", { name: connection.name })} onClick={() => onManage(connection)}>{admin ? t("connections.manage") : t("connections.viewAccess")}</Button> },
+    { id: "actions", header: t("settings.actions"), align: "end", cell: connection => <RowActions><RowAction name={admin ? t("connections.manageNamed", { name: connection.name }) : t("connections.viewNamed", { name: connection.name })} label={admin ? t("connections.manage") : t("connections.viewAccess")} icon={admin ? SlidersHorizontal : Eye} onClick={() => onManage(connection)} /></RowActions> },
   ]} />
 }
 type ConnectionMode = "manage" | "connect" | "repositories" | "settings"
@@ -759,6 +876,11 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
   const { t } = useI18n()
   const policy = useMutation(), rename = useMutation()
   const ids = useId()
+  const modeTitle = useRef<HTMLHeadingElement>(null)
+  const credentialsButton = useRef<HTMLButtonElement>(null)
+  const settingsButton = useRef<HTMLButtonElement>(null)
+  const repositoriesButton = useRef<HTMLButtonElement>(null)
+  const previousMode = useRef(mode)
   const [nestedBusy, setNestedBusy] = useState(false)
   const [enabled, setEnabled] = useState(connection.enabled), [readOnly, setReadOnly] = useState(connection.read_only)
   const [excluded, setExcluded] = useState<string[]>(() => connection.tools.filter(tool => tool.excluded).map(tool => tool.name))
@@ -769,13 +891,27 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
     setEnabled(connection.enabled); setReadOnly(connection.read_only); setDraftName(connection.name)
     setExcluded(connection.tools.filter(tool => tool.excluded).map(tool => tool.name))
   }, [connection.id, connection.name, connection.enabled, connection.read_only, connection.updated_at, connection.tools])
+  useLayoutEffect(() => {
+    const from = previousMode.current
+    previousMode.current = mode
+    if (from === mode) return
+    const opener = mode !== "manage" ? null : from === "connect" ? credentialsButton.current
+      : from === "settings" ? settingsButton.current : repositoriesButton.current
+    const target = opener && !opener.disabled ? opener : modeTitle.current
+    target?.focus()
+  }, [mode])
   const toggleTool = (name: string, selected: boolean) => setExcluded(previous => selected
     ? previous.filter(item => item !== name) : [...new Set([...previous, name])].sort())
   const busy = policy.busy || rename.busy || nestedBusy
   const enrollment = mode === "connect" && isScopedProvider(connection.provider)
   const piping = connection.provider === "piping"
+  const glitchtip = connection.provider === "glitchtip"
   const credentialForm = isScopedProvider(connection.provider) || productCredentialProviders.includes(connection.provider)
   const editableCredentials = credentialForm || connection.oauth_configured
+  const canOpenCredentials = editableCredentials && (!glitchtip || connection.oauth_configured)
+  const credentialAction = glitchtip
+    ? (connection.connected ? "connections.glitchtipReconnectOAuth" : "connections.glitchtipConnectOAuth")
+    : (connection.connected ? "connections.replaceCredentials" : "connections.addCredentials")
   const access = piping ? t("connections.pipingAccess")
     : isScopedProvider(connection.provider) && !connection.connected
     ? t("connections.enrollmentReadOnly")
@@ -786,10 +922,11 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
   const settingsDone = () => { setNotice("connections.settingsSaved"); onMode("manage"); onUpdated() }
   return <Dialog open onOpenChange={open => { if (!open && !busy) onClose() }}><DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className={enrollment ? "native-settings-dialog ns-enrollment-dialog" : "native-settings-dialog"}
     onCloseAutoFocus={restoreFocus}>
-    <DialogHeader><DialogTitle>{connection.name} · {mode === "repositories" ? t("connections.repositories") : mode === "connect" ? t("connections.connectAccount") : mode === "settings" ? t("connections.editSettings") : t("connections.organizationAccess")}</DialogTitle>
+    <DialogHeader><DialogTitle ref={modeTitle} tabIndex={-1}>{connection.name} · {mode === "repositories" ? t("connections.repositories") : mode === "connect" ? t(glitchtip ? credentialAction : "connections.connectAccount") : mode === "settings" ? t("connections.editSettings") : t("connections.organizationAccess")}</DialogTitle>
       <DialogDescription>{mode === "manage" ? t("connections.manageNamedDescription")
         : mode === "repositories" ? t("connections.connectDescription")
-          : mode === "settings" ? t("connections.editSettingsDescription")
+          : mode === "settings" ? t(glitchtip ? "connections.glitchtipScopeDescription" : "connections.editSettingsDescription")
+            : glitchtip ? t(connection.oauth_configured ? "connections.glitchtipSetupHelp" : "connections.glitchtipOAuthUnavailable")
             : isScopedProvider(connection.provider) ? t(connection.connected ? "connections.scopedReconnectHelp" : "connections.scopedFirstEnrollmentHelp") : t("connections.connectDescription")}</DialogDescription></DialogHeader>
     {!enrollment && (policy.error || rename.error) && <p className="ns-error" role="alert">{policy.error || rename.error}</p>}
     {!enrollment && notice && <p className="ns-notice" role="status">{t(notice)}</p>}
@@ -797,15 +934,16 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
       <p className="ns-help">{t("connections.instanceDescription")}</p>
       <div className="ns-fields">
         <p className="ns-help"><strong>{t("connections.provider")}</strong> <span className="ns-badge">{connectionProviderLabel(connection.provider)}</span></p>
-        <p className="ns-help"><strong>{t("connections.providerAccount")}</strong> {connection.label || t("connections.noAccount")} · {connection.identity || t("connections.noIdentity")}</p>
-        <p className="ns-field-hint">{t("connections.providerAccountHelp")}</p>
+        {glitchtip ? (connection.reconnect_required && <ProductStatus value={connectionStatus(connection, t)} />)
+          : <><p className="ns-help"><strong>{t("connections.providerAccount")}</strong> {connection.label || t("connections.noAccount")} · {connection.identity || t("connections.noIdentity")}</p>
+            <p className="ns-field-hint">{t("connections.providerAccountHelp")}</p></>}
         <p className="ns-help"><strong>{t("connections.allowedActions")}</strong> {access}</p>
         {connection.provider === "gitlab" && <p className="ns-help">{connection.reconnect_required ? t("connections.gitlabConsentRequired") : t("connections.gitlabScopeHelp")}</p>}
         {piping && connection.reconnect_required && <p className="ns-help">{t("connections.pipingReconnect")}</p>}
       </div>
       <section className="ns-fields" aria-label={t("connections.editSettings")}>
         <div className="ns-row-actions"><strong>{t("connections.editSettings")}</strong>
-          {canEditSettings && <Button variant="outline" disabled={busy} onClick={() => onMode("settings")}>{t("connections.editSettingsAction")}</Button>}</div>
+          {canEditSettings && <Button ref={settingsButton} variant="outline" disabled={busy} onClick={() => onMode("settings")}>{t("connections.editSettingsAction")}</Button>}</div>
         {settingsRows.length > 0 ? <dl className="ns-settings-summary">{settingsRows.map(row => <div key={row.label}>
           <dt>{row.label}</dt><dd>{row.value}</dd></div>)}</dl>
           : <p className="ns-field-hint">{t(canEditSettings ? "connections.noEditableSettings" : "connections.settingsUnavailable")}</p>}
@@ -829,13 +967,13 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
         <p className="ns-help">{t("connections.credentialsHelp")}</p>
         {!connection.connected && <p className="ns-field-hint">{t("connections.credentialMissing")}</p>}
         <div className="ns-row-actions">
-          <Button variant="outline" disabled={busy || !editableCredentials} aria-describedby={editableCredentials ? undefined : `${ids}-unsupported`} onClick={() => onMode("connect")}>
-            {connection.connected ? t("connections.replaceCredentials") : t("connections.addCredentials")}</Button>
+          <Button ref={credentialsButton} variant="outline" disabled={busy || !canOpenCredentials} aria-describedby={canOpenCredentials ? undefined : `${ids}-unsupported`} onClick={() => onMode("connect")}>
+            {t(credentialAction)}</Button>
           {connection.connected && <Button variant="outline" disabled={busy} onClick={() => { setNotice(""); void policy.run(() => checkOrganizationConnection({ path: { instance_id: connection.id } }), () => { setNotice("connections.checked"); onUpdated() }) }}>{t("connections.checkConnection")}</Button>}
-          {connection.provider === "github" && connection.connected && <Button variant="outline" disabled={busy} onClick={() => onMode("repositories")}>{t("connections.chooseRepositories")}</Button>}
+          {connection.provider === "github" && connection.connected && <Button ref={repositoriesButton} variant="outline" disabled={busy} onClick={() => onMode("repositories")}>{t("connections.chooseRepositories")}</Button>}
           {connection.connected && <Button variant="ghost" disabled={busy} onClick={() => setDisconnect(true)}>{t("connections.revokeCredentials")}</Button>}
         </div>
-        {!editableCredentials && <p className="ns-field-hint" id={`${ids}-unsupported`}>{t("connections.providerUnsupported")}</p>}
+        {!canOpenCredentials && <p className="ns-field-hint" id={`${ids}-unsupported`}>{t(glitchtip ? "connections.glitchtipOAuthUnavailable" : "connections.providerUnsupported")}</p>}
       </section>}
       {admin && <form className="ns-fields" onSubmit={event => {
         event.preventDefault()
@@ -858,8 +996,8 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
       </div></div>}
     </>}
     {mode === "connect" && admin && (isScopedProvider(connection.provider)
-      ? <ScopedConnectionSetup provider={connection.provider} connectionId={connection.id} onDone={credentialDone} onBack={() => onMode("manage")} onBusyChange={setNestedBusy} />
-      : editableCredentials ? <ProductConnectionSetup connection={connection} onDone={credentialDone} onBack={() => onMode("manage")} onBusyChange={setNestedBusy} />
+      ? <ScopedConnectionSetup provider={connection.provider} connectionId={connection.id} initial={credentialReplacementSettings(connection.connected, connection.settings)} onDone={credentialDone} onBack={() => onMode("manage")} onBusyChange={setNestedBusy} />
+      : editableCredentials ? <ProductConnectionSetup connection={connection} initial={credentialReplacementSettings(connection.connected, connection.settings)} onDone={credentialDone} onBack={() => onMode("manage")} onBusyChange={setNestedBusy} />
         : <div className="ns-empty" role="status"><h2>{t("connections.providerUnsupported")}</h2><Button variant="outline" onClick={() => onMode("manage")}>{t("connections.backAccount")}</Button></div>)}
     {mode === "settings" && admin && (isScopedProvider(connection.provider)
       ? <ScopedConnectionSetup provider={connection.provider} connectionId={connection.id} initial={connection.settings} editing onDone={settingsDone} onBack={() => onMode("manage")} onBusyChange={setNestedBusy} />
@@ -872,20 +1010,23 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
 function ProductConnectionSetup({ connection, initial, editing = false, onDone, onBack, onBusyChange }: { connection: OrganizationConnection; initial?: ConnectionSettings | null; editing?: boolean; onDone: () => void; onBack: () => void; onBusyChange: (busy: boolean) => void }) {
   const { t } = useI18n()
   const mutation = useMutation()
-  const [token, setToken] = useState(""), [organization, setOrganization] = useState(""), [appId, setAppId] = useState("")
-  const [baseUrl, setBaseUrl] = useState(initial?.base_url ?? ""), [projectIds, setProjectIds] = useState(initial?.project_ids?.join("\n") ?? "")
-  const [projectNumbers, setProjectNumbers] = useState(initial?.project_numbers?.join("\n") ?? "")
-  const [libraryRefs, setLibraryRefs] = useState(initial?.library_refs?.join("\n") ?? "")
-  const [projectRefs, setProjectRefs] = useState(initial?.project_refs?.join("\n") ?? "")
-  const [accountConsent, setAccountConsent] = useState(editing)
-  const [writeConsent, setWriteConsent] = useState(connection.provider === "planfix" && !editing ? false : initial?.write === true)
-  const [projectScope, setProjectScope] = useState<"projects" | "all">(initial?.account_scope === "full" ? "all" : "projects")
+  const defaults = productConnectionInitialState(initial, editing)
+  const [token, setToken] = useState(defaults.token), [organization, setOrganization] = useState(""), [appId, setAppId] = useState("")
+  const [baseUrl, setBaseUrl] = useState(defaults.baseUrl), [projectIds, setProjectIds] = useState(defaults.projectIds)
+  const [projectNumbers, setProjectNumbers] = useState(defaults.projectNumbers)
+  const [libraryRefs, setLibraryRefs] = useState(defaults.libraryRefs)
+  const [projectRefs, setProjectRefs] = useState(defaults.projectRefs)
+  const [projectRefsInvalid, setProjectRefsInvalid] = useState(false)
+  const projectRefsInput = useRef<HTMLTextAreaElement>(null)
+  const [accountConsent, setAccountConsent] = useState(defaults.accountConsent)
+  const [writeConsent, setWriteConsent] = useState(defaults.writeConsent)
+  const [projectScope, setProjectScope] = useState<"projects" | "all">(defaults.projectScope)
   const id = useId(), provider = connection.provider, projectScoped = provider === "youtrack", planfix = provider === "planfix", piping = provider === "piping"
   const readAccount = provider === "sonarqube", accountScoped = provider === "gitlab" || readAccount
   const writeAccount = provider === "sonarqube"
   const libraryScoped = provider === "ironrag", installationScoped = accountScoped || projectScoped || planfix || libraryScoped || piping
   const apiSuffix = planfix ? "/rest" : piping ? "/api/v1/mcp" : libraryScoped ? "/v1/mcp" : provider === "gitlab" ? "/api/v4" : "/api"
-  const file = useRef<HTMLInputElement>(null)
+  const file = useRef<FilePickerHandle>(null)
   useEffect(() => { onBusyChange(mutation.busy); return () => onBusyChange(false) }, [mutation.busy, onBusyChange])
   const name = connection.name
   const redirect = (start: () => Promise<{ url?: string; connected?: boolean }>) => {
@@ -898,27 +1039,30 @@ function ProductConnectionSetup({ connection, initial, editing = false, onDone, 
   // GlitchTip enrolls and reconnects only through its read-only OAuth MCP flow; a token is never accepted.
   if (provider === "glitchtip") {
     const startOAuth = () => redirect(() => startOrganizationConnectionOAuth({ path: { instance_id: connection.id } }).then(({ data }) => data))
-    const refs = projectRefs.trim().split(/[\s,]+/).filter(Boolean)
     return <div className="ns-fields">
-      {editing ? <>
-        {connection.oauth_configured && <Button type="button" variant="outline" disabled={mutation.busy} onClick={() => void startOAuth()}>{t("connections.reconnectNamed", { name })}</Button>}
-        <form className="ns-fields" onSubmit={event => { event.preventDefault(); void mutation.run(() => {
+      {editing ? <form className="ns-fields" noValidate onSubmit={event => {
+          event.preventDefault()
+          const refs = projectRefs.trim().split(/[\s,]+/).filter(Boolean)
           if (!refs.length || refs.length > 20 || new Set(refs).size !== refs.length
-            || !refs.every(ref => ref.length <= 252 && /^[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9_-]*$/.test(ref))) {
-            throw new InterfaceError("connections.invalidGlitchtipRefs")
+            || !refs.every(ref => /^[a-z0-9][a-z0-9_-]{0,199}\/[a-z0-9][a-z0-9_-]{0,49}$/.test(ref))) {
+            mutation.reset()
+            setProjectRefsInvalid(true)
+            projectRefsInput.current?.focus()
+            return
           }
-          return updateOrganizationConnectionSettings({ path: { instance_id: connection.id }, body: { project_refs: refs } })
-        }, onDone) }}>
+          void mutation.run(() => updateOrganizationConnectionSettings({ path: { instance_id: connection.id }, body: { project_refs: refs } }), onDone)
+        }}>
           <div className="ns-field"><label htmlFor={`${id}-refs`}>{t("connections.glitchtipProjects")}</label>
-            <Textarea id={`${id}-refs`} className="ns-connection-scope" autoComplete="off" autoCapitalize="none" spellCheck={false} required maxLength={6000} disabled={mutation.busy} value={projectRefs} onChange={event => setProjectRefs(event.target.value)} aria-describedby={`${id}-refs-help`} />
+            {projectRefsInvalid && <p className="ns-error" role="alert" id={`${id}-refs-error`}>{t("connections.invalidGlitchtipRefs")}</p>}
+            <Textarea ref={projectRefsInput} id={`${id}-refs`} className="ns-connection-scope" autoComplete="off" autoCapitalize="none" spellCheck={false} required maxLength={6000}
+              disabled={mutation.busy} value={projectRefs} onChange={event => { setProjectRefs(event.target.value); setProjectRefsInvalid(false) }}
+              aria-invalid={projectRefsInvalid || undefined} aria-describedby={projectRefsInvalid ? `${id}-refs-error ${id}-refs-help` : `${id}-refs-help`} />
             <p className="ns-field-hint" id={`${id}-refs-help`}>{t("connections.glitchtipProjectsHelp")}</p></div>
           <Button type="submit" disabled={mutation.busy}>{t("connections.saveSettings")}</Button>
-        </form>
-      </> : !connection.oauth_configured ? <p>{t("connections.oauthNotConfigured")}</p>
-        : <><p>{t("connections.glitchtipSetupHelp")}</p>
-          <Button disabled={mutation.busy} onClick={() => void startOAuth()}>{t("connections.continueProvider", { name })}</Button></>}
+        </form> : connection.oauth_configured &&
+          <Button disabled={mutation.busy} onClick={() => void startOAuth()}>{t(connection.connected ? "connections.glitchtipReconnect" : "connections.glitchtipSignIn")}</Button>}
       {mutation.error && <p className="ns-error" role="alert">{mutation.error}</p>}
-      <Button variant="outline" disabled={mutation.busy} onClick={onBack}>{t("connections.backAccount")}</Button>
+      <Button variant="secondary" disabled={mutation.busy} onClick={onBack}>{t("connections.backAccount")}</Button>
     </div>
   }
   // No provider gets a guessed form: an unlisted provider without OAuth offers nothing to edit.
@@ -931,15 +1075,15 @@ function ProductConnectionSetup({ connection, initial, editing = false, onDone, 
       <p>{t("connections.githubAppHelp")}</p>
       {connection.app_registered ? <Button disabled={mutation.busy} onClick={() => void redirect(() => startGitHubConnection({ path: { instance_id: connection.id } }).then(({ data }) => data))}>{t("connections.continueGithub")}</Button> : <>
         <form className="ns-fields" onSubmit={event => { event.preventDefault(); let destination: string; void mutation.run(async () => {
-          const selected = file.current?.files?.[0]
+          const selected = file.current?.input?.files?.[0]
           if (!selected || selected.size > 20_000) throw new InterfaceError("connections.pemRequired")
           const { data: result } = await connectExistingGitHubApp({ path: { instance_id: connection.id }, body: { app_id: Number(appId), private_key: await selected.text() } })
-          if (file.current) file.current.value = ""
+          file.current?.clear()
           destination = productRedirect(result.url, location.origin)
         }, () => window.location.assign(destination)) }}>
           <h3>{t("connections.existingGithubApp")}</h3>
           <div className="ns-field"><label>{t("connections.githubAppId")}<Input type="number" min={1} required disabled={mutation.busy} value={appId} onChange={event => setAppId(event.target.value)} /></label></div>
-          <div className="ns-field"><label>{t("connections.pemKey")}<Input ref={file} type="file" accept=".pem" required disabled={mutation.busy} /></label><p className="ns-field-hint">{t("connections.pemHelp")}</p></div>
+          <div className="ns-field"><FilePicker id={`${id}-pem`} label={t("connections.pemKey")} ref={file} accept=".pem" required disabled={mutation.busy} /><p className="ns-field-hint">{t("connections.pemHelp")}</p></div>
           <Button type="submit" disabled={mutation.busy}>{t("connections.verifyApp")}</Button>
         </form>
         <form className="ns-fields" onSubmit={event => { event.preventDefault(); void redirect(() => startGitHubConnection({ path: { instance_id: connection.id }, body: { organization: organization.trim() } }).then(({ data }) => data)) }}>
@@ -1102,11 +1246,11 @@ function EnrollmentForm({ name, editing = false, onDone, onBack, onBusyChange, s
 
 function SshConnectionForm({ connectionId, initial, editing = false, ...props }: EnrollmentFormProps) {
   const { t } = useI18n()
-  const id = useId(), keyFile = useRef<HTMLInputElement>(null)
+  const id = useId(), keyFile = useRef<FilePickerHandle>(null)
   const [host, setHost] = useState(initial?.host ?? ""), [port, setPort] = useState(initial?.port ? String(initial.port) : "22"), [username, setUsername] = useState(initial?.username ?? "")
   const [knownHosts, setKnownHosts] = useState(initial?.known_hosts ?? ""), [readUnits, setReadUnits] = useState(initial?.read_units?.join("\n") ?? "")
   return <EnrollmentForm {...props} editing={editing} save={async () => {
-    const selected = keyFile.current?.files?.[0]
+    const selected = keyFile.current?.input?.files?.[0]
     if (selected && selected.size > MAX_PRIVATE_KEY_BYTES) throw new InterfaceError("connections.sshKeyTooLarge")
     const privateKey = selected ? await selected.text() : ""
     if (!editing) {
@@ -1133,8 +1277,8 @@ function SshConnectionForm({ connectionId, initial, editing = false, ...props }:
     <div className="ns-field"><label htmlFor={`${id}-units`}>{t("connections.sshReadUnits")}</label>
       <Input id={`${id}-units`} autoComplete="off" autoCapitalize="none" spellCheck={false} value={readUnits} onChange={event => setReadUnits(event.target.value)} aria-describedby={`${id}-units-help`} />
       <p className="ns-field-hint" id={`${id}-units-help`}>{t("connections.sshReadUnitsHelp", { count: 50 })}</p></div>
-    <div className="ns-field"><label htmlFor={`${id}-key`}>{t("connections.sshPrivateKey")}</label>
-      <Input id={`${id}-key`} ref={keyFile} type="file" required={!editing} aria-describedby={`${id}-key-help`} />
+    <div className="ns-field">
+      <FilePicker id={`${id}-key`} label={t("connections.sshPrivateKey")} ref={keyFile} required={!editing} aria-describedby={`${id}-key-help`} />
       <p className="ns-field-hint" id={`${id}-key-help`}>{editing ? t("connections.keepCredentialHelp") : t("connections.sshPrivateKeyHelp")}</p></div>
   </EnrollmentForm>
 }
@@ -1228,94 +1372,7 @@ function InputChannels({ onStartChat }: { onStartChat: () => void }) {
   </>}</LoadState>
 }
 
-function ProductPersonalSlack({ userId, onStartPrivateChat }: { userId: string; onStartPrivateChat: () => void }) {
-  const { t } = useI18n()
-  const resource = useResource<PersonalSlackCatalog>(`/connections/slack/personal:${userId}`,
-    signal => getPersonalSlack({ signal }).then(({ data }) => data))
-  const refresh = resource.refresh
-  const mutation = useMutation()
-  const [adding, setAdding] = useState(false)
-  const [renaming, setRenaming] = useState<PersonalSlackInstance | null>(null)
-  const [revoking, setRevoking] = useState<PersonalSlackInstance | null>(null)
-  const [checkingId, setCheckingId] = useState<string | null>(null)
-  const [checkedId, setCheckedId] = useState<string | null>(null)
-  // A catalog answer belongs to one actor: another sign-in must not inherit
-  // this user's list, pending rename or confirmation.
-  useEffect(() => {
-    const reset = () => { setAdding(false); setRenaming(null); setRevoking(null); setCheckingId(null); setCheckedId(null); refresh() }
-    window.addEventListener("taskonaut:access-changed", reset)
-    window.addEventListener("taskonaut:signed-out", reset)
-    return () => { window.removeEventListener("taskonaut:access-changed", reset); window.removeEventListener("taskonaut:signed-out", reset) }
-  }, [refresh])
-  const connect = (instance: PersonalSlackInstance) => {
-    let url: string | undefined
-    void mutation.run(async () => { url = (await startPersonalSlackOAuth({ path: { instance_id: instance.instance_id } })).data.url },
-      () => { if (url) window.location.assign(productRedirect(url, location.origin)) })
-  }
-  const check = (instance: PersonalSlackInstance) => {
-    setCheckedId(null); setCheckingId(instance.instance_id)
-    void mutation.run(() => checkPersonalSlack({ path: { instance_id: instance.instance_id } }), () => { setCheckedId(instance.instance_id); refresh() })
-      .finally(() => setCheckingId(null))
-  }
-  const saveName = async (instance: PersonalSlackInstance | null, values: FormValues) => {
-    const name = String(values.name ?? "").trim()
-    if (!name) throw new InterfaceError("connections.instanceNameRequired")
-    if (name.length > 100) throw new InterfaceError("connections.instanceNameTooLong", { count: 100 })
-    if (instance) await renamePersonalSlack({ path: { instance_id: instance.instance_id }, body: { name } })
-    else await createPersonalSlack({ body: { name } })
-    refresh()
-  }
-  return <LoadState resource={resource}>{data => {
-    const instances = data.instances
-    if (!data.available || (!data.oauth_configured && !instances.length)) {
-      return <ProductListEmpty kind="records" title={t("connections.noPersonalAccounts")}
-        description={t(data.available ? "connections.personalServicesUnconfigured" : "connections.personalSignIn")} />
-    }
-    return <section className="ns-personal-slack" aria-label={t("connections.yourSlackConnection")}>
-      <p className="ns-help">{t("connections.personalSlackScope")}</p>
-      {!data.oauth_configured && <p className="ns-notice" role="status">{t("connections.slackAskAdmin")}</p>}
-      <div className="ns-row-actions">
-        {instances.some(instance => instance.connected && instance.health === "healthy") &&
-          <Button onClick={onStartPrivateChat}>{t("connections.startPrivateChat")}<ArrowRight aria-hidden="true" /></Button>}
-        {data.oauth_configured && <Button onClick={() => setAdding(true)}><Plus aria-hidden="true" />{t("connections.addPersonalSlack")}</Button>}
-      </div>
-      {instances.length ? <ProductList label={t("connections.yourSlackConnection")}>{instances.map(instance => {
-        const healthy = instance.connected && instance.health === "healthy"
-        const checking = checkingId === instance.instance_id
-        return <ProductListRow key={instance.instance_id} icon={MessageSquare} title={instance.name}
-          status={personalSlackStatus(instance, t, checking)}
-          meta={<>{instance.label || t("connections.yourSlackAccount")} · {t("connections.privateWebOnly")}</>}
-          actions={<>
-            <Button size="sm" variant="outline" disabled={mutation.busy || !data.oauth_configured} onClick={() => connect(instance)}>
-              {instance.connected ? t("connections.reconnectSlack") : t("connections.connectSlack")}</Button>
-            {instance.connected && <Button size="sm" variant="outline" disabled={mutation.busy || checking || resource.loading} onClick={() => check(instance)}>
-              <RefreshCw aria-hidden="true" />{t("connections.checkConnection")}</Button>}
-            <Button size="sm" variant="outline" disabled={mutation.busy} onClick={() => setRenaming(instance)}>
-              <Pencil aria-hidden="true" />{t("settings.edit")}</Button>
-            {instance.connected && <Button size="sm" variant="ghost" disabled={mutation.busy} onClick={() => setRevoking(instance)}>
-              <Trash2 aria-hidden="true" />{t("connections.disconnectPersonalSlack")}</Button>}
-          </>}>
-          {instance.connected && !healthy && <p className="ns-notice" role="status">{t("connections.personalSlackReconnectHelp")}</p>}
-          {checkedId === instance.instance_id && !resource.loading && <p className="ns-muted" role="status">{t("connections.checked")}</p>}
-        </ProductListRow>
-      })}</ProductList>
-        : <ProductListEmpty kind="records" title={t("connections.noPersonalAccounts")} />}
-      {mutation.error && <p className="ns-error" role="alert">{mutation.error}</p>}
-      {adding && data.oauth_configured && <Editor title={t("connections.addPersonalSlackTitle")} description={t("connections.personalSlackScope")}
-        initial={{ name: "" }} fields={[{ name: "name", label: t("connections.instanceName"), required: true, maxLength: 100, hint: t("connections.personalSlackInstanceNameHelp") }]}
-        onSave={values => saveName(null, values)} onClose={() => setAdding(false)} submitLabel={t("connections.addPersonalSlack")} />}
-      {renaming && <Editor title={t("connections.renamePersonalSlack", { name: renaming.name })} description={t("connections.renamePersonalSlackHelp")}
-        initial={{ name: renaming.name }} fields={[{ name: "name", label: t("connections.instanceName"), required: true, maxLength: 100, hint: t("connections.personalSlackInstanceNameHelp") }]}
-        onSave={values => saveName(renaming, values)} onClose={() => setRenaming(null)} />}
-      {revoking && <Confirm title={t("connections.disconnectPersonalSlackNamedQuestion", { name: revoking.name })}
-        description={t("connections.disconnectPersonalSlackNamedHelp")} label={t("connections.disconnectPersonalSlack")}
-        onConfirm={async () => { await disconnectPersonalSlack({ path: { instance_id: revoking.instance_id } }); setCheckedId(null); refresh() }}
-        onClose={() => setRevoking(null)} />}
-    </section>
-  }}</LoadState>
-}
-
-function GeneralPage({ onPreferences }: { onPreferences: (preferences: Partial<GeneralPreferences>) => void }) {
+function GeneralPage({ onPreferences, onOpenAppearance }: { onPreferences: (preferences: Partial<GeneralPreferences>) => void; onOpenAppearance: () => void }) {
   const { t } = useI18n()
   const resource = useResource("/settings/general", signal => getSettingsGeneral({ signal }).then(({ data }) => data))
   // The brand preview is browser-local, so it stays available while the
@@ -1324,7 +1381,7 @@ function GeneralPage({ onPreferences }: { onPreferences: (preferences: Partial<G
     <section className="ns-appearance" aria-labelledby="settings-appearance-heading">
       <div className="ns-record">
         <div className="ns-record-copy"><h2 id="settings-appearance-heading">{t("settings.appearance")}</h2><p>{t("settings.appearanceDescription")}</p></div>
-        <div className="ns-row-actions"><BrandPreview /></div>
+        <div className="ns-row-actions"><BrandPreview onOpen={onOpenAppearance} /></div>
       </div>
     </section>
     <LoadState resource={resource}>{data => <GeneralForm initial={data} onPreferences={onPreferences} />}</LoadState>
@@ -1356,6 +1413,7 @@ function GeneralForm({ initial, onPreferences }: { initial: GeneralPreferences; 
   const { t } = useI18n()
   const [preferences, setPreferences] = useState(initial)
   const [rum, setRum] = useState(rumConsent())
+  const [notifState, setNotifState] = useState<NotificationSupportState>(() => notificationSupportState())
   useEffect(() => {
     const update = () => setRum(rumConsent())
     window.addEventListener("storage", update)
@@ -1378,7 +1436,7 @@ function GeneralForm({ initial, onPreferences }: { initial: GeneralPreferences; 
   return <>
     <div className="ns-records">
       <div className="ns-record"><div className="ns-record-copy"><h2>{t("settings.language")}</h2><p>{t("settings.languageDescription")}</p></div>
-        <div className="ns-row-actions"><LanguageSelector /></div>
+        <div className="ns-row-actions"><LanguageSelector showLabel /></div>
       </div>
       <div className="ns-record"><div className="ns-record-copy"><h2>{t("settings.messageDelivery")}</h2><p>{t("settings.messageDeliveryDescription")}</p></div>
         <div className="ns-row-actions"><Choice label={t("settings.messageDelivery")} value={preferences.delivery_mode} disabled={mutation.busy} onChange={value => save({ delivery_mode: value as GeneralPreferences["delivery_mode"] })}
@@ -1388,6 +1446,14 @@ function GeneralForm({ initial, onPreferences }: { initial: GeneralPreferences; 
         <div className="ns-row-actions"><Switch checked={rum === "granted"} aria-label={t("settings.rumTitle")}
           onCheckedChange={checked => { setRumConsent(checked ? "granted" : "denied"); setRum(rumConsent()) }} /></div>
       </div>
+      {notifState !== "unsupported" && <div className="ns-record">
+        <div className="ns-record-copy">
+          <h2>{t("settings.notificationsTitle")}</h2>
+          <p>{notifState === "denied" ? t("settings.notificationsDenied") : t("settings.notificationsDescription")}</p>
+        </div>
+        <div className="ns-row-actions"><Switch checked={notifState === "enabled"} disabled={notifState === "denied"} aria-label={t("settings.notificationsTitle")}
+          onCheckedChange={checked => { void setNotificationsEnabled(checked).then(setNotifState) }} /></div>
+      </div>}
       <div className="ns-record"><div className="ns-record-copy"><h2>{t("settings.connections")}</h2><p>{t("settings.connectionsDescription")}</p></div>
         <div className="ns-row-actions"><Choice label={t("settings.connectionPreference")} value={custom ? "custom" : "default"} disabled={mutation.busy} onChange={value => save({ connection_ids: value === "custom" ? [] : null })}
           options={[{ value: "default", label: t("settings.useChatDefaults") }, { value: "custom", label: t("settings.chooseConnections") }]} /></div>
@@ -1427,7 +1493,7 @@ function ConnectionsPage({ user }: { user: SettingsUser }) {
         { id: "name", header: t("settings.name"), cell: row => <><strong>{row.name}</strong><small>{connectionProviderLabel(row.kind)} · {row.shared ? t("settings.shared") : t("settings.personal")} · {row.read_only ? t("settings.readOnly") : row.policy?.require_approval === false ? t("settings.canMakeChanges") : t("connections.changesRequireApproval")} · {row.owner_id === user.id ? t("connections.yourConnection") : t("connections.managedByAnother")} · {row.enabled ? t("settings.enabled") : t("settings.disabled")}</small></> },
         { id: "provider", header: t("connections.service"), cell: row => connectionProviderLabel(row.kind) },
         { id: "status", header: t("settings.status"), cell: row => <ProductStatus value={!row.enabled ? { tone: "disabled", label: t("settings.disabled") } : { tone: "success", label: t("settings.enabled") }} /> },
-        { id: "actions", header: t("settings.actions"), align: "end", cell: row => row.owner_id === user.id && (!row.shared || user.role === "admin") ? <Button variant="outline" size="sm" aria-label={t("settings.editNamed", { name: row.name })} onClick={() => setEditor(row)}><Pencil /><span>{t("settings.edit")}</span></Button> : <span className="ns-muted">{row.owner_id === user.id ? t("connections.adminNeededForShared") : t("connections.managedByAnother")}</span> },
+        { id: "actions", header: t("settings.actions"), align: "end", cell: row => row.owner_id === user.id && (!row.shared || user.role === "admin") ? <RowActions><RowAction name={t("settings.editNamed", { name: row.name })} label={t("settings.edit")} icon={Pencil} onClick={() => setEditor(row)} /></RowActions> : <span className="ns-muted">{row.owner_id === user.id ? t("connections.adminNeededForShared") : t("connections.managedByAnother")}</span> },
       ]} empty={null} />
         : <Empty filtered={Boolean(search) || filter !== "all"} noun="connections" onClear={() => { setSearch(""); setFilter("all") }} />}
       {editor && <Editor title={editor === "new" ? t("connections.add") : t("connections.edit")} description={t("connections.editorHelp")} initial={editor === "new" ? { name: "", kind: "github", credential: "", shared: false, read_only: true, enabled: true } : { name: editor.name, kind: editor.kind, credential: "", shared: editor.shared, read_only: editor.read_only, enabled: editor.enabled }} fields={values => [
@@ -1508,15 +1574,15 @@ function UsersPage({ user }: { user: SettingsUser }) {
           const roleEmail = product && data.capabilities?.roles && Number.isSafeInteger(row.revision) ? row.email : undefined
           const mayEditLocalAccount = !product && data.capabilities?.update
           const mayDisable = data.capabilities?.delete && row.enabled && row.id !== user.id
-          return <div className="ns-row-actions">
+          return <RowActions>
             {roleEmail
-              ? <Button size="sm" variant="outline" aria-label={t("settings.editRoleNamed", { name: roleEmail })} onClick={() => setEditor(row)}><Pencil /><span>{t("settings.editRole")}</span></Button>
+              ? <RowAction name={t("settings.editRoleNamed", { name: roleEmail })} label={t("settings.editRole")} icon={Shield} onClick={() => setEditor(row)} />
               : mayEditLocalAccount
-                ? <Button size="sm" variant="outline" aria-label={t("settings.editNamed", { name: row.username })} onClick={() => setEditor(row)}><Pencil /><span>{t("settings.edit")}</span></Button>
+                ? <RowAction name={t("settings.editNamed", { name: row.username })} label={t("settings.edit")} icon={Pencil} onClick={() => setEditor(row)} />
                 : mayDisable
-                  ? <Button size="sm" variant="ghost" aria-label={t("connections.disableNamed", { name: row.username })} onClick={() => setRemove(row)}>{t("connections.disable")}</Button>
+                  ? <RowAction name={t("connections.disableNamed", { name: row.username })} icon={Ban} variant="ghost" onClick={() => setRemove(row)} />
                   : <div className="ns-muted"><CapabilityReason reason={data.capabilities?.reason} fallback={product && data.capabilities?.roles ? t("settings.roleEditDetailsMissing") : t("settings.editingUnavailable")} /></div>}
-          </div>
+          </RowActions>
         },
       },
     ]
@@ -1789,18 +1855,19 @@ export function SettingsPage({ user, page, productMode = "standalone", onNavigat
   const target = settingsPageTarget(page)
   const destination = target.section
   const current = target.id
-  const views = current === "connections" ? connectionViews(productMode, user.individual !== false) : []
+  const views = current === "connections" ? connectionViews(productMode) : []
   const view = views.find(item => item.path === target.path.join("/"))
   const heading = useRef<HTMLHeadingElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const graphId = current === "agent-graphs" ? target.path[0] : undefined
+  const graphRevision = current === "agent-graphs" && target.path[1] === "revisions" ? target.path[2] : undefined
   const graphEditor = Boolean(graphId) && user.role === "admin"
   const title = graphEditor ? t("settings.processEditor") : current === "overview" ? t("settings.title") : current === "connections" && target.path.length
     ? t(view?.labelKey ?? "settings.pageNotFound") : destination ? t(destination.labelKey) : t("settings.pageNotFound")
   const reportPage = user.role === "admin" && (current === "performance" || current === "usage")
   useEffect(() => {
     heading.current?.focus(); content.current?.scrollTo({ top: 0 })
-  }, [current, graphId, view?.path])
+  }, [current, graphId, graphRevision, view?.path])
   useDocumentTitle(title)
   const navigate = onNavigate
   const parent = graphEditor
@@ -1824,13 +1891,13 @@ export function SettingsPage({ user, page, productMode = "standalone", onNavigat
         <div key={`${user.id}:${productMode}:${page}`}>
           {destination?.adminOnly && user.role !== "admin" ? <div className="ns-empty" role="alert"><Shield size={24} /><h2>{t("settings.adminRequired")}</h2><p>{t("settings.adminExplanation")}</p><Button variant="outline" onClick={() => navigate("overview")}>{t("settings.backOverview")}</Button></div>
             : current === "overview" ? <OverviewPage user={user} navigate={navigate} productMode={productMode} />
-              : current === "general" ? <GeneralPage onPreferences={onPreferences} />
+              : current === "general" ? <GeneralPage onPreferences={onPreferences} onOpenAppearance={() => navigate("appearance")} />
+              : current === "appearance" ? <AppearancePage canEdit={user.role === "admin"} />
               : current === "authentication" ? <AuthenticationPage key={user.id} userId={user.id} />
-              : current === "agent-graphs" ? <AgentGraphsPage graphId={graphId} navigate={navigate} headingRef={graphEditor ? heading : undefined} productMode={productMode} />
+              : current === "agent-graphs" ? <AgentGraphsPage graphId={graphId} revision={graphRevision} navigate={navigate} headingRef={graphEditor ? heading : undefined} productMode={productMode} />
               : current === "skills" ? productMode === "existing" ? <ProductSkillsPage /> : <SkillsPage user={user} />
                 : current === "automations" ? productMode === "existing" ? <ProductAutomationsPage userId={user.id} /> : <AutomationsPage user={user} />
                    : view?.path === "" ? productMode === "existing" ? <ProductConnectionsPage user={user} /> : <ConnectionsPage user={user} />
-                   : view?.path === "personal" ? <ProductPersonalSlack userId={user.id} onStartPrivateChat={() => onStartChat(true)} />
                    : view?.path === "channels" ? <InputChannels onStartChat={() => onStartChat(false)} />
                       : current === "secrets" ? productMode === "existing" ? <ProductSecretsPage user={user} /> : <SecretsPage user={user} />
                         : current === "users" ? <UsersPage user={user} />

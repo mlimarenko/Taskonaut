@@ -107,6 +107,7 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         node = next(n for n in build_default_workflow("fake").nodes if n.id == "answer")
         prepared = PreparedTurn(scope=scope, prompt="Read the repository.", graph_node=node)
         observations = []
+        preparations = []
 
         class FakeAgent:
             @asynccontextmanager
@@ -153,7 +154,11 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
             return DrainDecision(generation=0, paused=False)
 
         @activity.defn(name="taskonaut_prepare_turn_v1")
-        async def prepare(turn_id: str, checkpoint: bool) -> PreparedTurn:
+        async def prepare(
+            turn_id: str, recover_workspace: bool, invocation_id: str | None,
+            root_visit: int | None, parent_workflow_id: str | None, check_caller: bool,
+        ) -> PreparedTurn:
+            preparations.append((turn_id, recover_workspace, invocation_id, root_visit, parent_workflow_id, check_caller))
             return prepared
 
         @activity.defn(name="taskonaut_begin_graph_visit_v1")
@@ -218,6 +223,7 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
                         execution_timeout=timedelta(seconds=15),
                     )
         self.assertEqual(result, {"turn_id": "turn", "status": "completed"})
+        self.assertEqual(preparations, [("turn", True, None, None, None, True)])
         self.assertEqual(observations, [(True, True, True, False, False, True, True)])
 
     async def test_admitted_piping_catalog_dispatches_through_real_node_policy(self):

@@ -1,5 +1,5 @@
-import React, { useId, useState } from "react"
-import { Pencil, Plus, Trash2 } from "lucide-react"
+import React, { useEffect, useId, useRef, useState } from "react"
+import { AlertTriangle, Pencil, Plus, Trash2 } from "lucide-react"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input } from "@piping-space/ui"
@@ -9,9 +9,9 @@ import { AgentGraphIncomingTransitions } from "./agent-graph-fields-transitions"
 import { graphIdentifierPattern } from "./agent-graph-fields-model"
 import {
   addNodeOutcome, artifactById, artifactConsumers, artifactIdFor, artifactIsUsed, artifactNameTaken, artifactsOf,
-  artifactOutputWouldViolateCycle, connectArtifactOutput, isGraphId, needWouldViolateCycle, needsOf, outcomeEdges,
-  outcomeIsMapped, outcomeTargets, outcomeTargetWouldViolateCycle, readGraphHandoff, removeArtifactOutput, removeNeed,
-  removeNodeOutcome, renameNodeOutcome, setOutcomeTargets, upsertNeed,
+  artifactOutputWouldViolateCycle, connectArtifactOutput, findGraphCycle, isGraphId, needWouldViolateCycle, needsOf, outcomeEdges,
+  outcomeIsMapped, outcomeTargets, outcomeTargetWouldViolateCycle, outcomeTransitionState, readGraphHandoff,
+  removeArtifactOutput, removeNeed, removeNodeOutcome, renameNodeOutcome, setOutcomeTargets, upsertNeed,
   type ArtifactType, type GraphArtifactOutput, type GraphHandoff, type GraphNeed,
 } from "./agent-graph-node-wiring-model"
 import type { AgentGraphDefinitionOutput } from "./generated/api"
@@ -46,14 +46,21 @@ export function NodeDataPanel({ definition, nodeId, onChange, disabled = false }
   const needs = needsOf(handoff, node.id)
   const canAddArtifact = !disabled && artifacts.length < 512
   const canAddNeed = !disabled && needs.length < 512
+  const sourceOptions = definition.nodes.filter(item => item.id !== node.id &&
+    !needWouldViolateCycle(definition, { node_id: node.id, source_node_id: item.id, artifact_ids: [] }))
+  const cycle = !sourceOptions.length && definition.nodes.length > 1 ? findGraphCycle(definition) : null
+  const unavailableReason = sourceOptions.length > 0 ? null
+    : definition.nodes.length === 1 ? t("graphFields.needNoBlocks")
+    : cycle ? t("graphFields.needExistingCycle", { path: cycle.map(id => nodeName(definition.nodes, id)).join(" → ") })
+    : t("graphFields.needNoSource")
   return <>
     <div className="agent-graph-wiring">
       <section className="agent-graph-wiring-section" aria-label={t("graphFields.dependsOn")}>
         <div className="agent-graph-wiring-head">
           <h3>{t("graphFields.dependsOn")}</h3>
-          <Button type="button" variant="outline" size="sm" disabled={!canAddNeed} onClick={() => setEditing({ kind: "need", sourceId: "" })}>
+          {!unavailableReason && <Button type="button" variant="outline" size="sm" disabled={!canAddNeed} onClick={() => setEditing({ kind: "need", sourceId: "" })}>
             <Plus />{t("graphFields.linkBlock")}
-          </Button>
+          </Button>}
         </div>
         {needs.length
           ? <ul className="agent-graph-wiring-list">{needs.map(need => {
@@ -68,7 +75,7 @@ export function NodeDataPanel({ definition, nodeId, onChange, disabled = false }
                 disabled={disabled} onClick={() => setEditing({ kind: "need", sourceId: need.source_node_id })}><Pencil /></Button>
             </li>
           })}</ul>
-          : <p className="agent-graph-wiring-empty">{t("graphFields.noDependencies")}</p>}
+          : <p className="agent-graph-wiring-empty">{unavailableReason ?? t("graphFields.noDependencies")}</p>}
       </section>
       <section className="agent-graph-wiring-section" aria-label={t("graphFields.outputArtifacts")}>
         <div className="agent-graph-wiring-head">
@@ -104,7 +111,8 @@ export function NodeDataPanel({ definition, nodeId, onChange, disabled = false }
       onClose={() => setEditing(null)} onChange={onChange} />}
     {editing?.kind === "need" && <NeedDialog key={`need:${editing.sourceId}`} definition={definition} node={node}
       handoff={handoff} need={handoff.needs.find(item => item.node_id === node.id && item.source_node_id === editing.sourceId) ?? null}
-      disabled={disabled} onClose={() => setEditing(null)} onChange={onChange} />}
+      sourceOptions={sourceOptions} unavailableReason={unavailableReason} disabled={disabled}
+      onClose={() => setEditing(null)} onChange={onChange} />}
   </>
 }
 
@@ -224,35 +232,31 @@ function ArtifactDialog({ definition, node, handoff, artifact, onChange, onClose
   </Dialog>
 }
 
-function NeedDialog({ definition, node, handoff, need, onChange, onClose, disabled }: {
+function NeedDialog({ definition, node, handoff, need, sourceOptions, unavailableReason, onChange, onClose, disabled }: {
   definition: AgentGraphDefinitionOutput
   node: Node
   handoff: GraphHandoff
   need: GraphNeed | null
+  sourceOptions: readonly Node[]
+  unavailableReason: string | null
   onChange: (definition: AgentGraphDefinitionOutput) => void
   onClose: () => void
   disabled: boolean
 }) {
   const { t } = useI18n()
   const sourceField = useId()
-  const candidates = definition.nodes.filter(item => item.id !== node.id)
-  const usable = (sourceId: string) => {
-    if (need && need.source_node_id === sourceId) return true
-    return !needWouldViolateCycle(definition, { node_id: node.id, source_node_id: sourceId, artifact_ids: [] })
-  }
-  const [source, setSource] = useState(need?.source_node_id ?? candidates.find(item => usable(item.id))?.id ?? "")
+  const [source, setSource] = useState(need?.source_node_id ?? sourceOptions[0]?.id ?? "")
   const [artifactIds, setArtifactIds] = useState<string[]>(need?.artifact_ids ?? [])
   const [error, setError] = useState<string | null>(null)
   const [confirming, setConfirming] = useState(false)
   const sources = artifactsOf(handoff, source)
-  const sourceOptions = candidates.filter(item => usable(item.id))
-  const available = sourceOptions.length > 0
+  const validSource = sourceOptions.some(item => item.id === source)
 
   const submit = (event: React.FormEvent) => {
     event.preventDefault()
     event.stopPropagation()
     if (disabled) return
-    if (!source) return setError(t("graphFields.needSourceRequired"))
+    if (!validSource) return setError(t("graphFields.needSourceRequired"))
     let next = definition
     if (need && need.source_node_id !== source) next = removeNeed(next, node.id, need.source_node_id)
     onChange(upsertNeed(next, { node_id: node.id, source_node_id: source, artifact_ids: artifactIds.filter(id => sources.some(item => item.id === id)) }))
@@ -266,17 +270,15 @@ function NeedDialog({ definition, node, handoff, need, onChange, onClose, disabl
         <DialogDescription>{t("graphFields.needHelp")}</DialogDescription>
       </DialogHeader>
       <form className="agent-graph-wiring-fields" onSubmit={submit} noValidate>
-        <div className="ns-field">
+        {unavailableReason ? <p className="agent-graph-wiring-empty">{unavailableReason}</p> : <div className="ns-field">
           <Label htmlFor={sourceField}>{t("graphFields.needSource")}</Label>
-          <Select value={source} disabled={disabled || !available} onValueChange={value => { setSource(value); setArtifactIds([]); setError(null) }}>
+          <Select value={validSource ? source : ""} disabled={disabled} onValueChange={value => { setSource(value); setArtifactIds([]); setError(null) }}>
             <SelectTrigger id={sourceField} aria-label={t("graphFields.needSource")}><SelectValue placeholder={t("graphFields.needSourcePlaceholder")} /></SelectTrigger>
             <SelectContent>{sourceOptions.map(item =>
               <SelectItem key={item.id} value={item.id}>{item.label} · {item.id}</SelectItem>)}</SelectContent>
           </Select>
-          {!candidates.length && <p className="agent-graph-wiring-empty">{t("graphFields.needNoBlocks")}</p>}
-          {candidates.length > 0 && !available && <p className="agent-graph-wiring-empty">{t("graphFields.needNoSource")}</p>}
-        </div>
-        {source && <fieldset className="agent-graph-wiring-options" disabled={disabled}>
+        </div>}
+        {validSource && <fieldset className="agent-graph-wiring-options" disabled={disabled}>
           <legend>{t("graphFields.needArtifacts")}</legend>
           <p className="ns-field-hint">{t("graphFields.needArtifactsHelp")}</p>
           {sources.length
@@ -298,7 +300,7 @@ function NeedDialog({ definition, node, handoff, need, onChange, onClose, disabl
             </div>
           </div>
           : <DialogFooter className="agent-graph-wiring-actions">
-            <Button type="submit" disabled={disabled || !available}>{t("editor.saveShort")}</Button>
+            <Button type="submit" disabled={disabled || !validSource}>{t("editor.saveShort")}</Button>
             <Button type="button" variant="ghost" onClick={onClose}>{t("editor.cancel")}</Button>
             {need && <Button type="button" variant="ghost" className="agent-graph-wiring-danger" disabled={disabled}
               onClick={() => setConfirming(true)}>{t("graphFields.removeNeed")}</Button>}
@@ -308,13 +310,27 @@ function NeedDialog({ definition, node, handoff, need, onChange, onClose, disabl
   </Dialog>
 }
 
-export function NodeTransitionsPanel({ definition, nodeId, onChange, disabled = false, onOpenTransition }: AgentGraphNodeWiringProps & {
+export function NodeTransitionsPanel({ definition, nodeId, onChange, disabled = false, onOpenTransition, requestedOutcome, onEscapeRoute }: AgentGraphNodeWiringProps & {
   /** Opens the incoming source route in the editor; the list stays readable without it. */
   onOpenTransition?: (sourceId: string, outcome: string) => void
+  /** Opens and focuses a specific outcome's target control when clicked on the graph (TSK-937). */
+  requestedOutcome?: { outcome: string; nonce: number } | null
+  /** Called when Escape closes an opened route editor without saving, to return focus to the graph edge. */
+  onEscapeRoute?: () => void
 }) {
   const { t } = useI18n()
   const node = definition.nodes.find(item => item.id === nodeId)
   const [editing, setEditing] = useState<string | null>(null)
+  const [focusTargetNonce, setFocusTargetNonce] = useState(0)
+
+  useEffect(() => {
+    if (!requestedOutcome || !node) return
+    if (node.outcomes.includes(requestedOutcome.outcome)) {
+      setEditing(requestedOutcome.outcome)
+      setFocusTargetNonce(requestedOutcome.nonce)
+    }
+  }, [requestedOutcome?.nonce, requestedOutcome?.outcome, node])
+
   if (!node) return null
   const add = () => {
     const next = addNodeOutcome(definition, node.id)
@@ -326,22 +342,31 @@ export function NodeTransitionsPanel({ definition, nodeId, onChange, disabled = 
     <p className="ns-muted">{t("editor.transitionsHelp")}</p>
     <div className="agent-graph-wiring-routes">
       {node.outcomes.map(outcome => {
+        const state = outcomeTransitionState(definition, node.id, outcome)
         const targets = outcomeTargets(definition, node.id, outcome)
         const open = editing === outcome
         const hintKey = outcomeHintKey(node, outcome)
-        return <div className={open ? "agent-graph-wiring-route-item agent-graph-wiring-route-open" : "agent-graph-wiring-route-item"} key={outcome}>
+        const unconfigured = state === "unconfigured"
+        return <div className={`agent-graph-wiring-route-item${open ? " agent-graph-wiring-route-open" : ""}${unconfigured ? " agent-graph-wiring-route-unconfigured" : ""}`} key={outcome}>
           <button type="button" className="agent-graph-wiring-route" aria-expanded={open}
+            data-outcome-row={outcome}
             onClick={() => setEditing(open ? null : outcome)}>
             <code>{outcome}</code>
             <span className="agent-graph-wiring-arrow" aria-hidden="true">→</span>
-            <span className="agent-graph-wiring-targets">{targets.length
-              ? namesOf(definition.nodes, targets)
-              : t("editor.endBranch")}</span>
-            <Pencil aria-hidden="true" />
+            <span className={`agent-graph-wiring-targets${unconfigured ? " agent-graph-wiring-unconfigured" : ""}`}>
+              {unconfigured
+                ? <><AlertTriangle size={14} aria-hidden="true" /><span>{t("editor.unconfiguredTransition")}</span></>
+                : targets.length ? namesOf(definition.nodes, targets) : t("editor.endBranch")}
+            </span>
+            {unconfigured && !open
+              ? <span className="agent-graph-wiring-configure-cta">{t("editor.configureTransition")}</span>
+              : <Pencil aria-hidden="true" />}
           </button>
           {hintKey && <p className="ns-field-hint agent-graph-wiring-hint">{t(hintKey)}</p>}
-          {open && <RouteEditor definition={definition} node={node} outcome={outcome} disabled={disabled}
-            onChange={onChange} onClose={() => setEditing(null)} />}
+          {open && <RouteEditor key={`${node.id}:${outcome}:${focusTargetNonce}`} definition={definition} node={node}
+            outcome={outcome} disabled={disabled} focusTarget={requestedOutcome?.outcome === outcome && focusTargetNonce > 0}
+            onChange={onChange} onClose={() => setEditing(null)}
+            onEscape={() => { setEditing(null); onEscapeRoute?.() }} />}
         </div>
       })}
     </div>
@@ -352,21 +377,27 @@ export function NodeTransitionsPanel({ definition, nodeId, onChange, disabled = 
   </div>
 }
 
-function RouteEditor({ definition, node, outcome, onChange, onClose, disabled }: {
+function RouteEditor({ definition, node, outcome, onChange, onClose, onEscape, disabled, focusTarget = false }: {
   definition: AgentGraphDefinitionOutput
   node: Node
   outcome: string
   onChange: (definition: AgentGraphDefinitionOutput) => void
   onClose: () => void
+  onEscape?: () => void
   disabled: boolean
+  focusTarget?: boolean
 }) {
   const { t } = useI18n()
   const keyField = useId()
   const directionName = useId()
+  const stepsRadioRef = useRef<HTMLInputElement>(null)
+  const endRadioRef = useRef<HTMLInputElement>(null)
+  const transitionState = outcomeTransitionState(definition, node.id, outcome)
   const initialTargets = outcomeTargets(definition, node.id, outcome)
-  const terminal = outcomeEdges(definition, node.id, outcome).some(edge => edge.target_node_id === null)
   const [key, setKey] = useState(outcome)
-  const [direction, setDirection] = useState<"steps" | "end">(terminal || initialTargets.length === 0 ? "end" : "steps")
+  const [direction, setDirection] = useState<"steps" | "end" | "">(
+    transitionState === "unconfigured" ? "" : transitionState === "end" ? "end" : "steps",
+  )
   const [targets, setTargets] = useState<string[]>(initialTargets)
   const [query, setQuery] = useState("")
   const [error, setError] = useState<string | null>(null)
@@ -376,6 +407,16 @@ function RouteEditor({ definition, node, outcome, onChange, onClose, disabled }:
   const shown = candidates.filter(item => `${item.label} ${item.id}`.toLocaleLowerCase().includes(filter))
   const mapped = outcomeIsMapped(node, outcome)
   const blockedDelete = node.outcomes.length <= 1 || mapped
+
+  useEffect(() => {
+    if (!focusTarget) return
+    const targetControl = direction === "end" ? endRadioRef.current : stepsRadioRef.current
+    if (!targetControl) return
+    targetControl.focus()
+    if (typeof targetControl.scrollIntoView === "function") {
+      targetControl.scrollIntoView({ block: "nearest", inline: "nearest" })
+    }
+  }, [focusTarget])
 
   const toggle = (targetId: string, checked: boolean) => {
     setTargets(current => checked ? [...current, targetId] : current.filter(id => id !== targetId))
@@ -387,13 +428,22 @@ function RouteEditor({ definition, node, outcome, onChange, onClose, disabled }:
     const nextKey = key.trim()
     if (!isGraphId(nextKey)) return setError(t("editor.outcomeNameInvalid"))
     if (nextKey !== outcome && node.outcomes.includes(nextKey)) return setError(t("editor.outcomeTaken"))
+    if (!direction) return setError(t("editor.chooseDirection"))
     if (direction === "steps" && targets.length === 0) return setError(t("editor.noTargets"))
     const renamed = nextKey === outcome ? definition : renameNodeOutcome(definition, node.id, outcome, nextKey)
     onChange(setOutcomeTargets(renamed, node.id, nextKey, direction === "end" ? [] : targets))
     onClose()
   }
 
-  return <div className="agent-graph-wiring-route-form" role="group" aria-label={t("editor.transitions")}>
+  return <div className="agent-graph-wiring-route-form" role="group" aria-label={`${t("editor.transitions")}: ${outcome}`}
+    onKeyDown={event => {
+      if (event.key === "Escape") {
+        event.preventDefault()
+        event.stopPropagation()
+        if (onEscape) onEscape()
+        else onClose()
+      }
+    }}>
     <div className="ns-field">
       <Label htmlFor={keyField}>{t("editor.outcomeLabel")}</Label>
       <Input id={keyField} value={key} required disabled={disabled} pattern={graphIdentifierPattern} maxLength={64}
@@ -403,12 +453,12 @@ function RouteEditor({ definition, node, outcome, onChange, onClose, disabled }:
     <fieldset className="agent-graph-wiring-options" disabled={disabled}>
       <legend>{t("graphs.destination")}</legend>
       <label className="agent-graph-wiring-choice">
-        <input type="radio" name={directionName} value="steps" checked={direction === "steps"}
+        <input ref={stepsRadioRef} type="radio" name={directionName} value="steps" checked={direction === "steps"}
           onChange={() => { setDirection("steps"); setError(null) }} />
         <span>{t("editor.continueToBlocks")}</span>
       </label>
       <label className="agent-graph-wiring-choice">
-        <input type="radio" name={directionName} value="end" checked={direction === "end"}
+        <input ref={endRadioRef} type="radio" name={directionName} value="end" checked={direction === "end"}
           onChange={() => { setDirection("end"); setError(null) }} />
         <span>{t("editor.endBranchOption")}</span>
       </label>

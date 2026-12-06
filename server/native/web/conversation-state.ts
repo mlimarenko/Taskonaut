@@ -7,6 +7,10 @@ export type Session = SidebarSession & {
   read_marker_key?: string; completion_marker?: string; save_warning?: SessionSummary["save_warning"]
   workspace?: SessionSummary["workspace"]
   swarm_id?: SessionDetailSession["swarm_id"]
+  parent_turn_id?: SessionDetailSession["parent_turn_id"]
+  parent_step_ordinal?: SessionDetailSession["parent_step_ordinal"]
+  parent_node_id?: SessionDetailSession["parent_node_id"]
+  parent_node_name?: SessionDetailSession["parent_node_name"]
 }
 /** A turn from a send/steer/answer receipt; session detail adds the viewer fields. */
 export type Turn = (TurnView | GoalStartedResult) & Partial<Pick<SessionTurn, "is_self" | "guidance_at">>

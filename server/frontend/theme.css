@@ -236,6 +236,24 @@ html:is([data-brand-accent="teal"], [data-brand-accent="plum"]) {
 }
 [data-slot="button"] { font-family: var(--ui-font); font-size: var(--ui-text-control); font-weight: 500; }
 :is([data-slot="dialog-close"], .pui-dialog-close) { border-radius: var(--ui-radius-action); }
+@media (hover: none), (pointer: coarse), (max-width: 600px) {
+  :is([data-slot="dialog-close"], .pui-dialog-close) {
+    z-index: 1;
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+  }
+  :is(.pui-dialog-content, [data-slot="dialog-content"]):has(:is([data-slot="dialog-close"], .pui-dialog-close)) > :is(.pui-dialog-header, [data-slot="dialog-header"]) {
+    padding-inline-end: 0;
+  }
+  :is(.pui-dialog-content, [data-slot="dialog-content"]):has(:is([data-slot="dialog-close"], .pui-dialog-close)) > :is(.pui-dialog-header, [data-slot="dialog-header"]) > :is(.pui-dialog-title, [data-slot="dialog-title"]),
+  :is(.pui-dialog-content, [data-slot="dialog-content"]):has(:is([data-slot="dialog-close"], .pui-dialog-close)) > :is(.pui-dialog-title, [data-slot="dialog-title"]) {
+    min-block-size: 44px;
+    padding-inline-end: 40px;
+  }
+}
 .pui-button:is(:disabled, [aria-disabled="true"]) { border-color: transparent; }
 .pui-button.utility-action {
   flex: none;
@@ -303,6 +321,12 @@ select:not([multiple]) {
   background-position: calc(100% - 17px) calc(50% - 1px), calc(100% - 12px) calc(50% - 1px);
   background-size: 5px 5px, 5px 5px;
   background-repeat: no-repeat;
+}
+select:not([multiple]):dir(rtl) {
+  background-position: 17px calc(50% - 1px), 12px calc(50% - 1px);
+}
+@media (forced-colors: active) {
+  select:not([multiple]) { appearance: auto; background-image: none; }
 }
 [data-slot="select-trigger"] > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 [data-slot="select-icon"] { width: 16px; height: 16px; color: var(--ui-muted); }

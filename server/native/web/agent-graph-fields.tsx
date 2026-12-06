@@ -5,9 +5,8 @@ import { Button, Checkbox, Input, Textarea } from "@piping-space/ui"
 import type { AgentGraphDefinitionOutput, AgentNodeOutput, ConnectionView, GraphLimitsOutput, GraphPublication, ModelDescriptor } from "./generated/api"
 import { ModelSelectionControl } from "./model-selection"
 import { useI18n } from "./i18n"
-import { toolLabel } from "./tool-labels"
 import { connectionProviderLabel } from "./connection-instances"
-import { compoundLiteralError, declaredTerminalMap, deliveryDraftValue, eligibleDeliveryRevision, graphToolRows, parseGraphNumber, renameGraphInput, setConnectorToolsDefault, setNodeToolGrant, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleNodeTool, toolRefKey, updatePendingFields } from "./agent-graph-fields-model"
+import { compoundLiteralError, declaredTerminalMap, deliveryDraftValue, eligibleDeliveryRevision, graphToolLabel, graphToolRows, parseGraphNumber, renameGraphInput, setConnectorToolsDefault, setNodeToolGrant, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleNodeTool, toolRefKey, updatePendingFields } from "./agent-graph-fields-model"
 import { authoredParameters, type GraphParameter } from "./agent-graph-parameters-model"
 import { setGateDeciders, setGateSubject } from "./agent-graph-node-wiring-model"
 import { externalEventWaitDraft, externalEventWaitIssues } from "./agent-graph-editor-state"
@@ -19,7 +18,6 @@ type EvidenceGate = Extract<Node, { kind: "evidence_gate" }>
 type Tool = AgentNodeOutput["tools"][number]
 type Binding = Node["inputs"][string]
 const toolKey = toolRefKey
-const displayTool = (tool: Tool) => tool.kind === "builtin" ? toolLabel(tool.name) : tool.operation
 
 function TextField({ label, value, onChange, maxLength, readOnly = false, required = false }: { label: string; value: string; onChange?: (value: string) => void; maxLength?: number; readOnly?: boolean; required?: boolean }) {
   const id = useId()
@@ -97,7 +95,8 @@ function DeliveryFields({ gate, definition, grants, publications, onChange, repo
   const setPending = usePendingField(report, id)
   const [draft, setDraft] = useState(() => ({
     enabled: Boolean(gate.delivery), artifact: gate.delivery?.artifact_id ?? "",
-    process: gate.delivery ? `${gate.delivery.process_id}:${gate.delivery.process_revision}` : "",
+    process: gate.delivery ? `${gate.delivery.process_id}:${gate.delivery.follow_latest ? publications.find(item => item.graph.id === gate.delivery?.process_id)?.graph.revision ?? 1 : gate.delivery.process_revision}` : "",
+    followLatest: gate.delivery?.follow_latest ?? false,
     grant: gate.delivery?.grant_id ?? "", project: gate.delivery?.project_id ?? "",
     ref: gate.delivery?.target_ref ?? "", deadline: gate.delivery?.deadline ?? "",
     externalMarker: gate.delivery?.external_decision.marker ?? "taskonaut-decision",
@@ -136,6 +135,7 @@ function DeliveryFields({ gate, definition, grants, publications, onChange, repo
       <Choice label={t("graphFields.deliveryArtifact")} value={draft.artifact} options={artifacts.map(item => ({ value: item.id, label: `${item.name} · ${item.id}` }))} onChange={artifact => change({ artifact })} hint={artifacts.length ? undefined : t("graphFields.deliveryNoArtifact")} />
       <GrantSelect grants={eligibleGrants} operation="gitlab_create_commit" value={draft.grant || null} allowAny={false} label={t("graphFields.deliveryGrant")} onChange={grant => change({ grant: grant ?? "", process: "" })} />
       <Choice label={t("graphFields.deliveryProcess")} value={draft.process} options={eligible.map(item => ({ value: `${item.graph.id}:${item.graph.revision}`, label: `${item.definition.name} · ${item.graph.revision}` }))} onChange={process => change({ process })} hint={eligible.length ? undefined : t("graphFields.deliveryNoProcess")} />
+      <label className="agent-graph-check"><Checkbox checked={draft.followLatest} onChange={event => change({ followLatest: event.target.checked })} />{t("editor.followLatest")}</label>
       <TextField label={t("graphFields.deliveryProject")} value={draft.project} onChange={project => change({ project })} required />
       <TextField label={t("graphFields.deliveryRef")} value={draft.ref} onChange={ref => change({ ref })} required />
       <TextField label={t("graphFields.deliveryDeadline")} value={draft.deadline} onChange={deadline => change({ deadline })} required />
@@ -414,7 +414,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
           : !tools.some(item => toolKey(item) === key)
         const grantedByDefault = node.connector_tools_default === true && tool.kind === "connector"
         return <div className="agent-graph-tool" key={key}>
-          <label className="agent-graph-check"><Checkbox checked={grantedByDefault || checked} disabled={grantedByDefault} onChange={event => onChange(toggleNodeTool(node, tool, event.target.checked))} /><span>{unavailable ? t("graphFields.toolUnavailable", { name: displayTool(tool) }) : displayTool(tool)}</span></label>
+          <label className="agent-graph-check"><Checkbox checked={grantedByDefault || checked} disabled={grantedByDefault} onChange={event => onChange(toggleNodeTool(node, tool, event.target.checked))} /><span>{unavailable ? t("graphFields.toolUnavailable", { name: graphToolLabel(tool) }) : graphToolLabel(tool)}</span></label>
           {tool.kind === "connector" && <GrantSelect grants={grants} operation={tool.operation} value={tool.grant_id ?? null}
             onChange={grant_id => onChange(setNodeToolGrant(node, tool, grant_id))} allowAny disabled={grantedByDefault || !checked} active={checked && !unavailable}
             label={t("graphFields.grantAccount")} ariaLabel={`${t("graphFields.grantAccount")} · ${tool.operation}`} />}

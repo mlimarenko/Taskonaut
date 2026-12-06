@@ -180,12 +180,74 @@ class CanonicalConnectorExecution:
     def __init__(self, connections: ProductConnections):
         self.connections = connections
 
+    def _commit_from_reservation_rows(
+        self, database, rows, reservation, grant: Grant, scope: RunScope, delivery,
+    ) -> dict[str, Any]:
+        """Return the one confirmed commit named by a permanent reservation."""
+        import re
+
+        from app.gitlab import CreateCommit
+        from cryptography.fernet import InvalidToken
+
+        from .connector_effects import load_evidence
+        from .target_claims import inputs_digest
+
+        matches = []
+        for row in rows:
+            evidence = load_evidence(database, row)
+            if evidence.binding.operation != "gitlab_create_commit":
+                continue
+            try:
+                original = json.loads(database.security.unseal(row.arguments))
+                original_request = CreateCommit.model_validate(original)
+                digest = inputs_digest("gitlab_create_commit", original, grant_id=grant.id)
+                reserved = json.loads(reservation.digests)
+            except (InvalidToken, ValueError, TypeError):
+                raise PermissionError("The delivery commit reservation is invalid.") from None
+            if reserved != [{"effect": "write", "digest": digest}]:
+                continue
+            dispatch, ack = evidence.dispatch, evidence.acknowledgement
+            if (evidence.binding.grant_id != grant.id or evidence.binding.scope.turn_id != scope.turn_id
+                    or evidence.binding.scope.session_id != scope.session_id
+                    or evidence.binding.scope.actor_id != scope.actor_id
+                    or evidence.binding.scope.grants_key != scope.grants_key
+                    or evidence.phase != "dispatch_claimed" or dispatch is None or ack is None
+                    or not any(item.outcome == "confirmed" for item in evidence.observations)):
+                continue
+            observed = evidence.readbacks[-1] if evidence.readbacks else None
+            desired = dispatch.desired
+            if (not isinstance(observed, dict) or observed != ack
+                    or row.fingerprint != hashlib.sha256(
+                        f"{row.tool_name}:{json.dumps(original, sort_keys=True, default=str)}".encode()
+                    ).hexdigest()
+                    or original_request.project_id != delivery.project_id
+                    or original_request.start_sha != desired.get("start_sha")
+                    or dispatch.method != "POST"
+                    or dispatch.path != f"/projects/{delivery.project_id}/repository/commits"
+                    or dispatch.payload.get("branch") != desired.get("branch")
+                    or dispatch.payload.get("start_sha") != desired.get("start_sha")
+                    or dispatch.payload.get("commit_message") != original_request.commit_message
+                    or dispatch.payload.get("actions") != [
+                        action.model_dump(exclude_none=True) for action in original_request.actions
+                    ]
+                    or dispatch.payload.get("force") is not False
+                    or desired.get("project_id") != delivery.project_id
+                    or ack.get("project_id") != delivery.project_id
+                    or ack.get("branch") != desired.get("branch")
+                    or ack.get("start_sha") != desired.get("start_sha")
+                    or not isinstance(ack.get("branch"), str) or not ack["branch"].startswith("taskonaut/")
+                    or not isinstance(ack.get("id"), str)
+                    or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", ack["id"]) is None):
+                continue
+            matches.append(ack)
+        if len(matches) != 1:
+            raise PermissionError("The delivery reservation has no unique confirmed commit.")
+        return matches[0]
+
     async def terminal_delivery_fence(
         self, scope: RunScope, grant: Grant, name: str, args: dict[str, Any],
     ) -> tuple[tuple[str, str, str, str] | None, dict[str, Any] | None]:
         """Check a typed delivery mutation and derive its permanent reservation."""
-        import re
-
         from app.gitlab import Create, CreateCommit
         from cryptography.fernet import InvalidToken
         from pydantic import MISSING
@@ -194,7 +256,6 @@ class CanonicalConnectorExecution:
         from .acceptance_contracts import DeliveryAcceptancePolicy, StructuredReviewPolicy
         from .agent_graph_artifacts import approved_gate_version
         from .agent_graph_rework import final_gate_visit
-        from .connector_effects import load_evidence
         from .goal_models import Goal
         from .models import Effect, Event, Turn
         from .target_claim_models import TargetClaim
@@ -203,6 +264,7 @@ class CanonicalConnectorExecution:
         reads = {
             "gitlab_project", "gitlab_repository_branch", "gitlab_repository_tree",
             "gitlab_repository_commits", "gitlab_repository_file",
+            "gitlab_pipelines", "gitlab_pipeline_jobs", "gitlab_job_logs",
         }
         if name not in reads | {"gitlab_create_commit", "gitlab_create_merge_request"}:
             raise PermissionError("Terminal delivery permits only its selected project operations.")
@@ -216,7 +278,7 @@ class CanonicalConnectorExecution:
             goal = await db.get(Goal, scope.session_id)
             child = await db.get(Turn, scope.turn_id)
             if (
-                goal is None or child is None or goal.source_turn_id != child.id or child.session_id != scope.session_id
+                goal is None or child is None or child.session_id != scope.session_id
                 or child.actor_id != scope.actor_id or goal.owner_id != scope.actor_id or goal.status != "active"
                 or scope.goal_generation != goal.generation or scope.goal_contract != database.goals.contract(goal)
             ):
@@ -233,6 +295,7 @@ class CanonicalConnectorExecution:
             except (InvalidToken, ValueError, TypeError, KeyError):
                 raise PermissionError("The terminal delivery child identity is invalid.") from None
             if (not isinstance(root_id, str)
+                    or goal.source_turn_id not in {child.id, root_id}
                     or child_identity != {"root_turn_id": root_id, "child_session_id": child.session_id,
                                           "child_turn_id": child.id}):
                 raise PermissionError("The terminal delivery child identity changed.")
@@ -281,13 +344,57 @@ class CanonicalConnectorExecution:
             if name in reads:
                 return None, None
             token = hashlib.sha256(f"{root.id}:{child.id}".encode()).hexdigest()
-            commit_target = f"grant:terminal-delivery:{token}:commit"
-            target = commit_target if name == "gitlab_create_commit" else f"grant:terminal-delivery:{token}:mr"
+            commit_prefix = f"grant:terminal-delivery:{token}:commit:"
+            base_prefix = commit_prefix + "base:"
+            if name == "gitlab_create_commit":
+                base_target = base_prefix + request.start_sha
+                if await db.get(TargetClaim, base_target) is not None:
+                    # Repeating the first commit is a replay: the retained base
+                    # reservation refuses it. A later start_sha is one bounded
+                    # repair step on the same delivery branch.
+                    commit_target = base_target
+                else:
+                    base_exists = await db.scalar(select(TargetClaim.target).where(
+                        TargetClaim.target.startswith(base_prefix),
+                    ).limit(1))
+                    commit_target = (
+                        base_target if base_exists is None
+                        else commit_prefix + "repair:" + request.start_sha
+                    )
+                target = commit_target
+            else:
+                commit_target = await db.scalar(select(TargetClaim.target).where(
+                    TargetClaim.target.startswith(base_prefix),
+                ).limit(1))
+                if commit_target is None:
+                    raise PermissionError("The delivery merge request has no base commit reservation.")
+                target = f"grant:terminal-delivery:{token}:mr"
             effect = "write" if name == "gitlab_create_commit" else "publish"
             fence = (target, effect, name, inputs_digest(name, args, grant_id=grant.id))
             if name == "gitlab_create_commit":
                 if any(action.action == "delete" for action in request.actions):
                     raise PermissionError("Terminal delivery does not authorize file deletion.")
+                if request.branch is not None:
+                    base_target = await db.scalar(select(TargetClaim.target).where(
+                        TargetClaim.target.startswith(base_prefix),
+                    ).limit(1))
+                    reservation = await db.get(TargetClaim, base_target) if base_target is not None else None
+                    if (reservation is None or reservation.state != "remediation_held"
+                            or (reservation.actor_id, reservation.session_id, reservation.turn_id)
+                            != (scope.actor_id, scope.session_id, scope.turn_id)
+                            or reservation.intent != "gitlab_create_commit"
+                            or reservation.policy_generation != (scope.goal_generation or 0)
+                            or reservation.policy_key != scope.grants_key):
+                        raise PermissionError("The repair commit has no base delivery reservation.")
+                    rows = list(await db.scalars(select(Effect).where(
+                        Effect.session_id == scope.session_id, Effect.turn_id == scope.turn_id,
+                        Effect.actor_id == scope.actor_id, Effect.state == "confirmed",
+                    )))
+                    base_commit = self._commit_from_reservation_rows(
+                        database, rows, reservation, grant, scope, delivery,
+                    )
+                    if request.branch != base_commit["branch"]:
+                        raise PermissionError("The repair commit targets another delivery branch.")
                 return fence, None
             reservation = await db.get(TargetClaim, commit_target)
             if (reservation is None or reservation.state != "remediation_held"
@@ -301,58 +408,117 @@ class CanonicalConnectorExecution:
                 Effect.session_id == scope.session_id, Effect.turn_id == scope.turn_id,
                 Effect.actor_id == scope.actor_id, Effect.state == "confirmed",
             )))
-            matches = []
-            for row in rows:
-                evidence = load_evidence(database, row)
-                if evidence.binding.operation != "gitlab_create_commit":
-                    continue
-                try:
-                    original = json.loads(database.security.unseal(row.arguments))
-                    original_request = CreateCommit.model_validate(original)
-                    digest = inputs_digest("gitlab_create_commit", original, grant_id=grant.id)
-                    reserved = json.loads(reservation.digests)
-                except (InvalidToken, ValueError, TypeError):
-                    raise PermissionError("The delivery commit reservation is invalid.") from None
-                if reserved != [{"effect": "write", "digest": digest}]:
-                    continue
-                dispatch, ack = evidence.dispatch, evidence.acknowledgement
-                if (evidence.binding.grant_id != grant.id or evidence.binding.scope.turn_id != child.id
-                        or evidence.binding.scope.session_id != scope.session_id
-                        or evidence.binding.scope.actor_id != scope.actor_id
-                        or evidence.binding.scope.grants_key != scope.grants_key
-                        or evidence.phase != "dispatch_claimed" or dispatch is None or ack is None
-                        or not any(item.outcome == "confirmed" for item in evidence.observations)):
-                    continue
-                observed = evidence.readbacks[-1] if evidence.readbacks else None
-                desired = dispatch.desired
-                if (not isinstance(observed, dict) or observed != ack
-                        or row.fingerprint != hashlib.sha256(
-                            f"{row.tool_name}:{json.dumps(original, sort_keys=True, default=str)}".encode()
-                        ).hexdigest()
-                        or original_request.project_id != delivery.project_id
-                        or original_request.start_sha != desired.get("start_sha")
-                        or dispatch.method != "POST"
-                        or dispatch.path != f"/projects/{delivery.project_id}/repository/commits"
-                        or dispatch.payload.get("branch") != desired.get("branch")
-                        or dispatch.payload.get("start_sha") != desired.get("start_sha")
-                        or dispatch.payload.get("commit_message") != original_request.commit_message
-                        or dispatch.payload.get("actions") != [
-                            action.model_dump(exclude_none=True) for action in original_request.actions
-                        ]
-                        or dispatch.payload.get("force") is not False
-                        or desired.get("project_id") != delivery.project_id
-                        or ack.get("project_id") != delivery.project_id
-                        or ack.get("branch") != desired.get("branch")
-                        or ack.get("start_sha") != desired.get("start_sha")
-                        or not isinstance(ack.get("branch"), str) or not ack["branch"].startswith("taskonaut/")
-                        or not isinstance(ack.get("id"), str)
-                        or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", ack["id"]) is None):
-                    continue
-                matches.append(ack)
-            if (len(matches) != 1 or request.source_branch != matches[0]["branch"]
-                    or request.target_branch != delivery.target_ref):
+            commit = self._commit_from_reservation_rows(
+                database, rows, reservation, grant, scope, delivery,
+            )
+            if request.source_branch != commit["branch"] or request.target_branch != delivery.target_ref:
                 raise PermissionError("The merge request does not match the confirmed delivery commit.")
-            return fence, matches[0]
+            return fence, commit
+
+    async def _confirmed_delivery_commits(
+        self, scope: RunScope, grant: Grant,
+    ) -> list[dict[str, Any]]:
+        """Validate every confirmed commit in this delivery child's linear loop."""
+        import re
+
+        from app.gitlab import CreateCommit
+        from cryptography.fernet import InvalidToken
+        from sqlalchemy import select
+
+        from .acceptance_contracts import DeliveryAcceptancePolicy
+        from .connector_effects import load_evidence
+        from .models import Effect
+
+        policy = scope.goal_contract.terms.acceptance_policy if scope.goal_contract is not None else None
+        if not isinstance(policy, DeliveryAcceptancePolicy):
+            raise PermissionError("The delivery commit has no accepted policy.")
+        database = self.connections.database
+        async with database.sessions() as db:
+            rows = list(await db.scalars(select(Effect).where(
+                Effect.session_id == scope.session_id, Effect.turn_id == scope.turn_id,
+                Effect.actor_id == scope.actor_id, Effect.state == "confirmed",
+            )))
+        commits = []
+        for row in rows:
+            evidence = load_evidence(database, row)
+            if evidence.binding.operation != "gitlab_create_commit":
+                continue
+            if (evidence.binding.grant_id != grant.id
+                    or evidence.binding.scope.session_id != scope.session_id
+                    or evidence.binding.scope.turn_id != scope.turn_id
+                    or evidence.binding.scope.actor_id != scope.actor_id
+                    or evidence.binding.scope.grants_key != scope.grants_key):
+                continue
+            try:
+                original = json.loads(database.security.unseal(row.arguments))
+                request = CreateCommit.model_validate(original)
+            except (InvalidToken, ValueError, TypeError):
+                raise PermissionError("The delivery commit evidence is invalid.") from None
+            dispatch, ack = evidence.dispatch, evidence.acknowledgement
+            observed = evidence.readbacks[-1] if evidence.readbacks else None
+            desired = dispatch.desired if dispatch is not None else None
+            if (
+                evidence.phase != "dispatch_claimed" or dispatch is None or ack is None
+                or not isinstance(observed, dict) or observed != ack
+                or not any(item.outcome == "confirmed" for item in evidence.observations)
+                or row.fingerprint != hashlib.sha256(
+                    f"{row.tool_name}:{json.dumps(original, sort_keys=True, default=str)}".encode()
+                ).hexdigest()
+                or not isinstance(desired, dict)
+                or request.project_id != policy.project_id
+                or request.start_sha != desired.get("start_sha")
+                or dispatch.method != "POST"
+                or dispatch.path != f"/projects/{policy.project_id}/repository/commits"
+                or dispatch.payload.get("branch") != desired.get("branch")
+                or dispatch.payload.get("start_sha") != desired.get("start_sha")
+                or dispatch.payload.get("commit_message") != request.commit_message
+                or dispatch.payload.get("actions") != [
+                    action.model_dump(exclude_none=True) for action in request.actions
+                ]
+                or dispatch.payload.get("force") is not False
+                or desired.get("project_id") != policy.project_id
+                or ack.get("project_id") != policy.project_id
+                or ack.get("branch") != desired.get("branch")
+                or ack.get("start_sha") != desired.get("start_sha")
+                or not isinstance(ack.get("branch"), str) or not ack["branch"].startswith("taskonaut/")
+                or not isinstance(ack.get("id"), str)
+                or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", ack["id"]) is None
+            ):
+                continue
+            commits.append(ack)
+        return commits
+
+    @staticmethod
+    def _delivery_commit_chain(
+        commits: list[dict[str, Any]], base: dict[str, Any],
+    ) -> list[dict[str, Any]] | None:
+        """Return the one linear chain rooted at the base commit, or None."""
+        by_id = {commit["id"]: commit for commit in commits}
+        if len(by_id) != len(commits) or base.get("id") not in by_id:
+            return None
+        if any(commit.get("branch") != base.get("branch") for commit in commits):
+            return None
+        children: dict[str, list[dict[str, Any]]] = {}
+        roots = []
+        for commit in commits:
+            parent = commit.get("start_sha")
+            if parent in by_id:
+                children.setdefault(parent, []).append(commit)
+            else:
+                roots.append(commit)
+        if len(roots) != 1 or roots[0].get("id") != base.get("id"):
+            return None
+        chain = [base]
+        seen = {base["id"]}
+        while True:
+            following = children.get(chain[-1]["id"], [])
+            if not following:
+                break
+            if len(following) != 1 or following[0]["id"] in seen:
+                return None
+            chain.append(following[0])
+            seen.add(following[0]["id"])
+        return chain if len(chain) == len(commits) else None
 
     async def terminal_delivery_candidate(
         self, scope: RunScope, grant: Grant, iid: int, sha: str,
@@ -381,6 +547,8 @@ class CanonicalConnectorExecution:
                 except (InvalidToken, ValueError):
                     raise PermissionError("The delivery MR effect is invalid.") from None
                 candidates.append((row.id, row.fingerprint, row.tool_name, args, evidence))
+        commits = await self._confirmed_delivery_commits(scope, grant)
+        commit_ids = {commit["id"] for commit in commits}
         matches = []
         for effect_id, fingerprint, tool_name, args, evidence in candidates:
             fence, commit = await self.terminal_delivery_fence(scope, grant, "gitlab_create_merge_request", args)
@@ -411,7 +579,7 @@ class CanonicalConnectorExecution:
                     f"{tool_name}:{json.dumps(args, sort_keys=True, default=str)}".encode()
                 ).hexdigest()
                 or dispatch.method != "POST" or dispatch.path != f"/projects/{args['project_id']}/merge_requests"
-                or dispatch.desired.get("source_sha") != commit["id"]
+                or dispatch.desired.get("source_sha") not in commit_ids
                 or dispatch.payload.get("source_branch") != commit["branch"]
                 or dispatch.payload.get("target_branch") != args["target_branch"]
                 or ack.get("iid") != iid or type(ack.get("id")) is not int
@@ -420,8 +588,11 @@ class CanonicalConnectorExecution:
                 or observed.get("project_id") != ack.get("project_id")
                 or observed.get("source_branch") != commit["branch"]
                 or observed.get("target_branch") != args["target_branch"]
-                or observed.get("source_sha") != sha or sha != commit["id"]
+                or observed.get("source_sha") != sha
             ):
+                continue
+            chain = self._delivery_commit_chain(commits, commit)
+            if chain is None or chain[-1].get("id") != sha:
                 continue
             matches.append({
                 "effect_id": effect_id, "project_id": args["project_id"], "iid": iid,
@@ -643,6 +814,53 @@ class CanonicalConnectorExecution:
                 continue
             return value
         raise PermissionError("This comment target is not the issue confirmed by this run and grant.")
+
+    async def _workspace_commit_reader(self, scope: RunScope):
+        """Read bounded text files from the exact prepared session workspace."""
+        import base64
+
+        from pydantic import TypeAdapter
+        from pydantic_ai.workspaces import WorkspaceRef
+
+        from .models import Session
+        from .runner_contracts import RunnerScope
+        from .runner_workspace import RunnerBackend
+
+        database = self.connections.database
+        async with database.sessions() as db:
+            session = await db.get(Session, scope.session_id)
+            if (session is None or session.workspace_scope != scope.workspace_key
+                    or not session.workspace):
+                raise PermissionError("The workspace commit has no prepared session workspace.")
+            try:
+                reference = TypeAdapter(WorkspaceRef).validate_json(session.workspace)
+            except ValueError:
+                raise PermissionError("The workspace commit reference is invalid.") from None
+        backend = RunnerBackend(
+            database.settings,
+            scope=RunnerScope(actor_id=scope.actor_id, workspace_key=scope.workspace_key),
+            ref=reference, database=database, session_id=scope.session_id,
+        )
+        script = (
+            "import base64,os,stat,sys; p=os.path.realpath(sys.argv[1]); root='/workspace'; "
+            "assert p.startswith(root+os.sep); "
+            "fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK); "
+            "assert stat.S_ISREG(os.fstat(fd).st_mode); data=os.read(fd,500002); os.close(fd); "
+            "sys.stdout.write(base64.b64encode(data).decode())"
+        )
+
+        async def read(path: str) -> bytes:
+            result = await backend.run(
+                ["python3", "-I", "-c", script, f"/workspace/{path}"], timeout=30,
+            )
+            if result.exit_code != 0:
+                raise PermissionError("The workspace commit file is unavailable.")
+            try:
+                return base64.b64decode(result.stdout, validate=True)
+            except ValueError:
+                raise PermissionError("The workspace commit file result is invalid.") from None
+
+        return read
 
     async def _authorize(self, scope: RunScope, grant: Grant, name: str, args: dict[str, Any],
                          input_id: str, host: HostInvocation | None, effect: ConnectorEffect | None,
@@ -1005,6 +1223,17 @@ class CanonicalConnectorExecution:
             _, _, model, _ = TOOLS[name]
             # Forward supplied fields, not defaults that a provider may treat as edits.
             args = model.model_validate(arguments).model_dump(exclude_unset=True)
+        if name == "gitlab_create_commit" and any(
+            isinstance(action, dict) and action.get("workspace_path") is not None
+            for action in args.get("actions", ())
+        ):
+            from app.gitlab import CreateCommit
+
+            from .workspace_commit import resolve_workspace_commit
+
+            args = await resolve_workspace_commit(
+                CreateCommit.model_validate(args), await self._workspace_commit_reader(scope),
+            )
         from .review_job_admission import REVIEW_JOB_OPERATION, review_job_target
 
         review_job = None

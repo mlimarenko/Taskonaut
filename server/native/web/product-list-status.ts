@@ -37,21 +37,6 @@ export function connectionStatus(connection: ConnectionStatusInput, translate: (
   return { tone: "neutral", label: translate("connections.statusNotChecked") }
 }
 
-export type PersonalSlackStatusKey = Extract<ConnectionStatusKey, "connections.statusChecking" | "connections.notConnected" | "connections.needsAttention" | "connections.statusHealthy">
-
-export interface PersonalSlackStatusInput {
-  connected: boolean
-  health: string
-}
-
-/** One derived status for the personal Slack connection, same contract as organization accounts. */
-export function personalSlackStatus(connection: PersonalSlackStatusInput, translate: (key: PersonalSlackStatusKey) => string, checking = false): ProductStatusValue {
-  if (checking) return { tone: "progress", label: translate("connections.statusChecking") }
-  if (!connection.connected) return { tone: "disabled", label: translate("connections.notConnected") }
-  if (connection.health !== "healthy") return { tone: "warning", label: translate("connections.needsAttention") }
-  return { tone: "success", label: translate("connections.statusHealthy") }
-}
-
 /** Credential inventory status, same tone vocabulary as the list contract. */
 export function credentialStatus(status: string, labels: Record<string, string>): ProductStatusValue {
   const tone = status === "active" ? "success" : status === "revoked" ? "disabled" : status === "expired" || status === "invalid" ? "warning" : "neutral"

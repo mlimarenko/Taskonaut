@@ -224,6 +224,7 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
         from taskonaut.acceptance_service import AcceptanceSummary
         from taskonaut.agent_graph_delivery_return import DeliveryReturnRequest, start_return
         from taskonaut.agent_graph_evidence import subject_version
+        from taskonaut.agent_graph_models import AgentGraphDraft
         from taskonaut.goal_models import Goal
 
         value = terminal_delivery_graph()
@@ -239,7 +240,7 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
         route["predicate"] = "step == 'author'"
         route["inputs"] = {"step": {"kind": "input", "key": "return_to"}}
         returning.update(
-            id="delivery-return", entry_node_id="feature_plan",
+            id="delivery-return", internal=True, entry_node_id="feature_plan",
             entries=[{"id": "return-review", "kind": "api", "target_node_id": "route"}],
             parameters=[{"key": "return_to", "label": "Return step", "type": "string",
                          "required": True, "choices": ["author"]}],
@@ -339,6 +340,14 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
             async with self.database.sessions.begin() as db:
                 with self.assertRaises(PermissionError):
                     await self.graphs.lock_terminal_delivery_pin(db, "run")
+            async with self.database.sessions.begin() as db:
+                draft = await db.get(AgentGraphDraft, return_graph.id)
+                draft.definition = return_graph.model_copy(update={"retired": True}).model_dump_json()
+            with self.assertRaises(HTTPException):
+                await start_return(self.database, actor, "delivery", request)
+            async with self.database.sessions.begin() as db:
+                draft = await db.get(AgentGraphDraft, return_graph.id)
+                draft.definition = return_graph.model_dump_json()
             result = await start_return(self.database, actor, "delivery", request)
             self.assertEqual(await start_return(self.database, actor, "delivery", request), result)
             with self.assertRaises(HTTPException) as denied:
@@ -1520,3 +1529,51 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
             self.graphs.validate(evidence_graph(distinct_model=True), actor)
         self.assertEqual(rejection.exception.status_code, 422)
         self.assertIn("different upstream model", rejection.exception.detail)
+
+
+class EvidenceToolChoiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_declared_decider_must_record_the_decision_first(self):
+        from dataclasses import make_dataclass
+        from types import SimpleNamespace
+
+        from pydantic_ai.messages import ToolReturnPart
+
+        definition = evidence_graph()
+        gate = next(node for node in definition.nodes if isinstance(node, EvidenceGateNode))
+        decider = gate.deciders[0]
+
+        class Graphs:
+            async def definition_for(self, db, turn_id, invocation_id=None):
+                return None, definition, None
+
+        class Database:
+            graphs = Graphs()
+
+            async def authorize_scope(self, scope, db=None):
+                return None
+
+            def sessions(self):
+                class Sessions:
+                    async def __aenter__(self):
+                        return object()
+
+                    async def __aexit__(self, *exc):
+                        return False
+
+                return Sessions()
+
+        capability = EvidenceGateCapability.__new__(EvidenceGateCapability)
+        capability.database = Database()
+        request = make_dataclass("Request", [("model_settings", dict)])
+        deps = SimpleNamespace(
+            graph=SimpleNamespace(node_id=decider, invocation_id=None),
+            authority_id="a" * 64, turn_id="run",
+        )
+        ctx = SimpleNamespace(deps=deps, messages=[])
+        result = await capability.before_model_request(ctx, request({"max_tokens": 16}))
+        self.assertEqual(result.model_settings, {"max_tokens": 16, "tool_choice": [EVIDENCE_TOOL]})
+        ctx.messages = [SimpleNamespace(parts=[
+            ToolReturnPart(tool_name=EVIDENCE_TOOL, content={}, tool_call_id="decision"),
+        ])]
+        result = await capability.before_model_request(ctx, request({"max_tokens": 16}))
+        self.assertEqual(result.model_settings, {"max_tokens": 16})

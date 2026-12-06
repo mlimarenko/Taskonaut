@@ -11,6 +11,7 @@ import { attachSessionLink, getSessionDelivery, getWorkspace, removeSessionLink,
 import { getSessionFilePreview, type SessionFilePreview } from "./generated/api"
 import type { OutputResource } from "./workspace-types"
 import { fileReference, previewFileLink, type OpenFile } from "./file-links"
+import { OutputOriginBar } from "./output-origin"
 import { useI18n, formatNumber, localizedError, InterfaceError } from "./i18n"
 import "./output.css"
 
@@ -56,11 +57,11 @@ function Prose({ text, sessionId, onOpenFile }: { text: string; sessionId: strin
   }}>{text}</Markdown></div>
 }
 
-type OutputPanelProps = { sessionId: string; resource: OutputResource; active?: boolean; onOpenFile?: OpenFile; onName?: (name: string) => void }
-export function OutputPanel({ sessionId, resource, active = true, onOpenFile, onName }: OutputPanelProps) {
+type OutputPanelProps = { sessionId: string; resource: OutputResource; active?: boolean; onOpenFile?: OpenFile; onName?: (name: string) => void; onOpenStep?: (turnId: string, ordinal: number) => void }
+export function OutputPanel({ sessionId, resource, active = true, onOpenFile, onName, onOpenStep }: OutputPanelProps) {
   return resource.kind === "link"
     ? <ExternalPreview key={`${sessionId}:${resource.url}`} resource={resource} active={active} />
-    : <FilePreview key={`${sessionId}:${resource.kind}:${resource.id}`} sessionId={sessionId} resource={resource} active={active} onOpenFile={onOpenFile} onName={onName} />
+    : <FilePreview key={`${sessionId}:${resource.kind}:${resource.id}`} sessionId={sessionId} resource={resource} active={active} onOpenFile={onOpenFile} onName={onName} onOpenStep={onOpenStep} />
 }
 
 function ExternalPreview({ resource, active }: { resource: OutputResource; active: boolean }) {
@@ -86,7 +87,7 @@ function ExternalPreview({ resource, active }: { resource: OutputResource; activ
   </section>
 }
 
-function FilePreview({ sessionId, resource, active, onOpenFile, onName }: OutputPanelProps & { active: boolean }) {
+function FilePreview({ sessionId, resource, active, onOpenFile, onName, onOpenStep }: OutputPanelProps & { active: boolean }) {
   const { t } = useI18n()
   const [preview, setPreview] = useState<SessionFilePreview | null>(null)
   const [error, setError] = useState<unknown>(null)
@@ -123,6 +124,7 @@ function FilePreview({ sessionId, resource, active, onOpenFile, onName }: Output
   return <section className="output-view" aria-label={t("workspace.outputPreview")}>
     <header className="output-header">
       <div className="output-title"><ResourceIcon kind={resource.kind} media={preview?.media_type} /><h1 ref={heading} tabIndex={-1}>{name}</h1></div>
+      <OutputOriginBar resource={resource} onOpenStep={onOpenStep} />
       <div className="output-bar">
         <div className="output-meta">
           {size && <span>{size}</span>}
@@ -223,13 +225,13 @@ function Files({ sessionId, onOpen, active = true }: FilesProps) {
     return () => { controller.abort(); clearTimeout(timer) }
   }, [sessionId, revision, active])
   const outputs: OutputResource[] = data ? [
-    ...data.files.map(file => ({ ...file, kind: "artifact" as const })),
+    ...data.files.map(file => ({ ...file, kind: "artifact" as const, origin: { kind: "unknown" as const } })),
     ...data.links.filter(link => link.kind === "output").map(link => ({
       kind: "link" as const, id: link.id ?? undefined, name: link.title || link.url, url: link.url,
     })),
   ] : []
   const sources: OutputResource[] = data ? [
-    ...data.sources.map(file => ({ ...file, kind: "upload" as const })),
+    ...data.sources.map(file => ({ ...file, kind: "upload" as const, origin: { kind: "user-attachment" as const } })),
     ...data.links.filter(link => link.kind === "source").map(link => ({
       kind: "link" as const, id: link.id ?? undefined, name: link.title || link.url, url: link.url,
     })),

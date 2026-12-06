@@ -44,6 +44,7 @@ from .api_views import (
     PlanStep,
     QueuedTurnCancelResult,
     QueuedTurnUpdateResult,
+    ReleaseUpdate,
     SavedActivity,
     SessionDeleteResult,
     SessionDetail,
@@ -59,8 +60,15 @@ from .api_views import (
     TurnView,
     TurnWorkProgress,
     WorkActionDetail,
+    WorkspaceBrandingValues,
+    WorkspaceBrandingView,
 )
-from .branding import BrandingShell
+from .branding import (
+    BrandingShell,
+    WorkspaceBrandingPayload,
+    WorkspaceBrandingStore,
+    render_workspace_document,
+)
 from .computer import routes as computer_routes
 from .connection_policy import ConnectionPolicy
 from .connector_effects import EffectReconcileResult, reconcile_effect, retired_piping_launch_unknown
@@ -93,6 +101,7 @@ from .presentation import public_event, redact
 from .product_identity import ProductAuthorityBusy
 from .product_requester import answer_actor, can_answer
 from .pull_requests import routes as pull_request_routes
+from .release_monitor import ReleaseMonitor
 from .runtime import Runtime
 from .security import check_password
 from .settings import Settings
@@ -179,6 +188,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     owned = runtime is None
     runtime = runtime or Runtime(Settings())
     work_progress = runtime.work_progress
+    release_monitor = ReleaseMonitor()
     role = runtime_role(runtime)
     config = runtime.product_config
     reporter = (
@@ -425,6 +435,16 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             await db.execute(select(1))
         return HealthStatus(status="ok", engine="pydantic-ai", durability="temporal")
 
+    @app.get("/api/release", operation_id="getReleaseUpdate")
+    async def release_update(_user: User = Depends(actor)) -> ReleaseUpdate:
+        snapshot = await release_monitor.snapshot(runtime.settings.build_version)
+        return ReleaseUpdate(
+            status=snapshot.status,
+            current_version=snapshot.current_version,
+            latest_version=snapshot.latest_version,
+            release_url=snapshot.release_url,
+        )
+
     @app.post("/api/login", operation_id="loginWithPassword")
     async def login(body: Login, request: Request, response: Response) -> LoginResult:
         if runtime.product is not None:
@@ -631,6 +651,22 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                         raise
                 else:
                     result["session"]["parent_session_id"] = delegation.parent_session_id
+                    from .history_handoff import turn_events
+                    from .work_progress import parse_visit_run_id, resolve_visit_provenance
+                    parent_events = await turn_events(runtime, delegation.parent_turn_id)
+                    spawning = next(
+                        (event for event in parent_events if event.tool_call_id == delegation.tool_call_id),
+                        None,
+                    )
+                    visit_ref = parse_visit_run_id(spawning.run_id if spawning else None)
+                    if visit_ref is not None:
+                        resolved = await resolve_visit_provenance(db, {visit_ref})
+                        provenance = resolved.get(visit_ref)
+                        if provenance is not None:
+                            result["session"]["parent_turn_id"] = provenance["source_turn_id"]
+                            result["session"]["parent_step_ordinal"] = provenance["source_step_ordinal"]
+                            result["session"]["parent_node_id"] = provenance["source_node_id"]
+                            result["session"]["parent_node_name"] = provenance["source_node_name"]
             if reference is not None:
                 result["reference"] = reference
             preference = await db.get(SessionPreference, (user.id, session_id))
@@ -1289,10 +1325,50 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         app.mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets")
 
     # A configured installation renders the white-label document once from the
-    # shipped bundle; an unconfigured one serves that bundle unchanged.
+    # shipped bundle; runtime admin updates persist in shared encrypted storage.
+    branding_store = WorkspaceBrandingStore(runtime.objects, runtime.settings.branding)
     shell = BrandingShell(runtime.settings.branding) if runtime.settings.branding else None
     if shell is not None and (STATIC / "index.html").is_file():
         shell.html(STATIC / "index.html")
+
+    def branding_response(payload: WorkspaceBrandingPayload, customized: bool) -> WorkspaceBrandingView:
+        defaults = branding_store.defaults()
+        return WorkspaceBrandingView(
+            name=payload.name,
+            monogram=payload.monogram,
+            accent=payload.accent,
+            logo_data_url=payload.logo_data_url,
+            favicon_data_url=payload.favicon_data_url,
+            customized=customized,
+            defaults=WorkspaceBrandingValues(
+                name=defaults.name,
+                monogram=defaults.monogram,
+                accent=defaults.accent,
+                logo_data_url=defaults.logo_data_url,
+                favicon_data_url=defaults.favicon_data_url,
+            ),
+        )
+
+    @app.get("/api/branding", operation_id="getBranding")
+    async def get_branding() -> WorkspaceBrandingView:
+        payload, customized = await branding_store.current()
+        return branding_response(payload, customized)
+
+    @app.put("/api/settings/branding", operation_id="updateSettingsBranding")
+    async def update_settings_branding(
+        body: WorkspaceBrandingPayload, user: User = Depends(actor),
+    ) -> WorkspaceBrandingView:
+        if user.role != "admin":
+            raise HTTPException(403, "Only administrators can change workspace branding.")
+        payload, customized = await branding_store.save(body)
+        return branding_response(payload, customized)
+
+    @app.delete("/api/settings/branding", operation_id="resetSettingsBranding")
+    async def reset_settings_branding(user: User = Depends(actor)) -> WorkspaceBrandingView:
+        if user.role != "admin":
+            raise HTTPException(403, "Only administrators can reset workspace branding.")
+        payload, customized = await branding_store.reset()
+        return branding_response(payload, customized)
 
     @app.get("/{path:path}")
     async def frontend(path: str):
@@ -1301,6 +1377,12 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         index = STATIC / "index.html"
         if not index.is_file():
             raise HTTPException(503, "Build the web application with npm run build in native/web.")
+        payload, customized = await branding_store.current()
+        if customized:
+            return HTMLResponse(
+                render_workspace_document(index.read_text(encoding="utf-8"), payload),
+                headers={"Cache-Control": "no-store"},
+            )
         if shell is None:
             return FileResponse(index)
         return HTMLResponse(shell.html(index))

@@ -15,7 +15,7 @@ usage() {
         '       sh taskonaut.sh up [--timeout SECONDS]' \
         '       sh taskonaut.sh status|validate|check|password|recover-setup' \
         '       sh taskonaut.sh pause|resume|maintenance-status  (split installations)' \
-        '       sh taskonaut.sh upgrade registry/image@sha256:digest'
+        '       sh taskonaut.sh upgrade registry/image:version sha256:manifest-digest source-sha'
 }
 
 action=${1:-help}
@@ -217,8 +217,8 @@ case "$action" in
         command_in_image "$action"
         ;;
     upgrade)
-        [ "$#" -eq 1 ] || { usage; exit 1; }
-        exec sh "$directory/upgrade.sh" "$1"
+        [ "$#" -eq 3 ] || { usage; exit 1; }
+        exec sh "$directory/upgrade.sh" "$@"
         ;;
     *) usage; exit 1 ;;
 esac

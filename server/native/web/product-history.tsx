@@ -31,6 +31,8 @@ export type ProductHistoryProps = {
   scopeKey?: string
   /** Render the immutable earlier transcript within an already continued native chat. */
   historicalOnly?: boolean
+  /** Optional target message ID from search results to scroll to and highlight. */
+  targetMessageId?: string
 }
 /** A listed file: an attachment, a saved output, or a recovered workspace package. */
 type Resource = Pick<HistoryAttachment | ProductFile | ContinuationRecoveryFile, "id" | "name" | "kind" | "size" | "media_type" | "url" | "download_url">
@@ -133,7 +135,7 @@ export function ProductHistory(props: ProductHistoryProps) {
   return <HistoryView key={`${props.scopeKey ?? ""}:${props.sessionId}`} {...props} />
 }
 
-function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true, historicalOnly = false }: ProductHistoryProps) {
+function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true, historicalOnly = false, targetMessageId }: ProductHistoryProps) {
   const { t } = useI18n()
   const [visible, setVisible] = useState(!document.hidden)
   const [revision, setRevision] = useState(0), [authorityRevision, setAuthorityRevision] = useState(0)
@@ -143,6 +145,10 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
   const [actionError, setActionError] = useState<unknown>(null), [copyState, setCopyState] = useState<"copied" | "failed" | "">("")
   const [starting, setStarting] = useState(false)
   const heading = useRef<HTMLHeadingElement>(null), focused = useRef(false), startPending = useRef(false)
+  const messagesSection = useRef<HTMLElement>(null)
+  const targetHandled = useRef(""), targetPagesChecked = useRef(0)
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null)
+  const [targetStatus, setTargetStatus] = useState<"jumped" | "missing" | null>(null)
   const fileOpener = useRef<HTMLButtonElement>(null)
   const mounted = useRef(true)
   const enabled = active && visible && !securityError
@@ -192,11 +198,35 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
     if (!session || !enabled) return
     // An opened earlier-work disclosure mounts this view; focus its heading so the
     // pane is announced and the next Tab starts inside it instead of skipping it.
-    if (!focused.current) { heading.current?.focus({ preventScroll: historicalOnly }); focused.current = true }
+    if (!focused.current && !targetMessageId) { heading.current?.focus({ preventScroll: historicalOnly }); focused.current = true }
     if (session.read_marker_key && session.completion_marker) {
       try { localStorage.setItem(session.read_marker_key, session.completion_marker) } catch { /* Browser storage is optional. */ }
     }
-  }, [session, enabled, historicalOnly])
+  }, [session, enabled, historicalOnly, targetMessageId])
+  useEffect(() => {
+    if (!targetMessageId || !enabled || messages.loading || messages.error || !messages.data) return
+    const key = `${sessionId}:${targetMessageId}`
+    if (targetHandled.current === key) return
+    const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(targetMessageId) : targetMessageId.replace(/["\\]/g, "\\$&")
+    const node = messagesSection.current?.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
+    if (node) {
+      targetHandled.current = key
+      const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
+      node.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" })
+      node.focus({ preventScroll: true })
+      setHighlightedMessageId(targetMessageId)
+      setTargetStatus("jumped")
+      const timer = setTimeout(() => setHighlightedMessageId(current => current === targetMessageId ? null : current), 3000)
+      return () => clearTimeout(timer)
+    }
+    if (messages.data.next_offset != null && messages.data.next_offset > messageOffset && targetPagesChecked.current < 10) {
+      targetPagesChecked.current += 1
+      setMessageOffset(messages.data.next_offset)
+      return
+    }
+    targetHandled.current = key
+    setTargetStatus("missing")
+  }, [sessionId, targetMessageId, enabled, messages.loading, messages.error, messages.data, messageOffset])
 
   function refresh() {
     setSecurityError(null); setSelectedFile(null); setActionError("")
@@ -282,11 +312,13 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
                if (onOpenSession) { event.preventDefault(); openSession(session.parent_session_id!) }
              }}>{t("workspace.historyParent")}</a>
            </Button>}
-          <section className="ph-section" aria-label={t("workspace.historyMessages")}>
+          <section className="ph-section" ref={messagesSection} aria-label={t("workspace.historyMessages")}>
             <h2>{t("workspace.historyConversation")}</h2>
+            {targetStatus === "jumped" && <p className="visually-hidden" role="status" aria-live="polite">{t("chat.jumpedToMessage")}</p>}
+            {targetStatus === "missing" && <Notice>{t("chat.targetMessageUnavailable")}</Notice>}
             {messages.loading ? <p className="ph-muted" role="status">{t("workspace.historyLoadingMessages")}</p>
               : messages.error ? <Notice error>{localizedError(messages.error)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
-              : messages.data?.messages.length ? messages.data.messages.map(message => <article className={`ph-message ph-${message.role}`} key={message.id}>
+              : messages.data?.messages.length ? messages.data.messages.map(message => <article className={`ph-message ph-${message.role}${highlightedMessageId === String(message.id) ? " message-target" : ""}`} data-message-id={String(message.id)} tabIndex={-1} key={message.id}>
                 <div className="ph-message-meta">{message.source === "slack" && <img src={slackLogo} width={14} height={14} alt="Slack" />}<strong>{message.role === "assistant" ? appBrand.name : message.is_self ? `${message.author_name || ""}${message.author_name ? " · " : ""}${t("workspace.historyYou")}` : message.author_name || t("workspace.historyUnknownSender")}</strong>
                   <time dateTime={message.created_at}>{timestamp(message.created_at)}</time>
                   {message.status && !["completed", "done"].includes(message.status) && <span>{historyStatus(message.status)}</span>}

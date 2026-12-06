@@ -17,18 +17,23 @@ SUBSCRIPTION_BASE = "https://chatgpt.com/backend-api/codex"
 SUBSCRIPTION_GATEWAY_SCOPE = hashlib.sha256(SUBSCRIPTION_BASE.encode()).hexdigest()
 InferenceTransport = Literal["litellm", "openai_subscription"]
 InferenceProtocol = Literal["responses", "decisions"]
-# The installation's standing output ceiling. A Decisions route can only be
-# admitted with a documented gateway bound at or below it.
+# The installation's standing output ceiling. An output-priced Decisions route
+# can only be admitted with a documented gateway bound at or below it.
 DECISION_OUTPUT_CEILING = 1024
 
 
-class DecisionOutputBound(BaseModel):
-    """A documented, per-gateway-key upper bound for Decisions output tokens.
+class DecisionBound(BaseModel):
+    """A documented, per-gateway-key ceiling for one Decisions route.
 
     The Decisions wire contract carries no token ceiling, so this explicit
     statement is the only pre-dispatch guarantee. It is bound to one gateway
     and one virtual key: a rotated key or a different endpoint must be
     re-verified instead of inheriting the claim.
+
+    Exactly one paid side is stated. An output-priced route carries the
+    gateway's documented ``max_output_tokens``. A route whose provider charges
+    only input carries the documented ``max_input_tokens`` instead; output
+    tokens are still reported and recorded, never assumed to be zero.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -36,14 +41,32 @@ class DecisionOutputBound(BaseModel):
     gateway_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     key_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     model: str = Field(min_length=1, max_length=200, pattern=r"^[!-~]+$")
-    max_output_tokens: int = Field(strict=True, ge=1, le=DECISION_OUTPUT_CEILING)
+    # Exact provider model ID echoed in the response, when the gateway routes
+    # under a provider-qualified ID such as `typesafe/jev-1.14.0`.
+    response_model: str | None = Field(default=None, min_length=1, max_length=200, pattern=r"^[!-~]+$")
+    max_output_tokens: int | None = Field(default=None, strict=True, ge=1, le=DECISION_OUTPUT_CEILING)
+    max_input_tokens: int | None = Field(default=None, strict=True, ge=1024)
     evidence: str = Field(min_length=1, max_length=500)
 
     @model_validator(mode="after")
     def complete(self) -> Self:
+        if (self.max_output_tokens is None) == (self.max_input_tokens is None):
+            raise ValueError("A Decisions bound states exactly one paid token ceiling.")
         if self.evidence != self.evidence.strip() or not self.evidence.isprintable():
             raise ValueError("A Decisions bound requires a printable evidence reference.")
         return self
+
+    @property
+    def response_identity(self) -> str:
+        """The provider model ID the response must echo."""
+        return self.response_model or self.model
+
+    def permits_usage(self, input_tokens: int, output_tokens: int) -> bool:
+        if input_tokens < 0 or output_tokens < 0:
+            return False
+        if self.max_output_tokens is not None:
+            return output_tokens <= self.max_output_tokens
+        return self.max_input_tokens is not None and 0 < input_tokens <= self.max_input_tokens and output_tokens > 0
 
 
 class InferenceRoute(BaseModel):
@@ -58,7 +81,7 @@ class InferenceRoute(BaseModel):
     provider: str | None = Field(default=None, min_length=1, max_length=80)
     protocol: InferenceProtocol = "responses"
     # Absent means the route is visible but not admitted for inference.
-    decision_bound: DecisionOutputBound | None = None
+    decision_bound: DecisionBound | None = None
 
     @model_validator(mode="after")
     def complete(self) -> Self:
@@ -103,15 +126,15 @@ class InferenceRoute(BaseModel):
 
 def verified_decision_bound(
     route: InferenceRoute, *, gateway_sha256: str, key_sha256: str,
-) -> DecisionOutputBound:
+) -> DecisionBound:
     """Return the route's bound only when it covers this exact gateway and key."""
     bound = route.decision_bound
     if route.protocol != "decisions" or bound is None:
-        raise ValueError("The Decisions route has no verified per-key output bound.")
+        raise ValueError("The Decisions route has no verified per-key bound.")
     if (
         bound.model != route.model
         or not hmac.compare_digest(bound.gateway_sha256, gateway_sha256)
         or not hmac.compare_digest(bound.key_sha256, key_sha256)
     ):
-        raise ValueError("The Decisions output bound does not cover this gateway key.")
+        raise ValueError("The Decisions bound does not cover this gateway key.")
     return bound

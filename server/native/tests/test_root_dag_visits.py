@@ -12,9 +12,10 @@ from pydantic import TypeAdapter
 from pydantic_ai import Conversation, ConversationTypeAdapter
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from temporalio import activity
-from temporalio.client import WorkflowExecutionStatus
+from temporalio.client import WorkflowExecutionStatus, WorkflowUpdateStage
 from temporalio.common import WorkflowIDReusePolicy
 from temporalio.contrib.pydantic import pydantic_data_converter
+from temporalio.contrib.workflow_streams import PollInput, PollResult
 from temporalio.exceptions import (
     ApplicationError,
     ChildWorkflowError,
@@ -33,6 +34,7 @@ from taskonaut.agent_graph_contracts import (
 from taskonaut.contracts import CompletedTurn, PreparedTurn, RunScope
 from taskonaut.graph_frontier import GraphFrontier, GraphTerminalReceipt
 from taskonaut.history_handoff import HistoryLimits
+from taskonaut.live_events import PUBLIC_TOPIC
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.product_drain import DrainDecision
 from taskonaut.workflow import TurnWorkflow
@@ -891,3 +893,95 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
             if is_paused and not observe and owner == TurnWorkflow.turn_workflow_id(turn_id):
                 self.assertEqual(boundary, "root_frontier")
                 self.assertTrue({2, 3} <= set(completed))
+
+    async def test_settlement_releases_a_parked_stream_poll(self):
+        """Terminal settlement detaches read-only polls instead of waiting forever."""
+        from test_connector_sandbox import _test_server_download_dir
+
+        turn_id = str(uuid.uuid4())
+        state = DagState()
+        terminal_started = asyncio.Event()
+        release_terminal = asyncio.Event()
+
+        @activity.defn(name="taskonaut_product_drain_checkpoint_v1")
+        async def drain(turn_id: str, boundary: str, observe_only: bool = False) -> DrainDecision:
+            return DrainDecision(generation=0, paused=False)
+
+        @activity.defn(name="taskonaut_prepare_turn_v1")
+        async def prepare(
+            turn_id: str, recover_workspace: bool = False,
+            invocation_id: str | None = None, root_visit: int | None = None,
+            caller_workflow_id: str | None = None, require_caller_binding: bool = False,
+        ) -> PreparedTurn:
+            return prepared_for(turn_id, 1)
+
+        @activity.defn(name="taskonaut_graph_frontier_v1")
+        async def frontier(turn_id: str) -> GraphFrontier:
+            return GraphFrontier(ready_visits=(), status="completed")
+
+        @activity.defn(name="taskonaut_graph_terminal_v1")
+        async def terminal(turn_id: str) -> tuple[GraphTerminalReceipt, ...]:
+            # Hold settlement until the UI-style poll below is admitted and parked.
+            terminal_started.set()
+            await release_terminal.wait()
+            return (receipt_for(turn_id, 1),)
+
+        @activity.defn(name="taskonaut_graph_usage_v1")
+        async def usage(scope: RunScope, conversation: str) -> dict:
+            return {"requests": 1}
+
+        @activity.defn(name="taskonaut_save_answer_v1")
+        async def save(answer: CompletedTurn) -> bool:
+            state.answered.append(answer)
+            return True
+
+        @activity.defn(name="taskonaut_save_computer_v1")
+        async def save_computer(turn_id: str, reference: dict | None) -> None:
+            return None
+
+        @activity.defn(name="taskonaut_terminal_delivery_v1")
+        async def terminal_delivery(turn_id: str) -> str | None:
+            return None
+
+        @activity.defn(name="taskonaut_fail_turn_v1")
+        async def fail(turn_id: str, message: str, diagnostics: dict | None = None) -> None:
+            state.failed.append((turn_id, message))
+
+        activities = [
+            drain, prepare, frontier, terminal, usage, save, save_computer,
+            terminal_delivery, fail,
+        ]
+        ConversationTypeAdapter.rebuild()
+        ModelMessagesTypeAdapter.rebuild()
+
+        async with await WorkflowEnvironment.start_time_skipping(
+            data_converter=pydantic_data_converter,
+            download_dest_dir=_test_server_download_dir(),
+        ) as env:
+            queue = f"root-dag-stream-{uuid.uuid4()}"
+            async with Worker(
+                env.client, task_queue=queue, workflows=[TurnWorkflow],
+                activities=activities,
+            ):
+                parent = await env.client.start_workflow(
+                    TurnWorkflow.run, turn_id, id=TurnWorkflow.turn_workflow_id(turn_id),
+                    task_queue=queue, execution_timeout=timedelta(seconds=30),
+                )
+                await asyncio.wait_for(terminal_started.wait(), 10)
+                poll = await parent.start_update(
+                    "__temporal_workflow_stream_poll",
+                    PollInput(topics=[PUBLIC_TOPIC], from_offset=0),
+                    wait_for_stage=WorkflowUpdateStage.ACCEPTED,
+                    result_type=PollResult,
+                )
+                release_terminal.set()
+                result = await asyncio.wait_for(parent.result(), 10)
+                # The accepted poll must be released, not interrupted by exit.
+                batch = await asyncio.wait_for(poll.result(), 10)
+
+        self.assertEqual(result, {"turn_id": turn_id, "status": "completed"})
+        self.assertEqual(batch.items, [])
+        self.assertFalse(batch.more_ready)
+        self.assertEqual(len(state.answered), 1)
+        self.assertEqual(state.answered[0].scope.graph.visit, 1)
+        self.assertEqual(state.failed, [])

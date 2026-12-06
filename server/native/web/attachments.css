@@ -12,6 +12,9 @@
 .image-preview .attachment-upload-error { padding: 4px 10px 10px; color: var(--ui-danger); }
 .image-preview .attachment-upload-error > span { padding: 0; font-size: 11px; color: inherit; white-space: normal; overflow-wrap: anywhere; }
 .image-preview.upload-failed { border-color: var(--ui-danger-border); }
+/* Match the composer's own target; the token is 44px on narrow and coarse
+   pointers, so the attachment actions do not restate those conditions. */
+.image-preview .pui-button { min-block-size: var(--composer-target); min-inline-size: var(--composer-target); }
 .upload-spinner { flex: none; animation: upload-spin 1s linear infinite; }
 @keyframes upload-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .upload-spinner { animation: none; } }

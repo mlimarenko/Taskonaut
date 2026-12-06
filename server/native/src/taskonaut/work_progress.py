@@ -22,6 +22,13 @@ from pydantic_ai.messages import ModelRequest, ModelResponse, RetryPromptPart, T
 from pydantic_ai_harness.step_persistence import RunRecord, StepEvent
 from sqlalchemy import select
 
+from .agent_graph_models import (
+    AgentGraphAdmission,
+    AgentGraphClosure,
+    AgentGraphInvocation,
+    AgentGraphRevision,
+    AgentGraphVisit,
+)
 from .commentary import public_text_parts
 from .delegation_models import DelegatedSession, DelegatedTurn
 from .failure_diagnostics import failure_summary
@@ -71,6 +78,10 @@ class AgentProgress(TypedDict):
     session_id: str | None
     parent_id: str | None
     parent_name: str | None
+    source_turn_id: str | None
+    source_step_ordinal: int | None
+    source_node_id: str | None
+    source_node_name: str | None
     name: str
     avatar: int
     depth: int
@@ -81,6 +92,118 @@ class AgentProgress(TypedDict):
     tools: list[ToolProgress]
     messages_limited: bool
     tools_limited: bool
+
+
+def parse_visit_run_id(run_id: str | None) -> tuple[str, int] | None:
+    """Extract (turn_id, visit_ordinal) from a recorded graph-visit run ID.
+
+    Never guesses by timestamp or title; returns None for non-graph or legacy IDs.
+    """
+    if not run_id or ":visit:" not in run_id:
+        return None
+    turn_id, _, rest = run_id.partition(":visit:")
+    if not turn_id:
+        return None
+    parts = rest.split(":")
+    if len(parts) == 1:
+        if parts[0].isascii() and parts[0].isdecimal() and 0 < int(parts[0]) <= 256:
+            return turn_id, int(parts[0])
+        return None
+    if len(parts) == 3 and parts[1] == "segment" and (
+        all(part.isascii() and part.isdecimal() and int(part) > 0 for part in (parts[0], parts[2]))
+        and int(parts[0]) <= 256
+    ):
+        return turn_id, int(parts[0])
+    return None
+
+
+def _node_label_from_definition(raw_definition: str | None, node_id: str) -> str | None:
+    if not raw_definition:
+        return None
+    try:
+        definition = json.loads(raw_definition)
+    except (ValueError, TypeError):
+        return None
+    for node in definition.get("nodes", ()) if isinstance(definition, dict) else ():
+        if isinstance(node, dict) and node.get("id") == node_id:
+            label = node.get("label")
+            if isinstance(label, str) and label.strip():
+                return label.strip()
+            return None
+    return None
+
+
+async def resolve_visit_provenance(
+    db, references: set[tuple[str, int]],
+) -> dict[tuple[str, int], dict[str, str | int | None]]:
+    """Resolve durable (turn_id, ordinal) references to recorded step provenance."""
+    if not references:
+        return {}
+    turn_ids = {turn_id for turn_id, _ in references}
+    admissions = {
+        row.turn_id: row
+        for row in await db.scalars(select(AgentGraphAdmission).where(AgentGraphAdmission.turn_id.in_(turn_ids)))
+    }
+    if not admissions:
+        return {}
+    root_turn_ids = {row.root_turn_id for row in admissions.values()}
+    visits = {
+        (row.turn_id, row.ordinal): row
+        for row in await db.scalars(select(AgentGraphVisit).where(AgentGraphVisit.turn_id.in_(root_turn_ids)))
+    }
+    revision_keys: set[tuple[str, int]] = set()
+    invocation_ids: set[str] = set()
+    matched: list[tuple[tuple[str, int], AgentGraphAdmission, AgentGraphVisit]] = []
+    for ref in references:
+        admission = admissions.get(ref[0])
+        if admission is None:
+            continue
+        visit = visits.get((admission.root_turn_id, ref[1]))
+        if visit is None:
+            continue
+        matched.append((ref, admission, visit))
+        if visit.invocation_id:
+            invocation_ids.add(visit.invocation_id)
+        else:
+            revision_keys.add((admission.graph_id, admission.revision))
+    revisions: dict[tuple[str, int], str] = {}
+    for graph_id, rev in revision_keys:
+        row = await db.get(AgentGraphRevision, (graph_id, rev))
+        if row is not None:
+            revisions[(graph_id, rev)] = row.definition
+    invocations: dict[str, AgentGraphInvocation] = {}
+    closures: dict[tuple[str, str, int], str] = {}
+    if invocation_ids:
+        for inv in await db.scalars(select(AgentGraphInvocation).where(AgentGraphInvocation.id.in_(invocation_ids))):
+            invocations[inv.id] = inv
+        for inv in invocations.values():
+            closure = await db.get(AgentGraphClosure, (inv.root_turn_id, inv.graph_id, inv.revision))
+            if closure is not None:
+                closures[(inv.root_turn_id, inv.graph_id, inv.revision)] = closure.definition
+    resolved: dict[tuple[str, int], dict[str, str | int | None]] = {}
+    for ref, admission, visit in matched:
+        raw_def: str | None = None
+        if visit.invocation_id:
+            inv = invocations.get(visit.invocation_id)
+            if inv is not None:
+                raw_def = closures.get((inv.root_turn_id, inv.graph_id, inv.revision))
+        else:
+            raw_def = revisions.get((admission.graph_id, admission.revision))
+        resolved[ref] = {
+            "source_turn_id": admission.root_turn_id,
+            "source_step_ordinal": visit.ordinal,
+            "source_node_id": visit.node_id,
+            "source_node_name": _node_label_from_definition(raw_def, visit.node_id),
+        }
+    return resolved
+
+
+_EMPTY_PROVENANCE: dict[str, str | int | None] = {
+    "source_turn_id": None,
+    "source_step_ordinal": None,
+    "source_node_id": None,
+    "source_node_name": None,
+}
 
 
 class WorkProgressView(TypedDict):
@@ -392,10 +515,14 @@ class WorkProgress:
             result[f"{field}_truncated"] = window["state"] == "partial"
         return result, source.session_id
 
-    async def _delegated(self, turn: Turn, *, limit: int) -> tuple[list[AgentProgress], bool]:
+    async def _delegated(
+        self, turn: Turn, *, limit: int, root_events: list[StepEvent] | None = None,
+    ) -> tuple[list[AgentProgress], bool]:
         """Read only the assignment's generated turns, never later private chat."""
         queue: list[tuple[str, str | None, int]] = [(turn.id, None, 0)]
         found: list[AgentProgress] = []
+        visit_refs: dict[str, tuple[str, int]] = {}
+        events_by_turn: dict[str, list[StepEvent]] = {turn.id: list(root_events or ())}
         visible_sessions: list[str] = []
         seen: set[str] = set()
         limited = False
@@ -409,6 +536,7 @@ class WorkProgress:
                     DelegatedSession.actor_id == turn.actor_id,
                     Session.owner_id == turn.actor_id, Session.deleted.is_(False),
                 ).order_by(DelegatedSession.created_at).limit(limit + 1)))
+            parent_events = events_by_turn.get(parent_turn, ())
             for link in links:
                 if len(found) >= limit:
                     limited = True
@@ -434,6 +562,7 @@ class WorkProgress:
                     child_messages = await turn_progress(self.runtime, child)
                     messages.extend(child_messages)
                     events = await self._events(child.id)
+                    events_by_turn[child.id] = events
                     child_tools, clipped = tools(
                         events, terminal=child.status in {"completed", "failed", "stopped", "resumed"},
                         secrets=progress_secrets(self.runtime, child),
@@ -470,10 +599,18 @@ class WorkProgress:
                     messages_limited = messages_limited or len(text) < len(message["text"])
                     recent.append({**message, "text": text})
                     remaining -= len(text)
+                spawning_event = next(
+                    (event for event in parent_events if event.tool_call_id == link.tool_call_id),
+                    None,
+                )
+                visit_ref = parse_visit_run_id(spawning_event.run_id if spawning_event else None)
+                if visit_ref is not None:
+                    visit_refs[link.initial_turn_id] = visit_ref
                 visible_sessions.append(link.session_id)
                 found.append({
                     "id": link.initial_turn_id, "session_id": link.session_id,
                     "parent_id": parent_turn, "parent_name": parent_name,
+                    **_EMPTY_PROVENANCE,
                     "name": link.name, "avatar": link.avatar, "depth": depth,
                     "status": generated[-1].status, "created_at": link.created_at, "updated_at": updated,
                     "messages": list(reversed(recent)), "tools": activity[-TOOL_LIMIT:],
@@ -485,7 +622,16 @@ class WorkProgress:
             allowed = set(await db.scalars(select(Session.id).where(
                 Session.id.in_(visible_sessions), Session.owner_id == turn.actor_id, Session.deleted.is_(False),
             )))
-        return [item for item in found if item["session_id"] in allowed], limited or bool(queue)
+            resolved = await resolve_visit_provenance(db, set(visit_refs.values())) if visit_refs else {}
+        visible: list[AgentProgress] = []
+        for item in found:
+            if item["session_id"] not in allowed:
+                continue
+            ref = visit_refs.get(item["id"])
+            if ref and ref in resolved:
+                item = {**item, **resolved[ref]}
+            visible.append(item)
+        return visible, limited or bool(queue)
 
     async def _messages(
         self, turn: Turn, record: RunRecord, events: list[StepEvent], secrets: list[str],
@@ -550,6 +696,33 @@ class WorkProgress:
         labels = await agent_labels(self.runtime, turn.session_id, [record for record, _, _ in lineage])
         semaphore = asyncio.Semaphore(4)
 
+        lineage_by_id = {record.run_id: record for record, _, _ in lineage}
+
+        def lineage_visit_ref(record: RunRecord) -> tuple[str, int] | None:
+            cursor: RunRecord | None = record
+            visited: set[str] = set()
+            while cursor and cursor.parent_run_id and len(visited) < 32:
+                parent_id = cursor.parent_run_id
+                if parent_id in visited:
+                    break
+                visited.add(parent_id)
+                parsed = parse_visit_run_id(parent_id)
+                if parsed is not None:
+                    return parsed
+                cursor = lineage_by_id.get(parent_id)
+            return None
+
+        child_visit_refs = {
+            record.run_id: ref
+            for record, _, _ in lineage
+            if (ref := lineage_visit_ref(record)) is not None
+        }
+        resolved_visits: dict[tuple[str, int], dict[str, str | int | None]] = {}
+        database = getattr(self.runtime, "database", None)
+        if child_visit_refs and database is not None:
+            async with database.sessions() as db:
+                resolved_visits = await resolve_visit_provenance(db, set(child_visit_refs.values()))
+
         async def child(record: RunRecord, depth: int) -> AgentProgress:
             async with semaphore:
                 events = await self.runtime.stores.steps.list_events(run_id=record.run_id)
@@ -570,9 +743,12 @@ class WorkProgress:
                 await self._settle(activity, events)
             label = labels[record.run_id]
             parent = labels.get(record.parent_run_id or "")
+            ref = child_visit_refs.get(record.run_id)
+            provenance = resolved_visits.get(ref, _EMPTY_PROVENANCE) if ref else _EMPTY_PROVENANCE
             return {
                 "id": record.run_id, "session_id": None, "parent_id": record.parent_run_id,
                 "parent_name": parent.name if parent else None,
+                **provenance,
                 "name": label.name, "avatar": label.avatar, "depth": depth, "status": status,
                 "created_at": stamp(record.started_at),
                 "updated_at": stamp(events[-1].timestamp if events else record.started_at),
@@ -586,7 +762,9 @@ class WorkProgress:
         )
         await self._settle(activity, root_events)
         children = list(await asyncio.gather(*(child(record, depth) for record, _, depth in lineage)))
-        delegated, delegated_limited = await self._delegated(turn, limit=max(0, RUN_LIMIT - len(children)))
+        delegated, delegated_limited = await self._delegated(
+            turn, limit=max(0, RUN_LIMIT - len(children)), root_events=root_events,
+        )
         listed = {item["id"] for item in activity}
         # Discovery is optional on a four-second poll. A busy historical grant
         # must not withhold the conversation's independently authorized activity.

@@ -1,4 +1,4 @@
-"""A Decisions route is visible, but inference needs a per-key output bound."""
+"""A Decisions route is visible, but inference needs a verified per-key bound."""
 
 import hashlib
 import unittest
@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from taskonaut.inference_budget import InferenceBudget, RouteTariff
 from taskonaut.inference_routes import (
-    DecisionOutputBound,
+    DecisionBound,
     InferenceRoute,
     verified_decision_bound,
 )
@@ -27,7 +27,19 @@ def bound(**overrides):
         "evidence": "https://gateway.test/docs/decisions-output-bound",
     }
     values.update(overrides)
-    return DecisionOutputBound(**values)
+    return DecisionBound(**values)
+
+
+def input_bound(**overrides):
+    values = {
+        "gateway_sha256": GATEWAY,
+        "key_sha256": KEY,
+        "model": "gpt-6-luna",
+        "max_input_tokens": 65536,
+        "evidence": "https://docs.example/models#free-output",
+    }
+    values.update(overrides)
+    return DecisionBound(**values)
 
 
 def route(**overrides):
@@ -43,6 +55,7 @@ def route(**overrides):
 
 def budget():
     return InferenceBudget(
+        output_limit=1024,
         max_input_tokens=131072,
         request_bytes=131072,
         max_cost_usd=Decimal(10),
@@ -110,12 +123,21 @@ class DecisionRouteContractTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             bound(evidence=" ")
 
+    def test_one_paid_ceiling_is_required(self):
+        with self.assertRaises(ValidationError):
+            bound(max_output_tokens=None)
+        with self.assertRaises(ValidationError):
+            bound(max_input_tokens=65536)
+        with self.assertRaises(ValidationError):
+            input_bound(max_output_tokens=256)
+
     def test_agent_selection_cannot_use_a_decisions_route(self):
         with self.assertRaises(ValueError):
             validate_selection(route(decision_bound=bound()), ModelSelection(model="classifier"))
         self.assertEqual(describe_model(route(decision_bound=bound())).protocol, "decisions")
-        self.assertEqual(describe_model(route(decision_bound=bound())).decision_output_tokens, 256)
-        self.assertIsNone(describe_model(route()).decision_output_tokens)
+        self.assertTrue(describe_model(route(decision_bound=bound())).decision_bound_configured)
+        self.assertFalse(describe_model(route()).decision_bound_configured)
+        self.assertTrue(describe_model(route(decision_bound=input_bound())).decision_bound_configured)
 
 
 class DecisionWireContractTests(unittest.TestCase):
@@ -187,6 +209,81 @@ class DecisionWireContractTests(unittest.TestCase):
     def test_requires_an_admitted_tariff(self):
         with self.assertRaises(ValueError):
             budget().validate_decision_wire("other", decision_body(), len(b"{}"), output_tokens=256)
+
+
+class DecisionInputBoundContractTests(unittest.TestCase):
+    """A free-output provider reserves its documented input side only."""
+
+    def free_budget(self, **overrides):
+        values = {
+            "max_input_tokens": 131072, "request_bytes": 131072, "max_cost_usd": Decimal(10),
+            "tariffs": (RouteTariff(
+                alias="jev", input_usd_per_million=Decimal("0.042"),
+                output_usd_per_million=Decimal(0),
+            ),),
+        }
+        values.update(overrides)
+        return InferenceBudget(**values)
+
+    def jev_bound(self, **overrides):
+        values = {
+            "gateway_sha256": GATEWAY, "key_sha256": KEY, "model": "typesafe/jev-1.14.0",
+            "response_model": "jev-1.14.0", "max_input_tokens": 65536,
+            "evidence": "https://docs.typesafe.ai/models.md",
+        }
+        values.update(overrides)
+        return DecisionBound(**values)
+
+    def jev_route(self):
+        return InferenceRoute(
+            alias="jev", model="typesafe/jev-1.14.0", transport="litellm",
+            protocol="decisions", decision_bound=self.jev_bound(),
+        )
+
+    def test_reserves_the_documented_input_ceiling_and_free_output(self):
+        budget = self.free_budget()
+        route = self.jev_route()
+        bound = verified_decision_bound(route, gateway_sha256=GATEWAY, key_sha256=KEY)
+        self.assertEqual(bound.response_identity, "jev-1.14.0")
+        self.assertEqual(
+            budget.reservation("jev", input_tokens=bound.max_input_tokens, output_tokens=0),
+            Decimal("0.002752512"),
+        )
+        self.assertEqual(
+            budget.validate_decision_wire(
+                "jev", decision_body(model="typesafe/jev-1.14.0"), len(b"{}"),
+                input_tokens=bound.max_input_tokens,
+            ),
+            None,
+        )
+
+    def test_nonzero_output_tariff_refuses_an_input_only_bound(self):
+        budget = self.free_budget(tariffs=(RouteTariff(
+            alias="jev", input_usd_per_million=Decimal("0.042"),
+            output_usd_per_million=Decimal("0.001"),
+        ),))
+        with self.assertRaises(ValueError):
+            budget.validate_decision_wire(
+                "jev", decision_body(model="typesafe/jev-1.14.0"), len(b"{}"), input_tokens=65536,
+            )
+        with self.assertRaises(ValueError):
+            budget.reservation("jev", input_tokens=65536, output_tokens=0)
+
+    def test_input_bound_above_the_budget_ceiling_is_refused(self):
+        budget = self.free_budget(max_input_tokens=65535)
+        with self.assertRaises(ValueError):
+            budget.validate_decision_wire(
+                "jev", decision_body(model="typesafe/jev-1.14.0"), len(b"{}"), input_tokens=65536,
+            )
+        with self.assertRaises(ValueError):
+            budget.reservation("jev", input_tokens=65536, output_tokens=0)
+
+    def test_output_bound_on_a_free_output_tariff_is_refused(self):
+        budget = self.free_budget()
+        with self.assertRaises(ValueError):
+            budget.validate_decision_wire(
+                "jev", decision_body(model="typesafe/jev-1.14.0"), len(b"{}"), output_tokens=256,
+            )
 
 
 if __name__ == "__main__":

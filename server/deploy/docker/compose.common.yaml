@@ -1,6 +1,7 @@
 services:
   runtime:
-    image: ${TASKONAUT_IMAGE:?Set TASKONAUT_IMAGE to the selected release image digest}
+    image: ${TASKONAUT_IMAGE:?Set TASKONAUT_IMAGE to the selected release image tag}
+    pull_policy: ${TASKONAUT_PULL_POLICY:-missing}
     init: true
     env_file:
       - path: .env

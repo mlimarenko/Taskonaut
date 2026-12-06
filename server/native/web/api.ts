@@ -1,4 +1,4 @@
-import { t } from "./i18n.ts"
+import { localizedError, t } from "./i18n.ts"
 import type { ValidationError } from "./generated/api"
 
 let csrf = ""
@@ -23,12 +23,42 @@ export class ApiError extends Error {
   }
   localizedMessage(): string {
     // Exact application-owned errors, not pattern matching of provider prose.
-    if (this.details === "The standing inference budget has incomplete coverage.") return t("budget.errorIncomplete")
-    if (this.details === "The standing inference budget is exhausted.") return t("budget.errorExhausted")
-    if (this.details === "Personal spending requires the current individual account.") return t("budget.errorPersonalAccount")
-    const explanation = this.kind === "network" ? t("common.errorNetwork")
-      : this.kind === "response" ? t("common.errorResponse") : responseFailure(this.status)
-    return this.details ? `${explanation} ${t("common.errorDetails", { details: this.details })}` : explanation
+    const known = this.knownDetailKey()
+    if (known) return t(known)
+    // The raw HTTP detail remains available on this error for support and
+    // validation; it is never part of the user-facing sentence.
+    if (this.kind === "network") return t("common.errorNetwork")
+    if (this.kind === "response") return t("common.errorResponse")
+    return responseFailure(this.status)
+  }
+  private knownDetailKey(): "budget.errorIncomplete" | "budget.errorExhausted" | "budget.errorPersonalAccount" | null {
+    if (this.details === "The standing inference budget has incomplete coverage.") return "budget.errorIncomplete"
+    if (this.details === "The standing inference budget is exhausted.") return "budget.errorExhausted"
+    if (this.details === "Personal spending requires the current individual account.") return "budget.errorPersonalAccount"
+    return null
+  }
+  /** An HTTP 429 with no application-owned explanation; its outcome is unknown. */
+  isGenericRateLimit(): boolean {
+    return this.status === 429 && this.kind === "http" && this.knownDetailKey() === null
+  }
+}
+
+/**
+ * A failed send keeps its original error as `cause`. Only a generic 429 points
+ * to Activity; known explanations retain their own order and text.
+ */
+export class SendFailure extends Error {
+  readonly cause: unknown
+  constructor(cause: unknown) {
+    super("")
+    this.cause = cause
+    this.name = "Error"
+    Object.defineProperty(this, "message", { configurable: true, get: () => this.localizedMessage() })
+  }
+  localizedMessage(): string {
+    return this.cause instanceof ApiError && this.cause.isGenericRateLimit()
+      ? t("common.errorRateLimitSend")
+      : localizedError(this.cause)
   }
 }
 
@@ -54,6 +84,9 @@ function detailMessage(value: unknown): string | undefined {
 function responseFailure(status: number): string {
   if (status === 401) return t("common.errorSession")
   if (status === 403) return t("common.errorForbidden")
+  // A rate-limited request may still have been accepted. Do not invite a repeat
+  // or claim that nothing ran; the send context points to Activity instead.
+  if (status === 429) return t("common.errorRateLimit")
   if (status >= 500) return t("common.errorUnavailable", { status })
   return t("common.errorRequest", { status })
 }

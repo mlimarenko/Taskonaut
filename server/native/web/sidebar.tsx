@@ -113,12 +113,12 @@ function readExpansion(key: string, version: number, fallback: string[]): string
   return fallback
 }
 
-export function SessionSidebar({ sessions, folders, selected, userId, view, onViewChange, onOpenPullRequest, onOpenSideChat, hasMore, loading, notice, onLoadMore }: {
+export function SessionSidebar({ sessions, folders, selected, userId, view, onViewChange, onOpenPullRequest, onOpenSideChat, hasMore, loading, loaded, failed, notice, onLoadMore }: {
   sessions: SidebarSession[]; folders: SessionFolder[]; selected: string; userId: string
   view: SessionListView; onViewChange: (view: SessionListView) => void
   onOpenPullRequest?: OpenPullRequest
   onOpenSideChat?: (session: SidebarSession) => void
-  hasMore?: boolean; loading?: boolean; notice?: string; onLoadMore?: () => void
+  hasMore?: boolean; loading?: boolean; loaded: boolean; failed: boolean; notice?: string; onLoadMore?: () => void
 }) {
   const { t } = useI18n()
   const { openEditor, edit, busy, userId: actionsUserId } = useSessionActions()
@@ -162,10 +162,10 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
     if (dropTarget?.startsWith("folder:") && !folders.some(folder => `folder:${folder.id}` === dropTarget)) setDropTarget(null)
   }, [folders, dropTarget])
   const [expandedGroups, setExpandedGroups] = useState(() =>
-    readExpansion(`taskonaut-native-folders:${userId}`, 3, ["recent", "participated"]))
+    readExpansion(`taskonaut-native-folders:${userId}`, 4, ["recent", "participated", "shared"]))
   const toggle = (key: string) => setExpandedGroups(previous => {
     const next = previous.includes(key) ? previous.filter(item => item !== key) : [...previous, key]
-    try { localStorage.setItem(`taskonaut-native-folders:${userId}`, JSON.stringify({ version: 3, expanded: next })) } catch {}
+    try { localStorage.setItem(`taskonaut-native-folders:${userId}`, JSON.stringify({ version: 4, expanded: next })) } catch {}
     return next
   })
   const tree = useMemo(() => sessionTree(sessions), [sessions])
@@ -180,6 +180,18 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
     revealedSelection.current = true
     row.scrollIntoView({ block: "nearest", inline: "nearest" })
   }, [selected, sessions])
+  // Returning from the empty archive focuses the list immediately. Rows may
+  // arrive later; move to the first one only while focus is still on the list,
+  // so a user who already reached the composer keeps it.
+  const returnToList = useRef(false)
+  useEffect(() => {
+    if (!returnToList.current) return
+    const target = list.current
+    if (view !== "active" || !target || document.activeElement !== target) { returnToList.current = false; return }
+    const row = target.querySelector<HTMLElement>(".session-row a")
+    if (row) { returnToList.current = false; row.focus() }
+    else if (loaded && !loading) returnToList.current = false
+  }, [view, sessions, loaded, loading])
   const [expandedAgents, setExpandedAgents] = useState(() =>
     readExpansion(`taskonaut-subagents:${userId}`, 1, []))
   const saveExpandedAgents = (next: string[]) => {
@@ -190,13 +202,16 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
   const nativeRows = roots.filter(row => !sessionIsReadOnly(row))
   const placements = new Map(nativeRows.map(row => [row, sessionPlacement(row, folders, userId)]))
   const unfiled = roots.filter(row => sessionIsReadOnly(row)
-    ? !row.pinned && !row.folder : ["recent", "participated"].includes(placements.get(row)!.kind))
+    ? !row.pinned && !row.folder : ["recent", "participated", "shared"].includes(placements.get(row)!.kind))
   const pinned = roots.filter(row => sessionIsReadOnly(row) ? row.pinned : placements.get(row)!.kind === "pinned")
   const legacyFolders = [...new Map(roots.filter(row => sessionIsReadOnly(row) && row.folder).map(row =>
     [`${row.source ?? "native"}:${row.folder_id ?? row.folder}`, { key: `${row.source ?? "native"}:${row.folder_id ?? row.folder}`, name: row.folder! }],
   )).values()]
   const participated = unfiled.filter(row => row.participated && !sessionCreatedByMe(row, userId))
   const recent = unfiled.filter(row => sessionCreatedByMe(row, userId))
+  // Readable shared conversations are not "mine" and need no participation;
+  // they still belong in the rail instead of disappearing behind the palette.
+  const shared = unfiled.filter(row => !sessionIsReadOnly(row) && placements.get(row)?.kind === "shared")
   function startDrag(event: React.DragEvent<HTMLDivElement>, row: SidebarSession) {
     if (busy || view === "deleted" || userId !== actionsUserId || !movableSession(row) ||
       (event.target instanceof Element && event.target.closest("button, input, textarea, select, [role='menuitem']"))) {
@@ -306,7 +321,7 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
   function section(key: string, label: string, items: SidebarSession[], folder?: SessionFolder) {
     const expanded = expandedGroups.includes(key)
     const target: SessionDropTarget | null = folder ? { kind: "folder", folderId: folder.id }
-      : ["recent", "participated"].includes(key) ? { kind: "unfiled" } : null
+      : ["recent", "participated", "shared"].includes(key) ? { kind: "unfiled" } : null
     const dropKey = folder ? `folder:${folder.id}` : key
     return <section key={key} className={`session-group ${dropTarget === dropKey ? "session-drop-target" : ""}`}
       onDragOver={event => { if (target) dragOver(event, target, dropKey) }}
@@ -321,6 +336,20 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
       <div id={`sessions-${encodeURIComponent(key)}`} hidden={!expanded}>{rows(items)}{!items.length && <p className="folder-empty">{loading && !sessions.length ? t('nav.loadingSessions') : folder ? t('nav.folderEmpty') : t('nav.sectionEmpty')}</p>}</div>
     </section>
   }
+  function showActive() {
+    returnToList.current = true
+    onViewChange("active")
+    list.current?.focus()
+  }
+  function archivedEmpty() {
+    if (loading) return <p className="empty-rail muted" role="status">{t('nav.loadingSessions')}</p>
+    if (failed) return <p className="empty-rail muted" role="alert">{t('nav.searchFailed')}</p>
+    if (!loaded) return <p className="empty-rail muted" role="status">{t('nav.loadingSessions')}</p>
+    return <div className="session-empty">
+      <p role="status">{t('nav.archiveEmpty')}</p>
+      <Button type="button" variant="outline" size="sm" onClick={showActive}>{t('nav.showActive')}</Button>
+    </div>
+  }
   return <>
     <div className="rail-caption"><span>{view === "archived" ? t('nav.archived') : view === "deleted" ? t('nav.deleted') : t('nav.sessions')} <small>{formatNumber(sessions.length)}{hasMore ? "+" : ""}</small></span><div>
       <Button size="icon-xs" variant="ghost" disabled={busy} aria-label={t('nav.newFolder')} title={t('nav.newFolder')} onClick={() => openEditor({ action: "folder-create" })}><FolderPlus /></Button>
@@ -328,11 +357,13 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
       <Button size="icon-xs" variant="ghost" aria-pressed={view === "deleted"} aria-label={view === "deleted" ? t('nav.showActive') : t('nav.showDeleted')} title={view === "deleted" ? t('nav.showActive') : t('nav.showDeleted')} onClick={() => onViewChange(view === "deleted" ? "active" : "deleted")}><Trash2 /></Button>
     </div></div>
     {dropNotice && <p className="sidebar-drop-notice" role="status">{typeof dropNotice === 'function' ? dropNotice() : dropNotice}</p>}
-    <nav ref={list} aria-label={t('nav.conversations')} className={`session-list ${dropTarget === "unfiled" ? "session-drop-target" : ""}`}
+    <nav ref={list} tabIndex={-1} aria-label={t('nav.conversations')} className={`session-list ${dropTarget === "unfiled" ? "session-drop-target" : ""}`}
       onDragOver={event => { if (onListBackground(event)) dragOver(event, { kind: "unfiled" }, "unfiled") }}
       onDragLeave={event => leaveDrop(event, "unfiled")}
       onDrop={event => { if (onListBackground(event)) drop(event, { kind: "unfiled" }) }}>
-      {view === "deleted" ? <>{rows(sessions)}{!sessions.length && <p className="empty-rail muted">{t('nav.noDeleted')}</p>}</> : <>
+      {view === "archived" && !sessions.length
+        ? archivedEmpty()
+        : view === "deleted" ? <>{rows(sessions)}{!sessions.length && <p className="empty-rail muted">{t('nav.noDeleted')}</p>}</> : <>
         {pinned.length > 0 && section("pinned", t('nav.pinned'), pinned)}
         {folders.map(folder => section(folder.id, folder.name, nativeRows.filter(row =>
           placements.get(row)?.key === folder.id).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))), folder))}
@@ -340,10 +371,11 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
           sessionIsReadOnly(row) && !row.pinned && `${row.source ?? "native"}:${row.folder_id ?? row.folder}` === folder.key)))}
         {participated.length > 0 && section("participated", t('nav.participated'), participated)}
         {recent.length > 0 && section("recent", t('nav.recent'), recent)}
+        {shared.length > 0 && section("shared", t('nav.sharedSessions'), shared)}
         {/* An empty group repeats one message per heading; the list states the
             empty workspace once instead. Folders keep their own hint because
             they are a drop target with a real action behind the prose. */}
-        {!pinned.length && !folders.length && !legacyFolders.length && !participated.length && !recent.length &&
+        {!pinned.length && !folders.length && !legacyFolders.length && !participated.length && !recent.length && !shared.length &&
           <p className="empty-rail muted">{loading && !sessions.length ? t('nav.loadingSessions') : t('nav.sectionEmpty')}</p>}
       </>}
       {notice && <p className="empty-rail muted" role="status">{notice}</p>}

@@ -292,6 +292,10 @@ export type AgentGraphDefinitionInput = {
      * Id
      */
     id: string;
+    /**
+     * Internal
+     */
+    internal?: boolean;
     limits?: GraphLimitsInput;
     /**
      * Name
@@ -314,6 +318,14 @@ export type AgentGraphDefinitionInput = {
      */
     require_youtrack_issue?: boolean;
     result_contract?: ResultContractInput | null;
+    /**
+     * Retired
+     */
+    retired?: boolean;
+    /**
+     * Starters
+     */
+    starters?: Array<GraphStarter>;
     /**
      * System Policy
      */
@@ -348,6 +360,10 @@ export type AgentGraphDefinitionOutput = {
      * Id
      */
     id: string;
+    /**
+     * Internal
+     */
+    internal: boolean;
     limits: GraphLimitsOutput;
     /**
      * Name
@@ -370,6 +386,14 @@ export type AgentGraphDefinitionOutput = {
      */
     require_youtrack_issue: boolean;
     result_contract: ResultContractOutput | null;
+    /**
+     * Retired
+     */
+    retired: boolean;
+    /**
+     * Starters
+     */
+    starters: Array<GraphStarter>;
     /**
      * System Policy
      */
@@ -6154,11 +6178,13 @@ export type EventTriggerOutput = {
  * Independent evidence decisions bound to one exact version of a handoff.
  *
  * ``subject`` names artifact declarations whose retained versions are reviewed;
- * ``inputs`` carries the authored criteria under review. Each decider is an
- * ordinary agent visit that receives exactly those declared materials through
- * its own needs and records its decision through ``submit_evidence_decision``.
- * The gate never approves its own subject, and a changed artifact, criterion
- * or SHA changes the version digest so earlier decisions stop applying.
+ * ``inputs`` carries the authored criteria under review. An ordinary agent
+ * decider receives exactly those declared materials through its own needs and
+ * records its decision through ``submit_evidence_decision``. A typed Decisions
+ * decider instead selects one authored ``verdicts`` choice over the same
+ * material; the host records the authored explanation and repair step. The gate
+ * never approves its own subject, and a changed artifact, criterion or SHA
+ * changes the version digest so earlier decisions stop applying.
  */
 export type EvidenceGateNodeInput = {
     /**
@@ -6220,6 +6246,10 @@ export type EvidenceGateNodeInput = {
      * Success Outcome
      */
     success_outcome?: string;
+    /**
+     * Verdicts
+     */
+    verdicts?: Array<EvidenceVerdict>;
 };
 
 /**
@@ -6228,11 +6258,13 @@ export type EvidenceGateNodeInput = {
  * Independent evidence decisions bound to one exact version of a handoff.
  *
  * ``subject`` names artifact declarations whose retained versions are reviewed;
- * ``inputs`` carries the authored criteria under review. Each decider is an
- * ordinary agent visit that receives exactly those declared materials through
- * its own needs and records its decision through ``submit_evidence_decision``.
- * The gate never approves its own subject, and a changed artifact, criterion
- * or SHA changes the version digest so earlier decisions stop applying.
+ * ``inputs`` carries the authored criteria under review. An ordinary agent
+ * decider receives exactly those declared materials through its own needs and
+ * records its decision through ``submit_evidence_decision``. A typed Decisions
+ * decider instead selects one authored ``verdicts`` choice over the same
+ * material; the host records the authored explanation and repair step. The gate
+ * never approves its own subject, and a changed artifact, criterion or SHA
+ * changes the version digest so earlier decisions stop applying.
  */
 export type EvidenceGateNodeOutput = {
     /**
@@ -6294,6 +6326,10 @@ export type EvidenceGateNodeOutput = {
      * Success Outcome
      */
     success_outcome: string;
+    /**
+     * Verdicts
+     */
+    verdicts?: Array<EvidenceVerdict>;
 };
 
 /**
@@ -6309,6 +6345,37 @@ export type EvidenceReworkPolicy = {
      */
     max_attempts: number;
     return_process?: GraphReference | null;
+};
+
+/**
+ * EvidenceVerdict
+ *
+ * One authored verdict a typed Decisions reviewer may select.
+ *
+ * The model names only ``choice``. ``explanation`` becomes the retained
+ * decision reason and belongs to the graph author, never to model prose.
+ */
+export type EvidenceVerdict = {
+    /**
+     * Choice
+     */
+    choice: string;
+    /**
+     * Decider
+     */
+    decider: string;
+    /**
+     * Explanation
+     */
+    explanation: string;
+    /**
+     * Outcome
+     */
+    outcome: 'accepted' | 'changes_requested';
+    /**
+     * Step
+     */
+    step?: string | null;
 };
 
 /**
@@ -7705,7 +7772,29 @@ export type GraphConnectionsPreview = {
  */
 export type GraphDefault = {
     graph: GraphReference | null;
+    /**
+     * Latest
+     */
+    latest: boolean;
     selection: ModelSelectionOutput | null;
+};
+
+/**
+ * GraphDefaultRequest
+ */
+export type GraphDefaultRequest = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Latest
+     */
+    latest?: boolean;
+    /**
+     * Revision
+     */
+    revision: number;
 };
 
 /**
@@ -8391,6 +8480,10 @@ export type GraphSessionConfiguration = {
      */
     instance: boolean;
     /**
+     * Latest
+     */
+    latest: boolean;
+    /**
      * Parameters
      */
     parameters: {
@@ -8398,6 +8491,22 @@ export type GraphSessionConfiguration = {
     };
     selection: ModelSelectionOutput | null;
     youtrack_issue: YouTrackIssueScope | null;
+};
+
+/**
+ * GraphStarter
+ *
+ * One optional prompt starter shown on Home when this process is selected.
+ */
+export type GraphStarter = {
+    /**
+     * Label
+     */
+    label: string;
+    /**
+     * Prompt
+     */
+    prompt: string;
 };
 
 /**
@@ -10233,9 +10342,9 @@ export type ModelDescriptor = {
      */
     capability_source: string | null;
     /**
-     * Decision Output Tokens
+     * Decision Bound Configured
      */
-    decision_output_tokens: number | null;
+    decision_bound_configured: boolean;
     default_effort: ReasoningEffort | null;
     /**
      * Label
@@ -14278,6 +14387,28 @@ export type ReferenceBindingOutput = {
 };
 
 /**
+ * ReleaseUpdate
+ */
+export type ReleaseUpdate = {
+    /**
+     * Current Version
+     */
+    current_version: string;
+    /**
+     * Latest Version
+     */
+    latest_version: string | null;
+    /**
+     * Release Url
+     */
+    release_url: string | null;
+    /**
+     * Status
+     */
+    status: 'up_to_date' | 'update_available' | 'unknown';
+};
+
+/**
  * RenameConnectionInstance
  */
 export type RenameConnectionInstance = {
@@ -15208,9 +15339,25 @@ export type SessionDetailSession = {
      */
     owner_id: string;
     /**
+     * Parent Node Id
+     */
+    parent_node_id: string | null;
+    /**
+     * Parent Node Name
+     */
+    parent_node_name: string | null;
+    /**
      * Parent Session Id
      */
     parent_session_id: string | null;
+    /**
+     * Parent Step Ordinal
+     */
+    parent_step_ordinal: number | null;
+    /**
+     * Parent Turn Id
+     */
+    parent_turn_id: string | null;
     /**
      * Pinned
      */
@@ -16760,6 +16907,22 @@ export type SubagentDetail = {
      */
     output: string;
     /**
+     * Source Node Id
+     */
+    source_node_id: string | null;
+    /**
+     * Source Node Name
+     */
+    source_node_name: string | null;
+    /**
+     * Source Step Ordinal
+     */
+    source_step_ordinal: number | null;
+    /**
+     * Source Turn Id
+     */
+    source_turn_id: string | null;
+    /**
      * Steps
      */
     steps: Array<SubagentStep>;
@@ -17287,6 +17450,10 @@ export type TerminalGateDeliveryInput = {
     deadline: string;
     external_decision: ExternalDecisionPolicyInput;
     /**
+     * Follow Latest
+     */
+    follow_latest?: boolean;
+    /**
      * Grant Id
      */
     grant_id: string;
@@ -17323,6 +17490,10 @@ export type TerminalGateDeliveryOutput = {
      */
     deadline: string;
     external_decision: ExternalDecisionPolicyOutput;
+    /**
+     * Follow Latest
+     */
+    follow_latest: boolean;
     /**
      * Grant Id
      */
@@ -18226,6 +18397,22 @@ export type WorkAgentProgress = {
      */
     session_id: string | null;
     /**
+     * Source Node Id
+     */
+    source_node_id: string | null;
+    /**
+     * Source Node Name
+     */
+    source_node_name: string | null;
+    /**
+     * Source Step Ordinal
+     */
+    source_step_ordinal: number | null;
+    /**
+     * Source Turn Id
+     */
+    source_turn_id: string | null;
+    /**
      * Status
      */
     status: string;
@@ -18494,6 +18681,91 @@ export type WorkflowRuns = {
      * Run Id
      */
     run_id?: number | null;
+};
+
+/**
+ * WorkspaceBrandingPayload
+ *
+ * Server-persisted white-label branding document for the whole installation.
+ */
+export type WorkspaceBrandingPayload = {
+    /**
+     * Accent
+     */
+    accent?: string;
+    /**
+     * Favicon Data Url
+     */
+    favicon_data_url?: string | null;
+    /**
+     * Logo Data Url
+     */
+    logo_data_url?: string | null;
+    /**
+     * Monogram
+     */
+    monogram: string;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * WorkspaceBrandingValues
+ */
+export type WorkspaceBrandingValues = {
+    /**
+     * Accent
+     */
+    accent: string;
+    /**
+     * Favicon Data Url
+     */
+    favicon_data_url: string | null;
+    /**
+     * Logo Data Url
+     */
+    logo_data_url: string | null;
+    /**
+     * Monogram
+     */
+    monogram: string;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * WorkspaceBrandingView
+ */
+export type WorkspaceBrandingView = {
+    /**
+     * Accent
+     */
+    accent: string;
+    /**
+     * Customized
+     */
+    customized: boolean;
+    defaults: WorkspaceBrandingValues;
+    /**
+     * Favicon Data Url
+     */
+    favicon_data_url: string | null;
+    /**
+     * Logo Data Url
+     */
+    logo_data_url: string | null;
+    /**
+     * Monogram
+     */
+    monogram: string;
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
@@ -19816,7 +20088,7 @@ export type GetDefaultAgentGraphResponses = {
 export type GetDefaultAgentGraphResponse = GetDefaultAgentGraphResponses[keyof GetDefaultAgentGraphResponses];
 
 export type SetDefaultAgentGraphData = {
-    body: GraphReference;
+    body: GraphDefaultRequest;
     path?: never;
     query?: never;
     url: '/api/agent-graphs/default';
@@ -19941,6 +20213,22 @@ export type StartOidcSignInResponses = {
 };
 
 export type StartOidcSignInResponse = StartOidcSignInResponses[keyof StartOidcSignInResponses];
+
+export type GetBrandingData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/branding';
+};
+
+export type GetBrandingResponses = {
+    /**
+     * Successful Response
+     */
+    200: WorkspaceBrandingView;
+};
+
+export type GetBrandingResponse = GetBrandingResponses[keyof GetBrandingResponses];
 
 export type ListConnectionsData = {
     body?: never;
@@ -20748,6 +21036,14 @@ export type ListProductAutomationsData = {
          * Instance Events
          */
         instance_events?: boolean;
+        /**
+         * Q
+         */
+        q?: string;
+        /**
+         * State
+         */
+        state?: 'all' | 'unmigrated' | 'active' | 'paused' | 'blocked';
     };
     url: '/api/product/automations';
 };
@@ -22334,6 +22630,14 @@ export type ListProductSkillsData = {
          * Limit
          */
         limit?: number;
+        /**
+         * Q
+         */
+        q?: string;
+        /**
+         * Scope
+         */
+        scope?: 'all' | 'personal' | 'organization';
     };
     url: '/api/product/skills';
 };
@@ -22456,6 +22760,22 @@ export type ListPullRequestStatusesResponses = {
 };
 
 export type ListPullRequestStatusesResponse = ListPullRequestStatusesResponses[keyof ListPullRequestStatusesResponses];
+
+export type GetReleaseUpdateData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/release';
+};
+
+export type GetReleaseUpdateResponses = {
+    /**
+     * Successful Response
+     */
+    200: ReleaseUpdate;
+};
+
+export type GetReleaseUpdateResponse = GetReleaseUpdateResponses[keyof GetReleaseUpdateResponses];
 
 export type OriginalArchiveApiRunsRunIdArtifactGetData = {
     body?: never;
@@ -24270,6 +24590,70 @@ export type PublishAgentGraphResponses = {
 
 export type PublishAgentGraphResponse = PublishAgentGraphResponses[keyof PublishAgentGraphResponses];
 
+export type RetireAgentGraphData = {
+    body?: never;
+    path: {
+        /**
+         * Graph Id
+         */
+        graph_id: string;
+    };
+    query?: never;
+    url: '/api/settings/agent-graphs/{graph_id}/retire';
+};
+
+export type RetireAgentGraphErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RetireAgentGraphError = RetireAgentGraphErrors[keyof RetireAgentGraphErrors];
+
+export type RetireAgentGraphResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type RetireAgentGraphResponse = RetireAgentGraphResponses[keyof RetireAgentGraphResponses];
+
+export type GetAgentGraphPublicationData = {
+    body?: never;
+    path: {
+        /**
+         * Graph Id
+         */
+        graph_id: string;
+        /**
+         * Revision
+         */
+        revision: number;
+    };
+    query?: never;
+    url: '/api/settings/agent-graphs/{graph_id}/revisions/{revision}';
+};
+
+export type GetAgentGraphPublicationErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetAgentGraphPublicationError = GetAgentGraphPublicationErrors[keyof GetAgentGraphPublicationErrors];
+
+export type GetAgentGraphPublicationResponses = {
+    /**
+     * Successful Response
+     */
+    200: GraphPublication;
+};
+
+export type GetAgentGraphPublicationResponse = GetAgentGraphPublicationResponses[keyof GetAgentGraphPublicationResponses];
+
 export type ExportAgentGraphData = {
     body?: never;
     path: {
@@ -24579,6 +24963,47 @@ export type GetBillingReportResponses = {
 };
 
 export type GetBillingReportResponse = GetBillingReportResponses[keyof GetBillingReportResponses];
+
+export type ResetSettingsBrandingData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/settings/branding';
+};
+
+export type ResetSettingsBrandingResponses = {
+    /**
+     * Successful Response
+     */
+    200: WorkspaceBrandingView;
+};
+
+export type ResetSettingsBrandingResponse = ResetSettingsBrandingResponses[keyof ResetSettingsBrandingResponses];
+
+export type UpdateSettingsBrandingData = {
+    body: WorkspaceBrandingPayload;
+    path?: never;
+    query?: never;
+    url: '/api/settings/branding';
+};
+
+export type UpdateSettingsBrandingErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UpdateSettingsBrandingError = UpdateSettingsBrandingErrors[keyof UpdateSettingsBrandingErrors];
+
+export type UpdateSettingsBrandingResponses = {
+    /**
+     * Successful Response
+     */
+    200: WorkspaceBrandingView;
+};
+
+export type UpdateSettingsBrandingResponse = UpdateSettingsBrandingResponses[keyof UpdateSettingsBrandingResponses];
 
 export type GetSettingsGeneralData = {
     body?: never;

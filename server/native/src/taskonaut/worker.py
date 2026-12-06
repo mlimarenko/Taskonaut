@@ -133,7 +133,7 @@ async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) ->
     batch_size = runtime.settings.temporal_dispatch_batch_size
     await dispatch_acceptance(runtime)
     try:
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(10):
             await runtime.database.goals.reconcile()
     except asyncio.CancelledError:
         raise

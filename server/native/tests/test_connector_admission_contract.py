@@ -28,7 +28,7 @@ from taskonaut.agent_graph_contracts import (
     GraphReference,
     GraphSelectionRequest,
 )
-from taskonaut.agent_graph_models import AgentGraphDefault, AgentGraphRevision
+from taskonaut.agent_graph_models import AgentGraphDefault, AgentGraphDraft, AgentGraphRevision
 from taskonaut.agent_graph_runtime import NodePolicy
 from taskonaut.agent_graph_service import AgentGraphs
 from taskonaut.connection_catalog import connection_search
@@ -246,6 +246,9 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def admit(self, database, definition, grant):
         async with database.sessions.begin() as db:
+            if await db.get(AgentGraphDraft, definition.id) is None:
+                db.add(AgentGraphDraft(id=definition.id, version=1, definition=definition.model_dump_json(), published_revision=1))
+                await db.flush()
             return await database.graphs.admit(
                 db, await db.get(Turn, "turn"),
                 AgentGraphRevision(
@@ -405,7 +408,7 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 GraphReference(id="graph", revision=1), ModelSelection(model="test"), True,
             ))),
         ):
-            reference, selection = await service.selected_entry(AsyncMock(), actor, "session")
+            reference, selection = await service.selected_entry(AsyncMock(get=AsyncMock(return_value=row)), actor, "session")
         self.assertEqual((reference.id, reference.revision), ("graph", 1))
         self.assertIsNone(selection)
 
@@ -421,7 +424,7 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 GraphReference(id="graph", revision=1), ModelSelection(model="test"), True,
             ))),
         ):
-            _reference, selection = await service.selected_entry(AsyncMock(), actor, "session")
+            _reference, selection = await service.selected_entry(AsyncMock(get=AsyncMock(return_value=row)), actor, "session")
         assert selection is not None
         self.assertEqual(selection.model, "test")
 
@@ -458,7 +461,7 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
             ))),
         ):
             _, resolved, _target = await service.resolve(
-                AsyncMock(), SimpleNamespace(role="admin"), "session", None, None,
+                AsyncMock(get=AsyncMock(return_value=row)), SimpleNamespace(role="admin"), "session", None, None,
             )
         entry = resolved.node("worker")
         assert isinstance(entry, AgentNode)
@@ -477,7 +480,7 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertRaises(HTTPException),
         ):
             await service.resolve(
-                AsyncMock(), SimpleNamespace(role="admin"), "session", None,
+                AsyncMock(get=AsyncMock(return_value=row)), SimpleNamespace(role="admin"), "session", None,
                 ModelSelection(model="not-a-route"),
             )
 

@@ -30,11 +30,11 @@ const youtrackChoices: GraphEventChoices = { youtrack: [["issue.created", "Issue
 function definition(): AgentGraphDefinitionOutput {
   const first = createGraphNode("agent", "entry", "model")
   return {
-    id: "process", name: "Process", entry_node_id: first.id, nodes: [first],
+    id: "process", name: "Process", internal: false, retired: false, entry_node_id: first.id, nodes: [first],
     edges: first.outcomes.map(on_outcome => ({ id: `end-${on_outcome}`, source_node_id: first.id, on_outcome, target_node_id: null })),
     limits: { visits: 32, transitions: 32, model_steps: 100, inference_requests: 100, tool_calls: 256, deadline_seconds: 3600 },
     allow_entry_override: false, require_youtrack_issue: false, result_contract: null, system_policy: "native-v1",
-    artifact_outputs: [], needs: [], entries: [], parameters: [],
+    artifact_outputs: [], needs: [], entries: [], parameters: [], starters: [],
   }
 }
 

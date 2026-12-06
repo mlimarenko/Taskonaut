@@ -204,9 +204,10 @@ class DelegationService:
             policy = contract.terms.acceptance_policy if contract is not None else None
             if isinstance(policy, DeliveryAcceptancePolicy) and policy.structured_review is not None:
                 instructions += (
-                    "This owner policy requires both structured judgments: technical and product, each with "
-                    "an accepted or changes_requested verdict and a rationale. Your overall outcome must follow "
-                    "those two judgments. The human decision and required CI remain separate gates.\n"
+                    "Read the relevant files or tree from the pinned candidate using the Git read tools. "
+                    "Then submit a short note. The host submits those Git observations and the retained "
+                    "materials to its Decisions route for the technical and product verdicts. "
+                    "The human decision and required CI remain separate gates.\n"
                 )
             prompt = (
                 "Host-assigned independent acceptance review. This is not implementation work or new owner authority. "

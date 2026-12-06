@@ -75,26 +75,30 @@ test("delivery revision chooser requires a terminal agent with both writes and c
     author_id: "owner", created_at: "2030-01-01T00:00:00Z", digest: "a".repeat(64),
     graph: { id: "delivery", revision: 1 },
     definition: {
-      id: "delivery", name: "Delivery", entry_node_id: node.id, nodes: [node],
+      id: "delivery", name: "Delivery", internal: false, retired: false, entry_node_id: node.id, nodes: [node],
       edges: node.outcomes.map((on_outcome, index) => ({ id: `end-${index}`, source_node_id: node.id, on_outcome, target_node_id: null })),
       limits: { visits: 32, transitions: 32, model_steps: 100, inference_requests: 100, tool_calls: 256, deadline_seconds: 3600 },
       allow_entry_override: false, require_youtrack_issue: false, result_contract: null, system_policy: "native-v1",
-      artifact_outputs: [], needs: [], entries: [], parameters: [],
+      artifact_outputs: [], needs: [], entries: [], parameters: [], starters: [],
     },
   }
   assert.equal(eligibleDeliveryRevision(publication, "grant"), true)
   assert.equal(eligibleDeliveryRevision(publication, "foreign"), false)
   const draft = {
     enabled: true, artifact: "plan", process: "delivery:1", grant: "grant", project: "123", ref: "main",
-    deadline: "2099-01-01T00:00:00Z", externalMarker: "taskonaut-decision", externalApprovers: "7 reviewer",
+    deadline: "2099-01-01T00:00:00Z", externalMarker: "taskonaut-decision", externalApprovers: "7 reviewer", followLatest: false,
   }
   const build = (next = draft, terminal = true) => deliveryDraftValue(next, terminal, ["plan"], ["grant"], [publication], 0)
   assert.deepEqual(build(), {
-    artifact_id: "plan", process_id: "delivery", process_revision: 1, grant_id: "grant",
+    artifact_id: "plan", process_id: "delivery", process_revision: 1, follow_latest: false, grant_id: "grant",
     project_id: "123", target_ref: "main", deadline: draft.deadline,
     external_decision: { kind: "gitlab_review", marker: "taskonaut-decision", approvers: [{ user_id: 7, username: "reviewer" }] },
   })
   assert.equal(build(draft, false), null)
+  const latestPublication = { ...publication, graph: { id: "delivery", revision: 2 } }
+  const latest = deliveryDraftValue({ ...draft, process: "delivery:2", followLatest: true }, true, ["plan"], ["grant"], [latestPublication], 0)
+  assert.equal(latest?.process_revision, 1)
+  assert.equal(latest?.follow_latest, true)
   assert.equal(build({ ...draft, externalApprovers: "7 reviewer\n7 other" }), null)
   assert.equal(build({ ...draft, project: "group/project" }), null)
   assert.equal(build({ ...draft, process: "delivery:2" }), null)

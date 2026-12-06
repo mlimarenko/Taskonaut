@@ -3,7 +3,7 @@ import test from "node:test"
 import { catalogs, currentLocale, formatDate, formatNumber, formatRelativeTime, i18n, inferenceOverloadMessage, inferenceRateLimitMessage, InterfaceError, localizedError, localizedTurnError, setLocale, t } from "./i18n.ts"
 import { browserLocale, isLocale, localeStorageKey, readPublicLocale, resolveLocale, writePublicLocale } from "./locale-preference.ts"
 import { toolIdentity, toolLabel } from "./tool-labels.ts"
-import { ApiError } from "./api.ts"
+import { ApiError, SendFailure } from "./api.ts"
 import { reconcileAccountPreferences, type GeneralPreferences } from "./general-preferences.ts"
 
 test("only supported literal preferences cross the boundary", () => {
@@ -156,17 +156,44 @@ test("incoming standing-budget counts use Russian plural rules", () => {
   }
 })
 
-test("API errors retain original details and derive explanations in the selected language", () => {
+test("API errors keep diagnostics but show only the localized explanation", () => {
   const details = "External Provider: E_EXAMPLE / exact_code=17"
-  const denied = new ApiError(details, 403)
+  const denied = new ApiError(details, 403, "http", { detail: details })
+  denied.traceId = "4bf92f3577b34da6a3ce929d0e0e4736"
+  const unavailable = new ApiError("Synthetic service failure", 503, "http", { detail: "Synthetic service failure" })
+  const rateLimited = new ApiError(details, 429)
+  rateLimited.traceId = "6ba7b8109dad11d180b400c04fd430c8"
+  const budgetRateLimited = new ApiError("The standing inference budget is exhausted.", 429)
   const network = new ApiError("", 0, "network")
   const budget = new ApiError("The standing inference budget has incomplete coverage.", 409)
   for (const locale of ["ru", "en"] as const) {
     setLocale(locale)
     assert.equal(denied.details, details)
+    assert.deepEqual(denied.rawDetail, { detail: details })
     assert.equal(denied.status, 403)
-    assert.ok(localizedError(denied).startsWith(t("common.errorForbidden")))
-    assert.ok(denied.message.endsWith(details))
+    assert.equal(denied.traceId, "4bf92f3577b34da6a3ce929d0e0e4736")
+    assert.equal(localizedError(denied), t("common.errorForbidden"))
+    assert.equal(denied.message, t("common.errorForbidden"))
+    assert.ok(!localizedError(denied).includes(details))
+    assert.equal(localizedError(unavailable), t("common.errorUnavailable", { status: 503 }))
+    assert.ok(!localizedError(unavailable).includes("Synthetic service failure"))
+    assert.equal(unavailable.status, 503)
+    assert.equal(localizedError(rateLimited), t("common.errorRateLimit"))
+    assert.notEqual(localizedError(rateLimited), t("common.errorRequest", { status: 429 }))
+    assert.equal(rateLimited.isGenericRateLimit(), true)
+    assert.equal(budgetRateLimited.isGenericRateLimit(), false)
+    assert.equal(localizedError(budgetRateLimited), t("budget.errorExhausted"))
+    assert.equal(localizedError(new SendFailure(rateLimited)), t("common.errorRateLimitSend"))
+    assert.equal(new SendFailure(denied).localizedMessage(), t("common.errorForbidden"))
+    assert.equal(new SendFailure(budgetRateLimited).localizedMessage(), t("budget.errorExhausted"))
+    assert.equal(new SendFailure(budget).localizedMessage(), t("budget.errorIncomplete"))
+    assert.equal(new SendFailure(network).localizedMessage(), t("common.errorNetwork"))
+    assert.equal((new SendFailure(rateLimited).cause as ApiError).status, 429)
+    assert.equal((new SendFailure(rateLimited).cause as ApiError).traceId, "6ba7b8109dad11d180b400c04fd430c8")
+    assert.equal(rateLimited.status, 429)
+    assert.equal(rateLimited.traceId, "6ba7b8109dad11d180b400c04fd430c8")
+    assert.ok(!localizedError(rateLimited).includes(details))
+    assert.ok(!localizedError(new SendFailure(rateLimited)).includes(details))
     assert.equal(localizedError(network), t("common.errorNetwork"))
     assert.equal(localizedError(budget), t("budget.errorIncomplete"))
     assert.equal(budget.details, "The standing inference budget has incomplete coverage.")

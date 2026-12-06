@@ -257,11 +257,17 @@ class CommitAction(BaseModel):
     action: Literal['create', 'update', 'delete']
     file_path: str = Field(min_length=1, max_length=4096, strict=True)
     content: str | None = Field(default=None, max_length=200000, strict=True)
+    # A terminal delivery may materialize the file from the session workspace
+    # instead of asking the model to repeat its full body in one response.
+    # The host resolves this path to content before the connector dispatch.
+    workspace_path: str | None = Field(default=None, min_length=1, max_length=4096, strict=True)
     last_commit_id: str | None = Field(default=None, pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
 
-    @field_validator('file_path')
+    @field_validator('file_path', 'workspace_path')
     @classmethod
     def safe_path(cls, value):
+        if value is None:
+            return value
         if any(ord(char) < 32 or ord(char) == 127 for char in value):
             raise ValueError('Use a repository-relative path without control characters.')
         return File.repository_path(value)
@@ -272,8 +278,11 @@ class CommitAction(BaseModel):
             raise ValueError('New files cannot have a previous commit.')
         if self.action != 'create' and self.last_commit_id is None:
             raise ValueError('Read the file at start_sha and supply its last_commit_id.')
-        if (self.action == 'delete') != (self.content is None):
-            raise ValueError('Create/update require content; delete must omit it.')
+        if self.action == 'delete':
+            if self.content is not None or self.workspace_path is not None:
+                raise ValueError('Delete must omit both content and workspace_path.')
+        elif (self.content is None) == (self.workspace_path is None):
+            raise ValueError('Create/update require exactly one of content or workspace_path.')
         return self
 
 
@@ -293,6 +302,20 @@ class CommitPatch(BaseModel):
 
 class CreateCommit(Args, CommitPatch):
     start_sha: str = Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
+    # One delivery may repair its own isolated branch after a failed CI run.
+    # A first commit omits the branch and receives a fresh ``taskonaut/`` one.
+    branch: str | None = Field(default=None, min_length=1, max_length=1024, strict=True)
+
+    @field_validator('branch')
+    @classmethod
+    def isolated_branch(cls, value):
+        if value is None:
+            return value
+        if (not value.startswith('taskonaut/') or '\\' in value
+                or any(part in {'', '.', '..'} for part in value.split('/'))
+                or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+            raise ValueError('A repair commit requires an isolated taskonaut branch.')
+        return value
 
 
 class RemediationCommit(CommitPatch):
@@ -422,6 +445,8 @@ def repository_file(value, arguments, token):
             or (value.get('last_commit_id') is not None
                 and re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', str(value['last_commit_id'])) is None)):
         raise ConnectorError('GitLab returned an incomplete repository file identity.', dispatched=True)
+    if re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', arguments['ref']) and identity != arguments['ref']:
+        raise ConnectorError('GitLab returned the file at another pinned commit.', dispatched=True)
     try:
         raw = base64.b64decode(value['content'], validate=True)
     except (ValueError, binascii.Error):
@@ -445,6 +470,29 @@ def repository_file(value, arguments, token):
         return unavailable
     readable['content'] = redact_credential(text, token)
     return readable
+
+
+def repository_file_text(value):
+    """Project one repository file receipt to bounded text for a model tool result.
+
+    The JSON receipt stays the capture/acceptance identity. A model that receives
+    the body inside an encoded JSON field can mistake it for metadata and ask for
+    the same file again, so the tool result carries the observed identity and the
+    exact UTF-8 text as plain content.
+    """
+    if not isinstance(value, dict):
+        return value
+    if value.get('readability') != 'readable' or not isinstance(value.get('content'), str):
+        return (f"File: {value.get('file_path')}\n"
+                f"Readability: {value.get('readability') or 'unavailable'}\n"
+                f"Size: {value.get('size')} bytes\n")
+    return (f"File: {value.get('file_path')}\n"
+            f"Commit at ref: {value.get('commit_id')}\n"
+            f"File last commit: {value.get('last_commit_id')}\n"
+            f"Blob: {value.get('blob_id')}\n"
+            f"Size: {value.get('size')} bytes\n"
+            f"Content SHA-256: {value.get('content_sha256')}\n"
+            f"---\n{value['content']}")
 
 
 def source_capture(name, value):
@@ -872,6 +920,38 @@ class GitLab:
 
     def __init__(self, connectors):
         self.connectors = connectors
+        # One pooled client per fixed origin keeps the TLS connection and its
+        # resolver answer across reads. Creating a fresh client per request made
+        # the unstable path to GitLab reconnect for every file and routinely
+        # stalled a commit preflight for the whole retry budget.
+        self._clients: dict[tuple[str, bool], httpx.AsyncClient] = {}
+
+    def _client(self, base_url: str, budgets) -> httpx.AsyncClient:
+        # Connector tool calls run in short-lived loops. A client is bound to
+        # the loop that created it, so the pool is keyed by that loop: the
+        # sequential reads inside one tool call keep their connection, while a
+        # later call never reuses a client from a closed loop.
+        loop = asyncio.get_running_loop()
+        for stale in [key for key in self._clients if key[2] != id(loop)]:
+            self._clients.pop(stale, None)
+        key = (base_url, bool(budgets), id(loop))
+        client = self._clients.get(key)
+        if client is None:
+            client = httpx.AsyncClient(
+                timeout=httpx.Timeout(60.0, connect=60.0),
+                follow_redirects=False,
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=60.0),
+                **({'trust_env': False} if budgets else {}),
+            )
+            self._clients[key] = client
+        return client
+
+    async def close(self) -> None:
+        loop = asyncio.get_running_loop()
+        clients = [client for key, client in self._clients.items() if key[2] == id(loop)]
+        self._clients = {key: client for key, client in self._clients.items() if key[2] != id(loop)}
+        for client in clients:
+            await client.aclose()
 
     @staticmethod
     def context_operations(requirements: 'ContextRequirements') -> tuple[tuple[str, dict], ...]:
@@ -1154,6 +1234,25 @@ class GitLab:
 
     async def request(self, method, path, *, credentials, params=None, json=None, raw: bool | Literal['bytes'] = False,
                       max_bytes=MAX_RESPONSE_BYTES):
+        """Bounded transport retries for reads; writes are never repeated here."""
+        attempts = 2 if method == 'GET' and not _CONTEXT_BUDGETS.get() else 1
+        for attempt in range(attempts):
+            try:
+                return await self._request_once(
+                    method, path, credentials=credentials, params=params, json=json,
+                    raw=raw, max_bytes=max_bytes,
+                )
+            except ConnectorError as error:
+                if not error.retryable or attempt + 1 >= attempts:
+                    raise
+                # A timed-out connect leaves the pooled client unusable for the
+                # retry; drop it so the next attempt opens a fresh connection.
+                self._clients.clear()
+                await asyncio.sleep(0.25 * (attempt + 1))
+        raise AssertionError('unreachable')
+
+    async def _request_once(self, method, path, *, credentials, params=None, json=None,
+                            raw: bool | Literal['bytes'] = False, max_bytes=MAX_RESPONSE_BYTES):
         """Authority wrappers guard this owner immediately before every HTTP call."""
         config = self.configuration(credentials)
         validate_api_input(path, params, json)
@@ -1161,12 +1260,14 @@ class GitLab:
             raise ConnectorError('Unsupported GitLab method.', dispatched=False)
         write = method != 'GET'
         budgets = _CONTEXT_BUDGETS.get()
-        timeout = 45.0
+        # The deadline must also cover DNS resolution: a resolver that stops
+        # answering otherwise leaves a read hanging past every graph budget.
+        timeout = 60.0
         if budgets:
             timeout = min(timeout, admit_source_request(budgets))
+        client = self._client(config.base_url, budgets)
         try:
-            async with (asyncio.timeout(timeout if budgets else None),
-                httpx.AsyncClient(timeout=timeout, follow_redirects=False, **({'trust_env': False} if budgets else {})) as client,
+            async with (asyncio.timeout(timeout),
                 client.stream(method, config.base_url + '/api/v4' + path,
                               headers={'PRIVATE-TOKEN': config.token, **({'Accept-Encoding': 'identity'} if budgets else {})},
                               params=params, json=json) as response,
@@ -1212,9 +1313,14 @@ class GitLab:
             if budgets:
                 raise SourceContextBudgetExceeded('limit_time') from None
             raise ConnectorError('GitLab request timed out.', dispatched=True, retryable=not write) from None
-        except (httpx.HTTPError, ValueError):
-            raise ConnectorError('GitLab response was not received or could not be validated. Verify the destination before retrying a write.',
-                                 dispatched=True, retryable=not write) from None
+        except (httpx.HTTPError, ValueError) as error:
+            # Keep the cause class and a bounded message; a bare "not validated"
+            # hid whether GitLab reset the body or the response shape changed.
+            raise ConnectorError(
+                f'GitLab response was not received or could not be validated ({type(error).__name__}: '
+                f'{str(error)[:200]}). Verify the destination before retrying a write.',
+                dispatched=True, retryable=not write,
+            ) from None
 
     async def verify(self, credentials):
         config = self.configuration(credentials)
@@ -2085,7 +2191,7 @@ class GitLab:
                 raise ConnectorError('GitLab returned an incomplete merge request identity.', dispatched=False)
         return value
 
-    async def admit_merge_request(self, args, config):
+    async def admit_merge_request(self, args, config, *, delivery_base: str | None = None):
         """Confirm the exact default, its confirmed branch commit, and no existing MR."""
         root = '/projects/' + args['project_id']
         project, _ = await self.request('GET', root, credentials=config)
@@ -2113,25 +2219,59 @@ class GitLab:
                 or not isinstance(source['commit'].get('id'), str)
                 or re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', source['commit']['id']) is None
                 or source['commit']['id'] == default_sha
-                or ('source_sha' in args and source['commit']['id'] != args['source_sha'])):
+                or (delivery_base is None and 'source_sha' in args
+                    and source['commit']['id'] != args['source_sha'])):
             raise ConnectorError('Merge request source branch was not confirmed as an isolated remediation commit.',
                                  dispatched=False)
-        commit, _ = await self.request(
-            'GET', root + '/repository/commits/' + source['commit']['id'], credentials=config)
-        if (not isinstance(commit, dict) or commit.get('id') != source['commit']['id']
-                or commit.get('parent_ids') != [default_sha]):
-            raise ConnectorError('Merge request source commit is not based on the exact current default head.',
-                                 code='stale_before_image', dispatched=False)
+        head = source['commit']['id']
+        if delivery_base is not None:
+            if (not isinstance(delivery_base, str)
+                    or re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', delivery_base) is None):
+                raise ConnectorError('The delivery base commit is invalid.', dispatched=False)
+            current = head
+            for _ in range(32):
+                if current == delivery_base:
+                    break
+                value, _ = await self.request(
+                    'GET', root + '/repository/commits/' + current, credentials=config,
+                )
+                parents = value.get('parent_ids') if isinstance(value, dict) else None
+                if (not isinstance(value, dict) or value.get('id') != current
+                        or not isinstance(parents, list) or len(parents) != 1
+                        or not isinstance(parents[0], str)
+                        or re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', parents[0]) is None):
+                    raise ConnectorError(
+                        'Merge request source is not the delivery branch descendant.',
+                        code='stale_before_image', dispatched=False,
+                    )
+                current = parents[0]
+            else:
+                raise ConnectorError(
+                    'Merge request source is not the delivery branch descendant.',
+                    code='stale_before_image', dispatched=False,
+                )
+        else:
+            commit, _ = await self.request(
+                'GET', root + '/repository/commits/' + head, credentials=config)
+            if (not isinstance(commit, dict) or commit.get('id') != head
+                    or commit.get('parent_ids') != [default_sha]):
+                raise ConnectorError('Merge request source commit is not based on the exact current default head.',
+                                     code='stale_before_image', dispatched=False)
         if await self.merge_requests_for_source(root, args['source_branch'], config):
             raise ConnectorError('A merge request already exists for this remediation branch; none was created.',
                                  code='duplicate_merge_request', dispatched=False)
+        return head if delivery_base is not None else None
 
     async def create_commit(self, args, config, *, finding_key: str | None = None):
         root = '/projects/' + args['project_id']
         delivery = getattr(self.lifecycle, 'delivery_constraint', None)
         # A regular call gets a fresh branch; a retained finding owns its branch.
         remediation = finding_key is not None
-        branch = remediation_branch(finding_key) if finding_key is not None else 'taskonaut/' + uuid4().hex
+        requested_branch = args.get('branch')
+        if requested_branch is not None and delivery is None:
+            raise ConnectorError('A branch-bound commit requires terminal delivery.', dispatched=False)
+        branch = (remediation_branch(finding_key) if finding_key is not None
+                  else requested_branch or 'taskonaut/' + uuid4().hex)
         changes = []
         try:
             project, _ = await self.request('GET', root, credentials=config)
@@ -2147,11 +2287,28 @@ class GitLab:
                     or (remediation and (project.get('path_with_namespace') != PILOT_PROJECT_PATH
                                          or project['default_branch'] != args['target_branch']))):
                 raise ConnectorError('GitLab did not confirm the selected project and default branch.', dispatched=False)
-            default, _ = await self.request('GET', root + '/repository/branches/' + quote(project['default_branch'], safe=''), credentials=config)
-            if (not isinstance(default, dict) or default.get('name') != project['default_branch']
-                    or not isinstance(default.get('commit'), dict) or default['commit'].get('id') != args['start_sha']):
-                raise ConnectorError('The default branch moved; read its current SHA before preparing a change.',
-                                     code='stale_before_image', dispatched=False)
+            if requested_branch is None:
+                default, _ = await self.request(
+                    'GET', root + '/repository/branches/' + quote(project['default_branch'], safe=''),
+                    credentials=config,
+                )
+                if (not isinstance(default, dict) or default.get('name') != project['default_branch']
+                        or not isinstance(default.get('commit'), dict)
+                        or default['commit'].get('id') != args['start_sha']):
+                    raise ConnectorError('The default branch moved; read its current SHA before preparing a change.',
+                                         code='stale_before_image', dispatched=False)
+            else:
+                repair, _ = await self.request(
+                    'GET', root + '/repository/branches/' + quote(branch, safe=''), credentials=config,
+                )
+                if (not isinstance(repair, dict) or repair.get('name') != branch
+                        or repair.get('protected') is not False
+                        or not isinstance(repair.get('commit'), dict)
+                        or repair['commit'].get('id') != args['start_sha']):
+                    raise ConnectorError(
+                        'The delivery repair branch moved; read its current head before repairing.',
+                        code='stale_before_image', dispatched=False,
+                    )
             source, _ = await self.request('GET', root + '/repository/commits/' + args['start_sha'], credentials=config)
             if not isinstance(source, dict) or source.get('id') != args['start_sha']:
                 raise ConnectorError('GitLab did not confirm the exact source commit.', dispatched=False)
@@ -2160,13 +2317,16 @@ class GitLab:
                 raise ConnectorError(
                     'A merge request already exists for this project finding; no commit was sent.',
                     code='duplicate_merge_request', dispatched=False)
-            try:
-                await self.request('GET', root + '/repository/branches/' + quote(branch, safe=''), credentials=config)
-            except ConnectorError as error:
-                if error.status_code != 404:
-                    raise
-            else:
-                raise ConnectorError('The isolated branch already exists; no commit was sent.', dispatched=False)
+            if requested_branch is None:
+                try:
+                    await self.request(
+                        'GET', root + '/repository/branches/' + quote(branch, safe=''), credentials=config,
+                    )
+                except ConnectorError as error:
+                    if error.status_code != 404:
+                        raise
+                else:
+                    raise ConnectorError('The isolated branch already exists; no commit was sent.', dispatched=False)
             for action in args['actions']:
                 content = action.get('content')
                 if config.token in args['commit_message'] or content is not None and config.token in content:
@@ -2318,11 +2478,13 @@ class GitLab:
                     or re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', commit['id']) is None):
                 raise ConnectorError('The delivery merge request does not match its confirmed commit.', dispatched=False)
             try:
-                await self.admit_merge_request({**args, 'source_sha': commit['id']}, config)
+                source_sha = await self.admit_merge_request(
+                    {**args, 'source_sha': commit['id']}, config, delivery_base=commit['id'],
+                )
             except ConnectorError as error:
                 raise ConnectorError(str(error), code=error.code, status_code=error.status_code,
                                      dispatched=False) from None
-            desired['source_sha'] = commit['id']
+            desired['source_sha'] = source_sha
         if name == MERGE_REQUEST_OPERATION or (
                 creating_mr and args['source_branch'].startswith('taskonaut/remediation-')):
             try:

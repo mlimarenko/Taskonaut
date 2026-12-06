@@ -44,14 +44,41 @@ export function useAttachments(onError: (message: unknown) => void) {
     remove: (id: string) => queue.current!.remove(id), retry: (id: string) => queue.current!.retry(id) }
 }
 
-export function AttachmentPreviews({ files, remove, retry, draft = false }: { files: DraftFile[]; remove?: (id: string) => void; retry?: (id: string) => void; draft?: boolean }) {
+const fileKey = (file: DraftFile) => file.localId ?? file.id
+
+export function AttachmentPreviews({ files, remove, retry, draft = false, fallbackFocus }: { files: DraftFile[]; remove?: (id: string) => void; retry?: (id: string) => void; draft?: boolean; fallbackFocus?: React.RefObject<HTMLButtonElement | null> }) {
   const { t } = useI18n()
+  const removeButtons = useRef(new Map<string, HTMLButtonElement>())
+  const root = useRef<HTMLDivElement>(null)
   if (!files.length) return null
-  return <div className="image-previews" aria-label={t('chat.attachedFiles')}>{files.map(file => <div className={`image-preview${isInlineImage(file.media_type) ? "" : " file-preview"}${file.uploadState === "failed" ? " upload-failed" : ""}`} key={file.localId ?? file.id} aria-busy={file.uploadState === "uploading"}>
+  const removeRef = (key: string) => (element: HTMLButtonElement | null) => {
+    if (element) removeButtons.current.set(key, element)
+    else removeButtons.current.delete(key)
+  }
+  const focusAction = (target?: HTMLButtonElement | null) => {
+    // A disabled Add button cannot take focus; keep the keyboard in the composer.
+    if (target && !target.disabled) { target.focus(); return }
+    root.current?.closest(".composer-entry")?.querySelector<HTMLElement>(".skill-editor")?.focus()
+  }
+  const removeFile = (file: DraftFile) => {
+    // Focus moves before the card unmounts: the next file's action keeps the
+    // keyboard position, and removing the last file returns to Add.
+    const index = files.findIndex(item => fileKey(item) === fileKey(file))
+    const next = files[index + 1] ?? files[index - 1]
+    focusAction(next ? removeButtons.current.get(fileKey(next)) : fallbackFocus?.current)
+    remove?.(file.id)
+  }
+  const retryFile = (file: DraftFile) => {
+    // The retry control disappears during the upload; the file's remove action
+    // is the stable target until its state settles.
+    focusAction(removeButtons.current.get(fileKey(file)) ?? fallbackFocus?.current)
+    retry?.(file.id)
+  }
+  return <div ref={root} className="image-previews" aria-label={t('chat.attachedFiles')}>{files.map(file => <div className={`image-preview${isInlineImage(file.media_type) ? "" : " file-preview"}${file.uploadState === "failed" ? " upload-failed" : ""}`} key={fileKey(file)} aria-busy={file.uploadState === "uploading"}>
     {draft ? <div>{preview(file)}</div> : <a href={`/api/uploads/${file.id}`}>{preview(file)}</a>}
     {file.uploadState === "uploading" && <span className="attachment-upload-status" role="status"><LoaderCircle size={13} className="upload-spinner" />{t('chat.uploading')}</span>}
-    {file.uploadState === "failed" && <div className="attachment-upload-error"><span role="alert">{file.error != null ? localizedError(file.error) : t('chat.uploadFailed')}</span>{retry && <Button type="button" variant="ghost" size="sm" aria-label={t('chat.retryFile', { name: file.name })} onClick={() => retry(file.id)}>{t('chat.retry')}</Button>}</div>}
-    {remove && <Button type="button" size="icon-sm" variant="secondary" aria-label={t('chat.removeFile', { name: file.name })} onClick={() => remove(file.id)}><X size={13} /></Button>}
+    {file.uploadState === "failed" && <div className="attachment-upload-error"><span role="alert">{file.error != null ? localizedError(file.error) : t('chat.uploadFailed')}</span>{retry && <Button type="button" variant="ghost" size="sm" aria-label={t('chat.retryFile', { name: file.name })} onClick={() => retryFile(file)}>{t('chat.retry')}</Button>}</div>}
+    {remove && <Button ref={removeRef(fileKey(file))} type="button" size="icon-sm" variant="secondary" aria-label={t('chat.removeFile', { name: file.name })} onClick={() => removeFile(file)}><X size={13} /></Button>}
   </div>)}</div>
 }
 
@@ -111,12 +138,12 @@ export function FileDropOverlay() {
   return <div className="file-drop-overlay" role="status"><Upload size={28} /><strong>{t('chat.dropFiles')}</strong><span>{t('chat.dropLimit')}</span></div>
 }
 
-export function AttachButton({ add, disabled, compact = false }: { add: (files: File[]) => Promise<void>; disabled?: boolean; compact?: boolean }) {
+export function AttachButton({ add, disabled, compact = false, focusRef }: { add: (files: File[]) => Promise<void>; disabled?: boolean; compact?: boolean; focusRef?: React.RefObject<HTMLButtonElement | null> }) {
   const { t } = useI18n()
   const input = useRef<HTMLInputElement>(null)
   return <>
     {/* One visible focus stop: the button owns the accessible name, and the unrendered input still opens the native picker. */}
     <input ref={input} hidden type="file" multiple disabled={disabled} onChange={event => { void add(Array.from(event.target.files ?? [])); event.target.value = "" }} />
-    <Button type="button" variant="ghost" size={compact ? "icon-sm" : "sm"} aria-label={t('chat.attach')} title={t('chat.attachFiles')} disabled={disabled} onClick={() => input.current?.click()}><Paperclip size={16} />{!compact && <span className="composer-optional-label">{t('chat.attach')}</span>}</Button>
+    <Button ref={focusRef} type="button" variant="ghost" size={compact ? "icon-sm" : "sm"} aria-label={t('chat.attach')} title={t('chat.attachFiles')} disabled={disabled} onClick={() => input.current?.click()}><Paperclip size={16} />{!compact && <span className="composer-optional-label">{t('chat.attach')}</span>}</Button>
   </>
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import struct
 import tempfile
 import zlib
@@ -125,6 +126,82 @@ class ObjectStore:
         if self.security.object_id(data) != digest:
             raise ValueError("Object integrity check failed.")
         return data
+
+    @staticmethod
+    def _checked_config_key(key: str) -> str:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", key):
+            raise ValueError("Invalid configuration object key.")
+        return key
+
+    async def put_config(self, key: str, data: bytes) -> None:
+        safe = self._checked_config_key(key)
+        encoded = self.security.seal(data).encode()
+        if self.client:
+            await asyncio.to_thread(
+                self.client.put_object,
+                Bucket=self.settings.artifact_bucket,
+                Key=f"{self.settings.artifact_prefix}/config/{safe}",
+                Body=encoded,
+                ContentType="application/octet-stream",
+            )
+        else:
+            await asyncio.to_thread(self._write_config, safe, encoded)
+
+    def _write_config(self, key: str, data: bytes) -> None:
+        parent = self.directory / "config"
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        destination = parent / key
+        descriptor, name = tempfile.mkstemp(prefix=".pending-", dir=parent)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(name, destination)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+    async def get_config(self, key: str) -> bytes | None:
+        safe = self._checked_config_key(key)
+        if self.client:
+            try:
+                response = await asyncio.to_thread(
+                    self.client.get_object,
+                    Bucket=self.settings.artifact_bucket,
+                    Key=f"{self.settings.artifact_prefix}/config/{safe}",
+                )
+            except ClientError as error:
+                code = error.response.get("Error", {}).get("Code", "")
+                status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if status == 404 or code in ("NoSuchKey", "404", "NotFound"):
+                    return None
+                raise
+            try:
+                encoded = await asyncio.to_thread(response["Body"].read)
+            finally:
+                response["Body"].close()
+        else:
+            path = self.directory / "config" / safe
+            if not await asyncio.to_thread(path.is_file):
+                return None
+            encoded = await asyncio.to_thread(path.read_bytes)
+        return self.security.unseal(encoded.decode())
+
+    async def delete_config(self, key: str) -> None:
+        safe = self._checked_config_key(key)
+        if self.client:
+            try:
+                await asyncio.to_thread(
+                    self.client.delete_object,
+                    Bucket=self.settings.artifact_bucket,
+                    Key=f"{self.settings.artifact_prefix}/config/{safe}",
+                )
+            except ClientError as error:
+                status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if status != 404:
+                    raise
+        else:
+            await asyncio.to_thread((self.directory / "config" / safe).unlink, True)
 
 
 class EncryptedPayloadCodec(PayloadCodec):

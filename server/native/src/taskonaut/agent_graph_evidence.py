@@ -13,21 +13,24 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import Field
 from sqlalchemy import select
 
 from .agent_graph_contracts import (
     AgentNode,
+    DecisionNode,
     EvidenceGateNode,
+    EvidenceOutcome,
+    EvidenceVerdict,
     GraphContract,
     GraphId,
     NodeResult,
     persisted_content_digest,
 )
 from .agent_graph_models import AgentGraphVisit
-from .models import Event, now
+from .models import Event, Turn, now
 
 EVIDENCE_EVENT_KIND = "evidence_decision"
 EVIDENCE_TOOL = "submit_evidence_decision"
@@ -45,7 +48,7 @@ class DecisionRecord(GraphContract):
     turn_id: str = Field(min_length=1, max_length=64)
     invocation_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     actor_id: str = Field(min_length=1, max_length=512)
-    outcome: Literal["accepted", "changes_requested"]
+    outcome: EvidenceOutcome
     reason: str = Field(min_length=1, max_length=4000)
     submitted_at: str = Field(min_length=1, max_length=40)
     step: GraphId | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -162,11 +165,28 @@ async def subject_version(
     )
 
 
+def decision_state(version: SubjectVersion) -> str:
+    """The exact reviewed material one typed decider classifies.
+
+    Identical subject bytes and criteria yield identical state; any changed
+    artifact, criterion or rework attempt yields another version digest.
+    """
+    return _canonical({"artifacts": version.values, "criteria": version.criteria})
+
+
+def verdict_for_choice(gate: EvidenceGateNode, decider: str, choice: str) -> EvidenceVerdict:
+    """Resolve one model-selected choice to its authored verdict or refuse it."""
+    verdict = gate.verdicts_for(decider).get(choice)
+    if verdict is None:
+        raise PermissionError("The selected choices value is not an authored evidence verdict.")
+    return verdict
+
+
 def require_independence(definition: Any, gate: EvidenceGateNode, scope: Any, version: SubjectVersion) -> None:
     """Refuse a decider that produced the reviewed bytes or shares its model."""
     node_id = scope.graph.node_id if scope.graph is not None else None
     node = definition.node(node_id)
-    if not isinstance(node, AgentNode) or node_id not in gate.deciders:
+    if not isinstance(node, AgentNode | DecisionNode) or node_id not in gate.deciders:
         raise PermissionError("The active visit is not a declared decider.")
     if gate.distinct_model:
         producer_models = {
@@ -179,7 +199,7 @@ def require_independence(definition: Any, gate: EvidenceGateNode, scope: Any, ve
 
 
 async def load_decisions(
-    db: Any, database: Any, run_id: str, gate: EvidenceGateNode, version_digest: str,
+    db: Any, database: Any, run_id: str, definition: Any, gate: EvidenceGateNode, version_digest: str,
 ) -> tuple[DecisionRecord, ...]:
     """Decisions retained for this gate and this exact version only."""
     from .agent_graph_evidence_session import evidence_session
@@ -202,22 +222,39 @@ async def load_decisions(
         if row.identity != decision_identity(run_id, record.gate_id, record.version_digest, record.decider):
             raise PermissionError("A retained graph decision does not match its identity.")
         if record.version_digest == version_digest:
+            try:
+                node = definition.node(record.decider)
+            except StopIteration:
+                raise PermissionError("A retained graph decision names an unknown decider.") from None
             visit = await db.get(AgentGraphVisit, (run_id, record.visit))
-            receipt = await evidence_session(db, database, visit) if visit is not None else None
-            if (
-                visit is None or visit.node_id != record.decider or receipt is None
-                or (record.session_id, record.turn_id) != (receipt.child_session_id, receipt.child_turn_id)
-                or row.session_id != receipt.child_session_id
-                or receipt.gate_versions.get(gate.id) != version_digest
-            ):
-                raise PermissionError("A retained decision has no matching independent session receipt.")
+            if isinstance(node, DecisionNode):
+                root = await db.get(Turn, run_id)
+                if (
+                    visit is None or visit.node_id != record.decider or visit.output_digest is None
+                    or visit.ordinal != record.visit or record.turn_id != run_id
+                    or record.model != node.selection.model
+                    or root is None or record.session_id != root.session_id
+                    or row.session_id != record.session_id
+                ):
+                    raise PermissionError("A retained decisions verdict has no matching completed visit.")
+            elif isinstance(node, AgentNode):
+                receipt = await evidence_session(db, database, visit) if visit is not None else None
+                if (
+                    visit is None or visit.node_id != record.decider or receipt is None
+                    or (record.session_id, record.turn_id) != (receipt.child_session_id, receipt.child_turn_id)
+                    or row.session_id != receipt.child_session_id
+                    or receipt.gate_versions.get(gate.id) != version_digest
+                ):
+                    raise PermissionError("A retained decision has no matching independent session receipt.")
+            else:
+                raise PermissionError("A retained graph decision names an undecidable node.")
             records.append(record)
     return tuple(sorted(records, key=lambda item: item.decider))
 
 
 async def record_decision(
     db: Any, database: Any, scope: Any, definition: Any, gate: EvidenceGateNode,
-    version: SubjectVersion, outcome: Literal["accepted", "changes_requested"], reason: str,
+    version: SubjectVersion, outcome: EvidenceOutcome, reason: str,
     *, step: GraphId | None = None,
 ) -> tuple[str, DecisionRecord]:
     """Retain one decision exactly once for its gate version and decider."""
@@ -229,6 +266,16 @@ async def record_decision(
     if (visit is None or visit.node_id != binding.node_id or visit.output_digest is not None
             or visit.invocation_id != binding.invocation_id):
         raise PermissionError("The deciding visit is not the active graph visit.")
+    node = definition.node(binding.node_id)
+    if isinstance(node, DecisionNode) and (
+        binding.invocation_id is not None or scope.turn_id != binding.run_id
+    ):
+        raise PermissionError("A decisions decider records only in the root graph visit.")
+    if isinstance(node, DecisionNode) and not any(
+        verdict.outcome == outcome and verdict.explanation == reason and verdict.step == step
+        for verdict in gate.verdicts if verdict.decider == binding.node_id
+    ):
+        raise PermissionError("A decisions verdict must match one authored evidence verdict.")
     require_independence(definition, gate, scope, version)
     if step is not None and (outcome != "changes_requested" or gate.rework is None
                              or step not in gate.rework.from_nodes):
@@ -257,6 +304,20 @@ async def record_decision(
     ))
     await db.flush()
     return identity, record
+
+
+async def record_verdict(
+    db: Any, database: Any, scope: Any, definition: Any, gate: EvidenceGateNode,
+    version: SubjectVersion, choice: str,
+) -> tuple[str, DecisionRecord]:
+    """Retain the authored verdict a typed decider selected, never model prose."""
+    if scope.graph is None:
+        raise PermissionError("The verdict has no graph binding.")
+    verdict = verdict_for_choice(gate, scope.graph.node_id, choice)
+    return await record_decision(
+        db, database, scope, definition, gate, version, verdict.outcome,
+        verdict.explanation, step=verdict.step,
+    )
 
 
 def gate_result(gate: EvidenceGateNode, version: SubjectVersion, decisions: tuple[DecisionRecord, ...]) -> NodeResult:

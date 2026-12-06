@@ -1,3 +1,4 @@
+import { FilePicker, type FilePickerHandle } from "./file-picker"
 import React, { useEffect, useId, useRef, useState } from "react"
 import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, Input } from "@piping-space/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -19,9 +20,9 @@ export function ProductCredentialRequest({ requestId, onResolved }: { requestId:
   const [selected, setSelected] = useState("__new__"), [scope, setScope] = useState(""), [lifetime, setLifetime] = useState("")
   const [label, setLabel] = useState(""), [expires, setExpires] = useState(""), [value, setValue] = useState("")
   const [fields, setFields] = useState<Record<string, string>>({})
-  const pending = useRef(false), mounted = useRef(true), file = useRef<HTMLInputElement>(null)
+  const pending = useRef(false), mounted = useRef(true), file = useRef<FilePickerHandle>(null)
   const id = useId()
-  const clearValues = () => { setValue(""); setFields({}); if (file.current) file.current.value = "" }
+  const clearValues = () => { setValue(""); setFields({}); file.current?.clear() }
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
   useEffect(() => {
     const revoked = () => { clearValues(); setResource(null); setOpen(false) }
@@ -95,7 +96,7 @@ export function ProductCredentialRequest({ requestId, onResolved }: { requestId:
             <div className="ns-field"><label htmlFor={`${id}-label`}>{t('chat.credentialName')}</label><Input id={`${id}-label`} required maxLength={80} value={label} disabled={busy} onChange={event => setLabel(event.target.value)} /></div>
             {resource.provider === "generic" && resource.format === "env" ? resource.input_fields.map(field => <div className="ns-field" key={field.name}>
               <label htmlFor={`${id}-${field.name}`}>{field.label}</label><Input id={`${id}-${field.name}`} type={field.secret ? "password" : "text"} autoComplete="off" required={field.required} maxLength={32768} disabled={busy} value={fields[field.name] ?? ""} onChange={event => setFields(previous => ({ ...previous, [field.name]: event.target.value }))} />
-            </div>) : resource.format === "file" ? <div className="ns-field"><label htmlFor={`${id}-file`}>{t('chat.credentialFile')}</label><Input ref={file} id={`${id}-file`} type="file" required disabled={busy} onChange={async event => {
+            </div>) : resource.format === "file" ? <div className="ns-field"><FilePicker ref={file} id={`${id}-file`} label={t('chat.credentialFile')} required disabled={busy} onChange={async event => {
               const selectedFile = event.target.files?.[0]
               setValue("")
               if (!selectedFile) return
@@ -103,7 +104,7 @@ export function ProductCredentialRequest({ requestId, onResolved }: { requestId:
               const auth = csrfToken()
               try {
                 const text = await selectedFile.text()
-                if (mounted.current && csrfToken() === auth && file.current?.files?.[0] === selectedFile) setValue(text)
+                if (mounted.current && csrfToken() === auth && file.current?.input?.files?.[0] === selectedFile) setValue(text)
               } catch { if (mounted.current && csrfToken() === auth) setError({ key: 'chat.credentialFileRead' }) }
             }} /></div> : <div className="ns-field"><label htmlFor={`${id}-value`}>{t('chat.accessKey')}</label><Input id={`${id}-value`} type="password" autoComplete="new-password" required disabled={busy} value={value} onChange={event => setValue(event.target.value)} /></div>}
             <div className="ns-field"><label>{t('chat.whoCanUse')}</label>{choice(t('chat.sharing'), scope, setScope, resource.scopes.map(item => ({ value: item, label: item === "personal" ? t('chat.onlyMe') : t('chat.scopeOrganization') })))}</div>

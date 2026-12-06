@@ -51,7 +51,7 @@ export function StopControl({ onStop, disabled }: { onStop: () => void; disabled
   useEffect(() => { if (disabled) setOpen(false) }, [disabled])
   return <><Button ref={trigger} type="button" variant="ghost" size="sm" disabled={disabled} onClick={() => setOpen(true)}>{t("goals.stop")}</Button>
     <Dialog open={open && !disabled} onOpenChange={setOpen}><DialogContent closeLabel={t("common.close")} onCloseAutoFocus={event => { event.preventDefault(); trigger.current?.focus() }}><DialogHeader><DialogTitle>{t("goals.stopConfirm")}</DialogTitle><DialogDescription>{t("goals.stopDescription")}</DialogDescription></DialogHeader>
-      <div className="goal-confirm-actions"><Button type="button" variant="outline" onClick={() => setOpen(false)}>{t("goals.cancel")}</Button><Button type="button" variant="destructive" disabled={disabled} onClick={() => { setOpen(false); onStop() }}>{t("goals.stopWork")}</Button></div>
+      <ActionGroup className="goal-confirm-actions" align="end"><Button type="button" variant="outline" onClick={() => setOpen(false)}>{t("goals.cancel")}</Button><Button type="button" variant="destructive" disabled={disabled} onClick={() => { setOpen(false); onStop() }}>{t("goals.stopWork")}</Button></ActionGroup>
     </DialogContent></Dialog></>
 }
 
@@ -330,7 +330,7 @@ function GoalManagement({ goal, busy, onCommand }: {
     <Dialog open={Boolean(clearing)} onOpenChange={open => { if (!open) setClearing(null) }}><DialogContent closeLabel={t("common.close")} onCloseAutoFocus={event => { event.preventDefault(); clearTrigger.current?.focus() }}>
       <DialogHeader><DialogTitle>{t("goals.clearConfirm")}</DialogTitle><DialogDescription>{t("goals.clearDescription")}</DialogDescription></DialogHeader>
       <p className="goal-confirm-objective">{clearing?.objective}</p>
-      <div className="goal-confirm-actions"><Button type="button" variant="outline" onClick={() => setClearing(null)}>{t("goals.cancel")}</Button><Button type="button" variant="destructive" disabled={busy} onClick={() => { if (clearing) onCommand("/goal clear", clearing); setClearing(null) }}>{t("goals.clearAndStop")}</Button></div>
+      <ActionGroup className="goal-confirm-actions" align="end"><Button type="button" variant="outline" onClick={() => setClearing(null)}>{t("goals.cancel")}</Button><Button type="button" variant="destructive" disabled={busy} onClick={() => { if (clearing) onCommand("/goal clear", clearing); setClearing(null) }}>{t("goals.clearAndStop")}</Button></ActionGroup>
     </DialogContent></Dialog>
   </>
 }

@@ -4,7 +4,7 @@ import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import type { Turn } from "./conversation-state"
 import { setLocale, t, inferenceOverloadMessage, inferenceRateLimitMessage } from "./i18n.ts"
-import { newestFailedTurn, SaveWarningNotice, TurnFailure } from "./turn-failure"
+import { failedTurnsByRoot, newestFailedTurn, SaveWarningNotice, TurnFailure } from "./turn-failure"
 
 const preservation = "Work stopped before its conversation state could be saved. Saved downloads remain available."
 const genericTurnError = "The agent could not complete this turn. Inspect the saved activity before repeating a possibly completed action."
@@ -109,4 +109,17 @@ test("a queued newer turn keeps the failed turn as the failure owner", () => {
   const failed = failedTurn()
   assert.equal(newestFailedTurn([queued, failed])?.id, failed.id)
   assert.equal(newestFailedTurn([queued]), undefined)
+})
+
+test("TSK-944: every failed root turn keeps its own failure reason across multiple turns", () => {
+  const turn3Success = failedTurn({ id: "turn-3", status: "completed", error: null })
+  const turn2Failed = failedTurn({ id: "turn-2", status: "failed", error: "Second failure" })
+  const turn1ChildFailed = failedTurn({ id: "turn-1-child", parent_turn: "turn-1", status: "failed", error: "First continuation failure" })
+  const turn1Root = failedTurn({ id: "turn-1", status: "completed", error: null })
+  const byRoot = failedTurnsByRoot([turn3Success, turn2Failed, turn1ChildFailed, turn1Root])
+  assert.equal(byRoot.size, 2)
+  assert.equal(byRoot.get("turn-2")?.error, "Second failure")
+  assert.equal(byRoot.get("turn-1")?.id, "turn-1-child")
+  assert.equal(byRoot.get("turn-1")?.error, "First continuation failure")
+  assert.equal(byRoot.get("turn-3"), undefined)
 })

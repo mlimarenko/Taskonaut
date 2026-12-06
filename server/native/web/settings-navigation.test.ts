@@ -25,11 +25,11 @@ test("a page value keeps its section, alias and trailing graph id", () => {
 test("visibility follows role without hiding direct links", () => {
   const ids = (role: string) => visibleSettingsSections(role).map(section => section.id)
   assert.deepEqual(ids("admin"), SETTINGS_SECTIONS.map(section => section.id))
-  assert.deepEqual(ids("member"), ["general", "connections", "secrets", "skills", "automations"])
+  assert.deepEqual(ids("member"), ["general", "appearance", "connections", "secrets", "skills", "automations"])
   assert.deepEqual(settingsNavigation("member").map(group => group.group.id), ["Workspace", "Knowledge"])
   assert.deepEqual(settingsNavigation("admin").map(group => group.group.id), SETTINGS_GROUPS.map(group => group.id))
   assert.deepEqual(settingsNavigation("admin").map(group => [group.group.id, group.sections.map(section => section.id)]), [
-    ["Workspace", ["general", "connections", "secrets"]],
+    ["Workspace", ["general", "appearance", "connections", "secrets"]],
     ["Access", ["users", "authentication"]],
     ["Knowledge", ["skills", "automations"]],
     ["Reports", ["performance", "usage"]],
@@ -40,12 +40,11 @@ test("visibility follows role without hiding direct links", () => {
   assert.equal(settingsPageTarget("agent-graphs").section?.id, "agent-graphs")
 })
 
-test("input channels do not depend on access to product personal accounts", () => {
+test("connection views keep only shared accounts and input channels", () => {
   assert.deepEqual(settingsPageTarget("connections/channels").path, ["channels"])
-  const paths = (mode: "standalone" | "existing", individual: boolean) => connectionViews(mode, individual).map(view => view.path)
-  assert.deepEqual(paths("standalone", true), ["", "channels"])
-  assert.deepEqual(paths("existing", false), ["", "channels"])
-  assert.deepEqual(paths("existing", true), ["", "personal", "channels"])
+  const paths = (mode: "standalone" | "existing") => connectionViews(mode).map(view => view.path)
+  assert.deepEqual(paths("standalone"), ["", "channels"])
+  assert.deepEqual(paths("existing"), ["", "channels"])
 })
 
 test("every entry has English and Russian labels and descriptions", () => {

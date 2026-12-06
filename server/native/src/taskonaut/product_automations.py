@@ -890,30 +890,100 @@ class ProductAutomationService:
         await self.identity.require_current(grant)
         return result
 
+    @staticmethod
+    def _matches_listing_filters(
+        entry: dict[str, Any], term: str, state: Literal["all", "unmigrated", "active", "paused", "blocked"],
+    ) -> bool:
+        if term:
+            trigger_parts = []
+            for trigger in entry["triggers"]:
+                event = trigger.get("event") or {}
+                schedule = trigger.get("schedule") or {}
+                if event.get("provider"):
+                    trigger_parts.append(str(event["provider"]))
+                if event.get("event"):
+                    trigger_parts.append(str(event["event"]))
+                if schedule.get("frequency"):
+                    trigger_parts.append(str(schedule["frequency"]))
+            haystack = f"{entry['name']} {' '.join(trigger_parts)}".lower()
+            if term not in haystack:
+                return False
+        native = entry["native"]
+        if state == "unmigrated":
+            return native is None
+        if state == "active":
+            return native is not None and native["state"] == "active"
+        if state == "paused":
+            return (native["state"] == "paused") if native is not None else bool(entry["legacy_paused"])
+        if state == "blocked":
+            return native is not None and native["sync_state"] == "blocked"
+        return True
+
     async def listing(
         self, grant: ProductGrant, *, limit: int = 50, offset: int = 0, shared_library: bool = False,
+        q: str = "", state: Literal["all", "unmigrated", "active", "paused", "blocked"] = "all",
     ) -> dict[str, Any]:
         if not 1 <= limit <= 50 or offset < 0:
             raise HTTPException(422, "Choose a bounded page.")
+        term = q.strip().lower()
+        if len(term) > 200:
+            raise HTTPException(422, "Search text must contain at most 200 characters.")
         principal = await self.identity.require_current(grant)
+        filtering = bool(term) or state != "all"
         async with self.database.sessions() as db:
-            rows = (await db.execute(text(
-                f"SELECT * FROM {self._table('automations')} WHERE (:shared OR owner_id=:owner) "
-                "ORDER BY updated_at DESC,id LIMIT :limit OFFSET :offset"
-            ), {"owner": principal.id, "shared": shared_library, "limit": limit + 1, "offset": offset})).mappings().all()
-            values = []
-            for row in rows[:limit]:
-                definition = _definition(dict(row))
-                values.append({
-                    "id": row["id"], "revision": row["revision"], "name": definition.name,
-                    "owner_id": row["owner_id"], "owned": row["owner_id"] == principal.id,
-                    "legacy_paused": bool(row["paused"]),
-                    "triggers": [trigger.model_dump(mode="json") for trigger in definition.triggers],
-                    "native": self._binding_view(await db.get(Binding, row["id"])),
-                })
+            if not filtering:
+                rows = (await db.execute(text(
+                    f"SELECT * FROM {self._table('automations')} WHERE (:shared OR owner_id=:owner) "
+                    "ORDER BY updated_at DESC,id LIMIT :limit OFFSET :offset"
+                ), {"owner": principal.id, "shared": shared_library, "limit": limit + 1, "offset": offset})).mappings().all()
+                values = []
+                for row in rows[:limit]:
+                    definition = _definition(dict(row))
+                    values.append({
+                        "id": row["id"], "revision": row["revision"], "name": definition.name,
+                        "owner_id": row["owner_id"], "owned": row["owner_id"] == principal.id,
+                        "legacy_paused": bool(row["paused"]),
+                        "triggers": [trigger.model_dump(mode="json") for trigger in definition.triggers],
+                        "native": self._binding_view(await db.get(Binding, row["id"])),
+                    })
+                has_more = len(rows) > limit
+            else:
+                values = []
+                matched = 0
+                has_more = False
+                scan_offset = 0
+                batch_size = 200
+                while True:
+                    batch = (await db.execute(text(
+                        f"SELECT * FROM {self._table('automations')} WHERE (:shared OR owner_id=:owner) "
+                        "ORDER BY updated_at DESC,id LIMIT :limit OFFSET :offset"
+                    ), {"owner": principal.id, "shared": shared_library, "limit": batch_size, "offset": scan_offset})).mappings().all()
+                    if not batch:
+                        break
+                    for row in batch:
+                        definition = _definition(dict(row))
+                        entry = {
+                            "id": row["id"], "revision": row["revision"], "name": definition.name,
+                            "owner_id": row["owner_id"], "owned": row["owner_id"] == principal.id,
+                            "legacy_paused": bool(row["paused"]),
+                            "triggers": [trigger.model_dump(mode="json") for trigger in definition.triggers],
+                            "native": self._binding_view(await db.get(Binding, row["id"])),
+                        }
+                        if not self._matches_listing_filters(entry, term, state):
+                            continue
+                        if matched >= offset:
+                            if len(values) < limit:
+                                values.append(entry)
+                            else:
+                                has_more = True
+                                break
+                        matched += 1
+                    if has_more or len(batch) < batch_size:
+                        break
+                    scan_offset += batch_size
         await self.identity.require_current(grant)
         from app.automation_sources import EVENT_CHOICES
-        return {"automations": values, "next_offset": offset + limit if len(rows) > limit else None,
+        return {"automations": values, "next_offset": offset + limit if has_more else None,
                 "source": "canonical_product", "migration": "opt_in", "event_choices": EVENT_CHOICES,
                 "capabilities": {"create": True, "read": True}}
 
@@ -1854,12 +1924,14 @@ def routes(service: ProductAutomationService | None) -> APIRouter:
     async def listing(
         request: Request, limit: int = Query(50, ge=1, le=50), offset: int = Query(0, ge=0),
         instance_events: bool = False,
+        q: str = Query("", max_length=200),
+        state: Literal["all", "unmigrated", "active", "paused", "blocked"] = "all",
     ) -> ProductAutomationInventory:
         from .product_automation_events import CONNECTION_WEBHOOK_PROVIDERS, INSTANCE_EVENT_PROVIDERS
 
         actor = await principal(request)
         inventory = ProductAutomationInventory.model_validate(
-            await service.listing(actor.grant, limit=limit, offset=offset, shared_library=True),
+            await service.listing(actor.grant, limit=limit, offset=offset, shared_library=True, q=q, state=state),
         )
         if instance_events:
             connected = INSTANCE_EVENT_PROVIDERS | CONNECTION_WEBHOOK_PROVIDERS

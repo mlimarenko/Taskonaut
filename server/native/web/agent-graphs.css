@@ -76,6 +76,16 @@
 .agent-graph-route-list button { width: 100%; padding: 6px 8px; border: 0; border-radius: var(--ui-radius-row); background: transparent; color: var(--ui-foreground); text-align: start; overflow-wrap: anywhere; cursor: pointer; }
 .agent-graph-route-list button:hover { background: var(--ui-background); }
 .agent-graph-route-list button:disabled { cursor: not-allowed; opacity: .6; }
+.agent-graph-route-list-warning button { display: inline-flex; align-items: center; gap: 6px; color: var(--ui-danger); font-weight: 550; }
+.agent-graph-route-list-empty { margin: 8px 0 0; color: var(--ui-muted); font-size: 13px; line-height: 1.5; }
+.agent-graph-undo-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.agent-graph-outcome-picker-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.agent-graph-outcome-picker-btn { justify-content: flex-start; width: 100%; }
+.agent-graph-remove-impact { display: grid; gap: 10px; font-size: 13px; line-height: 1.5; }
+.agent-graph-impact-group { display: grid; gap: 4px; }
+.agent-graph-impact-group p, .agent-graph-impact-item { margin: 0; }
+.agent-graph-impact-group ul { margin: 0; padding-inline-start: 18px; display: grid; gap: 2px; }
+.agent-graph-readonly-list { display: grid; gap: 6px; margin: 0; padding-inline-start: 18px; font-size: 13px; line-height: 1.5; }
 
 .agent-graph-palette { display: grid; align-content: start; gap: 8px; width: min(348px, calc(100vw - 16px)); max-height: min(420px, var(--radix-popover-content-available-height)); overflow: auto; padding: 12px; }
 .agent-graph-palette-head { display: flex; align-items: center; gap: 4px; min-width: 0; }
@@ -131,6 +141,21 @@
 .agent-graph-panel [data-slot="select-trigger"] { width: 100%; }
 .agent-graph-panel > [data-slot="button"] { justify-self: start; }
 .agent-graph-panel-body { display: grid; gap: 12px; min-width: 0; }
+.agent-graph-step-settings, .agent-graph-step-inputs { display: grid; gap: 10px; margin: 0; min-width: 0; }
+.agent-graph-step-settings > div { display: grid; grid-template-columns: minmax(84px, 28%) minmax(0, 1fr); gap: 4px 12px; line-height: 1.5; }
+.agent-graph-step-settings dt { color: var(--ui-muted); font-weight: 550; overflow-wrap: anywhere; }
+.agent-graph-step-settings dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.agent-graph-step-settings :is(dt, dd) { font-size: .875rem; }
+.agent-graph-step-settings :is(p, ul) { margin: 0; }
+.agent-graph-step-settings ul { display: grid; gap: 2px; padding-inline-start: 16px; }
+.agent-graph-step-settings ul + p { margin-block-start: 4px; }
+.agent-graph-step-secondary { color: var(--ui-muted); }
+.agent-graph-step-inputs { gap: 6px; }
+.agent-graph-step-inputs > div { display: grid; align-content: start; gap: 2px; }
+.agent-graph-step-inputs dt { color: var(--ui-foreground); }
+.agent-graph-saved-text pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-graph-saved-text .agent-graph-saved-code { font-family: var(--ui-font-mono); }
+.agent-graph-saved-text [data-slot="button"].agent-graph-saved-more { justify-content: flex-start; margin-inline-start: -8px; padding-inline: 8px; }
 .agent-graph-disclosure > summary { font-size: 14px; font-weight: 600; cursor: pointer; }
 .agent-graph-disclosure > summary:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; border-radius: var(--ui-radius-detail); }
 
@@ -192,6 +217,7 @@
 .agent-graph-result-artifact-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 140px auto; gap: 8px; align-items: end; }
 .agent-graph-node-fields > button, .agent-graph-binding-row > button { justify-self: start; }
 .agent-graphs-page [data-slot="button"]:not([role="tab"]), .agent-graph-import [data-slot="button"] { min-width: 0; max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+.agent-graph-identifier { min-width: 0; overflow-wrap: anywhere; }
 .agent-graphs-page :is(p, label, legend, code, summary) { overflow-wrap: anywhere; }
 
 @media (min-width: 1024px) {
@@ -230,6 +256,10 @@
   .agent-graph-stage-open { inline-size: 44px; padding-inline: 0; }
   .agent-graph-validate .agent-graph-validate-icon { display: inline; }
   .agent-graph-inspector-back span { display: none; }
+  .agent-graph-revision-view :is(.agent-graph-stage-open, .agent-graph-inspector-back, .agent-graph-saved-more) { min-block-size: 44px; }
+  .agent-graph-step-settings > div { grid-template-columns: minmax(0, 1fr); }
+  .agent-graph-revision-view .agent-graph-stage-bar h2 { flex: 1 1 0; }
+  .agent-graph-revision-view .agent-graph-stage-views { flex-basis: 100%; }
   .agent-graphs-page .agent-graph-block-tabs [role="tab"] { padding-inline: 6px; font-size: 13px; }
   .agent-graph-outcome { grid-template-columns: minmax(0, 1fr) auto; }
   .agent-graph-outcome > .ns-field { grid-column: 1 / -1; }
@@ -241,4 +271,24 @@
 }
 @media (max-width: 480px) {
   .agent-graphs-page input, .agent-graphs-page textarea, .agent-graphs-page [data-slot="select-trigger"] { font-size: 16px; }
+}
+.agent-graph-data-view { display: grid; gap: 12px; align-content: start; min-height: 0; padding: 12px; overflow: auto; }
+.agent-graph-data-view > h3 { margin: 0; font-size: 14px; }
+.agent-graph-data-view .agent-graph-panel { padding-block-start: 12px; }
+.agent-graph-data-row { display: flex; flex-wrap: wrap; gap: 6px 10px; width: 100%; padding: 8px 10px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); background: var(--ui-background); color: var(--ui-foreground); font: inherit; text-align: start; cursor: pointer; }
+.agent-graph-data-row:hover { border-color: var(--ui-control-border); background: var(--ui-subtle); }
+.agent-graph-data-row .ns-muted { flex-basis: 100%; }
+.agent-graph-route-warnings summary { display: flex; align-items: center; gap: 6px; color: var(--ui-warning); }
+
+.agent-graph-starter-row {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-row);
+  background: var(--ui-subtle);
+  margin-bottom: 10px;
+}
+.agent-graph-starter-row > button {
+  justify-self: start;
 }

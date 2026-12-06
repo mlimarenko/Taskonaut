@@ -93,6 +93,10 @@ class SubagentDetail(BaseModel):
     name: str
     output: str
     steps: list[SubagentStep]
+    source_turn_id: str | None = None
+    source_step_ordinal: int | None = None
+    source_node_id: str | None = None
+    source_node_name: str | None = None
 
 
 class WorkspaceLinkRemoved(BaseModel):
@@ -314,17 +318,30 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         visited: set[str] = set()
         authorized = False
         root = None
+        visit_ref: tuple[str, int] | None = None
+        provenance: dict[str, str | int | None] = {}
+        from .work_progress import parse_visit_run_id, resolve_visit_provenance
         async with runtime.database.sessions() as db:
             while cursor and cursor.parent_run_id and len(visited) < 32:
                 parent_id = cursor.parent_run_id
                 if parent_id in visited:
                     break
                 visited.add(parent_id)
+                parsed = parse_visit_run_id(parent_id)
+                if parsed is not None:
+                    visit_ref = parsed
+                    root = await db.get(Turn, parsed[0])
+                    if root:
+                        authorized = root.session_id == session_id
+                        break
                 root = await db.get(Turn, parent_id)
                 if root:
                     authorized = root.session_id == session_id
                     break
                 cursor = await runtime.stores.steps.get_run(run_id=parent_id)
+            if authorized and visit_ref is not None:
+                resolved = await resolve_visit_provenance(db, {visit_ref})
+                provenance = resolved.get(visit_ref, {})
         if not authorized or record is None or root is None:
             raise HTTPException(404, "Subagent not found.")
         events = await runtime.stores.steps.list_events(run_id=run_id)
@@ -342,6 +359,10 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             "steps": [{
                 "kind": event.kind, "tool": event.tool_name, "timestamp": event.timestamp.isoformat(),
             } for event in events[-60:]],
+            "source_turn_id": provenance.get("source_turn_id"),
+            "source_step_ordinal": provenance.get("source_step_ordinal"),
+            "source_node_id": provenance.get("source_node_id"),
+            "source_node_name": provenance.get("source_node_name"),
         }, progress_secrets(runtime, root)))
 
     @router.post("/api/sessions/{session_id}/links", status_code=201, operation_id="attachSessionLink")

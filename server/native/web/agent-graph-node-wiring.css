@@ -28,6 +28,10 @@
 .agent-graph-wiring-route svg { align-self: center; width: 14px; height: 14px; color: var(--ui-muted); }
 .agent-graph-wiring-arrow { color: var(--ui-muted); }
 .agent-graph-wiring-targets { display: grid; gap: 2px; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.agent-graph-wiring-unconfigured { display: inline-flex; align-items: center; gap: 5px; color: var(--ui-danger); font-weight: 550; }
+.agent-graph-wiring-unconfigured svg { flex: none; color: var(--ui-danger); }
+.agent-graph-wiring-configure-cta { color: var(--ui-primary); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.agent-graph-wiring-route-unconfigured { border-inline-start: 3px solid var(--ui-danger); padding-inline-start: 6px; }
 .agent-graph-wiring-hint { margin: 0 4px 6px; }
 .agent-graph-wiring-add { justify-self: start; }
 

@@ -1,13 +1,18 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { nodeRemovalBlock, rebaseGraph, removeGraphNode, templateDraft, parsePortableDocument, portableImportBody, uneditableNumberPaths, externalEventWaitDraft, externalEventWaitIssues, incomingTransitions, outcomeHintKey } from "./agent-graph-editor-state.ts"
+import {
+  describeNodeRemoval, nodeRemovalBlock, rebaseGraph, removeGraphNode, removeGraphNodeWithSnapshot,
+  resolveValidationDisplay, templateDraft, undoNodeRemoval, parsePortableDocument, portableImportBody,
+  uneditableNumberPaths, externalEventWaitDraft, externalEventWaitIssues, incomingTransitions, outcomeHintKey,
+  type ValidationRecord,
+} from "./agent-graph-editor-state.ts"
 import { createGraphNode } from "./agent-graph-fields-model.ts"
 import { ApiError, send, validationIssues } from "./api.ts"
 import type { AgentGraphDefinitionOutput } from "./generated/api"
 
 function graph(): AgentGraphDefinitionOutput {
-  return { id: "example", name: "Example", entry_node_id: "agent", nodes: [createGraphNode("agent", "agent", "test")],
-    entries: [], artifact_outputs: [], needs: [], parameters: [],
+  return { id: "example", name: "Example", internal: false, retired: false, entry_node_id: "agent", nodes: [createGraphNode("agent", "agent", "test")],
+    entries: [], artifact_outputs: [], needs: [], parameters: [], starters: [],
     limits: { visits: 32, transitions: 32, model_steps: 100, inference_requests: 100, tool_calls: 256, deadline_seconds: 3600 },
     edges: [{ id: "end", source_node_id: "agent", on_outcome: "done", target_node_id: null }], system_policy: "native-v1", allow_entry_override: false, require_youtrack_issue: false, result_contract: null }
 }
@@ -211,4 +216,76 @@ test("a step is not deleted while it carries the last external declaration", () 
   assert.deepEqual(next.entries.map(entry => entry.id), ["api"])
   assert.deepEqual(next.nodes.map(node => node.id), ["start", "b"])
   assertSaves(next)
+})
+
+test("node removal preview lists terminal conversions, dropped fan-out branches, references and entry change, and undo preserves other edits (TSK-939)", () => {
+  const base = {
+    ...fanOut(),
+    entries: [
+      { id: "to-a", kind: "api", target_node_id: "a", enabled: true, connection_id: "", schedule: null, event: null },
+      { id: "to-start", kind: "api", target_node_id: "start", enabled: true, connection_id: "", schedule: null, event: null },
+    ] as AgentGraphDefinitionOutput["entries"],
+    artifact_outputs: [
+      { id: "a-file", node_id: "a", name: "Report", type: "file" },
+      { id: "b-file", node_id: "b", name: "Summary", type: "file" },
+    ] as AgentGraphDefinitionOutput["artifact_outputs"],
+    needs: [
+      { node_id: "b", source_node_id: "a", artifact_ids: ["a-file"] },
+    ] as AgentGraphDefinitionOutput["needs"],
+    result_contract: { version: 1, terminal_edges: ["a-end"], inputs: [], outputs: [], predicate: null, required_artifacts: [], evidence: [] } as AgentGraphDefinitionOutput["result_contract"],
+  } as AgentGraphDefinitionOutput
+  base.entry_node_id = "a"
+  base.nodes = base.nodes.map(node => node.id === "b"
+    ? { ...node, inputs: { brief: { kind: "reference", node_id: "a", field: "file" } } } as AgentGraphDefinitionOutput["nodes"][number]
+    : node)
+
+  const impact = describeNodeRemoval(base, "a")
+  assert.ok(impact)
+  assert.equal(impact.nextEntryNode?.id, "start")
+  assert.equal(impact.dropsBranch.length, 1)
+  assert.equal(impact.dropsBranch[0].sourceId, "start")
+  assert.equal(impact.dropsBranch[0].outcome, "done")
+  assert.deepEqual(impact.removedArtifacts, [{ id: "a-file", name: "Report" }])
+  assert.deepEqual(impact.removedInputRefs, [{ nodeId: "b", nodeLabel: "b", inputName: "brief" }])
+  assert.equal(impact.removedResultEdgesCount, 1)
+  assert.equal(impact.clearsResultContract, true)
+
+  // Delete node "a", then make an unrelated draft edit (rename the graph), then Undo.
+  const removed = removeGraphNodeWithSnapshot(base, "a")
+  assert.ok(removed)
+  const editedAfterDelete: AgentGraphDefinitionOutput = { ...removed.next, name: "Edited after delete" }
+  const undone = undoNodeRemoval(editedAfterDelete, removed.snapshot)
+
+  assert.equal(undone.name, "Edited after delete", "undo preserves unrelated unsaved draft edits")
+  assert.equal(undone.entry_node_id, "a", "entry node is restored")
+  assert.deepEqual(undone.nodes.map(node => node.id), ["start", "a", "b"])
+  assert.ok(undone.edges.some(edge => edge.id === "start-a" && edge.target_node_id === "a"))
+  assert.ok(undone.edges.some(edge => edge.id === "a-end" && edge.target_node_id === null))
+  assert.ok(undone.artifact_outputs.some(output => output.id === "a-file"))
+  assert.ok(undone.needs.some(need => need.source_node_id === "a" && need.node_id === "b"))
+  assert.deepEqual(undone.nodes.find(node => node.id === "b")?.inputs, { brief: { kind: "reference", node_id: "a", field: "file" } })
+  assert.deepEqual(undone.result_contract?.terminal_edges, ["a-end"])
+})
+
+test("validation status clears active passed state on 200 -> 503 failure or edit-after-200 and recovers on 200 -> 503 -> 200 (TSK-955)", () => {
+  const s1 = JSON.stringify({ v: 1 })
+  const s2 = JSON.stringify({ v: 2 })
+
+  const idle: ValidationRecord = { status: "idle" }
+  assert.equal(resolveValidationDisplay(idle, s1).kind, "idle")
+
+  // 200 pass
+  const passed: ValidationRecord = { status: "passed", source: s1, limit: 100 }
+  assert.deepEqual(resolveValidationDisplay(passed, s1), { kind: "passed", limit: 100, hadPreviousPass: false })
+
+  // Edit after 200 -> stale (not passed!)
+  assert.deepEqual(resolveValidationDisplay(passed, s2), { kind: "stale", hadPreviousPass: true })
+
+  // 200 -> 503 -> failed (never active passed!)
+  const failedAfterPass: ValidationRecord = { status: "failed", source: s1, previousPassedSource: s1 }
+  assert.deepEqual(resolveValidationDisplay(failedAfterPass, s1), { kind: "failed", hadPreviousPass: true })
+
+  // 200 -> 503 -> 200 -> passed again
+  const recovered: ValidationRecord = { status: "passed", source: s1, limit: 100 }
+  assert.deepEqual(resolveValidationDisplay(recovered, s1), { kind: "passed", limit: 100, hadPreviousPass: false })
 })

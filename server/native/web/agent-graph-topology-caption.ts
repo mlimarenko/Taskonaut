@@ -6,7 +6,7 @@
 export type TransitionCaption = {
   /** Visible text, abbreviated so a long authored label still fits the canvas. */
   text: string
-  /** Exact authored labels and destination for the accessible name and title. */
+  /** Exact authored labels and destination for the accessible name. */
   description: string
 }
 
@@ -20,7 +20,7 @@ export function abbreviateLabel(label: string, limit = 18): string {
  * Name every outcome the route carries. The destination is added when the arrow
  * alone cannot show it: a run that ends here, or several outcomes sharing one
  * next block. `limit` shortens only the visible text; the exact authored labels
- * stay in the description, which the title and the accessible name read out.
+ * stay in the accessible name.
  */
 export function transitionCaption(outcomes: readonly string[], destination: string | null, limit = 18): TransitionCaption {
   const labels = outcomes.map(item => item.trim()).filter(Boolean)

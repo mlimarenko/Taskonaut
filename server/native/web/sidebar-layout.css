@@ -69,6 +69,11 @@
   padding: 0;
 }
 .sidebar .folder-empty { padding: 2px 10px 6px 10px; font-size: 12px; line-height: 18px; }
+/* An empty archive names itself and returns to the active list with one
+   labelled action; the ordinary empty workspace keeps its own hint. */
+.sidebar .session-empty { display: grid; justify-items: start; gap: 6px; padding: 2px 10px 8px; }
+.sidebar .session-empty p { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 18px; }
+.sidebar .session-empty button { height: auto; min-height: 34px; padding-inline: 10px; white-space: normal; text-align: start; }
 
 /* Identity first, then its four controls distributed evenly across the rail:
    one row cannot hold the user name and the account controls in 224px without
@@ -97,6 +102,7 @@
 .sidebar > .account .utility-action:not([data-error="true"]):is(:hover, :focus-visible) { color: var(--ui-foreground); }
 .sidebar > .account > a[aria-current] { background: var(--ui-secondary); color: var(--ui-primary); }
 .sidebar :is(a, button, input):focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
+.sidebar .session-list:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
 
 /* Extend only the scrolling list through the sidebar's 12px inline padding.
    Classic gutters stay outside the rows; the row padding also clears overlay thumbs. */
@@ -376,6 +382,7 @@
   .sidebar .session-group-toggle,
   .sidebar .session-group-heading > button,
   .sidebar .rail-caption button { min-height: 44px; height: 44px; }
+  .sidebar .session-empty button { min-height: 44px; }
   .native-session-menu.sidebar-pr-menu > button { min-height: 44px; }
 }
 

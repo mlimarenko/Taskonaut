@@ -1,61 +1,198 @@
-import React, { useId, useState } from "react"
+import React, { useEffect, useId, useRef, useState } from "react"
 import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, Input } from "@piping-space/ui"
 import { Settings2 } from "lucide-react"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { GraphParameterOutput } from "./generated/api"
 import { AgentGraphSelectionControl, type useAgentGraphSelection } from "./agent-graph-selection"
 import { FixedModelLabel, ModelSelectionControl } from "./model-selection"
 import { useI18n } from "./i18n"
-import { parameterValue, parseLaunchParameters } from "./process-launch-state"
-import { TaskConnectionsSettings, type useTaskConnections } from "./task-connections"
-import "./process-launch.css"
+import {
+  launchBlocker, launchBlockerMessage, parameterValue, parseLaunchParameters,
+  type LaunchBlocker,
+} from "./process-launch-state"
+import { TaskConnectionsNotice, TaskConnectionsSettings, type useTaskConnections } from "./task-connections"
 
 type GraphState = ReturnType<typeof useAgentGraphSelection>
-export function useLaunchParameters(graph: GraphState, scope: string) {
-  const identity = graph.reference ? JSON.stringify([scope, graph.reference.id, graph.reference.revision]) : ""
-  const [draft, setDraft] = useState<{ identity: string; values: Record<string, string> }>({ identity: "", values: {} })
-  const declarations = graph.publication?.definition.parameters ?? []
-  const raw = draft.identity === identity ? draft.values : {}
-  const { values, valid } = parseLaunchParameters(declarations, raw)
-  const setValue = (key: string, value: string | undefined) => setDraft(previous => {
-    const values = { ...(previous.identity === identity ? previous.values : {}) }
-    if (value === undefined) delete values[key]
-    else values[key] = value
-    return { identity, values }
-  })
-  return { declarations, raw, values, valid, setValue }
+export type LaunchFocusTarget = { field: string; seq: number }
+
+export type LaunchParametersPersistence = {
+  initial?: { graphKey: string; values: Record<string, string> } | null
+  onChange?: (next: { graphKey: string; values: Record<string, string> } | null) => void
 }
 
-export function ProcessLaunchControl({ graph, parameters, connections, disabled = false, hiddenGraphIds = [] }: {
-  graph: GraphState; parameters: ReturnType<typeof useLaunchParameters>; connections: ReturnType<typeof useTaskConnections>; disabled?: boolean; hiddenGraphIds?: readonly string[]
+export function useLaunchParameters(graph: GraphState, scope: string, persistence?: LaunchParametersPersistence) {
+  const graphKey = graph.reference ? `${graph.reference.id}:${graph.reference.revision}` : ""
+  const identity = graph.reference ? JSON.stringify([scope, graph.reference.id, graph.reference.revision]) : ""
+  const [draft, setDraft] = useState<{ identity: string; values: Record<string, string> }>({ identity: "", values: {} })
+  const hydrated = useRef(false)
+  const previousGraphKey = useRef("")
+  const onChangeRef = useRef(persistence?.onChange)
+  onChangeRef.current = persistence?.onChange
+
+  useEffect(() => {
+    if (!graphKey) return
+    if (!hydrated.current) {
+      hydrated.current = true
+      previousGraphKey.current = graphKey
+      if (persistence?.initial && persistence.initial.graphKey === graphKey) {
+        setDraft({ identity, values: { ...persistence.initial.values } })
+      }
+      return
+    }
+    if (previousGraphKey.current && previousGraphKey.current !== graphKey) {
+      previousGraphKey.current = graphKey
+      setDraft({ identity, values: {} })
+      onChangeRef.current?.(null)
+    }
+  }, [graphKey, identity, persistence?.initial])
+
+  const declarations = graph.publication?.definition.parameters ?? []
+  const restored = !hydrated.current && persistence?.initial && persistence.initial.graphKey === graphKey
+    ? persistence.initial.values
+    : {}
+  const raw = draft.identity === identity ? draft.values : restored
+  const { values, valid, issues } = parseLaunchParameters(declarations, raw)
+  const setValue = (key: string, value: string | undefined) => setDraft(previous => {
+    const base = previous.identity === identity ? previous.values : restored
+    const nextValues = { ...base }
+    if (value === undefined) delete nextValues[key]
+    else nextValues[key] = value
+    if (graphKey) {
+      onChangeRef.current?.(Object.keys(nextValues).length ? { graphKey, values: nextValues } : null)
+    }
+    return { identity, values: nextValues }
+  })
+  return { declarations, raw, values, valid, issues, setValue }
+}
+
+export function useLaunchBlocker(
+  parameters: ReturnType<typeof useLaunchParameters>,
+  connections: ReturnType<typeof useTaskConnections>,
+): LaunchBlocker | null {
+  const { preview } = connections
+  return launchBlocker(parameters.issues, {
+    loading: preview.loading,
+    error: Boolean(preview.error),
+    hasData: Boolean(preview.data),
+    missingRequired: preview.data?.missing_required ?? 0,
+    issueRequired: preview.data?.issue_required ?? false,
+    hasGrant: Boolean(connections.grant),
+    issueValid: connections.issueValid,
+    hasIssue: Boolean(connections.issue),
+  })
+}
+
+export function LaunchBlockerNotice({ blocker, connections, onOpenSettings }: {
+  blocker: LaunchBlocker | null
+  connections: ReturnType<typeof useTaskConnections>
+  onOpenSettings: (focusField?: string) => void
+}) {
+  const { t } = useI18n()
+  if (blocker && "focusField" in blocker) {
+    const { key, values } = launchBlockerMessage(blocker)
+    return <div className="launch-blocker-notice" role="status">
+      <span>{t(key, values)}</span>
+      <Button type="button" size="sm" variant="outline" onClick={() => onOpenSettings(blocker.focusField)}>
+        {t("graphs.openLaunchSettings")}
+      </Button>
+    </div>
+  }
+  return <TaskConnectionsNotice state={connections} />
+}
+
+export function ProcessLaunchSettingsBody({ graph, parameters, connections, disabled = false, hiddenGraphIds = [] }: {
+  graph: GraphState; parameters: ReturnType<typeof useLaunchParameters>; connections: ReturnType<typeof useTaskConnections>
+  disabled?: boolean; hiddenGraphIds?: readonly string[]
 }) {
   const { t } = useI18n()
   const pinned = graph.catalog.data?.instance ?? false
   const reference = graph.reference
-  if (!reference || !graph.catalog.data) return null
-  const name = graph.publication?.definition.name ?? reference.id
+  if (!graph.catalog.data) return null
+  const name = graph.publication?.definition.name ?? reference?.id ?? t("graphs.choose")
   const values = pinned ? graph.catalog.data.parameters : parameters.raw
+  const processKey = reference ? `${reference.id}:${reference.revision}` : "none"
+  return <>
+    <div className="process-launch-field">
+      <span className="process-launch-field-label">{t("graphs.process")}</span>
+      {pinned
+        ? <p className="process-launch-readonly">{name}</p>
+        : <AgentGraphSelectionControl state={graph} disabled={disabled} hiddenGraphIds={hiddenGraphIds} compact />}
+    </div>
+    {graph.effective && (graph.canOverride && !pinned
+      ? <ModelSelectionControl models={graph.catalog.data.models} value={graph.effective} onChange={graph.chooseModel} />
+      : <FixedModelLabel models={graph.catalog.data.models} value={graph.effective} />)}
+    {pinned && graph.catalog.data.youtrackIssue && <p>{t("connections.onlyIssue")}: {graph.catalog.data.youtrackIssue.issue_id}</p>}
+    {parameters.declarations.length > 0 && <fieldset className="process-launch-fields">
+      <legend>{t("parameters.title")}</legend>
+      {parameters.declarations.map(parameter => <ParameterField key={`${processKey}:${parameter.key}`} parameter={parameter}
+        value={parameterValue(values, parameter.key)} disabled={disabled || pinned} onChange={value => parameters.setValue(parameter.key, value)} />)}
+    </fieldset>}
+    <TaskConnectionsSettings state={connections} pinned={pinned} pinnedIssue={graph.catalog.data.youtrackIssue}
+      issueScoped={Boolean(graph.publication?.definition.require_youtrack_issue)} />
+    {reference && <details className="process-launch-details">
+      <summary>{t("graphs.launchDetails")}</summary>
+      <dl className="process-launch-details-list">
+        <div><dt>{t("graphs.revisionLabel")}</dt><dd>r{reference.revision}</dd></div>
+        <div><dt>{t("graphs.processId")}</dt><dd>{reference.id}</dd></div>
+      </dl>
+    </details>}
+  </>
+}
+
+function focusLaunchField(container: HTMLElement | null, field: string | undefined): boolean {
+  if (!container || !field) return false
+  const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(field) : field.replace(/["\\]/g, "\\$&")
+  const target = container.querySelector<HTMLElement>(`[data-launch-field="${escaped}"]`)
+  if (!target || (target as HTMLInputElement).disabled) return false
+  target.focus({ preventScroll: true })
+  target.scrollIntoView?.({ block: "nearest" })
+  return true
+}
+
+export function ProcessLaunchControl({ graph, parameters, connections, disabled = false, hiddenGraphIds = [], open, onOpenChange, focusTarget }: {
+  graph: GraphState; parameters: ReturnType<typeof useLaunchParameters>; connections: ReturnType<typeof useTaskConnections>
+  disabled?: boolean; hiddenGraphIds?: readonly string[]
+  open?: boolean; onOpenChange?: (open: boolean) => void; focusTarget?: LaunchFocusTarget | null
+}) {
+  const { t } = useI18n()
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const appliedFocus = useRef(0)
+  const pinned = graph.catalog.data?.instance ?? false
+  const reference = graph.reference
+  useEffect(() => {
+    if (!open || !focusTarget || focusTarget.seq === appliedFocus.current) return
+    if (focusLaunchField(contentRef.current, focusTarget.field)) appliedFocus.current = focusTarget.seq
+  }, [open, focusTarget])
+  if (!graph.catalog.data || (!reference && !graph.choices.length)) return null
   return <div className="process-launch">
-    {pinned ? <span className="process-launch-name">{name}<small>r{reference.revision}</small></span>
-      : <AgentGraphSelectionControl state={graph} disabled={disabled} hiddenGraphIds={hiddenGraphIds} compact />}
-    <Dialog>
-      <Tooltip><TooltipTrigger asChild><DialogTrigger asChild><Button type="button" variant="ghost" size="icon-sm" disabled={disabled}
-        aria-label={t("graphs.launchSettings")}><Settings2 size={16} aria-hidden="true" /></Button></DialogTrigger></TooltipTrigger>
-        <TooltipContent sideOffset={6}>{t("graphs.launchSettings")}</TooltipContent></Tooltip>
-      <DialogContent className="process-launch-dialog" closeLabel={t("common.close")}>
-        <DialogHeader><DialogTitle>{t("graphs.launchSettings")}</DialogTitle>
-          <DialogDescription>{name} · r{reference.revision}</DialogDescription></DialogHeader>
-        {graph.effective && (graph.canOverride && !pinned
-          ? <ModelSelectionControl models={graph.catalog.data.models} value={graph.effective} onChange={graph.chooseModel} />
-          : <FixedModelLabel models={graph.catalog.data.models} value={graph.effective} />)}
-        {pinned && graph.catalog.data.youtrackIssue && <p>{t("connections.onlyIssue")}: {graph.catalog.data.youtrackIssue.issue_id}</p>}
-        {parameters.declarations.length > 0 && <fieldset className="process-launch-fields">
-          <legend>{t("parameters.title")}</legend>
-          {parameters.declarations.map(parameter => <ParameterField key={parameter.key} parameter={parameter}
-            value={parameterValue(values, parameter.key)} disabled={disabled || pinned} onChange={value => parameters.setValue(parameter.key, value)} />)}
-        </fieldset>}
-        <TaskConnectionsSettings state={connections} pinned={pinned} pinnedIssue={graph.catalog.data.youtrackIssue}
-          issueScoped={Boolean(graph.publication?.definition.require_youtrack_issue)} />
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogTrigger asChild>
+        <Button ref={triggerRef} type="button" variant="ghost" size="sm" className="process-launch-trigger" disabled={disabled}
+          aria-label={t("graphs.launchSettings")}>
+          <Settings2 size={16} aria-hidden="true" />
+          <span className="process-launch-trigger-label">{t("graphs.launchSettings")}</span>
+        </Button>
+      </DialogTrigger>
+      <DialogContent ref={contentRef} className="process-launch-dialog" closeLabel={t("common.close")}
+        onOpenAutoFocus={event => {
+          if (!focusTarget || focusTarget.seq === appliedFocus.current) return
+          const container = event.currentTarget instanceof HTMLElement ? event.currentTarget : contentRef.current
+          if (focusLaunchField(container, focusTarget.field)) {
+            appliedFocus.current = focusTarget.seq
+            event.preventDefault()
+          }
+        }}
+        onCloseAutoFocus={event => {
+          if (triggerRef.current && !triggerRef.current.disabled) {
+            event.preventDefault()
+            triggerRef.current.focus({ preventScroll: true })
+          }
+        }}>
+        <DialogHeader>
+          <DialogTitle>{t("graphs.launchSettings")}</DialogTitle>
+          <DialogDescription>{t(pinned ? "graphs.launchSettingsReadOnly" : "graphs.launchSettingsDescription")}</DialogDescription>
+        </DialogHeader>
+        <ProcessLaunchSettingsBody graph={graph} parameters={parameters} connections={connections} disabled={disabled} hiddenGraphIds={hiddenGraphIds} />
       </DialogContent>
     </Dialog>
   </div>
@@ -71,21 +208,31 @@ function ParameterField({ parameter, value, disabled, onChange }: {
   const text = resolved === null || resolved === undefined ? "" : String(resolved)
   const choices = parameter.choices.length ? parameter.choices : parameter.type === "boolean" ? [true, false] : []
   const choiceValue = parameter.type === "boolean" ? text === "true" : parameter.type === "integer" ? Number(text) : text
-  const missingText = parameter.type === "string" && parameter.required && parameter.default === null
-    && (resolved == null || (!text.trim() && !parameter.choices.some(choice => choice === text)))
+  const blank = parameter.type === "string"
+    ? !text.trim() && !parameter.choices.some(choice => choice === text)
+    : text === ""
+  const missing = parameter.required && parameter.default === null && (resolved == null || blank)
   const invalidInteger = parameter.type === "integer" && Boolean(text) && (!/^-?\d+$/.test(text) || !Number.isSafeInteger(Number(text)))
-  const invalid = touched && (missingText || invalidInteger)
+  const invalid = touched && (missing || invalidInteger)
+  // The process picker restores focus to its trigger after closing. When the
+  // settings dialog opens in that window, that programmatic focus move blurs the
+  // auto-focused field; it is not user interaction and must not reveal an error.
+  const blur = (event: React.FocusEvent<HTMLElement>) => {
+    const next = event.relatedTarget, dialog = event.currentTarget.closest('[role="dialog"]')
+    if (next instanceof Node && dialog?.contains(next)) setTouched(true)
+    else if (!next) setTouched(true)
+  }
   return <label className="process-launch-field">
     <span>{parameter.label}{parameter.required ? " *" : ""}</span>
-    {choices.length ? <select value={resolved === undefined || resolved === null ? "__unset__" : JSON.stringify(choiceValue)} disabled={disabled} required={parameter.required}
-      aria-invalid={invalid || undefined} aria-describedby={invalid ? hintId : undefined} onBlur={() => setTouched(true)}
+    {choices.length ? <select data-launch-field={`param:${parameter.key}`} value={resolved === undefined || resolved === null ? "__unset__" : JSON.stringify(choiceValue)} disabled={disabled} required={parameter.required}
+      aria-invalid={invalid || undefined} aria-describedby={invalid ? hintId : undefined} onBlur={blur}
       onChange={event => onChange(event.target.value === "__unset__" ? undefined : String(JSON.parse(event.target.value)))}>
       {parameter.default === null && <option value="__unset__">—</option>}
       {choices.map(choice => <option key={JSON.stringify(choice)} value={JSON.stringify(choice)}>{typeof choice === "boolean" ? t(choice ? "graphs.valueTrue" : "graphs.valueFalse") : String(choice)}</option>)}
-    </select> : <Input value={text} disabled={disabled} required={parameter.required}
+    </select> : <Input data-launch-field={`param:${parameter.key}`} value={text} disabled={disabled} required={parameter.required}
       inputMode={parameter.type === "integer" ? "numeric" : undefined}
-      aria-invalid={invalid || undefined} aria-describedby={invalid ? hintId : undefined} onBlur={() => setTouched(true)}
+      aria-invalid={invalid || undefined} aria-describedby={invalid ? hintId : undefined} onBlur={blur}
       onChange={event => onChange(event.target.value)} />}
-    {invalid && <span id={hintId} className="error">{t(missingText ? "graphs.parameterNonblank" : "parameters.invalidInteger")}</span>}
+    {invalid && <span id={hintId} className="error">{t(missing ? (choices.length ? "graphs.parameterRequired" : "graphs.parameterNonblank") : "parameters.invalidInteger")}</span>}
   </label>
 }

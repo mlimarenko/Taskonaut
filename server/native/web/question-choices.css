@@ -76,6 +76,13 @@
 .question-form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .question-form .question-approval { padding: 16px; border: 1px solid var(--ui-warning-border); border-radius: var(--ui-radius-surface); background: var(--ui-warning-bg); }
 .question-form .question-approval legend { padding: 0 4px; }
+.question-options { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.question-options button { white-space: normal; height: auto; min-height: 36px; max-inline-size: 100%; text-align: start; overflow-wrap: anywhere; }
+.question-options button > svg { flex: none; }
+.question-options [aria-pressed="false"] > svg { visibility: hidden; }
+@media (hover: none), (pointer: coarse), (max-width: 600px) {
+  .question-options button, .pending-action { min-block-size: var(--ui-utility-size); min-inline-size: var(--ui-utility-size); }
+}
 @media (max-width: 600px) {
   .question-form { padding: 10px 12px; }
   .question-custom-input { height: 36px; min-height: 36px; }

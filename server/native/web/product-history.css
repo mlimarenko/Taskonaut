@@ -58,11 +58,22 @@
 .product-history .ph-table table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .product-history .ph-table th, .product-history .ph-table td { border: 1px solid var(--ui-border); padding: 8px; text-align: start; }
 .product-history .ph-prose a, .product-history .ph-history-context a { color: var(--ui-primary); text-decoration: underline; text-underline-offset: 3px; }
+.product-history .ph-message { scroll-margin-block: 32px; }
+.product-history .ph-message:focus { outline: none; }
+.product-history .ph-message:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 4px; border-radius: var(--ui-radius-surface); }
+.product-history .ph-message.message-target { background: color-mix(in srgb, var(--ui-primary) 10%, transparent); outline: 2px solid var(--ui-primary); outline-offset: 4px; border-radius: var(--ui-radius-surface); transition: background-color 0.3s ease; }
 .product-history a:focus-visible, .product-history summary:focus-visible, .product-history .ph-source:focus-visible, .product-history .ph-table:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 3px; }
 .product-history details summary { cursor: pointer; }
 .product-history.product-history-file-dialog { height: auto; max-height: calc(100dvh - 48px); width: min(800px, calc(100vw - 32px)); max-width: 800px; overflow-y: auto; }
 @media (max-width: 600px) {
   .product-history .ph-header, .product-history .ph-body { padding: 16px; }
+  /* The fixed mobile navigation button sits over the shell gutter. Keep the
+     whole top-level reader outside that gutter so scrolling text cannot pass
+     under the button; an opened earlier-work pane stays inside the chat column
+     and keeps its own padding. */
+  .main > .product-history { width: auto; margin-inline-start: var(--mobile-nav-reserve); }
+  .main > .product-history > .ph-header,
+  .main > .product-history > .ph-body { padding-inline-start: 0; }
   .product-history [data-slot="button"] { min-height: 44px; }
   .product-history .ph-user { padding: 12px; }
   .product-history.product-history-file-dialog { max-height: calc(100dvh - 24px); }

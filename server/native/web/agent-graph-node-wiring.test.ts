@@ -4,9 +4,9 @@ import type { AgentGraphDefinitionOutput } from "./generated/api"
 import { createGraphNode } from "./agent-graph-fields-model.ts"
 import {
   addNodeOutcome, artifactIdFor, artifactIsUsed, artifactNameTaken, artifactConsumers, artifactOutputWouldViolateCycle,
-  connectArtifactOutput, graphCycleViolation, mappedOutcomes, needWouldViolateCycle, outcomeTargets,
-  outcomeTargetWouldViolateCycle, readGraphHandoff, removeArtifactOutput, removeNeed, removeNodeOutcome,
-  renameNodeOutcome, setGateDeciders, setGateSubject, setOutcomeTargets, upsertNeed,
+  connectArtifactOutput, findGraphCycle, graphCycleViolation, mappedOutcomes, needWouldViolateCycle, outcomeTargets,
+  outcomeTargetWouldViolateCycle, outcomeTransitionState, readGraphHandoff, removeArtifactOutput, removeNeed,
+  removeNodeOutcome, renameNodeOutcome, setGateDeciders, setGateSubject, setOutcomeTargets, unconfiguredNodeOutcomes, upsertNeed,
 } from "./agent-graph-node-wiring-model.ts"
 
 type Definition = AgentGraphDefinitionOutput
@@ -19,8 +19,8 @@ function edge(id: string, source: string, outcome: string, target: string | null
 
 function buildGraph(nodes: Definition["nodes"], edges: Definition["edges"]): Definition {
   return {
-    id: "wiring", name: "Wiring", entry_node_id: nodes[0].id, nodes, edges,
-    entries: [], artifact_outputs: [], needs: [], parameters: [], limits, allow_entry_override: false, require_youtrack_issue: false, result_contract: null, system_policy: "native-v1",
+    id: "wiring", name: "Wiring", internal: false, retired: false, entry_node_id: nodes[0].id, nodes, edges,
+    entries: [], artifact_outputs: [], needs: [], parameters: [], starters: [], limits, allow_entry_override: false, require_youtrack_issue: false, result_contract: null, system_policy: "native-v1",
   }
 }
 
@@ -85,9 +85,10 @@ test("a branch that would close a cycle is refused without cutting existing edge
 
 test("a historical serial loop stays valid until branching or needs activate the cycle rule", () => {
   const historical = serialLoop()
+  assert.deepEqual(findGraphCycle(historical), ["start", "loop", "start"])
   assert.equal(graphCycleViolation(historical), null)
   assert.equal(needWouldViolateCycle(historical, { node_id: "loop", source_node_id: "start", artifact_ids: [] }), true)
-  assert.equal(graphCycleViolation(historical), null)
+  assert.equal(needWouldViolateCycle(historical, { node_id: "start", source_node_id: "loop", artifact_ids: [] }), true)
 })
 
 test("one declared output places a serial loop on the DAG rule and blocks its first declaration", () => {
@@ -251,4 +252,31 @@ test("renaming a gate outcome moves its result mapping and keeps both outcomes m
   assert.equal(gate.success_outcome, "passed")
   assert.deepEqual(mappedOutcomes(gate), ["passed", "blocked"])
   assert.equal(removeNodeOutcome(renamed, "gate", "blocked"), renamed)
+})
+
+test("unconfigured outcomes stay distinct from explicit terminal transitions (TSK-933)", () => {
+  const start = { ...createGraphNode("agent", "start", "gpt-5"), outcomes: ["done", "retry", "missing_edge"] }
+  const next = createGraphNode("agent", "next", "gpt-5")
+  const def = buildGraph(
+    [start, next],
+    [
+      edge("e-end", "start", "done", null),
+      edge("e-next", "start", "retry", "next"),
+      edge("e-next-end", "next", "done", null),
+    ],
+  )
+  assert.equal(outcomeTransitionState(def, "start", "done"), "end")
+  assert.equal(outcomeTransitionState(def, "start", "retry"), "targets")
+  assert.equal(outcomeTransitionState(def, "start", "missing_edge"), "unconfigured")
+  assert.deepEqual(unconfiguredNodeOutcomes(def, "start"), ["missing_edge"])
+
+  // Explicitly configuring the missing outcome as End clears the unconfigured warning.
+  const configuredAsEnd = setOutcomeTargets(def, "start", "missing_edge", [])
+  assert.equal(outcomeTransitionState(configuredAsEnd, "start", "missing_edge"), "end")
+  assert.deepEqual(unconfiguredNodeOutcomes(configuredAsEnd, "start"), [])
+
+  // Explicitly configuring the missing outcome to a target node also clears it.
+  const configuredAsTarget = setOutcomeTargets(def, "start", "missing_edge", ["next"])
+  assert.equal(outcomeTransitionState(configuredAsTarget, "start", "missing_edge"), "targets")
+  assert.deepEqual(unconfiguredNodeOutcomes(configuredAsTarget, "start"), [])
 })

@@ -64,10 +64,17 @@ route. Reading the catalog never grants a role or widens authority.
 The Decisions protocol has no output-token field on the wire, so a route that
 declares `"protocol": "decisions"` is not admitted by name. It stays visible in
 the catalog, and every inference attempt is refused before a provider request
-until its `decision_bound` states a documented upper bound for one exact gateway
-and virtual key. Replace the model placeholder with a gateway ID that serves
-Decisions for this key, and the digest placeholders with the verified 64-digit
-lowercase hexadecimal hashes:
+until its `decision_bound` states exactly one documented paid ceiling for one
+exact gateway, virtual key and model. Replace the model placeholder with a
+gateway ID that serves Decisions for this key, and the digest placeholders with
+the verified 64-digit lowercase hexadecimal hashes.
+
+An output-priced provider declares the gateway's documented
+`max_output_tokens`, which may not exceed the installation's admitted output
+ceiling. A provider that charges only input and reports free output declares
+its documented `max_input_tokens` instead; the budget reserves that input and
+records the reported output tokens without treating them as zero. Do not omit
+the ceiling or copy an example number over the provider's own documentation.
 
 ```json
 {
@@ -86,19 +93,57 @@ lowercase hexadecimal hashes:
 }
 ```
 
-`max_output_tokens` may not exceed the installation's admitted output ceiling.
-`gateway_sha256` is SHA-256 of the gateway base after removing every trailing
-slash and then a trailing `/v1`; credentials, query and fragment are not part of
-the digest. Rotating the key or changing the gateway requires a new bound; the
-old one does not transfer. Decisions requires a standing budget of at most
-10 USD. The budget reserves the bound before dispatch and limits the full JSON
+For a free-output model, state the input ceiling and the exact provider model
+ID the response must echo when the gateway routes under a qualified ID:
+
+```json
+{
+  "alias": "jev",
+  "model": "typesafe/jev-1.14.0",
+  "transport": "litellm",
+  "protocol": "decisions",
+  "roles": ["admin"],
+  "decision_bound": {
+    "gateway_sha256": "SHA-256 of the normalized gateway URL",
+    "key_sha256": "SHA-256 of this virtual key",
+    "model": "typesafe/jev-1.14.0",
+    "response_model": "jev-1.14.0",
+    "max_input_tokens": 65536,
+    "evidence": "https://docs.typesafe.ai/models.md"
+  }
+}
+```
+
+`model` must equal the route's gateway model ID. `response_model` is optional
+and defaults to `model`; it names the exact versioned provider model the
+response must report, so an alias or another version cannot answer in its
+place. `gateway_sha256` is SHA-256 of the gateway base after removing every
+trailing slash and then a trailing `/v1`; credentials, query and fragment are
+not part of the digest. Rotating the key or changing the gateway requires a new
+bound; the old one does not transfer.
+
+Decisions requires a standing budget of at most 10 USD. An input-only bound is
+admitted only when the route's tariff sets `output_usd_per_million` to 0 and
+`max_input_tokens` fits the budget's own input ceiling; a non-zero output
+tariff refuses the route before dispatch. An output-priced bound requires a
+positive output tariff and is capped by the installation's output ceiling. The
+budget reserves the declared ceiling before dispatch and limits the full JSON
 request to 131,072 bytes or the configured request limit, whichever is smaller.
-Only typed choice questions with 2–64 unique values are admitted, and
-retries, fallbacks, tools and free-form output are refused. A choice question may
-omit `instructions` or send an empty string; when present, `instructions` is
-limited to 8,192 UTF-8 bytes. A refused question is an explicit refusal, never a
-substituted choice. The default model and the inference-acceptance qualification
+Only typed choice questions with 2–64 unique values are admitted, and retries,
+fallbacks, tools and free-form output are refused. The request accepts text
+only: images, media and the `Typesafe-Danger-Zone-*` long-context opt-in are
+refused, so the provider's default request context applies. A choice question
+may omit `instructions` or send an empty string; when present, `instructions`
+is limited to 8,192 UTF-8 bytes. A refused question is an explicit refusal,
+never a substituted choice. A response must name the bound's model. An
+input-only route must also report nonzero input and output usage, with input
+within the bound. The default model and inference-acceptance qualification
 remain on the `responses` protocol.
+
+Adding a Decisions tariff alias to an existing installation changes the
+protected operating grant. Follow [Amend one operating API
+allowance](../deploy/docker/README.md#amend-one-operating-api-allowance); do not
+edit a running environment variable.
 
 In a serial root process draft, use `kind: "decision"` in the JSON editor to
 route the original request text. The node does not send results from earlier

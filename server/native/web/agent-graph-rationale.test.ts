@@ -6,7 +6,7 @@ import { acceptedSelection, planMissing, recordedModels, recordedReworkStops, re
 const models: ModelDescriptor[] = [{
   alias: "main", label: "Main model", provider: "test", model_id: "main-1",
   transport: "litellm", protocol: "responses", supported_efforts: ["low", "high"],
-  default_effort: null, capability_source: null, decision_output_tokens: null,
+  default_effort: null, capability_source: null, decision_bound_configured: false,
 }]
 
 function step(overrides: Partial<GraphStep> = {}): GraphStep {

@@ -6,8 +6,10 @@ settled native results and admits the next turn in that same transaction.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,6 +17,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 
 from app.piping_mcp import MCP_OPERATION
+from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 from sqlalchemy import exists, or_, select, update
@@ -36,6 +39,17 @@ from .goal_models import Goal, GoalReceipt, GoalTurn
 from .model_catalog import ModelSelection
 from .models import Effect, Message, MessageSource, Session, Turn, TurnImage, User, now
 from .swarm_models import SwarmMember
+
+logger = logging.getLogger(__name__)
+
+
+class _GoalAuthorizationRace(Exception):
+    """A fresh goal's first admission raced a writer; retry in a new transaction."""
+
+    def __init__(self, error: Exception):
+        super().__init__(str(error))
+        self.error = error
+
 
 if TYPE_CHECKING:
     from .database import Database
@@ -273,18 +287,30 @@ class Goals:
     def view(self, goal: Goal | None) -> dict[str, Any] | None:
         if goal is None or goal.status == "cleared":
             return None
+
+        def unseal(value: str | None) -> bytes | None:
+            if not value:
+                return None
+            try:
+                return self.database.security.unseal(value)
+            except InvalidToken:
+                return None
+
+        objective = unseal(goal.objective)
+        reason = unseal(goal.reason)
         result = {
-            "objective": self.database.security.unseal(goal.objective).decode(), "elapsed_seconds": 0,
+            "objective": objective.decode() if objective is not None else "", "elapsed_seconds": 0,
             "status": goal.status, "generation": goal.generation, "owner_id": goal.owner_id,
             "token_budget": goal.token_budget, "tokens_used": goal.tokens_used,
             "turns": goal.turns, "blocked_count": goal.blocked_count, "created_at": goal.created_at,
-            "reason": self.database.security.unseal(goal.reason).decode() if goal.reason else "",
+            "reason": reason.decode() if reason is not None else "",
         }
-        contract = self.contract(goal)
+        contract = self.contract(goal) if objective is not None else None
         if contract is not None:
             result["contract"] = contract.model_dump(mode="json")
-        if goal.acceptance_summary:
-            summary = json.loads(self.database.security.unseal(goal.acceptance_summary))
+        sealed_summary = unseal(goal.acceptance_summary)
+        if sealed_summary is not None:
+            summary = json.loads(sealed_summary)
             if summary["candidate"]["generation"] == goal.generation:
                 result["acceptance"] = summary
         return result
@@ -650,6 +676,8 @@ class Goals:
         budget: int | None, request_key: str, graph: GraphReference,
         attachments: list[str] | None = None, selection: ModelSelection | None = None,
         parameters: LaunchParameters | None = None, chat_launch: bool = False,
+        source_turn_id: str | None = None,
+        trusted_graph: bool = False,
     ) -> tuple[Goal, Turn]:
         """Start a goal and its native turn in the caller's admission transaction."""
         if terms is not None:
@@ -672,8 +700,9 @@ class Goals:
         turn = await self.enqueue(
             db, actor, goal, request_key, objective, generated=False, attachments=attachments,
             graph=graph, selection=selection, parameters=parameters, chat_launch=chat_launch,
+            trusted_graph=trusted_graph,
         )
-        goal.source_turn_id = turn.id
+        goal.source_turn_id = source_turn_id or turn.id
         await self.mark_source(db, turn.id)
         return goal, turn
 
@@ -683,7 +712,11 @@ class Goals:
         if actor is None or not actor.enabled or actor.auth_version != goal.auth_version or source is None:
             raise HTTPException(403, "The goal's original requester access changed. Clear it and set a new goal.")
         try:
-            self.database.settings.authorize_model(goal.model, actor.role)
+            # A tick must not block on the live gateway catalog: the goal's
+            # model was admitted from the declared route policy, and the later
+            # model request fails closed if that catalog no longer lists it.
+            route = self.database.settings.policy_route(goal.model)
+            route.authorize(actor.role)
         except (ValueError, PermissionError) as error:
             raise HTTPException(403, "The goal's original model/account is no longer authorized.") from error
         grant = await self.database._saved_product_grant(db, source)
@@ -849,6 +882,7 @@ class Goals:
         attachments: list[str] | None = None,
         graph: GraphReference | None = None, selection: ModelSelection | None = None,
         parameters: LaunchParameters | None = None, chat_launch: bool = False,
+        trusted_graph: bool = False,
     ) -> Turn:
         if generated and attachments is None:
             attachments = await self.initial_attachments(db, goal)
@@ -857,7 +891,7 @@ class Goals:
         turn = await self.database.submit(actor, goal.session_id, NewMessage(
             prompt=prompt, request_key=key, graph=graph, selection=selection, connections=json.loads(goal.connections),
             attachments=attachments or [], parameters=parameters or None,
-        ), db=db, chat_launch=chat_launch)
+        ), db=db, chat_launch=chat_launch, trusted_graph=trusted_graph)
         await db.flush()
         binding = await db.get(GoalTurn, turn.id)
         assert binding is not None
@@ -890,122 +924,143 @@ class Goals:
     async def tick(self, session_id: str) -> None:
         # Merely inspecting an active goal must not wake this dispatcher again.
         # enqueue/submit emits a wake-up only when a new turn is admitted.
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                async with self.database.sessions.begin() as db:
+                    return await self._tick_in(db, session_id)
+            except _GoalAuthorizationRace as race:
+                last_error = race.error
+                if attempt < 2:
+                    # The terminal delivery child is committed just before this
+                    # tick; its fresh session/authority or a concurrent writer
+                    # can briefly refuse the first admission. A new transaction
+                    # is required because a refused admission can leave the
+                    # previous transaction unable to authorize again.
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
         async with self.database.sessions.begin() as db:
             goal = await db.get(Goal, session_id)
             if goal is None or goal.status != "active":
                 return
-            try:
-                actor = await self.saved_actor(db, goal)
-                session = await self.lock(db, actor, session_id)
-                await db.refresh(goal)
-                if goal.status != "active":
-                    return
-                await self.saved_actor(db, goal)
-            except (HTTPException, PermissionError):
-                # Use the same session fence even when the saved actor was revoked.
-                await db.execute(update(Session).where(
-                    Session.id == session_id,
-                ).values(revision=Session.revision + 1))
-                await db.refresh(goal)
-                if goal.status == "active":
-                    self.change(goal, "blocked", "Requester or account access changed. Clear the goal and start again.")
+            # Use the same session fence even when the saved actor was revoked.
+            await db.execute(update(Session).where(
+                Session.id == session_id,
+            ).values(revision=Session.revision + 1))
+            await db.refresh(goal)
+            if goal.status == "active":
+                self.change(goal, "blocked", "Requester or account access changed. Clear the goal and start again.")
+            logger.warning("Goal tick authorization failed for %s: %s", session_id, last_error)
+
+    async def _tick_in(self, db: AsyncSession, session_id: str) -> None:
+        goal = await db.get(Goal, session_id)
+        if goal is None or goal.status != "active":
+            return
+        try:
+            actor = await self.saved_actor(db, goal)
+            session = await self.lock(db, actor, session_id)
+            await db.refresh(goal)
+            if goal.status != "active":
                 return
-            goal.checked_at = now()
-            contract = self.contract(goal)
-            if contract is not None and contract.terms.expired(datetime.now(UTC)):
-                self.change(goal, "blocked", "The engineering goal deadline expired. Owner reauthorization is required.")
-                await self.halt(db, session, goal)
-                return
-            if session.deleted or session.archived:
-                await self.pause_continuation(db, goal, "The conversation was archived or deleted.")
-                return
-            if not session.active_turn and await db.scalar(select(Effect.id).where(
-                Effect.session_id == session_id, Effect.state == "pending",
-            ).limit(1)):
-                self.change(goal, "blocked", "An external action has an unconfirmed outcome. Resolve it before resuming.")
-                return
-            settled = (await db.execute(select(GoalTurn, Turn).join(
-                Turn, Turn.id == GoalTurn.turn_id,
-            ).where(
-                GoalTurn.session_id == session_id, GoalTurn.settled.is_(False),
-                Turn.status.not_in(BUSY),
-            ).order_by(Turn.created_at, Turn.id))).all()
-            for binding, turn in settled:
-                binding.settled = True
-                if turn.created_at >= goal.created_at:
-                    goal.tokens_used += self.turn_tokens(turn)
-                # Edits/resume cannot give old decisions authority over the new objective.
-                if binding.generation != goal.generation:
-                    continue
-                if turn.status in {"included", "resumed"}:
-                    continue
-                if turn.status == "stopped" and binding.decision == "paused":
-                    continue
-                goal.turns += 1
-                if turn.status != "completed" or not turn.result_accepted:
-                    self.change(goal, "blocked", "The last execution stopped or failed. Inspect it before resuming.")
-                    return
-                if goal.token_budget is not None and goal.tokens_used >= goal.token_budget:
-                    self.change(goal, "budget_limited", "The goal's token budget was reached.")
-                    return
-                if binding.decision == "complete":
-                    newer = await db.scalar(select(Turn.id).join(
-                        GoalTurn, GoalTurn.turn_id == Turn.id,
-                    ).where(
-                        GoalTurn.session_id == session_id, GoalTurn.generation == goal.generation,
-                        GoalTurn.generated.is_(False), Turn.created_at > turn.created_at,
-                        Turn.status != "stopped",
-                        # Included steering was handled by this accepted result.
-                        # Admission already invalidated any report made before
-                        # that guidance, including an older queued "Send now".
-                        or_(Turn.status != "included", Turn.parent_turn.is_distinct_from(turn.id)),
-                    ).limit(1))
-                    if newer is None:
-                        if contract is not None:
-                            if await self.database.acceptance.pending_for_turn(db, turn.id) is not None:
-                                return
-                            # Model-authored phase/evidence cannot bypass candidate
-                            # admission or mint provider/reviewer receipts.
-                            self.change(
-                                goal, "blocked",
-                                f"Trusted {contract.terms.acceptance_phase} acceptance candidate submission and receipts are missing. "
-                                "The root run must retain a candidate under owner-authored acceptance policy. "
-                                "Resuming or supplying model-authored verification text cannot satisfy this gate.",
-                            )
-                            return
-                        self.change(goal, "complete", self.database.security.unseal(binding.evidence).decode())
-                        return
-                if binding.decision == "blocked":
-                    evidence = self.database.security.unseal(binding.evidence).decode()
-                    key = hashlib.sha256(" ".join(evidence.lower().split()).encode()).hexdigest()
-                    goal.blocked_count = goal.blocked_count + 1 if goal.blocker == key else 1
-                    goal.blocker = key
-                    if goal.blocked_count >= 3:
-                        self.change(goal, "blocked", evidence)
-                        return
-                else:
-                    goal.blocked_count, goal.blocker = 0, ""
-            if session.active_turn or await db.scalar(select(Turn.id).where(
-                Turn.session_id == session_id, Turn.status.in_(BUSY),
-            ).limit(1)):
-                return
-            if await self.database.acceptance.pending_for_goal(db, goal) is not None:
+            await self.saved_actor(db, goal)
+        except (HTTPException, PermissionError) as error:
+            raise _GoalAuthorizationRace(error) from error
+        goal.checked_at = now()
+        contract = self.contract(goal)
+        if contract is not None and contract.terms.expired(datetime.now(UTC)):
+            self.change(goal, "blocked", "The engineering goal deadline expired. Owner reauthorization is required.")
+            await self.halt(db, session, goal)
+            return
+        if session.deleted or session.archived:
+            await self.pause_continuation(db, goal, "The conversation was archived or deleted.")
+            return
+        if not session.active_turn and await db.scalar(select(Effect.id).where(
+            Effect.session_id == session_id, Effect.state == "pending",
+        ).limit(1)):
+            self.change(goal, "blocked", "An external action has an unconfirmed outcome. Resolve it before resuming.")
+            return
+        settled = (await db.execute(select(GoalTurn, Turn).join(
+            Turn, Turn.id == GoalTurn.turn_id,
+        ).where(
+            GoalTurn.session_id == session_id, GoalTurn.settled.is_(False),
+            Turn.status.not_in(BUSY),
+        ).order_by(Turn.created_at, Turn.id))).all()
+        for binding, turn in settled:
+            binding.settled = True
+            if turn.created_at >= goal.created_at:
+                goal.tokens_used += self.turn_tokens(turn)
+            # Edits/resume cannot give old decisions authority over the new objective.
+            if binding.generation != goal.generation:
+                continue
+            if turn.status in {"included", "resumed"}:
+                continue
+            if turn.status == "stopped" and binding.decision == "paused":
+                continue
+            goal.turns += 1
+            if turn.status != "completed" or not turn.result_accepted:
+                self.change(goal, "blocked", "The last execution stopped or failed. Inspect it before resuming.")
                 return
             if goal.token_budget is not None and goal.tokens_used >= goal.token_budget:
                 self.change(goal, "budget_limited", "The goal's token budget was reached.")
                 return
-            if self.database.product_drain is not None and not await self.database.product_drain.admit(db):
-                return
-            objective = self.database.security.unseal(goal.objective).decode()
-            await self.enqueue(
-                db, actor, goal, f"goal:{goal.generation}:{goal.turns}",
-                "[Host-generated goal continuation; not a new human request.]\n"
-                f"Continue pursuing the existing goal:\n{objective}\n\n"
-                "Read get_goal and the latest human guidance. Continue useful unfinished work. "
-                "When verified complete, call update_goal(status='complete', evidence=...) and report the result. "
-                "Do not invent new work, repeat uncertain external actions, or stop merely because a turn ended.",
-                generated=True,
-            )
+            if binding.decision == "complete":
+                newer = await db.scalar(select(Turn.id).join(
+                    GoalTurn, GoalTurn.turn_id == Turn.id,
+                ).where(
+                    GoalTurn.session_id == session_id, GoalTurn.generation == goal.generation,
+                    GoalTurn.generated.is_(False), Turn.created_at > turn.created_at,
+                    Turn.status != "stopped",
+                    # Included steering was handled by this accepted result.
+                    # Admission already invalidated any report made before
+                    # that guidance, including an older queued "Send now".
+                    or_(Turn.status != "included", Turn.parent_turn.is_distinct_from(turn.id)),
+                ).limit(1))
+                if newer is None:
+                    if contract is not None:
+                        if await self.database.acceptance.pending_for_turn(db, turn.id) is not None:
+                            return
+                        # Model-authored phase/evidence cannot bypass candidate
+                        # admission or mint provider/reviewer receipts.
+                        self.change(
+                            goal, "blocked",
+                            f"Trusted {contract.terms.acceptance_phase} acceptance candidate submission and receipts are missing. "
+                            "The root run must retain a candidate under owner-authored acceptance policy. "
+                            "Resuming or supplying model-authored verification text cannot satisfy this gate.",
+                        )
+                        return
+                    self.change(goal, "complete", self.database.security.unseal(binding.evidence).decode())
+                    return
+            if binding.decision == "blocked":
+                evidence = self.database.security.unseal(binding.evidence).decode()
+                key = hashlib.sha256(" ".join(evidence.lower().split()).encode()).hexdigest()
+                goal.blocked_count = goal.blocked_count + 1 if goal.blocker == key else 1
+                goal.blocker = key
+                if goal.blocked_count >= 3:
+                    self.change(goal, "blocked", evidence)
+                    return
+            else:
+                goal.blocked_count, goal.blocker = 0, ""
+        if session.active_turn or await db.scalar(select(Turn.id).where(
+            Turn.session_id == session_id, Turn.status.in_(BUSY),
+        ).limit(1)):
+            return
+        if await self.database.acceptance.pending_for_goal(db, goal) is not None:
+            return
+        if goal.token_budget is not None and goal.tokens_used >= goal.token_budget:
+            self.change(goal, "budget_limited", "The goal's token budget was reached.")
+            return
+        if self.database.product_drain is not None and not await self.database.product_drain.admit(db):
+            return
+        objective = self.database.security.unseal(goal.objective).decode()
+        await self.enqueue(
+            db, actor, goal, f"goal:{goal.generation}:{goal.turns}",
+            "[Host-generated goal continuation; not a new human request.]\n"
+            f"Continue pursuing the existing goal:\n{objective}\n\n"
+            "Read get_goal and the latest human guidance. Continue useful unfinished work. "
+            "When verified complete, call update_goal(status='complete', evidence=...) and report the result. "
+            "Do not invent new work, repeat uncertain external actions, or stop merely because a turn ended.",
+            generated=True,
+        )
 
     async def reconcile(self, limit: int = 20) -> None:
         async with self.database.sessions() as db:

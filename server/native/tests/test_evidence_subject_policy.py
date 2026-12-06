@@ -51,7 +51,7 @@ def subject_version():
     )
 
 
-def agent(node_id, outcomes=("done",), *, outputs=(), inputs=None, tools=()):
+def agent(node_id, outcomes=("done",), *, outputs=(), inputs=None, tools=(), model="model"):
     return {
         "kind": "agent",
         "id": node_id,
@@ -60,8 +60,64 @@ def agent(node_id, outcomes=("done",), *, outputs=(), inputs=None, tools=()):
         "outputs": list(outputs),
         "inputs": inputs or {},
         "tools": list(tools),
-        "selection": {"model": "model", "effort": None},
+        "selection": {"model": model, "effort": None},
         "instructions": f"Run the {node_id} visit.",
+    }
+
+
+def typed_definition(*, subject_type="text", verdicts=None, rework=True):
+    values = verdicts if verdicts is not None else [
+        {
+            "decider": "typed", "choice": "accepted", "outcome": "accepted",
+            "explanation": "The plan satisfies the authored criteria.",
+        },
+        {
+            "decider": "typed", "choice": "changes_requested", "outcome": "changes_requested",
+            "explanation": "The plan misses an authored check.", "step": "author",
+        },
+    ]
+    gate = {
+        **gate_definition("gate", ("plan",), ("typed",)),
+        "distinct_model": True,
+        "verdicts": values,
+    }
+    if rework:
+        gate["rework"] = {"from_nodes": ["author"], "max_attempts": 2}
+    return {
+        "id": "typed-evidence",
+        "name": "Typed evidence",
+        "entry_node_id": "author",
+        "nodes": [
+            agent("author", ("ready",), outputs=("plan",), model="other"),
+            {
+                "kind": "decision", "id": "typed", "label": "Typed",
+                "selection": {"model": "model", "effort": None},
+                "instructions": "Judge the exact plan against the criteria.",
+                "choices": {
+                    "accepted": "Accept the plan.",
+                    "changes_requested": "Return the plan for changes.",
+                },
+                "outcomes": ["accepted", "changes_requested"],
+            },
+            gate,
+        ],
+        "edges": [
+            {"id": "author-typed", "source_node_id": "author", "on_outcome": "ready",
+             "target_node_id": "typed"},
+            {"id": "typed-accepted", "source_node_id": "typed", "on_outcome": "accepted",
+             "target_node_id": "gate"},
+            {"id": "typed-changes", "source_node_id": "typed", "on_outcome": "changes_requested",
+             "target_node_id": "gate"},
+            {"id": "gate-approved", "source_node_id": "gate", "on_outcome": "approved",
+             "target_node_id": None},
+            {"id": "gate-blocked", "source_node_id": "gate", "on_outcome": "blocked",
+             "target_node_id": None},
+        ],
+        "artifact_outputs": [{"id": "plan", "node_id": "author", "name": "plan.txt", "type": subject_type}],
+        "needs": [
+            {"node_id": "typed", "source_node_id": "author", "artifact_ids": ["plan"]},
+            {"node_id": "gate", "source_node_id": "typed", "artifact_ids": []},
+        ],
     }
 
 
@@ -199,6 +255,84 @@ class EvidenceContractTests(unittest.TestCase):
             gate_node(required=1, inputs={"criteria": {"kind": "reference", "node_id": "author", "field": "plan"}})
         with self.assertRaises(ValueError):
             gate_node(required=1, inputs={"criteria": {"kind": "input", "key": "goal"}})
+
+
+class TypedDecisionsEvidenceContractTests(unittest.TestCase):
+    """A typed Decisions decider selects only authored, version-bound verdicts."""
+
+    def test_typed_decider_accepts_one_verdict_for_every_choice(self):
+        graph = AgentGraphDefinition.model_validate(typed_definition())
+        gate = next(node for node in graph.nodes if isinstance(node, EvidenceGateNode))
+        self.assertEqual(
+            set(gate.verdicts_for("typed")),
+            {"accepted", "changes_requested"},
+        )
+        self.assertEqual(gate.verdicts_for("typed")["changes_requested"].step, "author")
+
+    def test_typed_decider_requires_a_verdict_for_every_choice(self):
+        values = [
+            {"decider": "typed", "choice": "accepted", "outcome": "accepted",
+             "explanation": "The plan satisfies the authored criteria."},
+        ]
+        with self.assertRaises(ValueError) as raised:
+            AgentGraphDefinition.model_validate(typed_definition(verdicts=values))
+        self.assertIn("verdict for every choice", str(raised.exception))
+
+    def test_agent_decider_cannot_declare_typed_verdicts(self):
+        graph = evidence_graph()
+        gate = graph["nodes"][3]
+        gate["verdicts"] = [
+            {"decider": "review_a", "choice": "done", "outcome": "accepted",
+             "explanation": "Not a typed decider."},
+        ]
+        with self.assertRaises(ValueError) as raised:
+            AgentGraphDefinition.model_validate(graph)
+        self.assertIn("only a decisions decider", str(raised.exception))
+
+    def test_typed_decider_cannot_inspect_a_file_subject(self):
+        with self.assertRaises(ValueError) as raised:
+            AgentGraphDefinition.model_validate(typed_definition(subject_type="file"))
+        self.assertIn("cannot inspect a file subject", str(raised.exception))
+
+    def test_typed_verdict_repair_step_must_be_an_authored_rework_step(self):
+        values = typed_definition()["nodes"][2]["verdicts"]
+        values[1]["step"] = "typed"
+        with self.assertRaises(ValueError) as raised:
+            AgentGraphDefinition.model_validate(typed_definition(verdicts=values))
+        self.assertIn("authored rejection step", str(raised.exception))
+        values[1]["step"] = "author"
+        with self.assertRaises(ValueError) as raised:
+            AgentGraphDefinition.model_validate(typed_definition(verdicts=values, rework=False))
+        self.assertIn("authored rejection step", str(raised.exception))
+
+    def test_typed_verdicts_must_retain_distinguishable_decisions(self):
+        values = typed_definition()["nodes"][2]["verdicts"]
+        values[1].update(outcome="accepted", explanation=values[0]["explanation"])
+        values[1].pop("step")
+        with self.assertRaises(ValueError) as raised:
+            AgentGraphDefinition.model_validate(typed_definition(verdicts=values))
+        self.assertIn("distinguishable decisions", str(raised.exception))
+
+    def test_every_typed_verdict_edge_must_lead_only_to_the_gate(self):
+        graph = typed_definition()
+        next(edge for edge in graph["edges"] if edge["id"] == "typed-changes")["target_node_id"] = None
+        with self.assertRaises(ValueError) as raised:
+            AgentGraphDefinition.model_validate(graph)
+        self.assertIn("lead only to gate", str(raised.exception))
+
+    def test_typed_decider_must_receive_the_exact_reviewed_version(self):
+        graph = typed_definition()
+        next(need for need in graph["needs"] if need["node_id"] == "typed")["artifact_ids"] = []
+        with self.assertRaises(ValueError) as raised:
+            AgentGraphDefinition.model_validate(graph)
+        self.assertIn("exact reviewed version", str(raised.exception))
+
+    def test_typed_decider_still_requires_a_distinct_model(self):
+        graph = typed_definition()
+        graph["nodes"][1]["selection"]["model"] = "other"
+        with self.assertRaises(ValueError) as raised:
+            AgentGraphDefinition.model_validate(graph)
+        self.assertIn("model distinct", str(raised.exception))
 
 
 if __name__ == "__main__":

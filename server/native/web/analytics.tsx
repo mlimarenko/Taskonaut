@@ -10,20 +10,26 @@ import { StartupPerformance } from "./performance"
 import { timingReason, timingSource } from "./performance-labels"
 import { presetAnalyticsRange } from "./analytics-dates"
 import type { AnalyticsRange } from "./analytics-dates"
+import {
+  ALL_ANALYTICS_FILTERS, ANALYTICS_STATUSES, analyticsExportLabelKey, analyticsHashFor,
+  analyticsStatesEqual, parseAnalyticsUrlState,
+  type AnalyticsExportKind, type AnalyticsFilters, type AnalyticsReportKind, type AnalyticsReportView, type AnalyticsUrlState,
+} from "./analytics-url"
+import { parseRouteHash } from "./route-hash"
 import { dollars, elapsed, finiteValue, spendCount } from "./analytics-format"
 import { combinedUserRows, modelHistory, partialCost, prStates, reportedCostPerMerge, sortUserRows, validPRDistribution } from "./analytics-data"
 import type { AnalyticsReport, ReportSummary, ReportUser, UserSort, UserSortKey } from "./analytics-data"
 import "./analytics.css"
 import { t, useI18n, formatDate, localizedError, InterfaceError } from "./i18n"
 
-type ReportKind = "usage" | "performance"
-type ReportView = "overall" | "users" | "history"
-type Filters = { model: string; status: string; user_id: string }
+type ReportKind = AnalyticsReportKind
+type ReportView = AnalyticsReportView
+type Filters = AnalyticsFilters
 type ReportOptions = { scope?: BillingReport["scope"]; models: string[]; users: ReportUser[] }
 type ReportState = { path: string; revision: number; data?: AnalyticsReport; billing?: BillingReport; options?: ReportOptions; error?: unknown; denied?: boolean; loading: boolean }
-const allFilters: Filters = { model: "all", status: "all", user_id: "all" }
+const allFilters: Filters = ALL_ANALYTICS_FILTERS
 const views = [{ id: "overall", get label() { return t("usage.overall") } }, { id: "users", get label() { return t("usage.users") } }, { id: "history", get label() { return t("usage.history") } }] as const
-const statuses = ["queued", "starting", "running", "waiting", "saving", "steering", "signal_sent", "accepted", "included", "unconfirmed", "resumed", "completed", "failed", "stopped"]
+const statuses = ANALYTICS_STATUSES
 const localDate = (value: string) => Number.isFinite(Date.parse(value)) ? formatDate(value, { dateStyle: "medium", timeStyle: "medium" }) : t("usage.notRecorded")
 const stateLabels = {
   queued: "usage.queued", starting: "usage.starting", running: "usage.running", waiting: "usage.waiting", saving: "usage.saving",
@@ -248,7 +254,7 @@ function UsageHistory({ data, exportUrl }: { data: AnalyticsReport; exportUrl: (
         {!history.cumulative && history.rows.some(row => finiteValue(row.cumulative_cost_usd)) && <p className="analytics-warning analytics-footnote">{t("usage.cumulativeUnavailable")}</p>}
       </> : <p className="analytics-status">{t("usage.modelHistoryUnavailable")}</p>}
     </div><CostCoverage data={data} /></section>
-    <section className="analytics-section"><div className="analytics-section-heading"><h2>{t("usage.models")}</h2>{data.capabilities?.reported_costs && <Button asChild variant="ghost" size="sm"><a href={exportUrl("models")} download><Download size={14} />{t("usage.exportModels")}</a></Button>}</div>
+    <section className="analytics-section"><div className="analytics-section-heading"><h2>{t("usage.models")}</h2>{data.capabilities?.reported_costs && <Button asChild variant="ghost" size="sm"><a href={exportUrl("models")} download><Download size={14} />{t("usage.exportModelsCsv")}</a></Button>}</div>
       {history.models.length ? <ReportTable label={t("usage.modelUsageSpend")} columns={[t("usage.inferenceModel"), t("usage.requests"), t("usage.tokens"), t("usage.reportedSpend"), t("usage.coverage")]}>{history.models.map(row => <TableRow key={row.model}><TableCell>{row.model}</TableCell><TableCell>{spendCount(row.requests)}</TableCell><TableCell>{spendCount(row.total_tokens)}<small>{t("usage.inOut", { input: spendCount(row.input_tokens), output: spendCount(row.output_tokens) })}</small></TableCell><TableCell><Cost row={row} /></TableCell><TableCell>{t("usage.pricedCount", { count: row.priced_requests })}<small>{t("usage.unpricedCount", { count: row.unpriced_requests })} · {stateLabel(row.pricing_status)}</small></TableCell></TableRow>)}</ReportTable>
         : <p className="analytics-status">{t("usage.noModels")}</p>}
     </section>
@@ -278,8 +284,26 @@ function TurnTable({ data, performance, offset, onOffset, loading }: { data: Ana
   </>
 }
 
-function PerformanceReport({ data }: { data: AnalyticsReport }) {
+/** A 200 response with no turns and no timing samples is empty, not partial. */
+function performanceIsEmpty(data: AnalyticsReport): boolean {
+  const performance = data.performance
+  if (!performance || data.total > 0 || data.rows.length > 0) return false
+  const intervalCards = performance.trend.flatMap(interval => [interval.startup, interval.queue, interval.broker, interval.computer])
+  return performance.dispatch.samples === 0
+    && [...Object.values(performance.cards), ...intervalCards].every(card => card.samples === 0)
+}
+
+function PerformanceEmpty({ filtered }: { filtered: boolean }) {
   const { t } = useI18n()
+  return <div className="ns-empty" role="status">
+    <h2>{t("usage.performanceEmptyTitle")}</h2>
+    <p>{t(filtered ? "usage.performanceEmptyFiltered" : "usage.performanceEmptyRange")}</p>
+  </div>
+}
+
+function PerformanceReport({ data, empty, filtered }: { data: AnalyticsReport; empty: boolean; filtered: boolean }) {
+  const { t } = useI18n()
+  if (empty) return <PerformanceEmpty filtered={filtered} />
   const series = [{ key: "mean_latency_ms", label: t("usage.meanLatencyMs") }], line = { key: "p95_latency_ms", label: t("usage.p95LatencyMs"), line: true }
   return <>
     <StartupPerformance data={data.performance} />
@@ -298,11 +322,61 @@ function PerformanceReport({ data }: { data: AnalyticsReport }) {
 
 export function AnalyticsPage({ kind, productMode, headingRef }: { kind: ReportKind; productMode?: "standalone" | "existing"; headingRef?: React.Ref<HTMLHeadingElement> }) {
   const { t } = useI18n()
-  const [range, setRange] = useState<AnalyticsRange>(() => presetAnalyticsRange())
-  const [filters, setFilters] = useState<Filters>(allFilters), [view, setView] = useState<ReportView>("overall")
+  const initialState = useMemo(() => {
+    const parsed = parseRouteHash(location.hash)
+    return parsed.route === `settings/${kind}`
+      ? parseAnalyticsUrlState(parsed.params, kind)
+      : { view: "overall" as ReportView, range: presetAnalyticsRange(), filters: allFilters }
+  }, [kind])
+  const [range, setRange] = useState<AnalyticsRange>(() => initialState.range)
+  const [filters, setFilters] = useState<Filters>(() => initialState.filters)
+  const [view, setView] = useState<ReportView>(() => initialState.view)
   const [offset, setOffset] = useState(0), [revision, setRevision] = useState(0), [search, setSearch] = useState("")
   const [userSort, setUserSort] = useState<UserSort>({ key: "spend", direction: "desc" })
-  const clearView = useCallback(() => { setFilters(allFilters); setOffset(0); setSearch("") }, [])
+  const filtersRef = useRef<HTMLDivElement>(null)
+  const urlStateRef = useRef<AnalyticsUrlState>({ view, range, filters })
+  urlStateRef.current = { view, range, filters }
+  const syncHash = useCallback((next: AnalyticsUrlState, replace = false) => {
+    const nextHash = `#${analyticsHashFor(kind, next)}`
+    if (location.hash === nextHash) return
+    if (replace) history.replaceState(history.state, "", nextHash)
+    else history.pushState(null, "", nextHash)
+  }, [kind])
+  useEffect(() => {
+    const onUrlChange = () => {
+      const parsed = parseRouteHash(location.hash)
+      if (parsed.route !== `settings/${kind}`) return
+      const next = parseAnalyticsUrlState(parsed.params, kind)
+      const current = urlStateRef.current
+      if (analyticsStatesEqual(current, next)) return
+      const queryChanged = current.range.preset !== next.range.preset
+        || (next.range.preset === "custom" && (current.range.start !== next.range.start || current.range.end !== next.range.end))
+        || current.filters.model !== next.filters.model
+        || current.filters.user_id !== next.filters.user_id
+        || current.filters.status !== next.filters.status
+      setView(next.view)
+      setRange(next.range)
+      setFilters(next.filters)
+      if (queryChanged) setOffset(0)
+    }
+    window.addEventListener("popstate", onUrlChange)
+    window.addEventListener("hashchange", onUrlChange)
+    return () => {
+      window.removeEventListener("popstate", onUrlChange)
+      window.removeEventListener("hashchange", onUrlChange)
+    }
+  }, [kind])
+  const clearView = useCallback(() => {
+    setFilters(allFilters); setOffset(0); setSearch("")
+    syncHash({ view: urlStateRef.current.view, range: urlStateRef.current.range, filters: allFilters }, true)
+  }, [syncHash])
+  const resetFilters = useCallback(() => {
+    setFilters(allFilters)
+    setOffset(0)
+    syncHash({ view: urlStateRef.current.view, range: urlStateRef.current.range, filters: allFilters })
+    requestAnimationFrame(() => filtersRef.current?.querySelector<HTMLElement>('[data-slot="select-trigger"]')?.focus())
+  }, [syncHash])
+  const filtersActive = Object.values(filters).some(value => value !== "all")
   const params = queryFor(range, filters)
   const billing = kind === "usage" && productMode === "existing"
   if (billing) {
@@ -323,19 +397,42 @@ export function AnalyticsPage({ kind, productMode, headingRef }: { kind: ReportK
     : (kind === "usage" ? getSettingsUsage : getSettingsPerformance)({
       query: { ...range, model: filter(filters.model), status: filter(filters.status), user_id: filter(filters.user_id), limit: 50, offset }, signal,
     }).then(({ data }) => ({ activity: data })), clearView)
+  const emptyReport = kind === "performance" && resource.data ? performanceIsEmpty(resource.data) : false
   const modelOptions = resource.options?.models ?? [], userOptions = resource.options?.users ?? []
+  const selectableModels = filters.model !== "all" && !modelOptions.includes(filters.model)
+    ? [filters.model, ...modelOptions]
+    : modelOptions
+  const filterableUsers = userOptions.filter(row => row.filterable !== false)
+  const selectableUsers = filters.user_id !== "all" && !filterableUsers.some(row => row.id === filters.user_id)
+    ? [{ value: filters.user_id, label: filters.user_id }, ...filterableUsers.map(row => ({ value: row.id, label: row.display_name || row.username }))]
+    : filterableUsers.map(row => ({ value: row.id, label: row.display_name || row.username }))
   const refresh = () => { if (range.preset !== "custom") setRange(presetAnalyticsRange(range.preset)); setRevision(value => value + 1) }
-  const updateFilter = (key: keyof Filters, value: string) => { setFilters(previous => ({ ...previous, [key]: value })); setOffset(0) }
+  const updateFilter = (key: keyof Filters, value: string) => {
+    const nextFilters = { ...filters, [key]: value }
+    setFilters(nextFilters)
+    setOffset(0)
+    syncHash({ view, range, filters: nextFilters })
+  }
+  const updateRange = (value: AnalyticsRange) => {
+    setRange(value)
+    setOffset(0)
+    syncHash({ view, range: value, filters })
+  }
+  const updateView = (nextView: ReportView) => {
+    setView(nextView)
+    syncHash({ view: nextView, range, filters })
+  }
   const aggregateExports = resource.data?.capabilities?.reported_costs === true
-  const exportKind = kind === "performance" || !aggregateExports ? "turns" : view === "users" ? "users" : "daily"
+  const exportKind: AnalyticsExportKind = kind === "performance" || !aggregateExports ? "turns" : view === "users" ? "users" : "daily"
+  const exportLabel = t(analyticsExportLabelKey(exportKind))
   const exportUrl = (format: string) => `/api${endpoint}?${params}&format=csv&export=${encodeURIComponent(format)}`
   const report = <>
       {resource.error ? <div className="ns-empty" role="alert"><h2>{t("usage.loadFailed")}</h2><p>{localizedError(resource.error)}</p><Button variant="outline" onClick={refresh}>{t("usage.retry")}</Button></div>
         : !resource.data ? <p className="analytics-status" role="status">{t("usage.loading")}</p> : <>
           {resource.billing?.scope === "organization" && resource.billing.standing_budget && <StandingBudget budget={resource.billing.standing_budget} />}
-          {kind === "performance" ? <PerformanceReport data={resource.data} /> : view === "overall" ? <OverallReport data={resource.data} /> : view === "users" ? <UsersReport data={resource.data} search={search} onSearch={setSearch} sort={userSort} onSort={setUserSort} /> : <UsageHistory data={resource.data} exportUrl={exportUrl} />}
-          {kind === "performance" ? <section className="analytics-section"><h2>{t("usage.turns")}</h2><TurnTable data={resource.data} performance offset={offset} onOffset={setOffset} loading={resource.loading} /></section>
-            : view === "history" && <details className="analytics-breakdown"><summary>{t(resource.data.capabilities?.unified_billing ? "usage.turnDetails" : "usage.turns")}</summary><Button asChild variant="ghost" size="sm"><a href={exportUrl("turns")} download><Download size={14} />{t("usage.exportTurns")}</a></Button><TurnTable data={resource.data} performance={false} offset={offset} onOffset={setOffset} loading={resource.loading} /></details>}
+          {kind === "performance" ? <PerformanceReport data={resource.data} empty={emptyReport} filtered={filtersActive} /> : view === "overall" ? <OverallReport data={resource.data} /> : view === "users" ? <UsersReport data={resource.data} search={search} onSearch={setSearch} sort={userSort} onSort={setUserSort} /> : <UsageHistory data={resource.data} exportUrl={exportUrl} />}
+          {kind === "performance" ? !emptyReport && <section className="analytics-section"><h2>{t("usage.turns")}</h2><TurnTable data={resource.data} performance offset={offset} onOffset={setOffset} loading={resource.loading} /></section>
+            : view === "history" && <details className="analytics-breakdown"><summary>{t(resource.data.capabilities?.unified_billing ? "usage.turnDetails" : "usage.turns")}</summary><Button asChild variant="ghost" size="sm"><a href={exportUrl("turns")} download><Download size={14} />{t("usage.exportTurnsCsv")}</a></Button><TurnTable data={resource.data} performance={false} offset={offset} onOffset={setOffset} loading={resource.loading} /></details>}
           {(kind !== "usage" || view !== "users") && <details className="analytics-methodology"><summary>{t("usage.aboutData")}</summary>
             <p>{t("usage.missingMethod")}</p>
             {kind === "usage" ? <><p>{t("usage.spendMethod")}</p>
@@ -348,18 +445,18 @@ export function AnalyticsPage({ kind, productMode, headingRef }: { kind: ReportK
     <header className="ns-page-heading analytics-report-heading">
       <h1 ref={headingRef} tabIndex={-1}>{t(kind === "performance" ? "usage.performance" : "usage.spendUsage")}</h1>
       <ActionGroup className="analytics-actions" align="end">
-        <AnalyticsDatePicker value={range} onChange={value => { setRange(value); setOffset(0) }} />
+        <AnalyticsDatePicker value={range} onChange={updateRange} />
         <Button className="analytics-refresh" variant="outline" disabled={resource.loading} onClick={refresh} aria-label={t("usage.refresh")} title={t("usage.refresh")}><RefreshCw size={16} /><span>{t("usage.refresh")}</span></Button>
         {resource.data && !resource.loading && !resource.error
-          ? <Button asChild><a href={exportUrl(exportKind)} download><Download size={16} />{t(aggregateExports || kind === "performance" ? "usage.exportCsv" : "usage.exportTurnsCsv")}</a></Button>
-          : <Button disabled><Download size={16} />{t("usage.exportCsv")}</Button>}
+          ? <Button asChild><a href={exportUrl(exportKind)} download><Download size={16} />{exportLabel}</a></Button>
+          : <Button disabled><Download size={16} />{exportLabel}</Button>}
       </ActionGroup>
     </header>
-    <div className="analytics-filters">
-      <ReportSelect label={t("usage.model")} value={filters.model} onChange={value => updateFilter("model", value)} options={[{ value: "all", label: t("usage.allModels") }, ...modelOptions.map(value => ({ value, label: value }))]} />
-      <ReportSelect label={t("usage.user")} value={filters.user_id} onChange={value => updateFilter("user_id", value)} options={[{ value: "all", label: t("usage.allUsers") }, ...userOptions.filter(row => row.filterable !== false).map(row => ({ value: row.id, label: row.display_name || row.username }))]} />
+    <div className="analytics-filters" ref={filtersRef}>
+      <ReportSelect label={t("usage.model")} value={filters.model} onChange={value => updateFilter("model", value)} options={[{ value: "all", label: t("usage.allModels") }, ...selectableModels.map(value => ({ value, label: value }))]} />
+      <ReportSelect label={t("usage.user")} value={filters.user_id} onChange={value => updateFilter("user_id", value)} options={[{ value: "all", label: t("usage.allUsers") }, ...selectableUsers]} />
       <ReportSelect label={t("usage.status")} value={filters.status} onChange={value => updateFilter("status", value)} options={[{ value: "all", label: t("usage.allStatuses") }, ...statuses.map(value => ({ value, label: stateLabel(value) }))]} />
-      {Object.values(filters).some(value => value !== "all") && <Button variant="ghost" onClick={() => { setFilters(allFilters); setOffset(0) }}>{t("usage.clearFilters")}</Button>}
+      {filtersActive && <Button variant="ghost" onClick={resetFilters}>{t("usage.clearFilters")}</Button>}
     </div>
     {kind === "usage" ? <>
       <TabsList aria-label={t("usage.view")}>
@@ -373,6 +470,6 @@ export function AnalyticsPage({ kind, productMode, headingRef }: { kind: ReportK
   if (kind === "performance") return <div className="native-analytics">{content}</div>
   return <Tabs className="native-analytics" value={view} onValueChange={value => {
     const selected = views.find(item => item.id === value)
-    if (selected) setView(selected.id)
+    if (selected) updateView(selected.id)
   }}>{content}</Tabs>
 }

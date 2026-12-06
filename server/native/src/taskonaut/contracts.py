@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 # The largest output a native tool invocation can reserve; a workspace result
 # without an invocation receipt is held to the same absolute bound.
-MAX_OUTPUT_HOLD = 262144
+MAX_OUTPUT_HOLD = 1048576
 
 
 def native_receipt_payload(metadata: Any, call_id: str | None) -> dict[str, Any] | None:

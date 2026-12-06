@@ -2,6 +2,7 @@
 .output-view .output-header { padding: 12px 16px 10px; display: grid; gap: 8px; border-bottom: 1px solid var(--ui-border); }
 .output-view .output-title { display: flex; gap: 10px; align-items: flex-start; min-width: 0; }
 .output-view .output-title > svg { flex: none; margin-top: 3px; color: var(--ui-muted); }
+.output-view .output-origin { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 13px; color: var(--ui-foreground); }
 .output-view h1 { font: 550 15px/1.4 var(--ui-font); letter-spacing: -.01em; margin: 0; overflow-wrap: anywhere; }
 .output-view h1:focus { outline: none; }
 .output-view .output-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-width: 0; }

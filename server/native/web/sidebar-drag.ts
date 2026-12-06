@@ -9,13 +9,13 @@ export type SidebarDragContext = {
   sessions: SidebarSession[]; folders: SessionFolder[]
 }
 export type SessionPlacement = { kind: "folder"; key: string; label: string } | {
-  kind: "pinned" | "participated" | "recent" | "hidden"; key: string; label: string
+  kind: "pinned" | "participated" | "recent" | "shared"; key: string; label: string
 }
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 export function movableSession(row: SidebarSession): boolean {
   return (row.source === undefined || row.source === "native") && !row.read_only &&
-    !row.deleted && !row.deleting && uuid.test(row.id)
+    row.can_manage !== false && !row.deleted && !row.deleting && uuid.test(row.id)
 }
 
 export function sessionCreatedByMe(row: SidebarSession, userId: string): boolean {
@@ -30,7 +30,7 @@ export function sessionPlacement(row: SidebarSession, folders: SessionFolder[], 
   if (sessionCreatedByMe(row, userId)) return { kind: "recent", key: "recent", label: t("common.recent") }
   return row.participated
     ? { kind: "participated", key: "participated", label: t("common.participated") }
-    : { kind: "hidden", key: "", label: "" }
+    : { kind: "shared", key: "shared", label: t("nav.sharedSessions") }
 }
 
 export function parseSessionDrag(raw: string): SessionDrag | null {
@@ -69,7 +69,7 @@ export function sessionDrop(
   const changed = (row.folder ?? "") !== name
   return {
     row, body: { folder: name }, changed, expand: placement.key,
-    message: placement.kind === "hidden" ? t("common.removedFromFolder")
+    message: placement.kind === "shared" ? t("common.removedFromFolder")
       : changed ? t("common.movedToFolder", { name: placement.label }) : t("common.alreadyInFolder", { name: placement.label }),
   }
 }

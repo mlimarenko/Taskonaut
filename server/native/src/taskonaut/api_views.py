@@ -44,6 +44,26 @@ class HealthStatus(ApiView):
     durability: str
 
 
+class ReleaseUpdate(ApiView):
+    status: Literal["up_to_date", "update_available", "unknown"]
+    current_version: str
+    latest_version: str | None
+    release_url: str | None
+
+
+class WorkspaceBrandingValues(ApiView):
+    name: str
+    monogram: str
+    accent: str
+    logo_data_url: str | None = None
+    favicon_data_url: str | None = None
+
+
+class WorkspaceBrandingView(WorkspaceBrandingValues):
+    customized: bool
+    defaults: WorkspaceBrandingValues
+
+
 class AuthConfig(ApiView):
     mode: Literal["existing", "standalone"]
     policy_source: Literal["product_store", "fixed"]
@@ -127,6 +147,10 @@ class SessionDetailSession(SessionSummary):
     unread: bool
     swarm_id: str | None = None
     parent_session_id: str | None = None
+    parent_turn_id: str | None = None
+    parent_step_ordinal: int | None = None
+    parent_node_id: str | None = None
+    parent_node_name: str | None = None
 
 
 class TurnView(ApiView):
@@ -408,6 +432,10 @@ class WorkAgentProgress(ApiView):
     session_id: str | None
     parent_id: str | None
     parent_name: str | None
+    source_turn_id: str | None = None
+    source_step_ordinal: int | None = None
+    source_node_id: str | None = None
+    source_node_name: str | None = None
     name: str
     avatar: int
     depth: int

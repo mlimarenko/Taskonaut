@@ -757,22 +757,55 @@ class TerminalGateDelivery(GraphContract):
     artifact_id: GraphId
     process_id: GraphId
     process_revision: int = Field(strict=True, ge=1)
+    follow_latest: bool = Field(default=False, strict=True)
     grant_id: str = Field(strict=True, min_length=1, max_length=200)
     project_id: str = Field(strict=True, pattern=r"^[1-9][0-9]*$", max_length=20)
     target_ref: str = Field(strict=True, min_length=1, max_length=255, pattern=r"^\S+$")
     deadline: AwareDatetime
     external_decision: ExternalDecisionPolicy
 
+    @model_validator(mode="after")
+    def latest_revision_placeholder(self) -> Self:
+        if self.follow_latest and self.process_revision != 1:
+            raise ValueError("A delivery following the latest revision uses process_revision 1.")
+        return self
+
+
+EvidenceOutcome = Literal["accepted", "changes_requested"]
+
+
+class EvidenceVerdict(GraphContract):
+    """One authored verdict a typed Decisions reviewer may select.
+
+    The model names only ``choice``. ``explanation`` becomes the retained
+    decision reason and belongs to the graph author, never to model prose.
+    """
+
+    decider: GraphId
+    choice: GraphId
+    outcome: EvidenceOutcome
+    explanation: str = Field(min_length=1, max_length=4000)
+    step: GraphId | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("explanation")
+    @classmethod
+    def explanation_not_blank(cls, value: str) -> str:
+        if not value.strip() or "\0" in value:
+            raise ValueError("An evidence verdict explanation must be nonblank text without NUL.")
+        return value
+
 
 class EvidenceGateNode(BaseNode):
     """Independent evidence decisions bound to one exact version of a handoff.
 
     ``subject`` names artifact declarations whose retained versions are reviewed;
-    ``inputs`` carries the authored criteria under review. Each decider is an
-    ordinary agent visit that receives exactly those declared materials through
-    its own needs and records its decision through ``submit_evidence_decision``.
-    The gate never approves its own subject, and a changed artifact, criterion
-    or SHA changes the version digest so earlier decisions stop applying.
+    ``inputs`` carries the authored criteria under review. An ordinary agent
+    decider receives exactly those declared materials through its own needs and
+    records its decision through ``submit_evidence_decision``. A typed Decisions
+    decider instead selects one authored ``verdicts`` choice over the same
+    material; the host records the authored explanation and repair step. The gate
+    never approves its own subject, and a changed artifact, criterion or SHA
+    changes the version digest so earlier decisions stop applying.
     """
 
     kind: Literal["evidence_gate"] = "evidence_gate"
@@ -783,8 +816,15 @@ class EvidenceGateNode(BaseNode):
     success_outcome: GraphId = "approved"
     blocked_outcome: GraphId = "blocked"
     outputs: tuple[str, ...] = Field(default=("decisions", "version"), max_length=len(EVIDENCE_GATE_OUTPUT_KEYS))
+    # Typed Decisions deciders select only these authored verdicts. An ordinary
+    # agent decider keeps recording its own observed reason through the tool.
+    verdicts: tuple[EvidenceVerdict, ...] = Field(default=(), max_length=256, exclude_if=lambda value: not value)
     rework: EvidenceReworkPolicy | None = Field(default=None, exclude_if=lambda value: value is None)
     delivery: TerminalGateDelivery | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    def verdicts_for(self, decider: str) -> dict[str, EvidenceVerdict]:
+        """The authored verdict for every choice of one typed decider."""
+        return {item.choice: item for item in self.verdicts if item.decider == decider}
 
     @model_validator(mode="after")
     def validate_evidence_gate(self) -> Self:
@@ -811,6 +851,20 @@ class EvidenceGateNode(BaseNode):
                 raise ValueError("Evidence criteria may only bind the prompt input.")
         if not (self.subject or self.inputs):
             raise ValueError("An evidence gate needs a subject artifact or authored criteria.")
+        verdict_keys = [(item.decider, item.choice) for item in self.verdicts]
+        if len(set(verdict_keys)) != len(verdict_keys):
+            raise ValueError("Evidence gate verdicts must be unique per decider and choice.")
+        retained = [(item.decider, item.outcome, item.explanation, item.step) for item in self.verdicts]
+        if len(set(retained)) != len(retained):
+            raise ValueError("Evidence gate verdicts must retain distinguishable decisions.")
+        for verdict in self.verdicts:
+            if verdict.decider not in self.deciders:
+                raise ValueError(f"Evidence verdict names undeclared decider '{verdict.decider}'.")
+            if verdict.step is not None and (
+                verdict.outcome != "changes_requested" or self.rework is None
+                or verdict.step not in self.rework.from_nodes
+            ):
+                raise ValueError("An evidence verdict repair step must be an authored rejection step.")
         return self
 
 
@@ -1042,9 +1096,18 @@ class GraphEntry(GraphContract):
         return self
 
 
+class GraphStarter(GraphContract):
+    """One optional prompt starter shown on Home when this process is selected."""
+
+    label: str = Field(min_length=1, max_length=80)
+    prompt: str = Field(min_length=1, max_length=1000)
+
+
 class AgentGraphDefinition(GraphContract):
     id: GraphId
     name: str = Field(min_length=1, max_length=200)
+    internal: bool = Field(default=False, strict=True)
+    retired: bool = Field(default=False, strict=True)
     entry_node_id: GraphId
     # Authored external sources beside the dialog entry above. Historical
     # revisions that omit them keep their recorded bytes and dialog-only start.
@@ -1059,6 +1122,8 @@ class AgentGraphDefinition(GraphContract):
     # Additive launch inputs: typed scalar data supplied once per admission and
     # bound like the prompt. Historical revisions that omit them keep their bytes.
     parameters: tuple[GraphParameter, ...] = Field(default=(), max_length=MAX_GRAPH_PARAMETERS)
+    # Optional new-chat starter suggestions tailored to this process.
+    starters: tuple[GraphStarter, ...] = Field(default=(), max_length=6)
     limits: GraphLimits = Field(default_factory=GraphLimits)
     allow_entry_override: bool = False
     require_youtrack_issue: bool = False
@@ -1277,6 +1342,7 @@ class AgentGraphDefinition(GraphContract):
         """Bind every gate to exact declared versions and independent deciders."""
         nodes = {node.id: node for node in self.nodes}
         producers = {item.id: item.node_id for item in self.artifact_outputs}
+        declarations = {item.id: item for item in self.artifact_outputs}
         gates = [node for node in self.nodes if isinstance(node, EvidenceGateNode)]
         gate_by_artifact: dict[str, EvidenceGateNode] = {}
         decided_by: dict[str, str] = {}
@@ -1299,13 +1365,42 @@ class AgentGraphDefinition(GraphContract):
             needs = {need.source_node_id: need for need in self.needs if need.node_id == gate.id}
             for decider_id in gate.deciders:
                 decider = nodes.get(decider_id)
-                if not isinstance(decider, AgentNode):
-                    raise TypeError(f"An evidence gate decider '{decider_id}' must be an agent node.")
+                if not isinstance(decider, AgentNode | DecisionNode):
+                    raise TypeError(
+                        f"An evidence gate decider '{decider_id}' must be an agent or decisions node."
+                    )
+                verdicts = gate.verdicts_for(decider_id)
+                if isinstance(decider, DecisionNode):
+                    if not verdicts or set(verdicts) != set(decider.choices):
+                        raise ValueError(
+                            f"Decisions decider '{decider_id}' needs one authored verdict for every choice."
+                        )
+                    if any(
+                        declarations[artifact_id].type == "file"
+                        for artifact_id in gate.subject if artifact_id in declarations
+                    ):
+                        raise ValueError(
+                            f"Decisions decider '{decider_id}' cannot inspect a file subject without tools."
+                        )
+                    outgoing = {
+                        (edge.on_outcome, edge.target_node_id)
+                        for edge in self.edges if edge.source_node_id == decider_id
+                    }
+                    if {outcome for outcome, _target in outgoing} != set(decider.outcomes) or any(
+                        target != gate.id for _outcome, target in outgoing
+                    ):
+                        raise ValueError(
+                            f"Every decisions verdict of '{decider_id}' must lead only to gate '{gate.id}'."
+                        )
+                elif verdicts:
+                    raise ValueError(
+                        f"Evidence verdicts may name only a decisions decider, not '{decider_id}'."
+                    )
                 if decider_id == gate.id or decider_id == self.entry_node_id:
                     raise ValueError("The authoring entry step cannot decide its own gate.")
                 if decided_by.setdefault(decider_id, gate.id) != gate.id:
                     raise ValueError("One decider may decide only one gate revision.")
-                if any(
+                if isinstance(decider, AgentNode) and any(
                     isinstance(tool, BuiltinToolRef) and tool.name in EVIDENCE_DECIDER_WRITE_TOOLS
                     for tool in decider.tools
                 ):
@@ -1314,13 +1409,14 @@ class AgentGraphDefinition(GraphContract):
                     raise ValueError(
                         f"Evidence decider '{decider_id}' must not declare a gate decision outcome."
                     )
-                for key, binding in gate.inputs.items():
-                    agreed = decider.inputs.get(key)
-                    if agreed is not None and agreed != binding:
-                        raise ValueError(
-                            f"Evidence decider '{decider_id}' binds criterion '{key}' "
-                            f"differently from gate '{gate.id}'."
-                        )
+                if isinstance(decider, AgentNode):
+                    for key, binding in gate.inputs.items():
+                        agreed = decider.inputs.get(key)
+                        if agreed is not None and agreed != binding:
+                            raise ValueError(
+                                f"Evidence decider '{decider_id}' binds criterion '{key}' "
+                                f"differently from gate '{gate.id}'."
+                            )
                 if decider_id not in needs or needs[decider_id].artifact_ids:
                     raise ValueError(
                         f"Gate '{gate.id}' must wait for decider '{decider_id}' before it is evaluated."
@@ -1868,6 +1964,7 @@ class GraphPublication(GraphContract):
 
 class GraphDefault(GraphContract):
     graph: GraphReference | None
+    latest: bool = Field(default=False, strict=True)
     # The durable entry model/effort chosen for this session. The workspace
     # default never carries one, so an unselected session keeps the graph's own
     # entry selection.
@@ -1900,6 +1997,10 @@ class GraphSelectionRequest(GraphContract):
 
     graph: GraphReference
     selection: ModelSelection | None = None
+
+
+class GraphDefaultRequest(GraphReference):
+    latest: bool = Field(default=False, strict=True)
 
 
 GraphRunState = Literal["active", "completed", "stopped", "exhausted", "blocked"]

@@ -45,10 +45,10 @@ export type TopologyLayout = {
 }
 
 export const topologyMetrics: TopologyMetrics = {
-  nodeWidth: 208, nodeHeight: 100, columnGap: 32, rowGap: 56, inset: 20, laneWidth: 32,
+  nodeWidth: 208, nodeHeight: 76, columnGap: 32, rowGap: 56, inset: 20, laneWidth: 32,
 }
 
-/** Hit area an editor caption control keeps; `agent-graph-topology.css` sizes it to the same box. */
+/** Minimum hit area of a diagram caption. */
 export const captionTouchTarget = 44
 
 // Room below the last card for a caption that names the outcomes ending a run.
@@ -56,16 +56,19 @@ const tailHeight = 60
 
 // Caption geometry. The estimate only reserves room; the browser renders the
 // text it was given, so every figure below stays a little generous.
-const captionAdvance = 6.4
-const captionLineHeight = 14
-const captionPad = 4
-const captionSidePad = 10
+// Matches >= 12px CSS font size (TSK-935).
+const captionAdvance = 7.2
+const captionLineHeight = 16
+const captionPad = 6
+const captionSidePad = 20
 /** Room between two captions that share a region. */
 const captionGap = 6
 /** Room between a caption and the cards around it. */
 const captionInset = 4
-/** Room the gutter keeps on each side of a caption turned upright. */
+/** Room the gutter keeps on each side of a horizontal caption. */
 const laneSidePad = 8
+/** Horizontal separation between parallel gutter tracks when room allows. */
+const laneTrackPitch = 14
 // Terminal branch: a straight run to its own arrowhead, a short leader away
 // from the shared port, and the room its caption keeps above the head.
 const endArrow = 24
@@ -169,8 +172,10 @@ export function layoutGraphTopology(
   const widest = Math.max(1, ...bands.map(band => band.length))
   const withoutLane = Math.max(1, Math.floor((available - given.inset * 2 + given.columnGap) / (given.nodeWidth + given.columnGap)))
   const wrapsBranches = widest > withoutLane && edges.some(edge => edge.target !== null)
-  const lane = wrapsBranches || lanesNeeded(edges, depths) ? given.laneWidth : 0
+  const needsLane = wrapsBranches || lanesNeeded(edges, depths)
   const width = Math.max(1, Math.floor(available))
+  const maxLane = Math.max(given.laneWidth, Math.floor((width - given.inset * 2) * 0.38))
+  const lane = needsLane ? Math.min(given.laneWidth, maxLane) : 0
   const inner = Math.max(1, width - given.inset * 2 - lane)
   const nodeWidth = Math.max(1, Math.min(given.nodeWidth, inner))
   const columns = Math.max(1, Math.min(widest, Math.floor((inner + given.columnGap) / (nodeWidth + given.columnGap))))
@@ -230,9 +235,12 @@ export type TopologyRoute = {
   /** Where the arrow leaves the source card and where its head lands. */
   start: { x: number; y: number }
   tip: { x: number; y: number }
-  /** The caption reads bottom-to-top in the right-hand gutter. */
+  /** The caption is never rotated 90 degrees; kept false for readability (TSK-935). */
   rotate: boolean
-  maxWidth: number
+  /** True when the route travels through the side gutter (self-loop, return, or long-span). */
+  gutter: boolean
+  /** Distinct lane index within the side gutter, or null for direct row-to-row/terminal routes. */
+  laneIndex: number | null
 }
 
 export type TopologyPlan = {
@@ -264,57 +272,66 @@ type RouteDraft = {
   minTop?: number
   /** Where a caption in the right-hand gutter prefers to sit and how far it may slide. */
   lane?: { y: number; span: { top: number; bottom: number } }
-  /** Exact labels a gutter caption may shorten into; the description keeps them all. */
-  labels?: { outcomes: readonly string[]; destination: string | null }
   size: { width: number; height: number }
   /** Room a caption already keeps; only a caption that reads up the gutter sets it. */
   box?: CaptionBox
 }
 
-/** The nearest free centre for an upright caption on its own run, or nothing. */
-function gutterSpot(run: number, preferred: number, span: { top: number; bottom: number }, taken: readonly { top: number; bottom: number }[]): number | undefined {
-  const low = span.top + run / 2
-  const high = span.bottom - run / 2
-  const centre = high >= low ? Math.min(Math.max(preferred, low), high) : (span.top + span.bottom) / 2
-  const free = (value: number) => taken.every(item => value + run / 2 + captionGap <= item.top || value - run / 2 >= item.bottom + captionGap)
-  if (free(centre)) return centre
-  const edges: number[] = []
-  for (const item of taken) edges.push(item.top - captionGap - run / 2, item.bottom + captionGap + run / 2)
-  const fits = edges.filter(value => value >= low && value <= high && free(value))
-    .sort((a, b) => Math.abs(a - centre) - Math.abs(b - centre))
-  return fits[0]
+/** Check whether two axis-aligned boxes stay strictly disjoint with a gap. */
+function boxesClear(a: CaptionBox, b: CaptionBox, gap = captionGap): boolean {
+  return a.right + gap <= b.left || b.right + gap <= a.left || a.bottom + gap <= b.top || b.bottom + gap <= a.top
 }
 
 /**
- * Place the upright captions down the right-hand gutter. Each one keeps to the
- * run its own arrow draws; when the run is already taken, the visible text
- * shortens until the caption fits beside its neighbour instead of drifting away
- * from its arrow.
+ * Place horizontal captions in the right-hand gutter. Each route keeps its own
+ * lane track and a single-line box. If the span is crowded, the box moves to
+ * the nearest slot clear of its neighbours.
  */
-function placeGutter(drafts: RouteDraft[], touch: number): void {
-  const slack = (draft: RouteDraft) => draft.lane!.span.bottom - draft.lane!.span.top - draft.size.width
+function placeGutter(drafts: RouteDraft[], layout: TopologyLayout, touch: number): number {
+  const gutterLeft = layout.width - layout.metrics.inset - layout.metrics.laneWidth + captionInset
+  const gutterRight = layout.width - captionInset
+  const gutterAvail = Math.max(touch, gutterRight - gutterLeft)
+  const slack = (draft: RouteDraft) => (draft.lane!.span.bottom - draft.lane!.span.top) - draft.size.height
   const lane = drafts.filter(draft => draft.lane).sort((a, b) => slack(a) - slack(b) || a.lane!.y - b.lane!.y || (a.route.key < b.route.key ? -1 : 1))
-  const taken: { top: number; bottom: number }[] = []
+  const placed: CaptionBox[] = []
+  let maxBottom = layout.height
+
   for (const draft of lane) {
     const { span, y } = draft.lane!
-    const room = Math.max(0, span.bottom - span.top - captionGap * 2)
-    const labels = draft.labels!
-    let fitted = fitCaption(labels.outcomes, labels.destination, room, touch)
-    let spot = gutterSpot(fitted.run, y, span, taken)
-    for (let limit = fitted.limit - 2; spot === undefined && limit >= 4; limit -= 2) {
-      fitted = fitCaption(labels.outcomes, labels.destination, room, touch, limit)
-      spot = gutterSpot(fitted.run, y, span, taken)
+    const { width: w, height: h } = captionSize(draft.route.caption.text, gutterAvail, touch)
+    const left = Math.min(Math.max(draft.x - w / 2, gutterLeft), Math.max(gutterLeft, gutterRight - w))
+    const low = Math.max(captionInset, span.top)
+    const high = Math.max(low, span.bottom - h)
+    const preferredTop = Math.min(Math.max(y - h / 2, low), high)
+
+    const makeBox = (top: number): CaptionBox => ({ left, top, right: left + w, bottom: top + h })
+    const fits = (top: number) => top >= captionInset && placed.every(other => boxesClear(makeBox(top), other))
+
+    let chosenTop: number | undefined = fits(preferredTop) ? preferredTop : undefined
+    if (chosenTop === undefined) {
+      const candidates: number[] = []
+      for (const other of placed) {
+        candidates.push(other.top - captionGap - h, other.bottom + captionGap)
+      }
+      candidates.push(low, high)
+      const inSpan = candidates
+        .filter(top => top >= low && top <= high && fits(top))
+        .sort((a, b) => Math.abs(a - preferredTop) - Math.abs(b - preferredTop))
+      if (inSpan.length > 0) {
+        chosenTop = inSpan[0]
+      } else {
+        const anywhere = candidates
+          .filter(top => top >= captionInset && fits(top))
+          .sort((a, b) => Math.abs(a - preferredTop) - Math.abs(b - preferredTop))
+        chosenTop = anywhere[0] ?? (placed.reduce((max, b) => Math.max(max, b.bottom), captionInset) + captionGap)
+      }
     }
-    const centre = spot ?? (span.top + span.bottom) / 2
-    taken.push({ top: centre - fitted.run / 2, bottom: centre + fitted.run / 2 })
-    draft.route.caption = fitted.caption
-    draft.route.maxWidth = Math.max(fitted.run, draft.route.maxWidth)
-    draft.size = { width: fitted.run, height: draft.size.height }
-    draft.box = {
-      left: draft.x - draft.size.height / 2, top: centre - fitted.run / 2,
-      right: draft.x + draft.size.height / 2, bottom: centre + fitted.run / 2,
-    }
+    const box = makeBox(chosenTop)
+    placed.push(box)
+    maxBottom = Math.max(maxBottom, box.bottom + layout.metrics.inset)
+    draft.box = box
   }
+  return maxBottom
 }
 
 /** Width the caption text needs on one line. */
@@ -322,36 +339,33 @@ function captionRun(text: string): number {
   return Math.max(captionSidePad, Math.ceil(text.length * captionAdvance) + captionSidePad)
 }
 
-/** A caption at one visible-label limit, with the room its text occupies. */
-type FittedCaption = { caption: TransitionCaption; run: number; limit: number }
-
-function captionAt(outcomes: readonly string[], destination: string | null, limit: number, touch: number): FittedCaption {
-  const caption = transitionCaption(outcomes, destination, limit)
-  return { caption, run: Math.max(captionRun(caption.text), touch), limit }
-}
-
-/**
- * Keep a caption that reads up a short gutter run on its own arrow: the visible
- * text shortens to the room left, while `description` keeps every authored
- * label for the title and the accessible name.
- */
-function fitCaption(outcomes: readonly string[], destination: string | null, room: number, touch: number, from = 18): FittedCaption {
-  for (let limit = from; limit >= 4; limit -= 2) {
-    const fitted = captionAt(outcomes, destination, limit, touch)
-    if (fitted.run <= room) return fitted
-  }
-  return captionAt(outcomes, destination, 4, touch)
-}
-
-/** Reserve the room a caption needs at the given width limit and touch target. */
+/** Long captions keep one line; the view elides text beyond the reserved width. */
 function captionSize(text: string, limit: number, touch: number): { width: number; height: number } {
-  const natural = captionRun(text)
-  const width = Math.max(captionSidePad, Math.min(natural, Math.max(limit, captionSidePad)))
-  const lines = Math.max(1, Math.ceil(natural / width))
-  return { width: Math.max(width, touch), height: Math.max(lines * captionLineHeight + captionPad, touch) }
+  return {
+    width: Math.max(captionSidePad, Math.min(captionRun(text), limit), touch),
+    height: Math.max(captionLineHeight + captionPad, touch),
+  }
 }
 
-function routeDrafts(layout: TopologyLayout, input: TopologyPlanInput): RouteDraft[] {
+/** Assign non-overlapping vertical lane tracks to side-gutter routes via interval coloring. */
+function assignGutterLanes(intervals: readonly { key: string; top: number; bottom: number }[]): { lanes: Map<string, number>; count: number } {
+  const sorted = [...intervals].sort((a, b) => a.top - b.top || a.bottom - b.bottom || (a.key < b.key ? -1 : 1))
+  const ends: number[] = []
+  const lanes = new Map<string, number>()
+  for (const item of sorted) {
+    let index = ends.findIndex(end => end + captionGap <= item.top)
+    if (index < 0) {
+      index = ends.length
+      ends.push(item.bottom)
+    } else {
+      ends[index] = item.bottom
+    }
+    lanes.set(item.key, index)
+  }
+  return { lanes, count: ends.length }
+}
+
+function routeDrafts(layout: TopologyLayout, input: TopologyPlanInput): { drafts: RouteDraft[]; minHeight: number } {
   const { nodeWidth, nodeHeight, inset, laneWidth } = layout.metrics
   const touch = input.touchTarget ?? 0
   const innerLeft = inset
@@ -367,6 +381,25 @@ function routeDrafts(layout: TopologyLayout, input: TopologyPlanInput): RouteDra
   }
   const rowOf = new Map<string, number>()
   layout.rows.forEach((row, index) => row.ids.forEach(id => rowOf.set(id, index)))
+
+  // Pre-collect side-gutter routes (self-loops, returns, long spans) to assign distinct tracks.
+  const gutterIntervals: { key: string; top: number; bottom: number }[] = []
+  for (const [key, route] of grouped) {
+    const edge = route[0]
+    const from = layout.placements.get(edge.source)
+    if (!from) continue
+    const to = edge.target === null ? undefined : layout.placements.get(edge.target)
+    const row = rowOf.get(edge.source) ?? 0
+    if (to && rowOf.get(to.id) !== row + 1) {
+      const gapTop = from.y + nodeHeight
+      gutterIntervals.push({ key, top: Math.min(gapTop, to.y), bottom: Math.max(gapTop, to.y) })
+    }
+  }
+  const { lanes: gutterLanes, count: gutterLaneCount } = assignGutterLanes(gutterIntervals)
+  const trackStart = innerRight + 8
+  const trackEnd = Math.max(trackStart, layout.width - inset - 4)
+  const trackStep = gutterLaneCount > 1 ? Math.min(laneTrackPitch, (trackEnd - trackStart) / (gutterLaneCount - 1)) : 0
+
   const drafts: RouteDraft[] = []
   for (const [key, route] of grouped) {
     const edge = route[0]
@@ -381,7 +414,7 @@ function routeDrafts(layout: TopologyLayout, input: TopologyPlanInput): RouteDra
     const current = edge.source === input.selected
     const row = rowOf.get(edge.source) ?? 0
     const size = captionSize(caption.text, limit, touch)
-    const head = { key, source: edge.source, outcomes, current, caption, rotate: false, maxWidth: limit }
+    const head = { key, source: edge.source, outcomes, current, caption, rotate: false, gutter: false, laneIndex: null as number | null }
     const gapTop = from.y + nodeHeight
     const port = from.x + nodeWidth / 2
     if (!to) {
@@ -403,37 +436,31 @@ function routeDrafts(layout: TopologyLayout, input: TopologyPlanInput): RouteDra
           start: { x: port, y: gapTop }, tip: { x: x2, y: to.y } },
         x: (port + x2) / 2, row, size,
       })
-    } else if (to.id === from.id) {
-      // A block that returns to itself keeps its outcome beside its own card:
-      // the loop stays in the gutter, the caption reads next to it.
-      const laneX = layout.laneX ?? layout.width - inset / 2
-      const startY = gapTop + 10, endY = Math.max(4, to.y - 12)
-      drafts.push({
-        route: { ...head, target: edge.target, loop: true,
-          path: `M ${port} ${gapTop} V ${startY} H ${laneX} V ${endY} H ${port} V ${to.y}`,
-          start: { x: port, y: gapTop }, tip: { x: port, y: to.y } },
-        x: laneX, row, minTop: 16, size,
-      })
     } else {
-      // The arrow approaches the ports through row gaps instead of the middle of
-      // the cards between them; its caption reads up the same gutter.
-      const laneX = layout.laneX ?? layout.width - inset / 2
+      // Self-loops, return edges, and long-span jumps each get a dedicated
+      // track in the right-hand gutter with horizontal captions (no 90° rotation).
+      const laneIndex = gutterLanes.get(key) ?? 0
+      const laneX = Math.round(trackStart + laneIndex * trackStep)
       const x2 = to.x + nodeWidth / 2
-      const startY = gapTop + 10, endY = Math.max(4, to.y - 12)
+      const startOffset = 8 + (laneIndex % 4) * 5
+      const endOffset = 10 + (laneIndex % 4) * 5
+      const startY = gapTop + startOffset
+      const endY = Math.max(4, to.y - endOffset)
       const span = { top: Math.min(startY, endY), bottom: Math.max(startY, endY) }
-      const fitted = fitCaption(outcomes, destination, Math.max(0, span.bottom - span.top - captionGap * 2), touch)
+      const isSelf = to.id === from.id
       drafts.push({
-        route: { ...head, target: edge.target, rotate: true, caption: fitted.caption,
-          maxWidth: Math.max(fitted.run, layout.height - inset * 2), loop: to.depth <= from.depth,
+        route: {
+          ...head, target: edge.target, rotate: false, gutter: true, laneIndex,
+          loop: isSelf || to.depth <= from.depth,
           path: `M ${port} ${gapTop} V ${startY} H ${laneX} V ${endY} H ${x2} V ${to.y}`,
-          start: { x: port, y: gapTop }, tip: { x: x2, y: to.y } },
-        x: laneX, row, lane: { y: (startY + endY) / 2, span }, labels: { outcomes, destination },
-        size: { width: fitted.run, height: Math.max(captionLineHeight + captionPad, touch) },
+          start: { x: port, y: gapTop }, tip: { x: x2, y: to.y },
+        },
+        x: laneX, row, lane: { y: (startY + endY) / 2, span }, size,
       })
     }
   }
-  placeGutter(drafts, touch)
-  return drafts
+  const minHeight = placeGutter(drafts, layout, touch)
+  return { drafts, minHeight }
 }
 
 type CaptionBox = TopologyRoute["box"]
@@ -524,20 +551,20 @@ function assemble(layout: TopologyLayout, drafts: readonly RouteDraft[], geometr
  */
 export function planGraphTopology(input: TopologyPlanInput): TopologyPlan {
   const available = Math.max(input.available, topologyMetrics.nodeWidth + topologyMetrics.inset * 2)
-  // A caption turned upright is as wide as the control is tall, so the gutter
-  // that carries it takes the whole touch target.
+  // Horizontal gutter captions need room beside cards without rotating 90 degrees.
   const touch = input.touchTarget ?? 0
-  const laneWidth = Math.max(input.overrides?.laneWidth ?? topologyMetrics.laneWidth, touch > 0 ? touch + laneSidePad : 0)
-  const overrides = { ...input.overrides, laneWidth }
+  const preferredLane = Math.max(input.overrides?.laneWidth ?? topologyMetrics.laneWidth, touch > 0 ? Math.max(touch + laneSidePad, 88) : 84)
+  const overrides = { ...input.overrides, laneWidth: preferredLane }
   const first = layoutGraphTopology(input.nodes, input.edges, input.entry, available, overrides)
-  const drafts = routeDrafts(first, input)
-  const geometry = captionGeometry(first, drafts)
-  if (!geometry.extra.size) return assemble(first, drafts, geometry)
+  const firstRun = routeDrafts(first, input)
+  const geometry = captionGeometry(first, firstRun.drafts)
+  if (!geometry.extra.size) return assemble(first, firstRun.drafts, { ...geometry, height: Math.max(geometry.height, firstRun.minHeight) })
   // The reserved caption room outgrew the default gap: give those rows the
   // height their captions need and place once more against the final rows.
   const gaps: number[] = []
   for (const [row, room] of geometry.extra) gaps[row] = room
   const settled = layoutGraphTopology(input.nodes, input.edges, input.entry, available, overrides, gaps)
-  const settledDrafts = routeDrafts(settled, input)
-  return assemble(settled, settledDrafts, captionGeometry(settled, settledDrafts))
+  const settledRun = routeDrafts(settled, input)
+  const settledGeometry = captionGeometry(settled, settledRun.drafts)
+  return assemble(settled, settledRun.drafts, { ...settledGeometry, height: Math.max(settledGeometry.height, settledRun.minHeight) })
 }

@@ -1,0 +1,7 @@
+.file-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.file-picker-target { position: relative; }
+.file-picker-target input { position: absolute; inset: -1px; width: calc(100% + 2px); height: calc(100% + 2px); min-width: 44px; min-height: 44px; opacity: 0; cursor: pointer; }
+.file-picker-target:has(input:focus-visible) { outline: 2px solid var(--pui-focus); outline-offset: 2px; }
+.file-picker-target:has(input:disabled) { border-color: transparent; background: var(--pui-soft); color: var(--pui-muted); filter: none; cursor: not-allowed; }
+.file-picker-target input:disabled { cursor: not-allowed; }
+.file-picker-name { flex: 1 1 120px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
