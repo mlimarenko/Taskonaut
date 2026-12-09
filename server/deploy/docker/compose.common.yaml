@@ -12,6 +12,7 @@ services:
       PORT: "8787"
     volumes:
       - taskonaut-state:/data
+      - ./error-reporting-dsn:/run/taskonaut-error-reporting/dsn:ro
     restart: unless-stopped
     stop_grace_period: 300s
     healthcheck:

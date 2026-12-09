@@ -31,9 +31,9 @@ from taskonaut.security import Security
 
 TOKEN = "synthetic-connection-token-0001"
 PRIVATE_KEY = (
-    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "-----BEGIN FIXTURE KEY-----\n"
     "synthetic-fixture-key-material\n"
-    "-----END OPENSSH PRIVATE KEY-----\n"
+    "-----END FIXTURE KEY-----\n"
 )
 HOST_KEY = base64.b64encode(b"synthetic-host-key").decode()
 SSH = "20000000-0000-4000-8000-000000000001"

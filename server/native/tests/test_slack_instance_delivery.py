@@ -377,7 +377,7 @@ class SlackInstances(unittest.IsolatedAsyncioTestCase):
         row = self.connectors.instance(search)
         save_if_unchanged(
             self.store, self.security, search,
-            {"kind": "oauth", "id": AUTHOR, "access_token": "xoxp-synthetic-user",
+            {"kind": "oauth", "id": AUTHOR, "access_token": "xoxp-demo",
              "team_id": TEAM, "scope": "search:read"},
             row["label"], self.connectors.connection_revision(search), expected_generation=row["generation"],
         )
@@ -394,7 +394,7 @@ class SlackInstances(unittest.IsolatedAsyncioTestCase):
         row = self.connectors.instance(broken)
         save_if_unchanged(
             self.store, self.security, broken,
-            {"team_id": TEAM, "bot": {"access_token": "xoxb-synthetic", "team": {"id": TEAM}}},
+            {"team_id": TEAM, "bot": {"access_token": "xoxb-demo", "team": {"id": TEAM}}},
             row["label"], self.connectors.connection_revision(broken), expected_generation=row["generation"],
         )
         async with self.client() as client:
@@ -410,7 +410,7 @@ class SlackInstances(unittest.IsolatedAsyncioTestCase):
         row = self.connectors.instance(cleared)
         save_if_unchanged(
             self.store, self.security, cleared,
-            {"kind": "oauth", "access_token": "xoxp-synthetic-user", "team_id": TEAM,
+            {"kind": "oauth", "access_token": "xoxp-demo", "team_id": TEAM,
              "bot": {"app_id": APP_A, "bot_user_id": BOT_A, "team": {"id": TEAM}}},
             row["label"], self.connectors.connection_revision(cleared), expected_generation=row["generation"],
         )
@@ -424,7 +424,7 @@ class SlackInstances(unittest.IsolatedAsyncioTestCase):
         row = self.connectors.instance(search)
         save_if_unchanged(
             self.store, self.security, search,
-            {"kind": "oauth", "id": AUTHOR, "access_token": "xoxp-synthetic-user", "team_id": TEAM},
+            {"kind": "oauth", "id": AUTHOR, "access_token": "xoxp-demo", "team_id": TEAM},
             row["label"], self.connectors.connection_revision(search), expected_generation=row["generation"],
         )
         async with self.client() as client:

@@ -19,45 +19,54 @@
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="./server/docs/assets/native/home.png">
-    <img src="./server/docs/assets/native/home.gif" width="1180" alt="A tour of Taskonaut: a new chat with a selected process, the three connected accounts it may use, the process list, and the visual flow constructor with its agent, decision, condition and gate steps, their transitions, the route list and the block palette.">
+    <img src="./server/docs/assets/native/home.gif" width="1180" alt="Taskonaut new chat with the process selector and the workspace sidebar.">
   </picture>
   <br>
-  <sub>An illustrative tour of the current UI. Labels are anonymized; it shows no client data, credentials or external links.</sub>
+  <sub>Current UI with anonymized data.</sub>
 </p>
 
-Taskonaut is one place to ask for work that touches code, repositories, issue
-trackers, chat, search and infrastructure. The agent plans in a visible process,
-runs inside an isolated workspace, and uses only the accounts and tools you
-explicitly connect. A turn survives process restarts because Temporal owns its
-execution, not the browser tab.
+Taskonaut is one place for work that touches code, repositories, issue trackers,
+chat, search and infrastructure. The agent plans in a visible process, runs in an
+isolated workspace and uses only the connections you select. Temporal owns
+execution, so a turn survives restarts and browser closure.
 
-It is built for teams that want useful automation without handing an agent a
-blank cheque: every connection is a named grant, every write can require an
-explicit effect, and every reviewed delivery has an explicit acceptance policy:
-a host merge only after independent review, or an external owner decision.
+Every connection is a named grant with scope and write policy. Reviewed delivery
+checks the exact merge-request head; an independent reviewer accepts it or the
+owner decides. Deployment is a separate operation.
 
-## ✨ Why teams use Taskonaut
+## Describe a process in steps
 
-- **One workspace, not a pile of tabs.** Code, GitLab/GitHub, YouTrack, Slack,
-  SonarQube, search and infrastructure share one conversation and one run history.
-- **A visual flow constructor.** Build a process from agent, condition, wait,
-  connector and workspace blocks; publish an immutable revision and pin it per chat.
-- **Durable by design.** Temporal keeps the turn, its steps and its external
-  effects recoverable across restarts, redeploys and slow providers.
-- **Access you can explain.** A provider is not an account. Each connection is a
-  named instance with its own scope, read-only flag, write consent and exclusions.
-- **Real computers when needed.** Prepared Docker, Kubernetes or Lambda workspaces
-  give the agent a shell, files and a desktop without exposing your host.
-- **Reviewed delivery.** An independent reviewer records technical and product
-  judgments; CI and provider evidence are read at the exact merge-request head.
-  The host merges only that reviewed head. An owner policy can require an external
-  human decision instead, and the merge request waits for it.
-- **Models and channels stay pluggable.** LiteLLM routes provide models; the same
+The process constructor is the core of Taskonaut. Describe the work in steps,
+connect each outcome to the next step or an end, publish an immutable revision and
+run it from a chat, an API call, a webhook or a schedule. Temporal owns the run, so
+it reaches a result, a blocked reason or a failure even when a provider is slow or
+the browser closes.
+
+Examples: a chat turn with visible steps; a nightly log review that opens one issue;
+a pipeline watcher that retries after a fix; a webhook checklist; a queue latency
+check; a post-release report.
+
+## Why teams use Taskonaut
+
+- **One workspace.** Code, GitLab/GitHub, YouTrack, Slack, SonarQube, search and
+  infrastructure share one conversation and run history.
+- **Visual processes.** Build a graph from agent, condition, wait, connector and
+  workspace blocks; publish an immutable revision and pin it per chat.
+- **Durable execution.** Temporal keeps the turn, its steps and external effects
+  recoverable across restarts and slow providers.
+- **Explicit access.** One provider can have several named accounts. Each connection
+  has its own scope, read-only flag, write consent and tool exclusions.
+- **Isolated computers.** Docker, Kubernetes or Lambda runners provide a shell,
+  files and optionally a desktop without exposing the host.
+- **Reviewed delivery.** An independent reviewer checks technical and product
+  judgments at the exact head. The host merges only that head or waits for an
+  owner decision.
+- **Pluggable models and channels.** LiteLLM routes provide models; the same
   workspace is reachable from the web UI, Slack, Telegram, the API and schedules.
 
-## 🚀 Quick start
+## Quick start
 
-Install a published release with one command:
+Install a published release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/v0.0.4/server/deploy/docker/install.sh | sh -s -- --version 0.0.4
@@ -65,35 +74,31 @@ curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/v0.0.4/server/
 
 The installer asks for the model gateway URL, key, model and public origin,
 verifies the release bundle's SHA-256, and starts Taskonaut with PostgreSQL,
-S3-compatible object storage and Temporal in one Compose project. Pass the same
-values as options for an unattended install; `sh install.sh --help` lists them.
+S3-compatible object storage and Temporal in one Compose project.
 
-To use an existing database, object storage or Temporal service, run the helper
-from a source checkout instead:
+To use existing services, run the helper from a source checkout:
 
 ```sh
 cd server/deploy/docker
 sh taskonaut.sh up
 ```
 
-For the split API/coordinator/broker/worker topology:
+Split API/coordinator/broker/worker topology:
 
 ```sh
 TASKONAUT_INSTALL_TOPOLOGY=split sh taskonaut.sh up
 ```
 
-The helper validates the `.env`, waits for service health and, in split mode, the
-activation job. Follow the [installation guide](./server/deploy/docker/README.md)
-for the required database, object storage, Temporal, inference and runner values.
+The helper validates `.env`, waits for service health and, in split mode, the
+activation job. See the [installation guide](./server/deploy/docker/README.md) for
+database, object storage, Temporal, inference and runner values.
 
-A fresh v1 installation starts from dedicated database schemas and a private
-bucket; it does not migrate data or configuration from an older product. Future
-maintenance upgrades preserve protected installation state and require the
-documented stopped/drained runtime. A public release contains the source and
-[release notes](./CHANGELOG.md); build its image from the selected release using
-the Docker guide.
+A fresh v1 installation starts from dedicated schemas and a private bucket. It
+does not migrate data or configuration from an older product. Maintenance upgrades
+preserve protected installation state and require the documented stopped/drained
+runtime. Release notes are in [CHANGELOG.md](./CHANGELOG.md).
 
-Development, with Python 3.13, uv, Node.js and npm:
+Development with Python 3.13, uv, Node.js and npm:
 
 ```sh
 uv sync --frozen --group server-dev
@@ -102,9 +107,9 @@ uv run --no-sync --directory server taskonaut dev --port 8787
 
 Open `http://127.0.0.1:8787`. Local chat needs `LITELLM_API_BASE`,
 `LITELLM_API_KEY` and `TASKONAUT_MODEL` for an alias available to that key. Set
-`WORKSPACE_PASSWORD` privately to create the local administrator on first start.
+`WORKSPACE_PASSWORD` privately to create the local administrator.
 
-## 🧭 A small example
+## Example
 
 ```text
 Fix the open SonarQube findings in example-app,
@@ -114,16 +119,16 @@ open a merge request, and keep the change within the application code.
 Taskonaut reads the Sonar report, confirms the repository and base SHA, plans the
 change, creates a branch through GitLab, opens one merge request, waits for its
 `merge_request_event` pipeline, and submits the exact head for review. The chat
-shows the merge-request link and the acceptance state. A blocked result names the
-missing evidence or the provider error instead of claiming success.
+shows the merge-request link and acceptance state. A blocked result names the
+missing evidence or provider error.
 
-More examples: [connect a service](./docs/en/CONNECTORS.md), [run a goal and a
-reviewed delivery](./docs/en/QUICKSTART.md), [operate an installation](./docs/en/OPERATIONS.md).
+More: [workspace tour](./docs/en/UI-TOUR.md), [connect a service](./docs/en/CONNECTORS.md),
+[run a goal and a reviewed delivery](./docs/en/QUICKSTART.md), [operate an installation](./docs/en/OPERATIONS.md).
 
-## 🔌 Connect what you already use
+## Connect what you already use
 
-Taskonaut ships with fourteen connectors. Each one is a named account with its
-own scope and write policy:
+Taskonaut ships with fourteen connectors. Each is a named account with scope and
+write policy:
 
 | Connector | What it is for | Access |
 | --- | --- | --- |
@@ -142,17 +147,17 @@ own scope and write policy:
 | **Kubernetes** | Namespace, workload and event reads; approved actions | Namespace scope |
 | **HTTP API** | One reviewed HTTP endpoint | Fixed path prefix; not a general fetcher |
 
-Connections are configured in **Settings → Connections** and selected for a chat.
-Each connection is a named account with a finite operation catalog; an operation
-outside it is refused before dispatch, and writes stay off until the grant allows
-them. Full model: [CONNECTORS.md](./docs/en/CONNECTORS.md).
+Configure connections in **Settings → Connections** and select them per chat. An
+operation outside the connector catalog is refused before dispatch; writes require
+a grant. Full model: [CONNECTORS.md](./docs/en/CONNECTORS.md).
 
-## 📚 Documentation
+## Documentation
 
 | Topic | English | Русский |
 | --- | --- | --- |
 | Product overview and doc map | [docs/en/README.md](./docs/en/README.md) | [docs/ru/README.md](./docs/ru/README.md) |
 | Install, first chat, first delivery | [QUICKSTART.md](./docs/en/QUICKSTART.md) | [QUICKSTART.md](./docs/ru/QUICKSTART.md) |
+| Workspace tour and 15-minute demo | [UI-TOUR.md](./docs/en/UI-TOUR.md) | [UI-TOUR.md](./docs/ru/UI-TOUR.md) |
 | Connect and configure services | [CONNECTORS.md](./docs/en/CONNECTORS.md) | [CONNECTORS.md](./docs/ru/CONNECTORS.md) |
 | Build a flow: blocks and examples | [FLOWS.md](./docs/en/FLOWS.md) | [FLOWS.md](./docs/ru/FLOWS.md) |
 | Deploy, upgrade, back up, recover | [OPERATIONS.md](./docs/en/OPERATIONS.md) | [OPERATIONS.md](./docs/ru/OPERATIONS.md) |
@@ -160,16 +165,16 @@ them. Full model: [CONNECTORS.md](./docs/en/CONNECTORS.md).
 | Execution and storage model | [ARCHITECTURE.md](./docs/en/ARCHITECTURE.md) | [ARCHITECTURE.md](./docs/ru/ARCHITECTURE.md) |
 | Deep technical reference | [server/docs/README.md](./server/docs/README.md) | — |
 
-## 🛠️ Develop
+## Develop
 
 Use the repository root for `uv`, Node.js and npm. The dev command starts its own
-local Temporal server. Separate API and worker processes are described in the
+local Temporal server. Separate API and worker processes are in the
 [usage guide](./server/docs/usage.md#separate-api-and-workers-standalone-installations).
 
 See [contributing](./CONTRIBUTING.md), [security](./SECURITY.md),
 [provenance](./PROVENANCE.md), [license](./LICENSE) and [notices](./NOTICE).
 
-## 📄 License
+## License
 
 Apache License 2.0. Taskonaut includes third-party components under their own
 licenses; see [NOTICE](./NOTICE) and the generated notices beside the web build.

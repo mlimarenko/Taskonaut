@@ -18,9 +18,9 @@ from taskonaut.connector_effects import MANUAL_RECONCILIATION_OPERATIONS, OPERAT
 
 TOKEN = "fixture-token-value"
 PRIVATE_KEY = (
-    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "-----BEGIN FIXTURE KEY-----\n"
     "fixture-private-key-material\n"
-    "-----END OPENSSH PRIVATE KEY-----\n"
+    "-----END FIXTURE KEY-----\n"
 )
 HOST_KEY = base64.b64encode(b"fixture-host-key").decode()
 BODY_MARKER = "fixture-request-body"

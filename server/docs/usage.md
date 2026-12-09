@@ -405,9 +405,10 @@ apply. **Stop** remains available. Failed turns do not restart automatically.
 
 ## Settings and administration
 
-Open **Settings** for General, Skills, Automations, Connections and Secrets.
-Administrators also see **Users**, **Sign-in**, **Performance** and **Spend &
-usage**. To edit an agent graph, use **Processes** in the sidebar.
+Open **Settings** for General, Appearance, Skills, Automations, Connections and
+Secrets. Administrators also see **Users**, **Sign-in**, **Performance** and
+**Spend & usage**; the settings overview also shows the Lens export status. To
+edit an agent graph, use **Processes** in the sidebar.
 
 - **General:** save your message-delivery and connection preferences. **Queue next**
   waits for the current task; **Send now** delivers input as soon as the run can

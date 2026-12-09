@@ -9,6 +9,7 @@ User-facing guides in two languages: [English](../../docs/en/README.md) · [Ру
 | Guide | Purpose |
 | --- | --- |
 | [Using Taskonaut](usage.md) | Chat, [goal commands](usage.md#goals), files, connected accounts and task channels |
+| [Workspace tour](../../docs/en/UI-TOUR.md) | Screen-by-screen UI map and a 15-minute demo path |
 | [Architecture](architecture.md) | Execution ownership, service roles and storage boundaries |
 | [Docker installation](../deploy/docker/README.md) | Fresh installation, roles and upgrades; [prepare a runner](../../images/runner/README.md) for a computer |
 | [Deployment contract](pydantic-deployment.md) | Runtime configuration, schema receipts and maintenance interfaces |

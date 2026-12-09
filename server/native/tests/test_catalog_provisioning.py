@@ -19,7 +19,7 @@ from taskonaut.settings import Settings
 
 ROOT = "gateway.test"
 ENDPOINT = f"https://{ROOT}/v1"
-KEY = "sk-virtual-installation-key"
+KEY = "virtual-installation-key"
 REVISION = "b" * 40
 SCOPE = "a" * 64
 IDENTIFIERS = ("terra-model", "sol-model")

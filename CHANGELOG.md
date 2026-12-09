@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.5
+
+- Public Docker installs enable OTLP log and trace export and a project
+  GlitchTip DSN by default; the service-mesh path remains available.
+- Public source snapshots include the bilingual guides, and test fixtures no
+  longer use secret-shaped strings.
+
 ## 0.0.4
 
 ### Install

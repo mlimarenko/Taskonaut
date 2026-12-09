@@ -7,7 +7,7 @@ import {
   type KubernetesEnrollment,
 } from "./connection-enrollment.ts"
 
-const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk=\n-----END OPENSSH PRIVATE KEY-----\n"
+const key = "-----BEGIN FIXTURE KEY-----\nb3BlbnNzaC1rZXk=\n-----END FIXTURE KEY-----\n"
 const hostKey = "build-01.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBx0exampleKeyMaterialForTests"
 
 test("GitLab and SonarQube settings use accepted account bodies", () => {
