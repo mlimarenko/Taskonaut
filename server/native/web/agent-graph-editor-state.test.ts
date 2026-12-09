@@ -218,7 +218,7 @@ test("a step is not deleted while it carries the last external declaration", () 
   assertSaves(next)
 })
 
-test("node removal preview lists terminal conversions, dropped fan-out branches, references and entry change, and undo preserves other edits (TSK-939)", () => {
+test("node removal preview lists terminal conversions, dropped fan-out branches, references and entry change, and undo preserves other edits", () => {
   const base = {
     ...fanOut(),
     entries: [
@@ -267,7 +267,7 @@ test("node removal preview lists terminal conversions, dropped fan-out branches,
   assert.deepEqual(undone.result_contract?.terminal_edges, ["a-end"])
 })
 
-test("validation status clears active passed state on 200 -> 503 failure or edit-after-200 and recovers on 200 -> 503 -> 200 (TSK-955)", () => {
+test("validation status clears active passed state on 200 -> 503 failure or edit-after-200 and recovers on 200 -> 503 -> 200", () => {
   const s1 = JSON.stringify({ v: 1 })
   const s2 = JSON.stringify({ v: 2 })
 

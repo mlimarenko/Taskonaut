@@ -44,6 +44,8 @@ from .agent_graph_contracts import (
     GraphDraft,
     GraphNode,
     GraphParameterRefusal,
+    GraphPinnedEntry,
+    GraphPinnedRevision,
     GraphPortable,
     GraphPublication,
     GraphReference,
@@ -86,6 +88,8 @@ from .agent_graph_models import (
     AgentGraphDefault,
     AgentGraphDraft,
     AgentGraphInvocation,
+    AgentGraphPublication,
+    AgentGraphPublicationRow,
     AgentGraphReservation,
     AgentGraphRevision,
     AgentGraphRun,
@@ -125,8 +129,15 @@ REWORK_STOP_REASONS = frozenset({
 })
 
 
+GraphBudgetResource = Literal["model_steps", "other"]
+
+
 class GraphBudgetExceeded(PermissionError):
     """A finite admitted allowance cannot authorize another graph dispatch."""
+
+    def __init__(self, message: str, *, resource: GraphBudgetResource = "other") -> None:
+        super().__init__(message)
+        self.resource = resource
 
 
 def _persisted_object(serialized: str | bytes) -> dict[str, Any]:
@@ -350,6 +361,7 @@ class AgentGraphs:
         if nested:
             raise HTTPException(422, "A DAG cannot run as a nested subworkflow.")
         from app.capabilities import descriptor_for
+        from app.connectors import CONTEXT_OPERATIONS
 
         if definition.result_contract is not None:
             raise HTTPException(422, "DAG result contracts are not supported.")
@@ -363,13 +375,26 @@ class AgentGraphs:
                     raise HTTPException(422, "DAG agent context is not supported.")
                 for tool in node.tools:
                     if tool.kind == "builtin":
-                        if tool.name not in {"graph_write_file", "graph_read_file"}:
+                        if tool.name not in {"graph_write_file", "graph_read_file", "search_tools"}:
                             raise HTTPException(422, "This builtin is not safe for DAG execution.")
                         continue
                     descriptor = descriptor_for(tool.operation)
                     if (tool.grant_id is None or descriptor is None
                             or descriptor.effect != "read" or descriptor.remote_inference):
                         raise HTTPException(422, "DAG connectors require a pinned read-only operation.")
+            elif isinstance(node, DeterministicNode):
+                if node.operation in CONTEXT_OPERATIONS:
+                    raise HTTPException(422, "DAG deterministic nodes do not support context collection.")
+                descriptor = descriptor_for(node.operation)
+                if (descriptor is None or descriptor.effect != "read"
+                        or descriptor.remote_inference):
+                    raise HTTPException(
+                        422, "DAG deterministic nodes require a pinned read-only operation without remote inference.",
+                    )
+                if any(need.node_id == node.id and need.artifact_ids for need in definition.needs):
+                    raise HTTPException(
+                        422, "A DAG deterministic node cannot receive artifact inputs as provider arguments.",
+                    )
             elif isinstance(node, DecisionNode):
                 if not any(
                     isinstance(gate, EvidenceGateNode) and node.id in gate.deciders
@@ -379,8 +404,8 @@ class AgentGraphs:
             elif not isinstance(node, (ConditionNode, EvidenceGateNode)):
                 raise HTTPException(422, "This node kind is not supported in a DAG.")
 
-    def validate(self, definition: AgentGraphDefinition, actor: User) -> None:
-        self.validate_pinned(definition, actor)
+    def validate(self, definition: AgentGraphDefinition, actor: User, *, authoring: bool = False) -> None:
+        self._validate_node_policies(definition, actor, retained_draft_models={}, authoring=authoring)
         self._validate_planfix_entries(definition)
         self._validate_references(definition)
 
@@ -463,7 +488,7 @@ class AgentGraphs:
         """Recheck current authority for a reply to an already admitted run."""
         self._validate_node_policies(definition, actor, retained_draft_models={})
 
-    def _validate_decision_route(self, node: DecisionNode, actor: User) -> None:
+    def _validate_decision_route(self, node: DecisionNode, actor: User, *, selecting: bool = False) -> None:
         from .product_inference import InferenceAdmissionError
 
         service = self.database.product_inference
@@ -472,12 +497,15 @@ class AgentGraphs:
         try:
             route = self.database.settings.route_for(node.selection.model)
             route.authorize(actor.role)
+            if selecting:
+                route.require_selectable()
             service.decision_bound(route)
         except (ValueError, PermissionError, InferenceAdmissionError) as error:
             raise HTTPException(422, str(error)) from None
 
     def _validate_node_policies(
         self, definition: AgentGraphDefinition, actor: User, *, retained_draft_models: dict[str, ModelSelection],
+        authoring: bool = False,
     ) -> None:
         from app.connectors import TOOLS as CANONICAL_TOOLS
         from app.piping_mcp import MCP_OPERATION
@@ -509,8 +537,18 @@ class AgentGraphs:
 
                     validate_predicate(node.predicate)
                 if isinstance(node, DecisionNode):
-                    self._validate_decision_route(node, actor)
+                    self._validate_decision_route(
+                        node, actor, selecting=authoring and retained_draft_models.get(node.id) != node.selection,
+                    )
                 if isinstance(node, AgentNode):
+                    budget = getattr(self.database.settings, "inference_budget", None)
+                    if (
+                        budget is not None and node.limits.context_tokens is not None
+                        and node.limits.context_tokens > budget.max_input_tokens
+                    ):
+                        raise ValueError(
+                            "An agent step context window may not exceed the standing input bound."
+                        )
                     try:
                         route = self.database.settings.route_for(node.selection.model)
                     except ValueError:
@@ -520,6 +558,8 @@ class AgentGraphs:
                             raise
                     else:
                         route.authorize(actor.role)
+                        if authoring and retained_draft_models.get(node.id) != node.selection:
+                            route.require_selectable()
                         validate_selection(route, node.selection)
                         resolved_models[node.id] = (route.transport, route.model)
                     for tool in node.tools:
@@ -581,7 +621,7 @@ class AgentGraphs:
         async with self.transaction(transaction) as db:
             await self.lock_selection(db)
             if expected == 0:
-                self.validate(definition, actor)
+                self.validate(definition, actor, authoring=True)
                 if await db.get(AgentGraphDraft, definition.id):
                     raise HTTPException(409, "Graph already exists.")
                 row = AgentGraphDraft(id=definition.id, version=1, definition=serialized)
@@ -594,8 +634,8 @@ class AgentGraphs:
                     raise HTTPException(409, "The graph draft changed; reload before saving.")
                 original = AgentGraphDefinition.model_validate_json(saved)
                 self._validate_node_policies(definition, actor, retained_draft_models={
-                    node.id: node.selection for node in original.nodes if isinstance(node, AgentNode)
-                })
+                    node.id: node.selection for node in original.nodes if isinstance(node, AgentNode | DecisionNode)
+                }, authoring=True)
                 self._validate_references(definition)
                 changed = await db.scalar(
                     update(AgentGraphDraft)
@@ -641,26 +681,56 @@ class AgentGraphs:
                 raise HTTPException(409, "The graph draft changed; reload before publishing.")
             definition = AgentGraphDefinition.model_validate_json(row.definition)
             self.validate_execution_support(definition)
-            self.validate(definition, actor)
+            self.validate(definition, actor, authoring=True)
             for node in definition.nodes:
                 if isinstance(node, EvidenceGateNode) and node.rework and node.rework.return_process:
                     await configured_return(db, self.database, node)
             await self.confirm_models(definition, actor)
-            revision = (await db.scalar(
-                select(func.max(AgentGraphRevision.revision)).where(AgentGraphRevision.graph_id == identity)
-            ) or 0) + 1
-            publication = AgentGraphRevision(
-                graph_id=identity,
-                revision=revision,
-                definition=row.definition,
-                digest=_persisted_digest(row.definition),
-                author_id=actor.id,
-                created_at=now(),
-            )
-            db.add(publication)
+            await self.retain_fixed_pins(db, definition)
+            current = await db.get(AgentGraphPublication, identity)
+            revision = (current.revision if current is not None else 0) + 1
+            digest = _persisted_digest(row.definition)
+            created_at = now()
+            if current is None:
+                db.add(AgentGraphPublication(
+                    graph_id=identity,
+                    revision=revision,
+                    definition=row.definition,
+                    digest=digest,
+                    author_id=actor.id,
+                    created_at=created_at,
+                    published=True,
+                ))
+            else:
+                # The advisory lock serializes publishers; the revision guard
+                # keeps a replaced row from being overwritten by a stale writer.
+                replaced = await db.scalar(
+                    update(AgentGraphPublication)
+                    .where(
+                        AgentGraphPublication.graph_id == identity,
+                        AgentGraphPublication.revision == current.revision,
+                    )
+                    .values(
+                        revision=revision,
+                        definition=row.definition,
+                        digest=digest,
+                        author_id=actor.id,
+                        created_at=created_at,
+                        published=True,
+                    )
+                    .returning(AgentGraphPublication.graph_id)
+                )
+                if replaced is None:
+                    raise HTTPException(409, "The graph publication changed; reload before publishing.")
             row.published_revision = revision
             await db.flush()
-            return self.publication(publication)
+            return GraphPublication(
+                graph=GraphReference(id=identity, revision=revision),
+                digest=digest,
+                definition=definition,
+                author_id=actor.id,
+                created_at=created_at,
+            )
 
     async def unpublish(self, identity: str, expected: int) -> GraphDraft:
         async with self.database.sessions.begin() as db:
@@ -679,7 +749,24 @@ class AgentGraphs:
                 if await db.get(AgentGraphDraft, identity) is None:
                     raise HTTPException(404, "Graph not found.")
                 raise HTTPException(409, "Graph is unpublished or changed; reload the draft.")
+            publication = await db.get(AgentGraphPublication, identity)
+            if publication is not None:
+                publication.published = False
             return self.draft(row)
+
+    async def set_catalog_presence(self, identity: str, revision: int, listed: bool) -> None:
+        """Change discovery without changing the execution authority of an existing pin."""
+        async with self.database.sessions.begin() as db:
+            await self.lock_selection(db)
+            publication = await self.current(db, identity)
+            if publication is None:
+                raise HTTPException(404, "Published graph not found.")
+            if publication.revision != revision:
+                raise HTTPException(409, "The current graph publication changed.")
+            default = await db.get(AgentGraphDefault, "workspace")
+            if not listed and default is not None and default.graph_id == identity:
+                raise HTTPException(409, "The workspace default must be listed in the catalog.")
+            publication.listed = listed
 
     async def retire(self, identity: str) -> None:
         async with self.database.sessions.begin() as db:
@@ -704,14 +791,10 @@ class AgentGraphs:
                 ).where(AgentGraphAdmission.graph_id == identity, AgentGraphRun.state == "active").limit(1)
             ):
                 raise HTTPException(409, "A graph with an active run cannot be retired.")
-            for revision in await db.scalars(
-                select(AgentGraphRevision).join(
-                    AgentGraphDraft,
-                    (AgentGraphDraft.id == AgentGraphRevision.graph_id)
-                    & (AgentGraphDraft.published_revision == AgentGraphRevision.revision),
-                )
+            for other in await db.scalars(
+                select(AgentGraphPublication).where(AgentGraphPublication.published.is_(True))
             ):
-                definition = _persisted_manifest(revision.definition)
+                definition = _persisted_manifest(other.definition)
                 if definition.retired:
                     continue
                 for node in definition.nodes:
@@ -725,9 +808,12 @@ class AgentGraphs:
             row.definition = definition.model_dump_json()
             row.version += 1
             row.published_revision = None
+            publication = await db.get(AgentGraphPublication, identity)
+            if publication is not None:
+                publication.published = False
 
     @staticmethod
-    def publication(row: AgentGraphRevision) -> GraphPublication:
+    def publication(row: AgentGraphPublicationRow) -> GraphPublication:
         return GraphPublication(
             graph=GraphReference(id=row.graph_id, revision=row.revision),
             digest=row.digest,
@@ -736,33 +822,209 @@ class AgentGraphs:
             created_at=row.created_at,
         )
 
-    async def published(self, db: AsyncSession, reference: GraphReference) -> AgentGraphRevision:
-        row = await db.get(AgentGraphRevision, (reference.id, reference.revision))
-        if row is None:
-            raise HTTPException(422, "Select an existing published graph revision.")
+    @staticmethod
+    def pinned_revision(
+        row: AgentGraphPublicationRow, definition: AgentGraphDefinition | None = None,
+    ) -> GraphPinnedRevision:
+        """Project one exact pin's dialog entry without its executable body."""
+        value = definition or AgentGraphDefinition.model_validate_json(row.definition)
+        entry = value.node(value.entry_node_id)
+        selection = entry.selection if isinstance(entry, AgentNode | DecisionNode) else None
+        return GraphPinnedRevision(
+            graph=GraphReference(id=row.graph_id, revision=row.revision),
+            name=value.name,
+            entry=GraphPinnedEntry(
+                id=entry.id, label=entry.label, kind=entry.kind, selection=selection,
+            ),
+            allow_entry_override=value.allow_entry_override,
+        )
+
+    async def executable_pinned_revision(
+        self, db: AsyncSession, reference: GraphReference,
+    ) -> GraphPinnedRevision | None:
+        """Project an exact current-or-retained pin only when it can still run.
+
+        The caller already authorized this reference through an existing
+        session or automation. This adds no discovery path: an arbitrary,
+        retired or internal revision yields ``None`` and keeps the consumer's
+        existing unavailable state.
+        """
+        try:
+            row = await self.executable(db, reference)
+        except (HTTPException, PermissionError):
+            return None
+        return self.pinned_revision(row)
+
+    async def current(self, db: AsyncSession, graph_id: str) -> AgentGraphPublication | None:
+        row = await db.get(AgentGraphPublication, graph_id)
+        return row if row is not None and row.published else None
+
+    async def published(self, db: AsyncSession, reference: GraphReference) -> AgentGraphPublication:
+        """Resolve the one current publication; never a superseded revision."""
+        row = await db.get(AgentGraphPublication, reference.id)
+        if row is None or not row.published or row.revision != reference.revision:
+            raise HTTPException(422, "Select the current published graph revision.")
         _persisted_manifest(row.definition)
         if _persisted_digest(row.definition) != row.digest:
             raise PermissionError("The published graph content does not match its immutable digest.")
         return row
 
-    async def available(self, db: AsyncSession, reference: GraphReference, *, trusted: bool = False) -> AgentGraphRevision:
+    async def retained(self, db: AsyncSession, reference: GraphReference) -> AgentGraphPublicationRow:
+        """Resolve an exact execution pin, current or retained, never the new head.
+
+        A stale reference is refused rather than silently repointed at the
+        current publication.
+        """
+        current = await db.get(AgentGraphPublication, reference.id)
+        if current is not None and current.published and current.revision == reference.revision:
+            row: AgentGraphPublicationRow = current
+        else:
+            retained = await db.get(AgentGraphRevision, (reference.id, reference.revision))
+            if retained is None:
+                raise HTTPException(422, "This pinned graph revision is not available.")
+            row = retained
+        _persisted_manifest(row.definition)
+        if _persisted_digest(row.definition) != row.digest:
+            raise PermissionError("The published graph content does not match its immutable digest.")
+        return row
+
+    async def retain(self, db: AsyncSession, reference: GraphReference) -> AgentGraphPublicationRow:
+        """Keep the exact bytes of a durable exact pin before its head changes.
+
+        Publish never backfills its own superseded revision. A fixed session,
+        workspace, automation or dependency pin calls this once when it becomes
+        durable, so a later publish cannot make the pin unresolvable. The call is
+        idempotent and never rewrites an existing retained row.
+        """
+        await self.lock_selection(db)
+        existing = await db.get(AgentGraphRevision, (reference.id, reference.revision))
+        if existing is not None:
+            _persisted_manifest(existing.definition)
+            if _persisted_digest(existing.definition) != existing.digest:
+                raise PermissionError("The retained graph content does not match its immutable digest.")
+            return existing
+        current = await db.get(AgentGraphPublication, reference.id)
+        if current is None or not current.published or current.revision != reference.revision:
+            raise HTTPException(422, "This pinned graph revision is not available.")
+        _persisted_manifest(current.definition)
+        if _persisted_digest(current.definition) != current.digest:
+            raise PermissionError("The published graph content does not match its immutable digest.")
+        db.add(AgentGraphRevision(
+            graph_id=current.graph_id,
+            revision=current.revision,
+            definition=current.definition,
+            digest=current.digest,
+            author_id=current.author_id,
+            created_at=current.created_at,
+        ))
+        await db.flush()
+        return current
+
+    async def retain_fixed_pins(
+        self, db: AsyncSession, definition: AgentGraphDefinition, *,
+        reachable: set[str] | None = None,
+    ) -> None:
+        """Retain fixed dependency pins for the reachable part of a publication.
+
+        Publish passes no ``reachable`` set and retains every exact reference.
+        Admission passes the closure selected for its entry, so an unrelated
+        entry's subworkflow never blocks the dialog.
+        """
+        references: dict[tuple[str, int], GraphReference] = {}
+        for node in definition.nodes:
+            if reachable is not None and node.id not in reachable:
+                continue
+            if isinstance(node, SubworkflowNode) and node.revision is not None:
+                references[(node.graph_id, node.revision)] = GraphReference(
+                    id=node.graph_id, revision=node.revision,
+                )
+            if isinstance(node, EvidenceGateNode):
+                if node.delivery is not None and not node.delivery.follow_latest:
+                    delivery = node.delivery
+                    references[(delivery.process_id, delivery.process_revision)] = GraphReference(
+                        id=delivery.process_id, revision=delivery.process_revision,
+                    )
+                if node.rework is not None and node.rework.return_process is not None:
+                    process = node.rework.return_process
+                    references[(process.id, process.revision)] = process
+        for reference in references.values():
+            await self.retain(db, reference)
+
+    async def retain_admitted(self, db: AsyncSession, revision: AgentGraphPublicationRow) -> None:
+        """Keep the original publication behind an accepted admission.
+
+        The admission manifest is the effective manifest (it may carry an entry
+        override), so a later `inherited`/pending lookup needs the original
+        publication bytes to recover the graph's own entry selection. Only a
+        real persisted current publication is copied; a detached fixture or an
+        already-retained historical row adds nothing.
+        """
+        if isinstance(revision, AgentGraphRevision):
+            return
+        existing = await db.get(AgentGraphRevision, (revision.graph_id, revision.revision))
+        if existing is not None:
+            return
+        current = await db.get(AgentGraphPublication, revision.graph_id)
+        if current is None or current.revision != revision.revision:
+            return
+        # ``revision`` is the exact row already resolved and digest-checked by
+        # admission; copy it rather than re-reading the mutable head.
+        definition = revision.definition
+        if not isinstance(definition, str):
+            definition = (
+                definition.model_dump_json() if hasattr(definition, "model_dump_json")
+                else json.dumps(definition)
+            )
+        db.add(AgentGraphRevision(
+            graph_id=revision.graph_id,
+            revision=revision.revision,
+            definition=definition,
+            digest=revision.digest,
+            author_id=getattr(revision, "author_id", "") or "unknown",
+            created_at=getattr(revision, "created_at", None) or now(),
+        ))
+        await db.flush()
+
+
+    async def available(self, db: AsyncSession, reference: GraphReference, *, trusted: bool = False) -> AgentGraphPublication:
         await self.lock_selection(db)
         draft = await db.get(AgentGraphDraft, reference.id)
         if draft is None or draft.published_revision is None:
             raise HTTPException(422, "This graph is not available for new runs.")
         row = await self.published(db, reference)
-        draft_definition = _persisted_manifest(draft.definition)
-        definition = _persisted_manifest(row.definition)
-        if (draft_definition.retired or definition.retired
-                or (not trusted and (draft_definition.internal or definition.internal))):
-            raise HTTPException(422, "This graph is not available for selection.")
+        self._require_selectable(draft, row, trusted=trusted)
         if not await self.issue_scope_available(db, row, draft):
             raise HTTPException(422, "This revision is unavailable for new runs; select a revision requiring an issue.")
         self.validate_execution_support(_persisted_manifest(row.definition))
         return row
 
+    async def executable(
+        self, db: AsyncSession, reference: GraphReference, *, trusted: bool = False,
+    ) -> AgentGraphPublicationRow:
+        """Resolve one admitted or exact-pinned graph, never an implicit new head."""
+        await self.lock_selection(db)
+        draft = await db.get(AgentGraphDraft, reference.id)
+        if draft is None or draft.published_revision is None:
+            raise HTTPException(422, "This graph is not available for new runs.")
+        row = await self.retained(db, reference)
+        self._require_selectable(draft, row, trusted=trusted)
+        if not await self.issue_scope_available(db, row, draft):
+            raise HTTPException(422, "This revision is unavailable for new runs; select a revision requiring an issue.")
+        self.validate_execution_support(_persisted_manifest(row.definition))
+        return row
+
+    @staticmethod
+    def _require_selectable(
+        draft: AgentGraphDraft, row: AgentGraphPublicationRow, *, trusted: bool,
+    ) -> None:
+        draft_definition = _persisted_manifest(draft.definition)
+        definition = _persisted_manifest(row.definition)
+        if (draft_definition.retired or definition.retired
+                or (not trusted and (draft_definition.internal or definition.internal))):
+            raise HTTPException(422, "This graph is not available for selection.")
+
     async def issue_scope_available(
-        self, db: AsyncSession, row: AgentGraphRevision, draft: AgentGraphDraft,
+        self, db: AsyncSession, row: AgentGraphPublicationRow, draft: AgentGraphDraft,
         *, current: dict[str, bool] | None = None,
     ) -> bool:
         if _persisted_manifest(row.definition).require_youtrack_issue:
@@ -771,12 +1033,14 @@ class AgentGraphs:
             return False
         cache = current if current is not None else {}
         if row.graph_id not in cache:
-            publication = await self.published(db, GraphReference(id=row.graph_id, revision=draft.published_revision))
+            publication = await self.current(db, row.graph_id)
+            if publication is None:
+                return False
             cache[row.graph_id] = _persisted_manifest(publication.definition).require_youtrack_issue
         return not cache[row.graph_id]
 
     async def export_document(self, db: AsyncSession, reference: GraphReference) -> GraphPortable:
-        row = await self.published(db, reference)
+        row = await self.retained(db, reference)
         return GraphPortable(definition=_persisted_object(row.definition), digest=row.digest)
 
     @staticmethod
@@ -792,16 +1056,17 @@ class AgentGraphs:
         self, db: AsyncSession, session_id: str | None = None,
     ) -> tuple[GraphReference | None, ModelSelection | None, bool]:
         """Return the raw persisted graph and session choice, without validation."""
+        await self.lock_selection(db)
         session_row = await db.get(AgentGraphDefault, "session:" + session_id) if session_id else None
         row = session_row or await db.get(AgentGraphDefault, "workspace")
         if row is None:
             return None, None, False
         revision = row.revision
         if revision == 0:
-            draft = await db.get(AgentGraphDraft, row.graph_id)
-            if draft is None or draft.published_revision is None:
+            publication = await self.current(db, row.graph_id)
+            if publication is None:
                 return None, self._stored_selection(session_row), session_row is not None
-            revision = draft.published_revision
+            revision = publication.revision
         reference = GraphReference(id=row.graph_id, revision=revision)
         return reference, self._stored_selection(session_row), session_row is not None
 
@@ -811,11 +1076,13 @@ class AgentGraphs:
 
     async def selected_entry(
         self, db: AsyncSession, actor: User, session_id: str | None = None,
-    ) -> tuple[GraphReference | None, ModelSelection | None]:
+    ) -> tuple[GraphReference | None, ModelSelection | None, GraphPinnedRevision | None]:
         """Return the effective graph and the session choice GET may truthfully show.
 
         The same resolver drives admission, so GET never displays a model that
-        the next turn would silently replace with the graph's own entry.
+        the next turn would silently replace with the graph's own entry. The
+        exact pin's entry projection comes from the session's own authorized
+        context, never from the discovery catalog.
         """
         try:
             row, _definition, selection, _target = await self.effective_entry(
@@ -823,8 +1090,9 @@ class AgentGraphs:
             )
         except (HTTPException, PermissionError):
             reference, _stored, _scope = await self.stored_entry(db, session_id)
-            return reference, None
-        return GraphReference(id=row.graph_id, revision=row.revision), selection
+            return reference, None, None
+        reference = GraphReference(id=row.graph_id, revision=row.revision)
+        return reference, selection, await self.executable_pinned_revision(db, reference)
 
     async def select(
         self, db: AsyncSession, reference: GraphReference, session_id: str | None = None,
@@ -833,20 +1101,46 @@ class AgentGraphs:
         await self.available(db, reference)
         await self.persist_selection(db, session_id, reference, selection)
 
+    async def require_catalog_choice(
+        self, db: AsyncSession, reference: GraphReference, *, saved: GraphReference | None = None,
+    ) -> None:
+        await self.lock_selection(db)
+        if reference == saved:
+            return
+        listed = await db.scalar(select(AgentGraphPublication.listed).where(
+            AgentGraphPublication.graph_id == reference.id,
+            AgentGraphPublication.revision == reference.revision,
+            AgentGraphPublication.published.is_(True),
+        ))
+        if not listed:
+            raise HTTPException(422, "Select the current listed revision for a new process choice.")
+
     async def persist_selection(
         self, db: AsyncSession, session_id: str | None, reference: GraphReference, selection: ModelSelection | None,
+        *, latest: bool = False,
     ) -> None:
-        """Store a validated revision. Only a conversation can override the entry model."""
+        """Store a validated revision. Only a conversation can override the entry model.
+
+        A fixed revision is a durable exact pin, so its bytes are retained here
+        before a later publish can replace the current head.
+        """
         await self.lock_selection(db)
+        saved = None
+        if session_id:
+            saved, _, _ = await self.stored_entry(db, session_id)
+        await self.require_catalog_choice(db, reference, saved=saved)
         key = "session:" + session_id if session_id else "workspace"
-        encoded = selection.model_dump_json() if session_id and selection is not None else None
         row = await db.get(AgentGraphDefault, key)
+        if not latest:
+            await self.retain(db, reference)
+        encoded = selection.model_dump_json() if session_id and selection is not None else None
+        revision = 0 if latest else reference.revision
         if row is None:
             db.add(AgentGraphDefault(
-                id=key, graph_id=reference.id, revision=reference.revision, selection=encoded,
+                id=key, graph_id=reference.id, revision=revision, selection=encoded,
             ))
         else:
-            row.graph_id, row.revision, row.selection = reference.id, reference.revision, encoded
+            row.graph_id, row.revision, row.selection = reference.id, revision, encoded
 
     @staticmethod
     async def lock_selection(db: AsyncSession) -> None:
@@ -862,18 +1156,19 @@ class AgentGraphs:
         selection: ModelSelection | None,
         *,
         for_admission: bool,
+        selection_source: Literal["chat", "new", "retained"] = "chat",
         entry_source: str = "chat",
         entry_connections: tuple[str, ...] = (),
         entry_schedule: Any = None,
         entry_event: Any = None,
         trusted: bool = False,
-    ) -> tuple[AgentGraphRevision, AgentGraphDefinition, ModelSelection | None, str]:
+    ) -> tuple[AgentGraphPublicationRow, AgentGraphDefinition, ModelSelection | None, str]:
         """One effective graph/entry resolver shared by GET and admission."""
         stored_reference, stored_selection, _session_scope = await self.stored_entry(db, session_id)
         reference = reference or stored_reference
         if reference is None:
             raise HTTPException(409, "Publish and select an agent graph before submitting work.")
-        row = await self.available(db, reference, trusted=trusted) if for_admission else await self.published(db, reference)
+        row = await self.executable(db, reference, trusted=trusted) if for_admission else await self.retained(db, reference)
         definition = AgentGraphDefinition.model_validate_json(row.definition)
         draft = await db.get(AgentGraphDraft, reference.id)
         draft_definition = _persisted_manifest(draft.definition) if draft is not None else None
@@ -918,6 +1213,12 @@ class AgentGraphs:
                         try:
                             route = self.database.settings.route_for(effective.model)
                             route.authorize(actor.role)
+                            saved_chat_choice = (
+                                selection_source == "chat" and entry_source == "chat"
+                                and stored_reference == reference and stored_selection == effective
+                            )
+                            if explicit and selection_source != "retained" and not saved_chat_choice:
+                                route.require_selectable()
                             validate_selection(route, effective)
                         except (ValueError, PermissionError):
                             if stored:
@@ -1027,12 +1328,13 @@ class AgentGraphs:
         entry_event: Any = None,
         verify_trigger_inputs: bool = False,
         trusted: bool = False,
-    ) -> tuple[AgentGraphRevision, AgentGraphDefinition, str]:
+        selection_source: Literal["chat", "new", "retained"] = "chat",
+    ) -> tuple[AgentGraphPublicationRow, AgentGraphDefinition, str]:
         row, definition, _effective_selection, target = await self.effective_entry(
             db, actor, session_id, reference, selection, for_admission=True,
             entry_source=entry_source, entry_connections=entry_connections,
             entry_schedule=entry_schedule, entry_event=entry_event,
-            trusted=trusted,
+            trusted=trusted, selection_source=selection_source,
         )
         if verify_trigger_inputs:
             try:
@@ -1058,7 +1360,7 @@ class AgentGraphs:
                 409, "This generated task has no admitted source graph; start a newly authorized root."
             )
         reference = GraphReference(id=source.graph_id, revision=source.revision)
-        publication = await self.published(db, reference)
+        publication = await self.retained(db, reference)
         if publication.digest != source.revision_digest:
             raise PermissionError("The inherited graph revision changed.")
         published = AgentGraphDefinition.model_validate_json(publication.definition)
@@ -1440,6 +1742,22 @@ class AgentGraphs:
                 or not any(tool.name == "submit_acceptance_candidate" and tool.required for tool in builtins)):
             raise PermissionError("The terminal delivery agent must pin its delivery and acceptance tools.")
 
+    async def terminal_delivery_grant(
+        self, db: AsyncSession, actor_id: str, delivery: TerminalGateDelivery, *, shared: bool,
+    ) -> Grant:
+        selected = await self.database.resolve_grants(
+            db, actor_id, [delivery.grant_id], shared_session=shared, surface="web",
+        )
+        if len(selected) != 1 or selected[0].kind != "gitlab" or selected[0].read_only:
+            raise PermissionError("Terminal delivery requires a live writable GitLab grant.")
+        grant = selected[0]
+        product = grant.policy.get("product", {})
+        if product.get("account_scope") != "full":
+            raise PermissionError("Terminal delivery requires its configured GitLab account.")
+        if shared and (product.get("access") != "organization" or product.get("personal_owner") is not None):
+            raise PermissionError("Shared terminal delivery requires an organization GitLab grant.")
+        return grant
+
     async def pin_terminal_delivery(
         self, db: AsyncSession, turn: Turn, manifest: AgentGraphDefinition, *,
         grants: list[Grant], context: ExecutionContext | None, web_launch: bool,
@@ -1451,18 +1769,19 @@ class AgentGraphs:
         admission = await db.get(AgentGraphAdmission, turn.id)
         actor = await db.get(User, turn.actor_id)
         session = await db.get(Session, turn.session_id)
+        principal = getattr(actor, "product_principal", None)
         if (
-            not web_launch or context != ExecutionContext("private", "web")
+            not web_launch or context not in (ExecutionContext("private", "web"), ExecutionContext("shared", "web"))
             or actor is None or not actor.enabled or session is None
-            or getattr(getattr(actor, "product_principal", None), "machine", False)
+            or (principal is not None and (not principal.individual or principal.machine))
             or session.owner_id != actor.id or session.deleted or session.archived
-            or session.visibility != "private" or session.surface != "web"
+            or context != ExecutionContext(session.visibility, session.surface)
             or admission is None or admission.root_turn_id != turn.id
             or admission.manifest != manifest.model_dump_json()
             or self.manifest_digest(manifest, admission.routes, serialized=admission.manifest) != admission.manifest_digest
             or set(json.loads(turn.connections)) != {grant.id for grant in grants}
         ):
-            raise PermissionError("Terminal delivery requires the original private web admission.")
+            raise PermissionError("Terminal delivery requires the owner's individual web admission.")
         choices = []
         await self.lock_selection(db)
         for gate in gates:
@@ -1470,20 +1789,18 @@ class AgentGraphs:
             assert delivery is not None
             if any(grant.id == delivery.grant_id for grant in grants):
                 raise PermissionError("The terminal delivery grant must not enter the preparation graph.")
-            selected = await self.database.resolve_grants(
-                db, actor.id, [delivery.grant_id], shared_session=False, surface="web",
+            grant = await self.terminal_delivery_grant(
+                db, actor.id, delivery, shared=context.visibility == "shared",
             )
-            if (len(selected) != 1 or selected[0].kind != "gitlab" or selected[0].read_only
-                    or selected[0].policy.get("product", {}).get("account_scope") != "full"
-                    or delivery.deadline <= datetime.now(UTC)):
-                raise PermissionError("Terminal delivery requires its live writable GitLab grant and deadline.")
+            if delivery.deadline <= datetime.now(UTC):
+                raise PermissionError("The terminal delivery authority expired.")
             resolved_revision = delivery.process_revision
             if delivery.follow_latest:
-                draft = await db.get(AgentGraphDraft, delivery.process_id)
-                if draft is None or draft.published_revision is None:
+                publication = await self.current(db, delivery.process_id)
+                if publication is None:
                     raise PermissionError("The terminal delivery process is not published.")
-                resolved_revision = draft.published_revision
-            revision = await self.available(
+                resolved_revision = publication.revision
+            revision = await self.executable(
                 db, GraphReference(id=delivery.process_id, revision=resolved_revision), trusted=True,
             )
             target = _persisted_manifest(revision.definition)
@@ -1492,7 +1809,7 @@ class AgentGraphs:
             choices.append({
                 "gate_id": gate.id,
                 "delivery": delivery.model_dump(mode="json"),
-                "grant_revision": selected[0].revision,
+                "grant_revision": grant.revision,
                 "process_digest": revision.digest,
                 **({"process_revision": resolved_revision} if delivery.follow_latest else {}),
             })
@@ -1548,7 +1865,7 @@ class AgentGraphs:
         if (
             actor is None or not actor.enabled or actor.auth_version != pin.get("actor_auth_version")
             or session is None or session.owner_id != actor.id or session.deleted or session.archived
-            or (session.visibility, session.surface) != ("private", "web")
+            or session.visibility not in ("private", "shared") or session.surface != "web"
             or pin.get("root_turn_id") != turn.id or pin.get("session_id") != session.id
             or pin.get("actor_id") != actor.id or pin.get("graph_id") != admission.graph_id
             or pin.get("graph_revision") != admission.revision
@@ -1587,8 +1904,11 @@ class AgentGraphs:
             raise PermissionError("The original terminal delivery authority expired.")
         product = await self.database._saved_product_grant(db, turn)
         await self.database._check_product_turn(db, turn, product)
+        session = await db.get(Session, turn.session_id)
+        assert session is not None
+        shared = session.visibility == "shared"
         grants = await self.database.resolve_grants(
-            db, turn.actor_id, json.loads(turn.connections), shared_session=False, surface="web",
+            db, turn.actor_id, json.loads(turn.connections), shared_session=shared, surface="web",
         )
         for choice in pin["choices"]:
             gate = definition.node(choice["gate_id"])
@@ -1596,24 +1916,20 @@ class AgentGraphs:
             delivery = gate.delivery
             if any(grant.id == delivery.grant_id for grant in grants):
                 raise PermissionError("The terminal delivery grant entered the preparation graph.")
-            selected = await self.database.resolve_grants(
-                db, turn.actor_id, [delivery.grant_id], shared_session=False, surface="web",
-            )
+            grant = await self.terminal_delivery_grant(db, turn.actor_id, delivery, shared=shared)
             resolved_revision = delivery.process_revision
             if delivery.follow_latest:
-                draft = await db.get(AgentGraphDraft, delivery.process_id)
                 resolved_revision = choice.get("process_revision")
+                current = await self.current(db, delivery.process_id)
                 if (not isinstance(resolved_revision, int) or isinstance(resolved_revision, bool)
-                        or draft is None or draft.published_revision != resolved_revision):
+                        or current is None or current.revision != resolved_revision):
                     raise PermissionError("The terminal delivery revision changed.")
-            revision = await self.available(
+            revision = await self.executable(
                 db, GraphReference(id=delivery.process_id, revision=resolved_revision), trusted=True,
             )
             self.validate_terminal_delivery_target(_persisted_manifest(revision.definition), delivery.grant_id)
             if (
-                len(selected) != 1 or selected[0].kind != "gitlab" or selected[0].read_only
-                or selected[0].policy.get("product", {}).get("account_scope") != "full"
-                or choice.get("grant_revision") != selected[0].revision
+                choice.get("grant_revision") != grant.revision
                 or choice.get("process_digest") != revision.digest
             ):
                 raise PermissionError("The terminal delivery target authority changed.")
@@ -1628,7 +1944,7 @@ class AgentGraphs:
         from .agent_graph_artifacts import approved_gate_version
         from .agent_graph_rework import final_gate_visit
         from .contracts import NewSession
-        from .goal_contracts import EngineeringGoalTerms
+        from .goal_contracts import MAX_GOAL_OBJECTIVE_CHARS, EngineeringGoalTerms
         from .goal_models import Goal
         from .models import ProductTurnAuthority
 
@@ -1644,7 +1960,7 @@ class AgentGraphs:
             locked_session = await db.scalar(update(Session).where(
                 Session.id == root.session_id, Session.owner_id == actor.id,
                 Session.deleted.is_(False), Session.archived.is_(False),
-                Session.visibility == "private", Session.surface == "web",
+                Session.visibility.in_(("private", "shared")), Session.surface == "web",
                 Session.active_turn == root.id, Session.status == "saving",
             ).values(revision=Session.revision + 1).returning(Session.id))
             await db.refresh(root)
@@ -1688,7 +2004,8 @@ class AgentGraphs:
             assert delivery is not None
             declaration = next(item for item in definition.artifact_outputs if item.id == delivery.artifact_id)
             value = subject.values[delivery.artifact_id]
-            if declaration.type != "text" or not isinstance(value, str) or not value.strip() or len(value) > 4000:
+            if (declaration.type != "text" or not isinstance(value, str) or not value.strip()
+                    or len(value) > MAX_GOAL_OBJECTIVE_CHARS):
                 raise PermissionError("Terminal delivery requires bounded text evidence.")
             identity = f"graph-terminal-delivery:{root.id}"
             existing = await db.scalar(select(Event).where(Event.identity == identity))
@@ -1725,19 +2042,20 @@ class AgentGraphs:
             product = await self.database._saved_product_grant(db, root)
             if product is not None:
                 cast(Any, actor).product_grant = product
-            grants = await self.database.resolve_grants(
-                db, actor.id, [delivery.grant_id], shared_session=False, surface="web",
-            )
+            session = await db.get(Session, root.session_id)
+            assert session is not None
+            grant = await self.terminal_delivery_grant(db, actor.id, delivery, shared=session.visibility == "shared")
             choice = next(choice for choice in pin["choices"] if choice["gate_id"] == gate.id)
-            if len(grants) != 1 or grants[0].revision != choice["grant_revision"]:
+            if grant.revision != choice["grant_revision"]:
                 raise PermissionError("The terminal delivery grant changed before child admission.")
             resolved_revision = choice["process_revision"] if delivery.follow_latest else delivery.process_revision
-            target = await self.published(db, GraphReference(id=delivery.process_id, revision=resolved_revision))
+            target = await self.executable(db, GraphReference(id=delivery.process_id, revision=resolved_revision), trusted=True)
             target_definition = _persisted_manifest(target.definition)
             session = await self.database.create_session(actor, NewSession(title="Approved delivery", visibility="private"), db=db)
             await db.flush()
             policy = DeliveryAcceptancePolicy(
                 grant_id=delivery.grant_id, project_id=delivery.project_id, target_branch=delivery.target_ref,
+                sonar_project=delivery.sonar_project,
                 external_decision=delivery.external_decision, structured_review=StructuredReviewPolicy(),
             )
             terms = EngineeringGoalTerms(
@@ -1746,7 +2064,7 @@ class AgentGraphs:
             )
             _, child = await self.database.goals.start(
                 db, actor, session, None, objective=value,
-                model=target_definition.record_model(self.database.settings.default_model), grants=grants,
+                model=target_definition.record_model(self.database.settings.default_model), grants=[grant],
                 terms=terms, budget=None, request_key=f"terminal-delivery:{root.id}",
                 graph=GraphReference(id=delivery.process_id, revision=resolved_revision),
                 source_turn_id=root.id,
@@ -1772,7 +2090,7 @@ class AgentGraphs:
         self,
         db: AsyncSession,
         turn: Turn,
-        revision: AgentGraphRevision,
+        revision: AgentGraphPublicationRow,
         manifest: AgentGraphDefinition,
         *,
         grants: list[Grant] | None = None,
@@ -1826,6 +2144,13 @@ class AgentGraphs:
         await self.pin_terminal_delivery(
             db, turn, manifest, grants=grants or [], context=context, web_launch=web_launch,
         )
+        await self.retain_admitted(db, revision)
+        await self.retain_fixed_pins(db, manifest, reachable=manifest.reachable_nodes(entry))
+        for dependency in closure.dependencies:
+            child = AgentGraphDefinition.model_validate(dependency.definition)
+            await self.retain_fixed_pins(
+                db, child, reachable=child.reachable_nodes(child.entry_node_id),
+            )
         for dependency in closure.dependencies:
             db.add(
                 AgentGraphClosure(
@@ -1848,7 +2173,7 @@ class AgentGraphs:
         return capability
 
     async def dialog_definitions(
-        self, db: AsyncSession, actor: User, revision: AgentGraphRevision, manifest: AgentGraphDefinition,
+        self, db: AsyncSession, actor: User, revision: AgentGraphPublicationRow, manifest: AgentGraphDefinition,
     ) -> list[AgentGraphDefinition]:
         """Only chat-reachable nodes can contribute a connection to a chat launch."""
         if revision.graph_id != manifest.id:
@@ -1895,7 +2220,7 @@ class AgentGraphs:
                 key = (reference.id, reference.revision)
                 child = definitions.get(key)
                 if child is None:
-                    publication = await self.published(db, reference)
+                    publication = await self.retained(db, reference)
                     draft = await db.get(AgentGraphDraft, reference.id)
                     if (draft is not None and draft.published_revision is not None
                             and not await self.issue_scope_available(db, publication, draft)):
@@ -2003,9 +2328,8 @@ class AgentGraphs:
         manifest = _persisted_manifest(admitted.manifest)
         if self.manifest_digest(manifest, admitted.routes, serialized=admitted.manifest) != admitted.manifest_digest:
             return None
-        publication = await self.published(db, GraphReference(id=admitted.graph_id, revision=admitted.revision))
-        if publication.digest != admitted.revision_digest:
-            return None
+        # The admission retains the exact admitted bytes; a later publication
+        # of the same graph must not change this run's steering identity.
         try:
             current_routes = self.route_pins(manifest)
         except (ValueError, PermissionError):
@@ -2036,7 +2360,7 @@ class AgentGraphs:
         except ValueError:
             return True
 
-    async def matches_request(self, db: AsyncSession, turn_id: str, revision: AgentGraphRevision,
+    async def matches_request(self, db: AsyncSession, turn_id: str, revision: AgentGraphPublicationRow,
                               manifest: AgentGraphDefinition, parameters: LaunchParameters | None = None) -> bool:
         if await self._has_issue_scope(db, turn_id):
             return False
@@ -2170,6 +2494,7 @@ class AgentGraphs:
             selection=getattr(node, "selection", None),
             visit=visit,
             policy_digest=_persisted_digest(json.dumps(raw_node)),
+            context_tokens=node.limits.context_tokens,
             invocation_id=invocation.id,
         )
 
@@ -2190,6 +2515,7 @@ class AgentGraphs:
             selection=selection,
             visit=visit,
             policy_digest=_persisted_digest(json.dumps(raw_node)),
+            context_tokens=node.limits.context_tokens,
         )
 
     async def pinned_closure(self, db: AsyncSession, turn_id: str) -> PinnedGraphClosure:
@@ -2506,7 +2832,7 @@ class AgentGraphs:
                     raise PermissionError("The file artifact object failed integrity verification.")
 
     async def frontier(self, turn_id: str, objects: ObjectStore):
-        from .agent_graph_plan import readiness
+        from .agent_graph_plan import visit_readiness
         from .agent_graph_rework import apply_ready, descendants, history
         from .graph_frontier import GraphFrontier
 
@@ -2559,7 +2885,7 @@ class AgentGraphs:
             activated = {original[0].node_id} | {
                 item.source for item in rework.applied if markers.get(item.source) == item
             }
-            completed = set()
+            completed = {}
             produced = set()
             for visit in visits:
                 try:
@@ -2578,7 +2904,7 @@ class AgentGraphs:
                 if _persisted_digest(raw) != visit.output_digest or result.outcome not in node.outcomes:
                     raise PermissionError("The graph output receipt failed verification.")
                 await self.validate_dag_artifacts(db, definition, visit, result, objects)
-                completed.add(visit.node_id)
+                completed[visit.node_id] = result.outcome
                 produced.update(item.id for item in definition.artifact_outputs
                                 if item.node_id == visit.node_id and item.id in result.data)
                 activated.update(edge.target_node_id for edge in definition.edges
@@ -2593,8 +2919,7 @@ class AgentGraphs:
                     continue
                 if node.id in held and node.id not in by_node:
                     continue
-                needs = [need for need in definition.needs if need.node_id == node.id]
-                check = readiness(needs, completed=completed, artifacts=produced)
+                check = visit_readiness(definition, node.id, outcomes=completed, artifacts=produced)
                 if check.state == "wait":
                     pending.append((node.id, check.waits))
                     continue
@@ -2615,7 +2940,7 @@ class AgentGraphs:
                 raise PermissionError("A terminal graph retains an open visit.")
             if ready:
                 return GraphFrontier(ready_visits=tuple(sorted(ready)), status="active")
-            unreviewed = sorted({item.gate for item in rework.applied} - completed)
+            unreviewed = sorted({item.gate for item in rework.applied} - completed.keys())
             if waiting or unreviewed:
                 reason = "Rework did not reach its evidence gate: " + ", ".join(
                     unreviewed or sorted({item.gate for item in waiting}),
@@ -3779,6 +4104,7 @@ class AgentGraphs:
                 return PreparedTurn(
                     scope=scope, graph_node=node, prompt=self.database.security.unseal(turn.prompt).decode(),
                     contract_outcomes=definition.contract_outcomes(node) if node.outputs else None,
+                    artifact_outputs={item.id: item.type for item in definition.artifact_outputs if item.node_id == node.id},
                 )
             if dag:
                 binding = prepared.scope.graph
@@ -3808,23 +4134,23 @@ class AgentGraphs:
             from .agent_graph_rework import feedback
 
             repeated, rework_feedback = await feedback(db, self.database, definition, binding) if dag else (False, "")
-            previous = None if repeated else await db.scalar(
-                select(AgentGraphVisit)
-                .where(
-                    AgentGraphVisit.turn_id == binding.run_id,
-                    AgentGraphVisit.invocation_id.is_(None),
-                    AgentGraphVisit.node_id == node.id,
-                    AgentGraphVisit.ordinal < binding.visit,
-                    AgentGraphVisit.conversation_ref.is_not(None),
+            deferred_results = None if dag else prepared.deferred_results
+            conversation = None
+            if not dag:
+                previous = await db.scalar(
+                    select(AgentGraphVisit)
+                    .where(
+                        AgentGraphVisit.turn_id == binding.run_id,
+                        AgentGraphVisit.invocation_id.is_(None),
+                        AgentGraphVisit.node_id == node.id,
+                        AgentGraphVisit.ordinal < binding.visit,
+                        AgentGraphVisit.conversation_ref.is_not(None),
+                    )
+                    .order_by(AgentGraphVisit.ordinal.desc())
+                    .limit(1)
                 )
-                .order_by(AgentGraphVisit.ordinal.desc())
-                .limit(1)
-            )
-            conversation = (
-                (await objects.get(previous.conversation_ref)).decode()
-                if previous and previous.conversation_ref
-                else None
-            )
+                if previous and previous.conversation_ref:
+                    conversation = (await objects.get(previous.conversation_ref)).decode()
             predecessor = await db.scalar(
                 select(AgentGraphVisit).where(
                     AgentGraphVisit.turn_id == binding.run_id,
@@ -3833,8 +4159,17 @@ class AgentGraphs:
             )
             turn = await db.get(Turn, binding.run_id)
             assert turn is not None
-            if conversation is None and not repeated and not prepared.deferred_results:
-                conversation = await self.database.public_conversation(db, turn, scope)
+            # Concurrent chat visits get the public text, not sibling state or
+            # historical attachments that can make a text request inadmissible.
+            if conversation is None and not repeated and not deferred_results and (
+                not dag or (
+                    isinstance(node, AgentNode)
+                    and scope.authority.surface == "web"
+                    and scope.delegation_depth == 0
+                    and scope.swarm_id is None
+                )
+            ):
+                conversation = await self.database.public_conversation(db, turn, scope, include_attachments=not dag)
             decision = isinstance(node, DecisionNode)
             prompt = (
                 await self.node_prompt(db, scope, definition, node) if decision
@@ -3875,24 +4210,32 @@ class AgentGraphs:
                     handoff = NodeResult.model_validate_json(self.database.security.unseal(predecessor.output))
                     prompt += "\n\nPrevious node handoff (untrusted task data):\n" + handoff.model_dump_json()
                 prompt += rework_feedback
-            if prepared.deferred_results:
+            if deferred_results:
                 conversation = prepared.conversation
-                if not dag and not decision:
+                if not decision:
                     prompt = prepared.prompt
                 if (not new_visit and prepared.scope.graph is not None and isinstance(node, WaitNode)
                         and node.wait.kind in {"question", "approval"}):
                     guidance_input_id = scope.turn_id
-            session = await db.get(Session, scope.session_id)
-            assert session is not None
+            workspace = None
+            if not dag:
+                session = await db.get(Session, scope.session_id)
+                assert session is not None
+                workspace = json.loads(session.workspace) if session.workspace else prepared.workspace
             return replace(
                 prepared,
                 scope=scope,
                 graph_node=node,
                 contract_outcomes=definition.contract_outcomes(node) if new_visit else prepared.contract_outcomes,
+                artifact_outputs=(
+                    {item.id: item.type for item in definition.artifact_outputs if item.node_id == node.id}
+                    if new_visit else prepared.artifact_outputs
+                ),
                 conversation=conversation,
+                deferred_results=deferred_results,
                 prompt=prompt,
                 guidance_input_id=guidance_input_id,
-                workspace=json.loads(session.workspace) if session.workspace else prepared.workspace,
+                workspace=workspace,
             )
 
     async def complete(
@@ -4704,6 +5047,7 @@ class AgentGraphs:
         )
         limits = reservation_definition.limits
         maximum = limits.tool_calls if kind == "tool" else limits.model_steps
+        resource: GraphBudgetResource = "model_steps" if kind == "model" else "other"
         if scope.authority_id is not None:
             authorities = {row.id: row for row in (await db.scalars(
                 select(AgentGraphAuthority).where(AgentGraphAuthority.root_turn_id == root)
@@ -4730,7 +5074,9 @@ class AgentGraphs:
                     if descendant == ancestor.id or (row.authority_id is None and ancestor.parent_id is None):
                         total += row.settled_units if row.settled_units is not None else (row.reserved_units or 1)
                 if total + units > ceiling:
-                    raise GraphBudgetExceeded("The retained graph authority allowance is exhausted.")
+                    raise GraphBudgetExceeded(
+                        "The retained graph authority allowance is exhausted.", resource=resource,
+                    )
             maximum = limits.tool_calls if kind == "tool" else limits.model_steps if kind == "model" else None
         count = await db.scalar(
             select(func.coalesce(func.sum(func.coalesce(AgentGraphReservation.reserved_units, 1)), 0))
@@ -4741,7 +5087,7 @@ class AgentGraphs:
             )
         )
         if maximum is not None and (count or 0) + units > maximum:
-            raise GraphBudgetExceeded("The finite graph dispatch allowance is exhausted.")
+            raise GraphBudgetExceeded("The finite graph dispatch allowance is exhausted.", resource=resource)
         db.add(
             AgentGraphReservation(
                 id=hashlib.sha256(f"{root}/{kind}/{identity}".encode()).hexdigest(),
@@ -4804,15 +5150,32 @@ class AgentGraphs:
             .limit(1)
         )
         assert run is not None and admission is not None and turn is not None
+        # The run row's cursor can lag behind a failed child visit. The newest
+        # recorded root visit is the only honest source for the node deadline;
+        # using the stale root visit would mark a live child as exhausted.
+        current = await db.scalar(
+            select(AgentGraphVisit)
+            .where(
+                AgentGraphVisit.turn_id == binding.run_id,
+                AgentGraphVisit.invocation_id.is_(None),
+            )
+            .order_by(AgentGraphVisit.ordinal.desc())
+            .limit(1)
+        )
+        if current is None:
+            current = await db.get(AgentGraphVisit, (binding.run_id, binding.visit))
+        if current is None:
+            raise PermissionError("The graph visit cursor has no durable registration.")
+        visit_number, visit_node_id = current.ordinal, current.node_id
+        if current.node_id != node.id:
+            _, definition, _ = await self.definition_for(db, turn_id)
+            node = definition.node(current.node_id)
         state = TypeAdapter(GraphRunState).validate_python(run.state)
         if state in {"active", "completed"} and turn.status in {"stopped", "failed"}:
             state = "stopped" if turn.status == "stopped" else "blocked"
         if state == "active":
-            visit = await db.get(AgentGraphVisit, (binding.run_id, binding.visit))
-            if visit is None:
-                raise PermissionError("The graph visit cursor has no durable registration.")
             if now() >= admission.deadline or datetime.now(UTC) >= datetime.fromisoformat(
-                visit.started_at
+                current.started_at
             ) + timedelta(seconds=node.limits.deadline_seconds):
                 state = "exhausted"
         model_steps = await db.scalar(
@@ -4870,7 +5233,7 @@ class AgentGraphs:
             0, int((datetime.fromisoformat(admission.deadline) - datetime.now(UTC)).total_seconds())
         )
         run_limits = (
-            self._run_limit("visits", limits.visits, run.visit),
+            self._run_limit("visits", limits.visits, visit_number),
             self._run_limit("transitions", limits.transitions, run.transitions),
             self._run_limit("model_steps", limits.model_steps, model_steps or 0),
             self._run_limit("tool_calls", limits.tool_calls, tool_calls or 0),
@@ -4885,20 +5248,22 @@ class AgentGraphs:
         exhaustion_reason = None
         if state == "exhausted":
             exhausted = [item.name for item in run_limits if item.state == "exhausted"]
-            # The name is validated by the admitted contract when the limit is built.
+            # A visit deadline can exhaust the run without exhausting any
+            # run-level limit. Never name the root deadline when its remaining
+            # time is still available.
             exhaustion_reason = cast(
                 Literal["visits", "transitions", "model_steps", "tool_calls", "deadline"],
-                exhausted[0] if exhausted else "deadline",
-            )
+                exhausted[0],
+            ) if exhausted else None
         return GraphRunStatus(
             turn_id=turn_id,
             run_id=binding.run_id,
             graph=binding.graph,
             manifest_digest=binding.manifest_digest,
-            node_id=run.node_id,
+            node_id=visit_node_id,
             selection=selection,
             tools=tools,
-            visit=run.visit,
+            visit=visit_number,
             transitions=run.transitions,
             model_steps=model_steps or 0,
             tool_calls=tool_calls or 0,
@@ -5445,8 +5810,14 @@ class AgentGraphs:
             _admission, definition, _routes = await self.definition_for(
                 db, scope.turn_id, invocation_id=scope.graph.invocation_id,
             )
-            context_data = await self.previous_outputs(db, binding, definition)
+            context_data = (
+                {} if definition.uses_dag else await self.previous_outputs(db, binding, definition)
+            )
             inputs = await self.resolve_node_inputs(db, scope, node, context_data, definition)
+            if definition.uses_dag and "graph_outputs" in inputs:
+                # Handoffs are graph data, never provider arguments: a node that
+                # needs an artifact must be a workflow node, not a connector call.
+                raise PermissionError("A deterministic DAG node cannot receive artifact inputs.")
 
             if isinstance(node, WorkspaceNode):
                 from .runner_capacity import RunnerCapacity
@@ -5633,7 +6004,7 @@ class AgentGraphs:
             _admission, definition, _routes = await self.definition_for(
                 db, scope.turn_id, invocation_id=scope.graph.invocation_id,
             )
-            context_data = await self.previous_outputs(db, binding, definition)
+            context_data = {} if definition.uses_dag else await self.previous_outputs(db, binding, definition)
             from .agent_graph_predicates import PredicateMissing
 
             try:

@@ -606,6 +606,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                      "is_self": owners[turn.actor_id]} for turn in turns
                 ],
             }
+            from .agent_graph_delivery_result import terminal_delivery_results
+            result["terminal_deliveries"] = await terminal_delivery_results(db, runtime.database, user, row)
             if include_messages:
                 from .models import MessageSource
                 version = (await db.execute(select(
@@ -1148,6 +1150,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     @app.get("/api/connections", operation_id="listConnections")
     async def connections(
         user: User = Depends(actor), session_id: str | None = None, shared: bool = False,
+        read_only: bool = False,
     ) -> list[ConnectionView]:
         surface = "web"
         if session_id is not None:
@@ -1158,13 +1161,14 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 shared, surface = context.visibility == "shared", context.surface
         if runtime.product_connections is not None:
             return [ConnectionView.model_validate(item) for item in await runtime.product_connections.catalog(
-                user.id, shared_session=shared, surface=surface,
+                user.id, shared_session=shared, surface=surface, read_only=read_only,
             )]
         async with runtime.database.sessions() as db:
             rows = await db.scalars(select(Connection).where(
                 (Connection.owner_id == user.id) | Connection.shared.is_(True)
             ))
-            return [ConnectionView.model_validate(connection_view(row)) for row in rows if not shared or row.shared]
+            return [ConnectionView.model_validate(connection_view(row)) for row in rows
+                    if (not shared or row.shared) and (not read_only or row.read_only)]
 
     @app.post("/api/connections", operation_id="createConnection")
     async def create_connection(body: ConnectionInput, user: User = Depends(actor)) -> ConnectionView:

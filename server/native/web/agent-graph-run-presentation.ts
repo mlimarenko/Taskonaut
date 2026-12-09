@@ -70,7 +70,7 @@ export function nextRunAction(run: GraphRunStatus, steps: readonly GraphStep[]):
 }
 
 /**
- * Human-readable step label without leaking opaque node IDs (TSK-945).
+ * Human-readable step label without leaking opaque node IDs.
  * Never reconstructs names from a newer revision or inaccessible graph.
  */
 export function readableStepLabel(
@@ -86,7 +86,7 @@ export function readableStepLabel(
   return { label: format.step(step.ordinal), isFallback: true }
 }
 
-/** Distinguish unvisited, single-visit, and repeated-visit nodes in the run graph (TSK-943). */
+/** Distinguish unvisited, single-visit, and repeated-visit nodes in the run graph. */
 export type NodeVisitSelection<T extends Pick<GraphStep, "ordinal" | "node_id" | "delegated"> = GraphStep> =
   | { kind: "unvisited" }
   | { kind: "single"; ordinal: number }
@@ -102,7 +102,7 @@ export function nodeVisitSelection<T extends Pick<GraphStep, "ordinal" | "node_i
   return { kind: "multiple", visits: matching }
 }
 
-/** Build a deep-link href from a child conversation back to its exact spawning parent visit (TSK-941). */
+/** Build a deep-link href from a child conversation back to its exact spawning parent visit. */
 export function parentVisitHref(
   parentSessionId: string,
   parentTurnId?: string | null,

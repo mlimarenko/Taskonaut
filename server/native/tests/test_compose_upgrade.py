@@ -73,13 +73,15 @@ elif args[0] == "compose":
 class ComposeUpgrade(unittest.TestCase):
     def run_upgrade(self, actual_digest, revision=REVISION, swap_service="", tag=TAG, wait_health="",
                     wrong_config="", digest_image_id=ID, standalone=""):
-        with tempfile.TemporaryDirectory() as tmp:
+        # CI puts TMPDIR on a noexec mount to speed up database fixtures.
+        with tempfile.TemporaryDirectory(prefix="compose-upgrade-", dir="/tmp") as tmp:
             root = Path(tmp)
             for name in ("taskonaut.sh", "upgrade.sh"):
                 shutil.copy(PACKAGE / name, root / name)
             docker = root / "docker"
             docker.write_text(DOCKER)
             docker.chmod(0o755)
+            self.assertTrue(os.access(docker, os.X_OK), "The Docker test executable is not runnable.")
             original = ("COMPOSE_FILE=compose.split.yaml:compose.runner.yaml\n"
                         "COMPOSE_PROJECT_NAME=example\nTASKONAUT_STATE_VOLUME=example-state\n"
                         "TASKONAUT_IMAGE=registry.example/taskonaut:1.2.2\n"
@@ -91,7 +93,8 @@ class ComposeUpgrade(unittest.TestCase):
                        SWAP_SERVICE=swap_service, CANDIDATE=tag, WAIT_HEALTH=wait_health,
                        WRONG_CONFIG=wrong_config, DIGEST_IMAGE_ID=digest_image_id, STANDALONE=standalone)
             result = subprocess.run(["sh", str(root / "taskonaut.sh"), "upgrade", tag, DIGEST, REVISION],
-                                    env=env, text=True, capture_output=True)
+                                    env=env, text=True, capture_output=True, check=False, timeout=30)
+            self.assertTrue((root / "log").is_file(), result.stderr or "The Docker test executable was not called.")
             return result, (root / "log").read_text(), (root / ".env").read_text(), original
 
     def test_digest_mismatch_has_no_state_effects(self):

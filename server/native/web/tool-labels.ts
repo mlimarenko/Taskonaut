@@ -17,12 +17,20 @@ export function toolIdentity(name: string): string {
   return match ? `${match[1]}_${match[2]}` : name
 }
 
+const acronyms = new Set(["api", "ci", "http", "https", "url", "id", "pr", "mr", "sso", "mcp", "yaml", "json", "sql", "jwt", "oidc", "saml", "ssh", "aws", "gcp", "ip", "dns", "tls"])
+function operationText(operation: string): string {
+  return operation.split(" ").map((word, index) => {
+    if (acronyms.has(word.toLowerCase())) return word.toUpperCase()
+    return index === 0 ? word.charAt(0).toUpperCase() + word.slice(1) : word
+  }).join(" ")
+}
+
 /** A connected-service operation reads as "GitLab · Projects" without its grant. */
 function operationLabel(identity: string): string | undefined {
   const match = /^([a-z]+)_(.+)$/.exec(identity)
   if (!match || !Object.hasOwn(providerNames, match[1])) return undefined
   const operation = match[2].replace(/_/g, " ").trim()
-  return operation ? `${providerNames[match[1]]} · ${operation.charAt(0).toUpperCase()}${operation.slice(1)}` : undefined
+  return operation ? `${providerNames[match[1]]} · ${operationText(operation)}` : undefined
 }
 
 /** Translate known controls without rewriting external tool identifiers. */

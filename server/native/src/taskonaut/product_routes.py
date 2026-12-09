@@ -25,7 +25,8 @@ from sqlalchemy.orm import aliased
 
 from .database import SESSION_METADATA
 from .delegation_models import DelegatedSession
-from .models import Message, Session, SessionPreference, SessionRead, Turn, User
+from .goal_models import Goal
+from .models import Event, Message, Session, SessionPreference, SessionRead, Turn, User
 from .product_files import routes as file_routes
 from .product_history import (
     MAX_MESSAGE_CHARS,
@@ -209,8 +210,17 @@ class ProductReadService:
         return or_(ownership if private else false(), and_(child, or_(ownership, linked)))
 
     def visible(self, reader: Reader, *, deleted: bool = False):
+        from .agent_graph_evidence_session import EVENT_KIND as EVIDENCE_SESSION_EVENT
+
         access = or_(self.private_candidate(reader), Session.visibility == "shared")
-        clauses = [Session.deleted.is_(deleted), access]
+        # A graph evidence visit is an isolated execution detail, not a
+        # conversation. Its child session exists for durable authority and
+        # lifecycle, but it has no chat transcript and must not appear in the
+        # session list, search, or a direct conversation link.
+        evidence = select(Event.id).where(
+            Event.session_id == Session.id, Event.kind == EVIDENCE_SESSION_EVENT,
+        ).exists()
+        clauses = [Session.deleted.is_(deleted), access, ~evidence]
         if not deleted:
             root = aliased(Session)
             membership = select(SwarmMember.session_id).where(SwarmMember.session_id == Session.id)
@@ -237,6 +247,12 @@ class ProductReadService:
             parent.visibility == "shared",
             self.private_candidate(reader, parent),
         )
+        source_turn = aliased(Turn)
+        source_parent = aliased(Session)
+        source_parent_access = or_(
+            source_parent.visibility == "shared",
+            self.private_candidate(reader, source_parent),
+        )
         query = select(
             Session.id, Session.title, Session.owner_id, Session.visibility, Session.surface, Session.model,
             Session.status, Session.active_turn, Session.archived, Session.deleted, Session.created_at,
@@ -244,11 +260,17 @@ class ProductReadService:
             SessionRead.unread.label("marked_unread"), unread.label("new_messages"),
             or_(Session.owner_id == reader.user.id, self.private_candidate(reader)).label("created_by_me"),
             (and_(Session.owner_id != reader.user.id, participated)).label("participated"),
-            parent.id.label("parent_session_id"),
+            func.coalesce(parent.id, source_parent.id).label("parent_session_id"),
         ).outerjoin(SessionPreference, preference).outerjoin(SessionRead, read).outerjoin(
             DelegatedSession, DelegatedSession.session_id == Session.id,
         ).outerjoin(parent, and_(
-            parent.id == DelegatedSession.parent_session_id, parent.deleted.is_(False), parent_access,
+            parent.id == DelegatedSession.parent_session_id, parent_access,
+        )).outerjoin(Goal, Goal.session_id == Session.id).outerjoin(
+            source_turn, source_turn.id == Goal.source_turn_id,
+        ).outerjoin(source_parent, and_(
+            source_parent.id == source_turn.session_id,
+            source_parent.id != Session.id,
+            source_parent_access,
         ))
         if self.continuations is not None:
             from .product_continuation_models import ProductContinuation

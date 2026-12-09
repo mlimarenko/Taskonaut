@@ -90,7 +90,7 @@ test("invalid timestamps never invent a duration", () => {
   })
 })
 
-test("TSK-945: readableStepLabel prefers recorded name and falls back without leaking node_id", () => {
+test("readableStepLabel prefers recorded name and falls back without leaking node_id", () => {
   const publication = {
     definition: {
       nodes: [
@@ -123,7 +123,7 @@ test("TSK-945: readableStepLabel prefers recorded name and falls back without le
   )
 })
 
-test("TSK-943: nodeVisitSelection distinguishes unvisited, single visit, and repeated visits", () => {
+test("nodeVisitSelection distinguishes unvisited, single visit, and repeated visits", () => {
   const steps = [
     { ordinal: 1, node_id: "plan", delegated: false },
     { ordinal: 2, node_id: "work", delegated: false },
@@ -139,7 +139,7 @@ test("TSK-943: nodeVisitSelection distinguishes unvisited, single visit, and rep
   }
 })
 
-test("TSK-941: parentVisitHref deep-links to recorded parent visit and falls back cleanly", () => {
+test("parentVisitHref deep-links to recorded parent visit and falls back cleanly", () => {
   assert.equal(parentVisitHref("parent-sess", "turn-1", 3), "?step=turn-1.3#parent-sess")
   assert.equal(parentVisitHref("parent-sess", null, null), "#parent-sess")
   assert.equal(parentVisitHref("parent-sess", "turn-1", 0), "#parent-sess")

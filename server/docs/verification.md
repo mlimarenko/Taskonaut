@@ -26,7 +26,7 @@ generated files differ from the committed versions.
 
 ## Schema evidence
 
-Use an isolated database to verify [fresh v1 provisioning](schema-migrations.md),
+Use an isolated database to verify [fresh baseline provisioning](schema-migrations.md),
 restart with the recorded schema receipts, and check refusal on an unreceipted
 or altered schema. These checks do not qualify a live upgrade or a restore.
 

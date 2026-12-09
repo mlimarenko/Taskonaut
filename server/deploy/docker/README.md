@@ -1,11 +1,13 @@
 # Install Taskonaut with Docker
 
-A Taskonaut v1 installation starts from empty, dedicated database schemas and a
-private bucket. There is no data or configuration migration step: the installer
-provisions both schemas at baseline v1, and serving roles only verify them.
-Bring a PostgreSQL database, private S3-compatible storage, configured inference
-routes and a supported compute provider. Choose an external Temporal service or
-the included persistent Temporal server.
+A fresh Taskonaut installation starts from empty, dedicated database schemas.
+Setup creates source/product schema revision `2` and native
+`taskonaut-baseline-v2`. Serving roles verify those receipts. Setup does not
+convert or adopt an existing native schema.
+
+Bring a PostgreSQL database, private S3-compatible storage, configured
+inference routes and a supported compute provider. Choose an external Temporal
+service or the included persistent Temporal server.
 
 Use Docker Compose 2.30 or newer for raw env-file support. The helper uses the
 image's Python runtime; you do not need Python or Node installed on the host.
@@ -20,10 +22,10 @@ budget period but no matching protected grant fails closed.
 ## First installation
 
 Build and start directly from a checkout using the instructions below, or obtain
-and verify a Taskonaut release bundle if one is available. A release bundle's
-`.env.example` names the release image by immutable digest. For a bundle, export
-the settings below and run this command from the extracted `taskonaut-docker`
-directory:
+and verify a Taskonaut release bundle if one is available. Its `.env.example`
+selects the release image by tag. Verify the manifest digest and source revision
+separately. Export the settings below and run this command from the extracted
+`taskonaut-docker` directory:
 
 ```sh
 sh taskonaut.sh up
@@ -36,6 +38,38 @@ credentials stay in the invoking environment. Generated non-provider
 configuration is saved in a private `.env`; when bundling Temporal, its generated
 database password is also saved there. Keep provider credentials exported for
 future starts and upgrades.
+
+### Self-contained services
+
+For an evaluation or a small installation, the helper can run PostgreSQL, an
+S3-compatible object store and the included Temporal server beside the
+application. Set `TASKONAUT_BUNDLED_SERVICES=true` for the first start. The
+helper generates the database and object storage passwords, writes them to
+`.env` and appends `compose.bundled.yaml`; only the model gateway stays
+external:
+
+```sh
+TASKONAUT_BUNDLED_SERVICES=true \
+TASKONAUT_PUBLIC_URL=https://taskonaut.example.com \
+LITELLM_API_BASE=https://gateway.example.com/v1 \
+LITELLM_API_KEY=... \
+AGENT_MODEL=your-model \
+sh taskonaut.sh up
+```
+
+The bundled object store is Versity S3 Gateway on a POSIX volume. Application
+data lives in the Compose project's `app-db-data` and `object-storage-*`
+volumes; include them in backup and retention. To use existing services
+instead, omit the flag and supply `TASKONAUT_DATABASE_URL`,
+`OBJECT_STORAGE_BUCKET`, `OBJECT_STORAGE_ENDPOINT` and the storage credentials
+below. The model gateway is never bundled: it holds provider credentials and
+must be an HTTPS endpoint.
+
+When configuring explicitly rather than with `up`, pass `--bundled-services`:
+
+```sh
+sh taskonaut.sh configure --from-env --secrets-from-env --bundled-services
+```
 
 For Temporal Cloud or your own server, supply `TEMPORAL_ADDRESS`,
 `TEMPORAL_NAMESPACE`, `TEMPORAL_TLS` and any required `TEMPORAL_API_KEY`.
@@ -108,10 +142,10 @@ the same policy. Its required `selection` uses the same `ModelSelection` contrac
 as graph nodes. Author both members explicitly, for example
 `"selection": {"model": "YOUR_GATEWAY_ALIAS", "effort": null}`.
 Here `null` selects provider default, which may reason; it is not `"none"`.
-The current gateway catalog permits no explicit efforts. Missing effort,
-unsupported selections and the former `model_alias` policy format are rejected,
-not converted. Qualification requires a gateway route with an enforceable output
-ceiling; the product configures no subscription route.
+See [model routes](../../docs/model-routes.md) for supported effort choices.
+Missing effort, unsupported selections and the former `model_alias` policy
+format are rejected, not converted. Qualification requires a gateway route with
+an enforceable output ceiling; the product configures no subscription route.
 
 The policy also fixes an aware UTC admission interval, request count, output-token
 and serialized-request bounds. `output_limit` is between 1 and 1024 tokens; choose the smallest
@@ -170,17 +204,21 @@ template below, supply the approved ceilings and current tariffs for your
 installation. Do not copy example limits over an existing grant.
 
 ```json
-{"output_limit": 1024, "max_input_tokens": 2097152, "request_bytes": 524288,
+{"output_limit": 8192, "max_input_tokens": 2097152,
  "max_cost_usd": "YOUR_TOTAL_USD_CEILING", "since": null,
  "tariffs": [{"alias": "YOUR_GATEWAY_ALIAS",
               "input_usd_per_million": "YOUR_INPUT_USD_PER_MILLION",
               "output_usd_per_million": "YOUR_OUTPUT_USD_PER_MILLION"}]}
 ```
 
-`output_limit` is a hard wire ceiling between 1 and 1024 and also bounds reserved
-output. `max_input_tokens` and `request_bytes` bound one request. A prospective
-operating grant requires at least four input tokens reserved per permitted request
-byte. `max_cost_usd` is the cumulative ceiling over metered API commitments in the
+`output_limit` is a hard wire ceiling between 1 and 8192 and also bounds reserved
+output. `max_input_tokens` is the reservation bound, not a response cutoff:
+Responses compact at 75% of that bound, and a graph step may narrow it with
+`context_tokens`. Only an installation without a standing budget uses the
+model's own window. An optional `request_bytes` may tighten only Decisions, whose protocol limit is
+131,072 bytes. A prospective operating grant that states `request_bytes` requires
+at least four input tokens reserved per permitted Decisions request byte.
+`max_cost_usd` is the cumulative ceiling over metered API commitments in the
 approved period; `since: null` includes all recorded API history. Subscription
 requests are excluded only with matching immutable native usage evidence, and
 their missing costs remain visible in historical reports. A non-null `since`
@@ -226,9 +264,9 @@ and the matching tariff
 `{"alias": "jev", "input_usd_per_million": "0.042", "output_usd_per_million": "0"}`.
 `65536` is the provider's documented per-request context without the long-context
 opt-in, which this product never sends. The current protected budget must already
-have `max_input_tokens >= 65536` and `request_bytes >= 131072`; an amendment may
-only decrease those bounds, so a smaller existing grant cannot be widened in
-place. Adding the alias keeps every existing tariff at its exact price, then
+have `max_input_tokens >= 65536`; if it states `request_bytes`, that bound must be
+at least 131072. An amendment may only decrease those bounds, so a smaller
+existing grant cannot be widened in place. Adding the alias keeps every existing tariff at its exact price, then
 follows [Amend one operating API allowance](#amend-one-operating-api-allowance)
 with the complete amended `OperatingInferenceGrant`; do not edit the running
 environment or the protected state directly.
@@ -572,15 +610,34 @@ rebinding a historical computer to a new slot or repeating its actions. See
 
 ### Preactivation carried-request recovery repair
 
-Imported financial requests have receipt-bound membership and remain historical:
-native receipt recovery does not poll, settle or reconcile them. Their existing
-charges and reservations still contribute to the standing budget. If a carry
-receipt has missing or invalid membership, recovery stops rather than treating
-those rows as native requests.
+The fresh native installation imports one strict financial manifest: the whole
+request and usage ledger keeps its full count, hash, reference projection, grant
+and grant history. A separate `carried` block records the source-validated
+historical subset with its own count and hash inside the self-hashed database
+receipt. Only that subset is excluded from native receipt recovery. Requests that
+were already native in the exported ledger remain eligible for poll, settlement
+and reconcile.
+
+For a source that already carried requests, the manifest embeds the unchanged
+original carry receipt. Installation verifies its self-hash, checks that its target
+schema pair matches the installation now being exported, and compares the full
+membership count and hash. It checks each member's exact request ID, key and
+canonical bytes against the imported ledger. A source with no carry receipt or
+membership transfers an explicitly proven empty subset; missing history is
+never treated as absence.
+
+Use the database identity and schema checks in
+[Financial carry](../../docs/schema-migrations.md#financial-carry). Do not
+adopt or write to the source database. Initial activation requires either an
+empty financial ledger or a complete import matching the protected receipt,
+grant and grant history. If the import committed before the file write failed,
+retry with the original manifest and state digest. If the file already pins a
+receipt and the database lost or replaced it, restore that exact database state
+rather than importing again.
 
 An operator can repair accidental scheduler changes before the first activation.
 Keep admission closed and stop the runtime writers, including the broker. Use
-the protected original export manifest and its source image/revision, the current
+the protected export manifest and its source image/revision, the current
 installation-file digest, and the accepted repair image. The command starts no
 runtime owner and plans without changing rows:
 
@@ -594,14 +651,21 @@ python -m taskonaut.deployment repair-financial-recovery-metadata \
 Inspect and independently accept the returned plan, then repeat the command with
 `--apply-plan-sha256` set to that plan's digest. The transaction locks the closed
 control row and financial tables. It permits only `recovery_attempts` and
-`next_attempt_at` differences, restores their original manifest values, and binds
-exact imported membership. Any other request, usage, receipt, grant, history or
-standing-budget difference aborts the operation. Original financial hashes are
-verified, not replaced. A failure rolls back both repairs and membership; an
-unknown outcome requires readback and a new plan before another apply.
+`next_attempt_at` differences on requests in the imported ledger, restores their
+original manifest values, and re-binds only the original carried subset. Any
+other request, usage, receipt, grant, history or standing-budget difference
+aborts the operation. Original financial hashes are verified, not replaced. A
+failure rolls back both repairs and membership; an unknown outcome requires
+readback and a new plan before another apply.
 
 Restart only the fixed runtime after verification. Repair does not activate the
 installation, refund reservations or change the operating grant.
+
+The manifest digest and the operator's independent acceptance remain the trust
+boundary for observing a source database that is not reachable from the target.
+A signed source-export or separate operator-identity contract is still required
+before an empty-subset proof can be attributed to the source operator rather than
+to the manifest producer.
 
 ### Inference failure reconciliation
 
@@ -674,7 +738,7 @@ The strict `OperatingInferenceGrant` manifest contains `version: 1`, a stable
 `budget_digest`, `predecessor_budget` and `predecessor_digest`,
 `predecessor_configuration_sha256`, `source_state_sha256`, `source_revision` and
 the recorded upgrade's `target_revision`. The prospective grant has a ceiling
-no greater than USD 10, a per-response output limit of at most 8192 tokens,
+no greater than USD 50, a per-response output limit of at most 8192 tokens,
 conservative input bounds and explicit
 tariff ceilings. File hashes bind reviewed inputs; they do not establish financial
 authority or prove that a supplied snapshot matches the stopped installation.
@@ -689,16 +753,20 @@ resuming; another allowance requires a separate owner decision and review.
 
 ### Amend one operating API allowance
 
-An existing operating grant can be amended only by tightening its input bounds
-and adding explicitly accepted metered routes. The amendment does not create a
-new allowance, change the fixed start or total ceiling, reset settled spend,
-refund a failed or unpriced reservation, or reinstall the product. It keeps the
-same `grant_id`, `owner_reference`, `since`, `max_cost_usd` and `output_limit`.
+An existing operating grant can be amended by tightening its input bounds,
+adding explicitly accepted metered routes, or raising its total ceiling with a
+new owner acceptance. The amendment does not create a new allowance, change the
+fixed start, reset settled spend, refund a failed or unpriced reservation, or
+reinstall the product. It keeps the same `grant_id`, `owner_reference` and
+`since`; the ceiling may rise up to USD 50 and never fall, while `output_limit`
+may only rise.
 Every existing tariff alias must remain at its exact input/output price; only
 new aliases may be added, and each added alias must resolve to a literal
-`litellm` route, never a subscription route. `max_input_tokens` and
-`request_bytes` may only decrease, and the grant must keep
-`max_input_tokens >= request_bytes * 4`.
+`litellm` route, never a subscription route. `max_input_tokens` and an existing
+`request_bytes` may only decrease; a grant that keeps `request_bytes` must keep
+`max_input_tokens >= request_bytes * 4`. Omitting `request_bytes` in a new grant
+leaves Decisions at its 131,072-byte protocol bound; an amendment may not add or
+remove the field.
 
 Use the same protected stopped, drained upgrade as approval: a real release
 whose source and target revisions differ, all roles stopped, the installed

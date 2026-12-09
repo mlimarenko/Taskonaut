@@ -22,22 +22,25 @@
   font-weight: 650;
   line-height: 1;
 }
-.brand-link { display: flex; align-items: center; min-height: 32px; min-width: 0; padding-inline: 6px; border-radius: var(--ui-radius-row); }
+.brand-link {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  min-width: 0;
+  padding-inline: 6px;
+  border: 0;
+  border-radius: var(--ui-radius-row);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
 .brand-link:hover { background: var(--ui-secondary); }
 .brand-link .brand-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .brand-link:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
-.sidebar-brand-row { container: sidebar-brand / inline-size; position: relative; display: flex; align-items: center; gap: 4px; min-height: 36px; padding-inline-start: 40px; }
+.sidebar-brand-row { display: flex; align-items: center; gap: 4px; min-height: 36px; }
 .sidebar-brand-row > .brand-link { flex: 1; }
-/* Keep the toggle at the header's leading edge in both rail widths. */
-.sidebar-brand-row > .sidebar-toggle { position: absolute; z-index: 1; inset-block-start: 0; inset-inline-start: 0; width: 36px; height: 36px; min-height: 36px; padding: 0; color: var(--ui-foreground); }
-@media (min-width: 601px) {
-  .app.sidebar-collapsed > .sidebar > .sidebar-brand-row {
-    min-height: 76px;
-    padding-block-start: 40px;
-    padding-inline-start: 0;
-  }
-  .app.sidebar-collapsed > .sidebar > .sidebar-brand-row > .sidebar-toggle { inset-block-start: -4px; inset-inline-start: 3px; }
-}
 
 /* Compact summary link in General settings */
 .brand-preview-control { display: inline-flex; gap: 4px; align-items: center; min-width: 0; }
@@ -565,15 +568,12 @@
 
 @media (hover: none), (pointer: coarse), (max-width: 600px) {
   .brand-link { min-height: 44px; }
-  .sidebar-toggle { width: 36px; height: 36px; min-height: 36px; }
   .wl-preset-card { min-height: 68px; }
   .wl-color-input { width: 48px; height: 44px; }
   .wl-hex-input { min-height: 44px; font-size: 16px; }
 }
 
 @media (max-width: 600px) {
-  .sidebar > .sidebar-brand-row { padding-inline-start: 0; }
-  .sidebar > .sidebar-brand-row > .sidebar-toggle { display: none; }
   .brand-preview-trigger { min-height: 44px; }
   .brand-preview-reset { width: 44px; height: 44px; min-height: 44px; }
   .wl-card { padding: 14px; }

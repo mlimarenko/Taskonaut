@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.gitlab import GitLab, redacted_evidence, repository_file, repository_file_text, source_capture
+from app.gitlab import File, GitLab, redacted_evidence, repository_file, repository_file_text, source_capture
 from pydantic import ValidationError
 
 from taskonaut.agent_graph_contracts import DeterministicNode
@@ -65,6 +65,31 @@ class RepositoryFileTextTests(unittest.TestCase):
         self.assertIn('File last commit: ' + 'a' * 40, text)
         self.assertIn('Content SHA-256: ' + hashlib.sha256(b'first\nsecond').hexdigest(), text)
         self.assertTrue(text.endswith('---\nfirst\nsecond'))
+
+    def test_line_range_returns_only_requested_lines_and_a_continuation(self):
+        value = repository_file(
+            repository_file_response('one\ntwo\nthree\nfour\n', file_path='notes.txt'),
+            {'file_path': 'notes.txt', 'ref': 'main', 'start_line': 2, 'end_line': 3}, '',
+        )
+        self.assertEqual(value['content'], 'two\nthree\n')
+        self.assertEqual(value['content_start_line'], 2)
+        self.assertEqual(value['content_end_line'], 3)
+        self.assertEqual(value['content_total_lines'], 4)
+        self.assertTrue(value['content_truncated'])
+        self.assertEqual(value['next_arguments']['start_line'], 4)
+        text = repository_file_text(value)
+        self.assertIn('Lines: 2–3 of 4 (truncated)', text)
+        self.assertIn('Next: ', text)
+        self.assertIn('"start_line":4', text)
+
+    def test_line_range_validates_its_bounds(self):
+        with self.assertRaisesRegex(ValueError, 'end_line must not precede start_line'):
+            File(project_id='68', ref='main', file_path='notes.txt', start_line=3, end_line=2)
+        with self.assertRaisesRegex(ConnectorError, 'past the end'):
+            repository_file(
+                repository_file_response('one\ntwo\n', file_path='notes.txt'),
+                {'file_path': 'notes.txt', 'ref': 'main', 'start_line': 3}, '',
+            )
 
     def test_unavailable_file_text_omits_the_body(self):
         value = repository_file(

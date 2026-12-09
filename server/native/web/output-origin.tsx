@@ -3,7 +3,7 @@ import { Button } from "@piping-space/ui"
 import type { OutputResource } from "./workspace-types"
 import { formatNumber, useI18n } from "./i18n"
 
-/** Displays the recorded step/upload origin for a file preview with a back-to-step link (TSK-946). */
+/** Displays the recorded step/upload origin for a file preview with a back-to-step link. */
 export function OutputOriginBar({
   resource,
   onOpenStep,

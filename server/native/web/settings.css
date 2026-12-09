@@ -280,3 +280,16 @@
 .ns-lens-status { display: flex; flex-direction: column; gap: 8px; margin-top: 24px; border-top: 1px solid var(--border); padding-top: 16px; overflow-wrap: anywhere; }
 .ns-lens-status .ns-section-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .ns-lens-status p { margin: 0; }
+.ns-check-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--pui-radius);
+  border: 1px solid var(--border);
+  background: var(--muted);
+}
+.ns-check-summary[data-healthy="true"] {
+  border-color: color-mix(in oklch, var(--primary) 35%, var(--border));
+}
+.ns-check-summary-title { margin: 0; font-size: var(--ui-text-body); }

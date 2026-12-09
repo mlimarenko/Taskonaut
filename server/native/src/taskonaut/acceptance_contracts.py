@@ -158,6 +158,11 @@ class DeliveryAcceptancePolicy(AcceptanceValue):
     grant_id: Identifier
     project_id: Identifier
     target_branch: Identifier
+    # Optional SonarQube project whose branch findings the host records for the
+    # review. It is read with the parent goal's connected SonarQube grant.
+    sonar_project: Identifier | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     pipeline_source: Identifier = "merge_request_event"
     expected_target_protected: bool = True
     extra_required_checks: tuple[Identifier, ...] = ()
@@ -386,6 +391,7 @@ class DeliverySubject(AcceptanceValue):
     pipeline_id: int = Field(gt=0, strict=True)
     pipeline_source: Identifier
     target_protected: bool
+    base_sha: CommitSHA | None = Field(default=None, exclude_if=lambda value: value is None)
     web_url: str | None = Field(
         default=None, min_length=1, max_length=2048, exclude_if=lambda value: value is None,
     )
@@ -401,6 +407,8 @@ class DeliverySubject(AcceptanceValue):
     def web_url_matches_origin(self) -> Self:
         if self.web_url is not None and origin_key(self.web_url) != origin_key(self.origin):
             raise ValueError("The provider merge request URL must belong to the admitted GitLab origin.")
+        if self.base_sha is not None and self.base_sha == self.sha:
+            raise ValueError("An isolated delivery base must precede the merge request head.")
         return self
 
 

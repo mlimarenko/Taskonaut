@@ -22,7 +22,7 @@ test("home draft round-trips message text, visibility, goal mode, parameters and
     goalMode: true,
     privateSession: true,
     parameters: { graphKey: "deploy:5", values: { env: "staging", retries: "0" } },
-    youtrackIssue: { graphKey: "deploy:5", value: "TSK-930" },
+    youtrackIssue: { graphKey: "deploy:5", value: "DEMO-930" },
   }
   assert.equal(writeHomeDraft(storage, "user-a", draft), true)
   assert.deepEqual(readHomeDraft(storage, "user-a"), draft)

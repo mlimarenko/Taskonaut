@@ -72,7 +72,7 @@ async def configured_return(
     process = policy.return_process if policy else None
     if process is None or policy is None:
         raise HTTPException(404, "This gate does not declare a return process.")
-    revision = await database.graphs.published(db, process)
+    revision = await database.graphs.retained(db, process)
     manifest = database.graphs.publication(revision).definition
     gates = [node for node in manifest.nodes if isinstance(node, EvidenceGateNode)]
     if not manifest.uses_dag or not gates or any(node.delivery for node in gates):
@@ -91,17 +91,21 @@ async def configured_return(
     return process, tuple(str(step) for step in route.choices), frozenset(item.key for item in inputs)
 
 
-async def receipt(db: AsyncSession, database: Database, kind: str, suffix: str) -> tuple[Event, dict]:
-    row = await db.scalar(select(Event).where(Event.identity == kind.replace("_", "-") + ":" + suffix))
-    if row is None or row.kind != kind:
-        raise HTTPException(404, "This candidate has no returnable delivery.")
+def receipt_value(database: Database, row: Event) -> dict:
     try:
         value = json.loads(database.security.unseal(row.content))
     except (InvalidToken, ValueError):
         raise HTTPException(409, "The retained delivery receipt is unreadable.") from None
     if not isinstance(value, dict):
         raise HTTPException(409, "The retained delivery receipt is invalid.")
-    return row, value
+    return value
+
+
+async def receipt(db: AsyncSession, database: Database, kind: str, suffix: str) -> tuple[Event, dict]:
+    row = await db.scalar(select(Event).where(Event.identity == kind.replace("_", "-") + ":" + suffix))
+    if row is None or row.kind != kind:
+        raise HTTPException(404, "This candidate has no returnable delivery.")
+    return row, receipt_value(database, row)
 
 
 async def return_origin(

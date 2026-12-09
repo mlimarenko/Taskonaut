@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { AgentGraphDefinitionOutput } from "./generated/api"
-import { declaredTerminalMap, graphIdentifierPattern, graphToolRows, setConnectorToolsDefault, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model.ts"
+import { declaredTerminalMap, graphIdentifierPattern, graphToolRows, materializeConnectorTools, setConnectorGrantTools, setConnectorToolsDefault, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model.ts"
 
 type Node = Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "agent" }>
 type Subflow = Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "subworkflow" }>
@@ -44,6 +44,32 @@ test("leaving the all-connector switch keeps builtins and no stale connector ref
   const next = setConnectorToolsDefault(node({ connector_tools_default: true, tools: [builtin] }), false)
   assert.equal(next.connector_tools_default, false)
   assert.deepEqual(next.tools, [builtin])
+})
+
+test("selecting an instance pins every one of its tools and keeps builtins", () => {
+  const next = setConnectorGrantTools(node({ tools: [builtin, connectorA] }), "grant-alpha", [connectorA, connectorB], true)
+  assert.equal(next.connector_tools_default, false)
+  assert.deepEqual(next.tools.map(toolRefKey), [
+    "builtin:read_file",
+    "connector:gitlab.read_file:grant-alpha",
+    "connector:gitlab.list_issues:grant-alpha",
+  ])
+})
+
+test("selecting an instance replaces an unpinned sibling of the same operation", () => {
+  const next = setConnectorGrantTools(node({ tools: [builtin, connectorA] }), "grant-alpha", [connectorA], true)
+  assert.deepEqual(next.tools.map(toolRefKey), ["builtin:read_file", "connector:gitlab.read_file:grant-alpha"])
+})
+
+test("clearing one instance leaves another pinned grant and builtins", () => {
+  const next = setConnectorGrantTools(node({ tools: [builtin, pinnedAlpha, pinnedBeta] }), "grant-alpha", [pinnedAlpha], false)
+  assert.deepEqual(next.tools.map(toolRefKey), ["builtin:read_file", "connector:gitlab.read_file:grant-beta"])
+})
+
+test("materializing default-all keeps builtins and deduplicates connected refs", () => {
+  const next = materializeConnectorTools(node({ connector_tools_default: true, tools: [builtin] }), [pinnedAlpha, pinnedAlpha, pinnedBeta])
+  assert.equal(next.connector_tools_default, false)
+  assert.deepEqual(next.tools.map(toolRefKey), ["builtin:read_file", "connector:gitlab.read_file:grant-alpha", "connector:gitlab.read_file:grant-beta"])
 })
 
 test("selecting a connector tool under default-all narrows to an explicit subset", () => {

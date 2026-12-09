@@ -251,7 +251,7 @@ class CanonicalConnectorExecution:
         from app.gitlab import Create, CreateCommit
         from cryptography.fernet import InvalidToken
         from pydantic import MISSING
-        from sqlalchemy import select
+        from sqlalchemy import func, select
 
         from .acceptance_contracts import DeliveryAcceptancePolicy, StructuredReviewPolicy
         from .agent_graph_artifacts import approved_gate_version
@@ -346,6 +346,7 @@ class CanonicalConnectorExecution:
             token = hashlib.sha256(f"{root.id}:{child.id}".encode()).hexdigest()
             commit_prefix = f"grant:terminal-delivery:{token}:commit:"
             base_prefix = commit_prefix + "base:"
+            repair_prefix = commit_prefix + "repair:"
             if name == "gitlab_create_commit":
                 base_target = base_prefix + request.start_sha
                 if await db.get(TargetClaim, base_target) is not None:
@@ -359,7 +360,7 @@ class CanonicalConnectorExecution:
                     ).limit(1))
                     commit_target = (
                         base_target if base_exists is None
-                        else commit_prefix + "repair:" + request.start_sha
+                        else repair_prefix + request.start_sha
                     )
                 target = commit_target
             else:
@@ -395,6 +396,11 @@ class CanonicalConnectorExecution:
                     )
                     if request.branch != base_commit["branch"]:
                         raise PermissionError("The repair commit targets another delivery branch.")
+                    attempts = await db.scalar(select(func.count()).select_from(TargetClaim).where(
+                        TargetClaim.target.startswith(repair_prefix),
+                    ))
+                    if (attempts or 0) >= 2 and await db.get(TargetClaim, commit_target) is None:
+                        raise PermissionError("The delivery exhausted its two CI repair attempts.")
                 return fence, None
             reservation = await db.get(TargetClaim, commit_target)
             if (reservation is None or reservation.state != "remediation_held"
@@ -470,7 +476,10 @@ class CanonicalConnectorExecution:
                 or dispatch.method != "POST"
                 or dispatch.path != f"/projects/{policy.project_id}/repository/commits"
                 or dispatch.payload.get("branch") != desired.get("branch")
-                or dispatch.payload.get("start_sha") != desired.get("start_sha")
+                # A branch-bound repair omits start_sha from the payload; the
+                # connector preflight-checked the branch head and the
+                # acknowledgement records that parent as start_sha.
+                or dispatch.payload.get("start_sha", desired.get("start_sha")) != desired.get("start_sha")
                 or dispatch.payload.get("commit_message") != request.commit_message
                 or dispatch.payload.get("actions") != [
                     action.model_dump(exclude_none=True) for action in request.actions
@@ -588,7 +597,7 @@ class CanonicalConnectorExecution:
                 or observed.get("project_id") != ack.get("project_id")
                 or observed.get("source_branch") != commit["branch"]
                 or observed.get("target_branch") != args["target_branch"]
-                or observed.get("source_sha") != sha
+                    or observed.get("source_sha") != dispatch.desired.get("source_sha")
             ):
                 continue
             chain = self._delivery_commit_chain(commits, commit)
@@ -597,7 +606,7 @@ class CanonicalConnectorExecution:
             matches.append({
                 "effect_id": effect_id, "project_id": args["project_id"], "iid": iid,
                 "mr_id": ack["id"], "source_branch": commit["branch"],
-                "target_branch": args["target_branch"], "sha": sha,
+                "target_branch": args["target_branch"], "sha": sha, "base_sha": commit["start_sha"],
             })
         if len(matches) != 1:
             raise PermissionError("The candidate is not this delivery's confirmed new merge request and head.")

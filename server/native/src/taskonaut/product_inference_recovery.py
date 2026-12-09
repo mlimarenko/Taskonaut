@@ -61,9 +61,13 @@ class ProductInferenceRecovery:
             self.task = None
 
     async def carried_ids(self, db) -> frozenset[str]:
-        from .financial_carry import carried_request_ids
+        from .financial_carry import carried_request_ids, carry_pin_from_state, protected_financial_state
 
-        return await carried_request_ids(db)
+        # The protected installation state decides whether a carry exists. A
+        # missing or foreign carry receipt must stop recovery, never turn the
+        # historical subset into native work.
+        state = protected_financial_state(self.service.database.settings)
+        return await carried_request_ids(db, pin=carry_pin_from_state(state))
 
     def matches(self, row: ProductInferenceRequest) -> bool:
         from .inference_routes import SUBSCRIPTION_GATEWAY_SCOPE
@@ -283,6 +287,43 @@ class ProductInferenceRecovery:
                     usage.status, usage.finished_at = "interrupted", current.finished_at
                     usage.coverage_error = "request_owner_lost"
 
+    async def finalize_stale_dispatch(self) -> int:
+        """Finalize a dispatch whose local call outlived the bounded model timeout.
+
+        A live owner backend proves the process still exists, not that its
+        response stream will ever end. The model timeout bounds the provider
+        call; a dispatch older than that bound plus a settlement margin is an
+        interrupted attempt, never a reason to keep a turn running forever.
+        The cost receipt stays recoverable; only the local dispatch state ends.
+        """
+        from app.spend_recovery import BATCH_SIZE
+
+        timeout = int(getattr(
+            self.service.database.settings, "model_timeout_seconds", 300,
+        ))
+        cutoff = (datetime.now(UTC) - timedelta(seconds=timeout + 60)).isoformat()
+        async with self.service.database.sessions.begin() as db:
+            carried = await self.carried_ids(db)
+            rows = list((await db.scalars(select(ProductInferenceRequest).where(
+                ProductInferenceRequest.id.not_in(carried),
+                ProductInferenceRequest.status == "dispatching",
+                ProductInferenceRequest.created_at <= cutoff,
+            ).order_by(ProductInferenceRequest.created_at, ProductInferenceRequest.id).limit(BATCH_SIZE))).all())
+            for row in rows:
+                current = await db.get(ProductInferenceRequest, row.id, with_for_update=True)
+                if current is None or current.status != "dispatching":
+                    continue
+                current.status = "unknown"
+                current.finished_at = now()
+                current.recovery_error = "dispatch_timeout"
+                current.next_attempt_at = now()
+                usage = await db.get(InferenceUsage, current.request_key)
+                if usage is not None and usage.status == "pending":
+                    usage.status = "interrupted"
+                    usage.finished_at = current.finished_at
+                    usage.coverage_error = "dispatch_timeout"
+        return len(rows)
+
     async def recover_orphans(self) -> int:
         """No TTL reclaim: exact owner backend absence proves local work died."""
         from app.spend_recovery import BATCH_SIZE
@@ -422,9 +463,16 @@ class ProductInferenceRecovery:
     async def poll(self, client: httpx.AsyncClient | None = None) -> int:
         from app.spend_recovery import BATCH_SIZE, REQUEST_TIMEOUT
 
+        from .financial_carry import protected_financial_state
+
+        # A committed resume is not enough: activation may still need to
+        # replay the carry check before it records completion in this file.
+        if protected_financial_state(self.service.database.settings).get("activation_pending"):
+            return 0
         orphaned = await self.recover_orphans()
+        stale = await self.finalize_stale_dispatch()
         if not self.service.settings.litellm_spend_recovery_enabled:
-            return orphaned
+            return orphaned + stale
         gateway, key_hash = self.service.scope()
         async with self.service.database.sessions() as db:
             carried = await self.carried_ids(db)
@@ -452,7 +500,7 @@ class ProductInferenceRecovery:
         else:
             for row in rows:
                 await self.process(client, row)
-        return len(rows)
+        return orphaned + stale + len(rows)
 
     async def watch(self) -> None:
         from app.spend_recovery import POLL_SECONDS

@@ -23,7 +23,10 @@ from .connector_schemas import UUID, Args
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_REQUESTS = 12
 MAX_WINDOW_CHARS = 16_000
-OPERATION_TIMEOUT_SECONDS = 45
+# Discovery traverses every visible library before a search can resolve its
+# scope, so the whole operation owns one bound instead of a shorter per-message
+# timeout that would preempt a healthy source.
+OPERATION_TIMEOUT_SECONDS = 120
 PROTOCOL_VERSION = "2025-11-25"
 REF_PATTERN = r"[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*"
 UUID_PATTERN = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
@@ -227,6 +230,28 @@ def source_projection(result, api_key):
     return projected
 
 
+class _BoundedStream(httpx2.AsyncByteStream):
+    """Stream one MCP response while enforcing the source byte ceiling."""
+
+    def __init__(self, response, client):
+        self.response = response
+        self.client = client
+        self.bytes = 0
+
+    async def __aiter__(self):
+        async for chunk in self.response.aiter_bytes():
+            self.bytes += len(chunk)
+            if self.bytes > MAX_RESPONSE_BYTES:
+                raise failure("IronRAG response exceeds the bounded source limit.", code="response_too_large")
+            yield chunk
+
+    async def aclose(self):
+        try:
+            await self.response.aclose()
+        finally:
+            await self.client.aclose()
+
+
 class IronRAG:
     def __init__(self, connectors):
         self.connectors = connectors
@@ -234,8 +259,9 @@ class IronRAG:
     async def request(self, method, path, *, credentials, headers=None, content=None, params=None):
         """Only network owner; CanonicalConnectorExecution must guard this method.
 
-        Buffer at most one bounded response; never follow even same-origin
-        redirects (the SDK otherwise follows them independently of client flags).
+        MCP responses are streamed to the client because IronRAG completes a
+        tool call on the open streamable-HTTP response. Non-MCP reads keep one
+        bounded buffered response; redirects are never followed.
         """
         config = ironrag_connection(credentials)
         mcp = path == "/v1/mcp" and method in {"POST", "GET", "DELETE"}
@@ -248,12 +274,26 @@ class IronRAG:
         selected_headers = {key: value for key, value in (headers or {}).items()
                             if key.lower() not in {"authorization", "cookie", "origin", "host"}}
         selected_headers["Authorization"] = f"Bearer {config.api_key}"
+        client = httpx2.AsyncClient(timeout=15, follow_redirects=False, trust_env=False)
+        streamed = False
         try:
-            async with (
-                httpx2.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client,
-                client.stream(method, config.base_url + path, headers=selected_headers,
-                              content=content, params=params) as response,
-            ):
+            if mcp:
+                built = client.build_request(
+                    method, config.base_url + path, headers=selected_headers,
+                    content=content, params=params,
+                )
+                response = await client.send(built, stream=True)
+                if not 200 <= response.status_code < 300:
+                    raise ConnectorError("IronRAG rejected the source request.", code="provider_rejected",
+                                         dispatched=True, status_code=response.status_code)
+                response_headers = {key: value for key, value in response.headers.items()
+                                    if key not in {"content-encoding", "content-length"}}
+                streamed = True
+                return httpx2.Response(response.status_code, headers=response_headers,
+                                       stream=_BoundedStream(response, client),
+                                       request=built)
+            async with client.stream(method, config.base_url + path, headers=selected_headers,
+                                     content=content, params=params) as response:
                 if not 200 <= response.status_code < 300:
                     raise ConnectorError("IronRAG rejected the source request.", code="provider_rejected",
                                          dispatched=True, status_code=response.status_code)
@@ -268,6 +308,9 @@ class IronRAG:
                 return httpx2.Response(response.status_code, headers=response_headers, content=bytes(raw))
         except httpx2.HTTPError:
             raise failure("IronRAG source transport failed.", code="transport_error") from None
+        finally:
+            if not streamed:
+                await client.aclose()
 
     async def _operation(self, credentials, operation):
         config = ironrag_connection(credentials)
@@ -278,10 +321,14 @@ class IronRAG:
             nonlocal requests, denied
             if denied is not None:
                 raise denied
+            stream = request.method == "GET"
             try:
-                requests += 1
-                if requests > MAX_REQUESTS:
-                    raise failure("IronRAG request budget exceeded.", code="request_limit")
+                # The SDK's server-initiated GET stream is auxiliary: its retries
+                # must not consume the tool-call budget or poison later POSTs.
+                if not stream:
+                    requests += 1
+                    if requests > MAX_REQUESTS:
+                        raise failure("IronRAG request budget exceeded.", code="request_limit")
                 if str(request.url) != config.base_url + "/v1/mcp":
                     raise failure("IronRAG transport attempted an unexpected endpoint.", code="scope_denied", dispatched=False)
                 return await self.request(request.method, "/v1/mcp", credentials=credentials,
@@ -289,7 +336,8 @@ class IronRAG:
             except Exception as error:
                 # The SDK can consume background GET/cleanup errors. Preserve
                 # authority denial and never return a payload after that denial.
-                denied = error
+                if not stream:
+                    denied = error
                 raise
 
         try:
@@ -298,7 +346,7 @@ class IronRAG:
                 httpx2.AsyncClient(transport=httpx2.MockTransport(send), timeout=15) as client,
                 streamable_http_client(config.base_url + "/v1/mcp", http_client=client,
                                        max_sse_event_size=MAX_RESPONSE_BYTES) as streams,
-                ClientSession(*streams, read_timeout_seconds=20) as session,
+                ClientSession(*streams, read_timeout_seconds=OPERATION_TIMEOUT_SECONDS) as session,
             ):
                 initialized = await session.initialize()
                 if initialized.protocol_version != PROTOCOL_VERSION:

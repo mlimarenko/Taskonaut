@@ -28,7 +28,7 @@ from taskonaut.agent_graph_contracts import (
 from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
     AgentGraphDefault,
-    AgentGraphRevision,
+    AgentGraphPublication,
     AgentGraphRun,
     AgentGraphVisit,
 )
@@ -275,7 +275,7 @@ class EntrySourceTests(unittest.IsolatedAsyncioTestCase):
             visits = list((await db.scalars(select(AgentGraphVisit).where(
                 AgentGraphVisit.turn_id == "root",
             ).order_by(AgentGraphVisit.ordinal))).all())
-            stored = await db.get(AgentGraphRevision, ("support", 1))
+            stored = await db.get(AgentGraphPublication, "support")
             binding, _ = await self.graphs.binding(db, "root")
 
         self.assertEqual(json.loads(admission.manifest)["entry_node_id"], "first")
@@ -373,9 +373,10 @@ class EntrySourceTests(unittest.IsolatedAsyncioTestCase):
         # GET still hides the unusable stored choice instead of showing it.
         async with self.database.sessions() as db:
             actor = await db.get(User, "actor")
-            reference, selection = await self.graphs.selected_entry(db, actor, "session")
+            reference, selection, pinned = await self.graphs.selected_entry(db, actor, "session")
         self.assertEqual(reference.id, "support")
         self.assertIsNone(selection)
+        self.assertIsNone(pinned)
 
     async def test_old_serial_automation_keeps_the_default_entry(self):
         historical = await self.publish(serial_graph())

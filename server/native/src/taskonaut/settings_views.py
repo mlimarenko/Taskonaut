@@ -443,6 +443,87 @@ class AnalyticsPerformance(TypedDict):
     trend: list[AnalyticsTimingInterval]
 
 
+class PerformanceProcessCost(TypedDict):
+    """Known subtotal and coverage for one step or the whole run."""
+
+    state: Literal["complete", "partial", "unknown"]
+    known_usd: str | None
+    priced_attempts: int
+    unpriced_attempts: int
+    pending_attempts: int
+    not_dispatched_attempts: int
+
+
+class PerformanceProcessAttempt(TypedDict):
+    id: str
+    phase: str
+    status: str
+    model: str
+    response_model: str | None
+    effort: str | None
+    started_at: str
+    finished_at: str | None
+    duration_ms: float | None
+    input_tokens: int | None
+    output_tokens: int | None
+    cost_usd: str | None
+    cost_status: str
+    cost_source: str | None
+    reserved_usd: str | None
+
+
+class PerformanceProcessStep(TypedDict):
+    ordinal: int
+    node_id: str
+    node_kind: str
+    operation: str | None
+    model: str | None
+    effort: str | None
+    started_at: str
+    duration_ms: float | None
+    # Wall time spent in recorded provider attempts versus the rest of the visit.
+    model_ms: float
+    other_ms: float
+    inference_requests: int
+    attempts_limited: bool
+    input_tokens: int | None
+    output_tokens: int | None
+    reasoning_tokens: int | None
+    cost: PerformanceProcessCost
+    attempts: list[PerformanceProcessAttempt]
+
+
+class PerformanceProcessGraph(TypedDict):
+    id: str
+    name: str
+    revision: int
+
+
+class PerformanceProcess(TypedDict):
+    turn_id: str
+    session_id: str
+    session_title: str | None
+    actor_id: str
+    status: str
+    model: str
+    created_at: str
+    finished_at: str | None
+    duration_ms: float | None
+    input_tokens: int | None
+    output_tokens: int | None
+    reasoning_tokens: int | None
+    cost: PerformanceProcessCost
+    graph: PerformanceProcessGraph
+    steps: list[PerformanceProcessStep]
+
+
+class PerformanceProcesses(TypedDict):
+    processes: list[PerformanceProcess]
+    total: int
+    limit: int
+    offset: int
+
+
 class AnalyticsCoverage(TypedDict):
     legacy_turns: int
     ledger_requests: int

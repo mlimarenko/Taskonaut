@@ -203,6 +203,12 @@ class NodeLimits(GraphContract):
     visits: int = Field(default=16, strict=True, ge=1, le=256)
     inference_requests: int = Field(default=32, strict=True, ge=0, le=1024)
     deadline_seconds: int = Field(default=900, strict=True, ge=1, le=604800)
+    # Optional context window for this agent block. Compaction triggers at the
+    # standing 0.75 fraction of this value; None uses the model's own window.
+    context_tokens: int | None = Field(
+        default=None, strict=True, ge=1024, le=10_000_000,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class LiteralBinding(GraphContract):
@@ -761,6 +767,12 @@ class TerminalGateDelivery(GraphContract):
     grant_id: str = Field(strict=True, min_length=1, max_length=200)
     project_id: str = Field(strict=True, pattern=r"^[1-9][0-9]*$", max_length=20)
     target_ref: str = Field(strict=True, min_length=1, max_length=255, pattern=r"^\S+$")
+    # Optional SonarQube project key. The host records the branch findings for
+    # the acceptance review; the delivery graph itself stays GitLab-only.
+    sonar_project: str | None = Field(
+        default=None, strict=True, min_length=1, max_length=400,
+        pattern=r"^\S(?:.*\S)?$", exclude_if=lambda value: value is None,
+    )
     deadline: AwareDatetime
     external_decision: ExternalDecisionPolicy
 
@@ -799,11 +811,13 @@ class EvidenceGateNode(BaseNode):
     """Independent evidence decisions bound to one exact version of a handoff.
 
     ``subject`` names artifact declarations whose retained versions are reviewed;
-    ``inputs`` carries the authored criteria under review. An ordinary agent
-    decider receives exactly those declared materials through its own needs and
-    records its decision through ``submit_evidence_decision``. A typed Decisions
-    decider instead selects one authored ``verdicts`` choice over the same
-    material; the host records the authored explanation and repair step. The gate
+    ``inputs`` carries the authored criteria under review. Inline outputs
+    needed by the gate are additional criteria, not subjects it approves.
+    Deciders must wait for the context producers and any gates that approve
+    those outputs. An ordinary agent records its decision through
+    ``submit_evidence_decision``. A typed Decisions decider instead selects one
+    authored ``verdicts`` choice; the host records the authored explanation
+    and repair step. The gate
     never approves its own subject, and a changed artifact, criterion or SHA
     changes the version digest so earlier decisions stop applying.
     """
@@ -1443,17 +1457,35 @@ class AgentGraphDefinition(GraphContract):
                             )
         deciders = {decider for gate in gates for decider in gate.deciders}
         for node in self.nodes:
-            if isinstance(node, EvidenceGateNode) or node.id in deciders:
+            if node.id in deciders:
                 continue
             sources = {need.source_node_id for need in self.needs if need.node_id == node.id}
+            context_prerequisites: set[str] = set()
             for need in (item for item in self.needs if item.node_id == node.id):
                 for artifact_id in need.artifact_ids:
+                    if isinstance(node, EvidenceGateNode):
+                        if artifact_id in node.subject or declarations[artifact_id].type == "file":
+                            raise ValueError(f"Gate '{node.id}' context must be a separate inline output.")
+                        if "graph_outputs" in node.inputs:
+                            raise ValueError(f"Gate '{node.id}' uses the reserved context key 'graph_outputs'.")
+                        context_prerequisites.add(need.source_node_id)
                     gate = gate_by_artifact.get(artifact_id)
                     if gate is None or producers.get(artifact_id) != need.source_node_id:
                         continue
                     if gate.id not in sources:
                         raise ValueError(
                             f"Node '{node.id}' reads a gated artifact without waiting for gate '{gate.id}'."
+                        )
+                    if isinstance(node, EvidenceGateNode):
+                        context_prerequisites.add(gate.id)
+            if isinstance(node, EvidenceGateNode):
+                for decider_id in node.deciders:
+                    dependencies = {need.source_node_id for need in self.needs if need.node_id == decider_id}
+                    missing = context_prerequisites - dependencies
+                    if missing:
+                        raise ValueError(
+                            f"Decider '{decider_id}' must wait for gate '{node.id}' context prerequisites: "
+                            + ", ".join(sorted(missing)) + "."
                         )
         return self
 
@@ -1543,23 +1575,46 @@ def graph_result_instruction(node: BaseNode, contract_outcomes: tuple[str, ...] 
     return text
 
 
-def graph_result_output(node: BaseNode | None, contract_outcomes: tuple[str, ...] | None) -> Any:
+def graph_result_output(node: BaseNode | None, contract_outcomes: tuple[str, ...] | None,
+                        artifact_outputs: dict[str, str] | None = None) -> Any:
     if not isinstance(node, AgentNode) or not node.outputs or contract_outcomes is None:
         return NodeResult
     ordinary = [outcome for outcome in node.outcomes if outcome not in contract_outcomes]
     if not ordinary:
         return NodeResult
+    artifact_types = artifact_outputs or {}
 
     def require_declared_outputs(value: NodeResult) -> NodeResult:
-        if value.outcome in ordinary and (missing := missing_declared_outputs(node.outputs, value.data)):
-            # A visit may have already performed an action. This is a terminal
-            # failure, not a ValueError that the SDK can turn into a model retry.
-            raise MissingNodeOutputs(node.id, missing)
+        if value.outcome in ordinary:
+            if missing := missing_declared_outputs(node.outputs, value.data):
+                # A visit may have already performed an action. This is a terminal
+                # failure, not a ValueError that the SDK can turn into a model retry.
+                raise MissingNodeOutputs(node.id, missing)
+            invalid = tuple(
+                name for name in node.outputs
+                if artifact_types.get(name) in {"text", "file"} and not isinstance(value.data.get(name), str)
+            )
+            if invalid:
+                # The commit rejects a non-string text artifact; let the model
+                # correct its final_result shape before the visit settles.
+                raise ValueError(
+                    "Declared node outputs must be text or a file artifact id: "
+                    + ", ".join(invalid)
+                )
         return value
 
     schema = NodeResult.model_json_schema()
-    data = {**schema["properties"]["data"], "properties": {name: {} for name in node.outputs},
-            "required": list(node.outputs)}
+    # Text content and file artifact ids are strings. A json artifact keeps its
+    # structured value for conditions and later steps; fall back to the
+    # permissive shape when the artifact type is unknown.
+    data = {
+        **schema["properties"]["data"],
+        "properties": {
+            name: ({"type": "string"} if artifact_types.get(name) in {"text", "file"} else {})
+            for name in node.outputs
+        },
+        "required": list(node.outputs),
+    }
     if contract_outcomes:
         schema["if"] = {"properties": {"outcome": {"enum": ordinary}}, "required": ["outcome"]}
         schema["then"] = {"properties": {"data": data}, "required": ["data"]}
@@ -1567,7 +1622,10 @@ def graph_result_output(node: BaseNode | None, contract_outcomes: tuple[str, ...
         schema["properties"]["data"] = data
         schema["required"].append("data")
     result = Annotated[NodeResult, WithJsonSchema(schema), AfterValidator(require_declared_outputs)]
-    return ToolOutput(result, name="final_result", max_retries=0, strict=False)
+    # A malformed final_result JSON is a model formatting error and may be
+    # retried. Missing declared outputs after an action still raise
+    # MissingNodeOutputs, which is terminal rather than a retryable ValueError.
+    return ToolOutput(result, name="final_result", max_retries=2, strict=False)
 
 
 def missing_declared_outputs(names: tuple[str, ...], data: dict[str, Any]) -> tuple[str, ...]:
@@ -1775,6 +1833,8 @@ class GraphBinding(GraphContract):
     selection: ModelSelection | None = None
     visit: int = Field(strict=True, ge=1, le=256)
     policy_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # Optional per-agent-block context window; None uses the model's own.
+    context_tokens: int | None = Field(default=None, strict=True, ge=1024, le=10_000_000)
     # Set only for a durable child invocation; the manifest digest stays the
     # original root admission that owns authority.
     invocation_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -1943,6 +2003,11 @@ class GraphPublish(GraphContract):
     expected_version: int = Field(strict=True, ge=1, le=2_147_483_646)
 
 
+class GraphCatalogPresence(GraphContract):
+    revision: int = Field(strict=True, ge=1, le=2_147_483_647)
+    listed: bool = Field(strict=True)
+
+
 class GraphValidation(GraphContract):
     valid: Literal[True] = True
     installation_model_steps: int
@@ -1962,6 +2027,31 @@ class GraphPublication(GraphContract):
     created_at: str
 
 
+class GraphPinnedEntry(GraphContract):
+    """The dialog entry of one exact pin, without its executable definition."""
+
+    id: GraphId
+    label: str = Field(min_length=1, max_length=200)
+    kind: Literal[
+        "agent", "decision", "deterministic", "workspace", "condition", "wait",
+        "subworkflow", "evidence_gate",
+    ]
+    selection: ModelSelection | None = None
+
+
+class GraphPinnedRevision(GraphContract):
+    """Exact current-or-retained metadata behind an authorized stored pin.
+
+    It is served only inside a context that already authorizes that pin. It
+    never discloses the revision's instructions, tools, policies or routes.
+    """
+
+    graph: GraphReference
+    name: str = Field(min_length=1, max_length=200)
+    entry: GraphPinnedEntry
+    allow_entry_override: bool = Field(default=False, strict=True)
+
+
 class GraphDefault(GraphContract):
     graph: GraphReference | None
     latest: bool = Field(default=False, strict=True)
@@ -1975,6 +2065,10 @@ class GraphSessionConfiguration(GraphDefault):
     instance: bool
     parameters: LaunchParameters = Field(default_factory=dict)
     youtrack_issue: YouTrackIssueScope | None = None
+    # The exact pin's projected metadata when it is still selectable. The
+    # public catalog stays current-and-listed only, so a saved pin needs its
+    # own authorized context to remain displayable and admissible.
+    pinned_graph: GraphPinnedRevision | None = None
 
 
 class GraphProcessConnection(GraphContract):

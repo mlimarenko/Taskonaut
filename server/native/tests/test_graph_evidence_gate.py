@@ -776,9 +776,18 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
     async def test_terminal_delivery_authoring_and_admission_fail_closed(self):
         from pydantic import ValidationError
 
+        from taskonaut.agent_graph_models import AgentGraphDraft, AgentGraphPublication
+
         value = terminal_delivery_graph()
         graph = AgentGraphDefinition.model_validate(value)
-        with self.assertRaisesRegex(PermissionError, "original private web admission"):
+        target = evidence_graph().model_dump_json()
+        async with self.database.sessions.begin() as db:
+            db.add(AgentGraphDraft(id="delivery-process", version=1, definition=target))
+            db.add(AgentGraphPublication(
+                graph_id="delivery-process", revision=1, definition=target,
+                digest=persisted_content_digest(target), author_id=ACTOR,
+            ))
+        with self.assertRaisesRegex(PermissionError, "owner's individual web admission"):
             await self.admitted(graph)
         async with self.database.sessions() as db:
             self.assertIsNone(await db.get(AgentGraphAdmission, "run"))
@@ -1219,6 +1228,129 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.data["decisions"], [])
         self.assertNotEqual(result.data["version"], digest_a)
         self.assertIn("decision_missing", [item["code"] for item in result.data["reasons"]])
+
+    async def test_gate_includes_exact_report_context_before_reviews_and_invalidates_changed_report(self):
+        from taskonaut.agent_graph_evidence import decision_state, subject_version
+
+        graph = evidence_graph()
+        definition = {
+            **graph.model_dump(mode="json"),
+            "nodes": (*graph.nodes, agent("source", ("ready",), outputs=("report",))),
+            "edges": (
+                *graph.edges,
+                AgentEdge(id="author-source", source_node_id="author", on_outcome="ready", target_node_id="source"),
+                AgentEdge(id="source-ready", source_node_id="source", on_outcome="ready", target_node_id=None),
+            ),
+            "artifact_outputs": (
+                *graph.artifact_outputs, GraphArtifactOutput(id="report", node_id="source", name="report.json", type="json"),
+            ),
+            "needs": (*graph.needs, GraphNeed(node_id="gate", source_node_id="source", artifact_ids=("report",))),
+        }
+        with self.assertRaisesRegex(ValueError, "context prerequisites: source"):
+            AgentGraphDefinition.model_validate(definition)
+        graph = AgentGraphDefinition.model_validate({
+            **definition, "needs": (
+                *definition["needs"],
+                GraphNeed(node_id="review_a", source_node_id="source"),
+                GraphNeed(node_id="review_b", source_node_id="source"),
+            ),
+        })
+        await self.admitted(graph)
+        author = await self.prepare(1)
+        plan = "Adjust the fixture."
+        report = {"revision": "a" * 40}
+        await self.settle(author.scope, "ready", {"plan": plan})
+        source_frontier = await self.graphs.frontier("run", self.objects)
+        self.assertEqual(len(source_frontier.ready_visits), 1)
+        source = await self.prepare(source_frontier.ready_visits[0])
+        self.assertEqual(source.scope.graph.node_id, "source")
+        await self.settle(source.scope, "ready", {"report": report})
+        frontier = await self.graphs.frontier("run", self.objects)
+        self.assertEqual(len(frontier.ready_visits), 2)
+        a, b = [await self.prepare(ordinal) for ordinal in frontier.ready_visits]
+        async with self.database.sessions() as db:
+            version = await subject_version(db, self.database, a.scope, graph, graph.node("gate"))
+        self.assertEqual(json.loads(decision_state(version)), {
+            "artifacts": {"plan": plan}, "criteria": {"graph_outputs": {"report": report}},
+        })
+        for reviewer in (a, b):
+            _, digest, _ = await self.record(reviewer.scope, "accepted")
+            self.assertEqual(digest, version.digest)
+            await self.settle(reviewer.scope, "done", {})
+        async with self.database.sessions.begin() as db:
+            visit = await db.get(AgentGraphVisit, ("run", source.scope.graph.visit))
+            changed = NodeResult(
+                outcome="ready", summary="Report changed.", data={"report": {"revision": "b" * 40}},
+            ).model_dump_json()
+            visit.output = self.database.security.seal(changed)
+            visit.output_digest = persisted_content_digest(changed)
+        frontier = await self.graphs.frontier("run", self.objects)
+        self.assertEqual(len(frontier.ready_visits), 1)
+        gate = await self.prepare(frontier.ready_visits[0])
+        result = await self.graphs.execute_evidence_gate(gate.scope, gate.scope.turn_id)
+        self.assertEqual((result.outcome, result.data["decisions"]), ("blocked", []))
+        self.assertNotEqual(result.data["version"], version.digest)
+
+    async def test_a_failed_context_producer_blocks_the_frontier_without_starting_reviewers(self):
+        graph = evidence_graph()
+        source = ConditionNode(
+            id="source", label="Context producer", predicate="False",
+            outcomes=("true", "false", "missing", "error"), outputs=("report",),
+        )
+        graph = AgentGraphDefinition.model_validate({
+            **graph.model_dump(mode="json"),
+            "nodes": (*graph.nodes, source),
+            "edges": (
+                *graph.edges,
+                AgentEdge(id="author-source", source_node_id="author", on_outcome="ready", target_node_id="source"),
+                *(AgentEdge(id=f"source-{result}", source_node_id="source", on_outcome=result, target_node_id=None)
+                  for result in source.outcomes),
+            ),
+            "artifact_outputs": (
+                *graph.artifact_outputs, GraphArtifactOutput(id="report", node_id="source", name="report.json", type="json"),
+            ),
+            "needs": (
+                *graph.needs, GraphNeed(node_id="gate", source_node_id="source", artifact_ids=("report",)),
+                *(GraphNeed(node_id=reviewer, source_node_id="source") for reviewer in graph.node("gate").deciders),
+            ),
+        })
+        await self.admitted(graph)
+        author = await self.prepare(1)
+        await self.settle(author.scope, "ready", {"plan": "Adjust the fixture."})
+        frontier = await self.graphs.frontier("run", self.objects)
+        self.assertEqual(len(frontier.ready_visits), 1)
+        context = await self.prepare(frontier.ready_visits[0])
+        self.assertEqual(context.scope.graph.node_id, "source")
+        await self.settle(context.scope, "error", {})
+        blocked = await self.graphs.frontier("run", self.objects)
+        self.assertEqual((blocked.status, blocked.ready_visits), ("blocked", ()))
+        self.assertIn("review_a <- source", blocked.reason)
+
+    def test_reviewers_require_approval_of_gated_context_not_only_gate_completion(self):
+        from taskonaut.agent_graph_plan import build_plan, visit_readiness
+
+        graph = parallel_rework_graph()
+        graph = AgentGraphDefinition.model_validate({
+            **graph.model_dump(mode="json"),
+            "needs": (
+                *graph.needs,
+                GraphNeed(node_id="other_gate", source_node_id="author", artifact_ids=("plan",)),
+                GraphNeed(node_id="other_gate", source_node_id="gate"),
+                *(GraphNeed(node_id=reviewer, source_node_id=producer)
+                  for reviewer in graph.node("other_gate").deciders for producer in ("author", "gate")),
+            ),
+        })
+        outcomes = {"author": "ready", "other_author": "ready"}
+        present = {"plan", "other_plan"}
+        for outcome, expected in (("blocked", "wait"), ("approved", "ready")):
+            with self.subTest(outcome=outcome):
+                readiness = visit_readiness(graph, "other_review_a", outcomes={**outcomes, "gate": outcome}, artifacts=present)
+                self.assertEqual(readiness.state, expected)
+                plan = build_plan(graph, "start", {"gate": outcome})
+                other = next(node for node in plan.nodes if node.node_id == "other_review_a")
+                self.assertEqual(other.state, "blocked" if expected == "wait" else "planned")
+                if expected == "wait":
+                    self.assertEqual(tuple(wait.source_node_id for wait in readiness.waits), ("gate",))
 
     async def test_foreign_run_decision_is_not_counted(self):
         await self.admitted()

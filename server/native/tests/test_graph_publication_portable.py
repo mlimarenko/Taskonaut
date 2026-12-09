@@ -4,7 +4,7 @@ import copy
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
@@ -19,6 +19,7 @@ from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
     AgentGraphDefault,
     AgentGraphDraft,
+    AgentGraphPublication,
     AgentGraphRevision,
     AgentGraphRun,
 )
@@ -79,14 +80,18 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
         self.actor = User(id="actor", username="actor", display_name="Actor", password="unused", role="admin", enabled=True)
         route = InferenceRoute(alias="test", model="test", transport="litellm")
         settings = SimpleNamespace(model_request_limit=100, route_for=lambda alias: route)
-        database = SimpleNamespace(sessions=self.sessions, settings=settings)
+        database = SimpleNamespace(
+            sessions=self.sessions, settings=settings, allowed_session=AsyncMock(),
+            swarms=SimpleNamespace(member=AsyncMock(return_value=None)),
+        )
         database.graphs = AgentGraphs(database)
+        self.database = database
         self.graphs = database.graphs
         async with self.sessions.begin() as db:
             db.add(self.actor)
             db.add(AgentGraphDraft(id="example", version=1, definition=json.dumps(OLD_GRAPH), published_revision=1))
-            db.add(AgentGraphRevision(graph_id="example", revision=1, definition=json.dumps(OLD_GRAPH),
-                                      digest=historical_digest(OLD_GRAPH), author_id="original"))
+            db.add(AgentGraphPublication(graph_id="example", revision=1, definition=json.dumps(OLD_GRAPH),
+                                         digest=historical_digest(OLD_GRAPH), author_id="original"))
             db.add(Turn(id="turn", session_id="session", actor_id="actor", request_key="turn", request_fingerprint="f",
                         prompt="fixture", model="test", status="running", workflow_id="workflow"))
             db.add(AgentGraphAdmission(turn_id="turn", root_turn_id="turn", graph_id="example", revision=1,
@@ -116,8 +121,8 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_latest_default_and_current_publication_list(self):
         async with self.sessions.begin() as db:
-            db.add(AgentGraphRevision(graph_id="example", revision=2, definition=json.dumps(OLD_GRAPH),
-                                      digest=historical_digest(OLD_GRAPH), author_id="actor"))
+            publication = await db.get(AgentGraphPublication, "example")
+            publication.revision = 2
             (await db.get(AgentGraphDraft, "example")).published_revision = 2
         response = await self.client.get("/api/agent-graphs")
         self.assertEqual(response.status_code, 200, response.text)
@@ -129,28 +134,107 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(response.json()["latest"])
         async with self.sessions.begin() as db:
             self.assertEqual((await db.get(AgentGraphDefault, "workspace")).revision, 0)
-            db.add(AgentGraphRevision(graph_id="example", revision=3, definition=json.dumps(OLD_GRAPH),
-                                      digest=historical_digest(OLD_GRAPH), author_id="actor"))
+            publication = await db.get(AgentGraphPublication, "example")
+            publication.revision = 3
             (await db.get(AgentGraphDraft, "example")).published_revision = 3
         response = await self.client.get("/api/agent-graphs/default")
         self.assertEqual(response.json()["graph"]["revision"], 3)
 
-    async def test_publishing_twice_retains_audit_but_lists_only_latest(self):
+    async def test_publishing_twice_replaces_one_current_publication(self):
         first = await self.client.post("/api/settings/agent-graphs/example/publish", json={"expected_version": 1})
         second = await self.client.post("/api/settings/agent-graphs/example/publish", json={"expected_version": 2})
         self.assertEqual(first.status_code, 200, first.text)
         self.assertEqual(second.status_code, 200, second.text)
-        self.assertEqual(second.json()["graph"]["revision"], 3)
+        self.assertEqual((first.json()["graph"]["revision"], second.json()["graph"]["revision"]), (2, 3))
         response = await self.client.get("/api/agent-graphs")
         self.assertEqual([item["graph"]["revision"] for item in response.json()], [3])
         async with self.sessions() as db:
-            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphRevision)), 3)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphPublication)), 1)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphRevision)), 0)
+            self.assertEqual((await db.get(AgentGraphDraft, "example")).published_revision, 3)
+
+    async def test_unlisting_hides_a_published_process_without_changing_a_live_pin(self):
+        definition = {**copy.deepcopy(OLD_GRAPH), "id": "secondary", "name": "Secondary"}
+        digest = historical_digest(definition)
+        async with self.sessions.begin() as db:
+            db.add(AgentGraphDraft(id="secondary", version=1, definition=json.dumps(definition), published_revision=1))
+            db.add(AgentGraphPublication(graph_id="secondary", revision=1, definition=json.dumps(definition),
+                                         digest=digest, author_id=self.actor.id))
+            db.add(Session(id="saved", owner_id=self.actor.id, model="test", visibility="private"))
+            await db.flush()
+            await self.graphs.select(db, GraphReference(id="secondary", revision=1), session_id="saved")
+        default = await self.client.put(
+            "/api/agent-graphs/default", json={"id": "example", "revision": 1, "latest": True},
+        )
+        self.assertEqual(default.status_code, 200, default.text)
+        catalog = "/api/settings/agent-graphs/secondary/catalog"
+        self.assertEqual((await self.client.put(catalog, json={"revision": 2, "listed": False})).status_code, 409)
+        self.actor.role = "member"
+        self.assertEqual((await self.client.put(catalog, json={"revision": 1, "listed": False})).status_code, 403)
+        self.actor.role = "admin"
+        self.assertEqual((await self.client.put(catalog, json={"revision": 1, "listed": False})).status_code, 204)
+        response = await self.client.get("/api/agent-graphs")
+        self.assertEqual([row["graph"]["id"] for row in response.json()], ["example"])
+        async with self.sessions() as db:
+            row, visible, _ = await self.graphs.resolve(db, self.actor, "saved", None, None)
+            self.assertEqual((row.graph_id, row.revision, row.digest, visible.name), ("secondary", 1, digest, "Secondary"))
+            original = await db.get(AgentGraphDraft, "secondary")
+            self.assertEqual((original.version, original.published_revision), (1, 1))
+        refused = await self.client.put("/api/agent-graphs/default", json={"id": "secondary", "revision": 1})
+        self.assertEqual(refused.status_code, 422)
+        self.assertEqual(
+            (await self.client.put("/api/settings/agent-graphs/example/catalog", json={
+                "revision": 1, "listed": False,
+            })).status_code, 409,
+        )
+        self.assertEqual((await self.client.post("/api/settings/agent-graphs/secondary/retire")).status_code, 409)
+        self.assertEqual((await self.client.put(catalog, json={"revision": 1, "listed": True})).status_code, 204)
+        self.assertEqual(
+            [row["graph"]["id"] for row in (await self.client.get("/api/agent-graphs")).json()],
+            ["example", "secondary"],
+        )
+
+    async def test_hidden_pin_projects_only_through_its_authorized_session_context(self):
+        definition = {**copy.deepcopy(OLD_GRAPH), "id": "secondary", "name": "Secondary"}
+        digest = historical_digest(definition)
+        async with self.sessions.begin() as db:
+            db.add(AgentGraphDraft(id="secondary", version=1, definition=json.dumps(definition), published_revision=1))
+            db.add(AgentGraphPublication(graph_id="secondary", revision=1, definition=json.dumps(definition),
+                                         digest=digest, author_id=self.actor.id))
+            db.add(Session(id="saved", owner_id=self.actor.id, model="test", visibility="private"))
+            await db.flush()
+            await self.graphs.select(db, GraphReference(id="secondary", revision=1), session_id="saved")
+        self.assertEqual((await self.client.put("/api/settings/agent-graphs/secondary/catalog", json={
+            "revision": 1, "listed": False,
+        })).status_code, 204)
+        # The discovery catalog stays current-and-listed only.
+        self.assertEqual([row["graph"]["id"] for row in (await self.client.get("/api/agent-graphs")).json()], ["example"])
+        configuration = await self.client.get("/api/sessions/saved/agent-graph")
+        self.assertEqual(configuration.status_code, 200, configuration.text)
+        body = configuration.json()
+        self.assertEqual(body["graph"], {"id": "secondary", "revision": 1})
+        self.assertEqual(body["pinned_graph"]["graph"], {"id": "secondary", "revision": 1})
+        self.assertEqual(body["pinned_graph"]["name"], "Secondary")
+        self.assertEqual(body["pinned_graph"]["entry"]["id"], "worker")
+        self.assertEqual(body["pinned_graph"]["entry"]["kind"], "agent")
+        self.assertFalse(body["pinned_graph"]["allow_entry_override"])
+        # The projection is not an arbitrary fetch: an unauthorized session read
+        # fails before any graph metadata is returned.
+        self.database.allowed_session.side_effect = HTTPException(404, "Session not found.")
+        self.assertEqual((await self.client.get("/api/sessions/saved/agent-graph")).status_code, 404)
+        self.database.allowed_session.side_effect = None
+        # A member cannot open the admin revision read for the hidden ID either.
+        self.actor.role = "member"
+        self.assertEqual((await self.client.get("/api/settings/agent-graphs/secondary/revisions/1")).status_code, 403)
+        self.actor.role = "admin"
 
     async def test_retire_ignores_archived_and_deleted_session_defaults(self):
         graph = copy.deepcopy(OLD_GRAPH)
         graph["id"] = "free"
         async with self.sessions.begin() as db:
             db.add(AgentGraphDraft(id="free", version=1, definition=json.dumps(graph), published_revision=1))
+            db.add(AgentGraphPublication(graph_id="free", revision=1, definition=json.dumps(graph),
+                                         digest=historical_digest(graph), author_id="actor"))
             db.add(AgentGraphRevision(graph_id="free", revision=1, definition=json.dumps(graph),
                                       digest=historical_digest(graph), author_id="actor"))
             db.add_all([
@@ -171,14 +255,14 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
             draft = await db.get(AgentGraphDraft, "free")
             self.assertTrue(json.loads(draft.definition)["retired"])
             self.assertIsNone(draft.published_revision)
-            self.assertIsNotNone(await db.get(AgentGraphRevision, ("free", 1)))
+            self.assertFalse((await db.get(AgentGraphPublication, "free")).published)
 
     async def test_internal_graph_requires_trusted_resolution_and_retired_always_refused(self):
         graph = {**copy.deepcopy(OLD_GRAPH), "id": "internal", "internal": True}
         async with self.sessions.begin() as db:
             db.add(AgentGraphDraft(id="internal", version=1, definition=json.dumps(graph), published_revision=1))
-            db.add(AgentGraphRevision(graph_id="internal", revision=1, definition=json.dumps(graph),
-                                      digest=historical_digest(graph), author_id="actor"))
+            db.add(AgentGraphPublication(graph_id="internal", revision=1, definition=json.dumps(graph),
+                                         digest=historical_digest(graph), author_id="actor"))
         for path in ("/api/settings/agent-graphs", "/api/agent-graphs"):
             response = await self.client.get(path)
             self.assertEqual(response.status_code, 200, response.text)
@@ -219,8 +303,8 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
             next(node for node in source["nodes"] if node["id"] == "gate")["delivery"]["process_id"] = "example"
             serialized = json.dumps(source)
             db.add(AgentGraphDraft(id="dependent", version=1, definition=serialized, published_revision=1))
-            db.add(AgentGraphRevision(graph_id="dependent", revision=1, definition=serialized,
-                                      digest=persisted_content_digest(serialized), author_id="actor"))
+            db.add(AgentGraphPublication(graph_id="dependent", revision=1, definition=serialized,
+                                         digest=persisted_content_digest(serialized), author_id="actor"))
         self.assertEqual((await self.client.post("/api/settings/agent-graphs/example/retire")).status_code, 409)
         async with self.sessions.begin() as db:
             (await db.get(AgentGraphDraft, "dependent")).published_revision = None
@@ -233,8 +317,8 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
             }
             serialized = json.dumps(source)
             db.add(AgentGraphDraft(id="return-dependent", version=1, definition=serialized, published_revision=1))
-            db.add(AgentGraphRevision(graph_id="return-dependent", revision=1, definition=serialized,
-                                      digest=persisted_content_digest(serialized), author_id="actor"))
+            db.add(AgentGraphPublication(graph_id="return-dependent", revision=1, definition=serialized,
+                                         digest=persisted_content_digest(serialized), author_id="actor"))
         self.assertEqual((await self.client.post("/api/settings/agent-graphs/example/retire")).status_code, 409)
 
     async def test_raw_import_rejects_duplicate_members_without_mutation(self):
@@ -259,7 +343,7 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             draft = await db.get(AgentGraphDraft, "example")
             self.assertEqual((draft.version, json.loads(draft.definition)), (1, OLD_GRAPH))
-            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphRevision)), 1)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphRevision)), 0)
             self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphDefault)), 0)
             self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphAdmission)), 1)
         valid = await self.client.post("/api/settings/agent-graphs/import", content=payload, headers=headers)
@@ -267,6 +351,23 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             draft = await db.get(AgentGraphDraft, "example")
             self.assertEqual((draft.version, json.loads(draft.definition)), (2, OLD_GRAPH))
+
+    async def test_explicit_export_reads_retained_revision_without_opening_catalog(self):
+        async with self.sessions.begin() as db:
+            await self.graphs.select(db, GraphReference(id="example", revision=1), "session")
+        published = await self.client.post(
+            "/api/settings/agent-graphs/example/publish", json={"expected_version": 1},
+        )
+        self.assertEqual(published.status_code, 200, published.text)
+        self.assertEqual(published.json()["graph"]["revision"], 2)
+        exported = await self.client.get("/api/settings/agent-graphs/example/revisions/1/export")
+        self.assertEqual(exported.status_code, 200, exported.text)
+        self.assertEqual(exported.json(), document(OLD_GRAPH))
+        retained = await self.client.get("/api/settings/agent-graphs/example/revisions/1")
+        self.assertEqual(retained.status_code, 200, retained.text)
+        self.assertEqual(retained.json()["graph"]["revision"], 1)
+        catalog = await self.client.get("/api/agent-graphs")
+        self.assertEqual([item["graph"]["revision"] for item in catalog.json()], [2])
 
     async def test_roundtrip_cas_and_pinned_run(self):
         exported = await self.client.get("/api/settings/agent-graphs/example/revisions/1/export")
@@ -283,31 +384,31 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
             draft = await db.get(AgentGraphDraft, "example")
             self.assertEqual((draft.version, json.loads(draft.definition)), (2, OLD_GRAPH))
             self.assertIsNone(await db.get(AgentGraphDefault, "workspace"))
-            original = await db.get(AgentGraphRevision, ("example", 1))
-            self.assertEqual(original.author_id, "original")
+            self.assertEqual((await db.get(AgentGraphPublication, "example")).author_id, "original")
+            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphRevision)), 0)
         publication = await self.graphs.publish("example", 2, self.actor)
         self.assertEqual(publication.digest, historical_digest(OLD_GRAPH))
         async with self.sessions.begin() as db:
             await self.graphs.select(db, GraphReference(id="example", revision=2))
         async with self.sessions() as db:
-            original = await self.graphs.published(db, GraphReference(id="example", revision=1))
             latest = await self.graphs.published(db, GraphReference(id="example", revision=2))
             after, _ = await self.graphs.binding(db, "turn")
             self.assertEqual((json.loads(latest.definition), latest.author_id), (OLD_GRAPH, "actor"))
-            self.assertEqual((original.digest, before, after), (historical_digest(OLD_GRAPH), before, before))
+            # The admitted run keeps its exact bytes; the superseded revision
+            # is no longer exposed as a current publication.
+            self.assertEqual((before, after), (before, before))
             self.assertEqual((await self.graphs.selected(db)).revision, 2)
             admitted, _, _entry = await self.graphs.resolve(db, self.actor, "other-session", None, None)
             self.assertEqual(admitted.revision, 2)
+            with self.assertRaises(HTTPException):
+                await self.graphs.published(db, GraphReference(id="example", revision=1))
+            with self.assertRaises(HTTPException):
+                await self.graphs.retained(db, GraphReference(id="example", revision=1))
         async with self.sessions.begin() as db:
-            await self.graphs.select(db, GraphReference(id="example", revision=1))
-        async with self.sessions() as db:
-            after_rollback, _ = await self.graphs.binding(db, "turn")
-            self.assertEqual(after_rollback, before)
-            self.assertEqual((await self.graphs.selected(db)).revision, 1)
-            admitted, _, _entry = await self.graphs.resolve(db, self.actor, "other-session", None, None)
-            self.assertEqual(admitted.revision, 1)
+            with self.assertRaises(HTTPException):
+                await self.graphs.select(db, GraphReference(id="example", revision=1))
 
-    async def test_unpublish_preserves_history_and_blocks_new_selection(self):
+    async def test_unpublish_removes_current_publication_and_blocks_new_selection(self):
         url = "/api/settings/agent-graphs/example/unpublish"
         ref = GraphReference(id="example", revision=1)
         async with self.sessions.begin() as db:
@@ -318,10 +419,17 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
         self.actor.role = "user"
         self.assertEqual((await self.client.post(url, json={"expected_version": 1})).status_code, 403)
         self.actor.role = "admin"
-        self.assertEqual((await self.client.post(url, json={"expected_version": 2})).status_code, 409)
         self.assertEqual((await self.client.post(url, json={"expected_version": 1})).status_code, 200)
         self.assertEqual((await self.client.get("/api/agent-graphs")).json(), [])
-        self.assertEqual((await self.client.get("/api/settings/agent-graphs/example/revisions/1/export")).json(), document(OLD_GRAPH))
+        # The explicit admin export still reads the retained pin; the public
+        # catalog above stays empty and no new selection is allowed.
+        exported = await self.client.get("/api/settings/agent-graphs/example/revisions/1/export")
+        self.assertEqual(exported.status_code, 200, exported.text)
+        self.assertEqual(exported.json(), document(OLD_GRAPH))
+        async with self.sessions() as db:
+            self.assertFalse((await db.get(AgentGraphPublication, "example")).published)
+            # The earlier fixed selection retained its exact revision before unpublish.
+            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphRevision)), 1)
         async with self.sessions.begin() as db:
             with self.assertRaises(HTTPException):
                 await self.graphs.select(db, ref)
@@ -375,7 +483,7 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await db.get(AgentGraphDefault, "workspace"))
             self.assertEqual((await db.get(AgentGraphDraft, "example")).version, 4)
             self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphAdmission)), 1)
-            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphRevision)), 1)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphRevision)), 0)
 
     async def test_export_requires_admin_and_verifies_immutable_digest(self):
         self.actor.role = "user"
@@ -387,8 +495,9 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied_import.status_code, 403)
         self.actor.role = "admin"
         async with self.sessions.begin() as db:
-            db.add(AgentGraphRevision(graph_id="example", revision=2, definition=json.dumps(OLD_GRAPH),
-                                      digest="0" * 64, author_id="original"))
+            publication = await db.get(AgentGraphPublication, "example")
+            publication.revision = 2
+            publication.digest = "0" * 64
         async with self.sessions() as db:
             with self.assertRaises(PermissionError):
                 await self.graphs.export_document(db, GraphReference(id="example", revision=2))

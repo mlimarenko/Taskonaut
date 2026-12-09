@@ -431,7 +431,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
 
     async def _configuration_call(self, definition):
         async with self.database.sessions() as db:
-            await self.service.graph_configuration(db, OWNER, definition)
+            await self.service.graph_configuration(db, OWNER, definition, selection_source="new")
 
     async def test_one_youtrack_scope_get_reaches_step_03_once(self):
         import hashlib
@@ -718,7 +718,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             await db.execute(text(
                 f'INSERT INTO "{self.product}".automation_webhooks VALUES (:id, :provider, :value)'
             ), {"id": automation, "provider": "webhook", "value": self.identity.legacy_security.encrypt(receiver_credential)})
-            await self.service.graph_configuration(db, OWNER, definition)
+            await self.service.graph_configuration(db, OWNER, definition, selection_source="new")
             await self.service._capture_context(
                 db, binding, definition, self.principal, capture=True, previous_generation=0,
             )

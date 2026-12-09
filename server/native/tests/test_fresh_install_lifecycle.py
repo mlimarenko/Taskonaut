@@ -34,10 +34,12 @@ from taskonaut.deployment_config import (
     write_state,
 )
 from taskonaut.financial_carry import (
+    MEMBERSHIP_COLUMNS,
     REQUEST_COLUMNS,
     REQUESTS,
     USAGE,
     USAGE_COLUMNS,
+    _row_hash,
     expected_reference,
     sha256,
 )
@@ -126,7 +128,7 @@ def usage_row():
     return [values[name] for name in USAGE_COLUMNS]
 
 
-def manifest_document():
+def manifest_document(target_database_identity):
     current, history = grant_chain()
     requests = [request_row(1, cost="0.02966675"), request_row(2, reserved="0.3158016", status="failed")]
     usage = [usage_row()]
@@ -135,15 +137,35 @@ def manifest_document():
         [dict(zip(REQUEST_COLUMNS, row)) for row in requests],
         [dict(zip(USAGE_COLUMNS, row)) for row in usage],
     )
+    source = {
+        "revision": "a" * 40, "image": "registry/taskonaut@sha256:" + "c" * 64,
+        "exported_at": "2026-11-10T10:00:00+00:00", "database_schema": "legacy_agents",
+        "native_schema": "legacy_agents_native",
+        "database_identity": "6" * 64,
+        "grant_sha256": current.canonical_sha256,
+        "grant_history_sha256": sha256([grant_history_entry(item) for item in history]),
+    }
+    source_receipt = {
+        "manifest_sha256": "d" * 64,
+        "state_sha256": "e" * 64,
+        "source_revision": "4" * 40, "source_image": "registry/taskonaut@sha256:" + "5" * 64,
+        "source_database_schema": "earlier_export",
+        "source_native_schema": "earlier_export_native",
+        "target_database_schema": source["database_schema"], "target_native_schema": source["native_schema"],
+        "requests_count": len(requests), "usage_count": len(usage),
+        "requests_sha256": _row_hash(REQUEST_COLUMNS, requests),
+        "usage_sha256": _row_hash(USAGE_COLUMNS, usage),
+        "settled_usd": "0", "reserved_usd": "0", "reference_json": "{}",
+        "imported_at": "2026-11-10T10:00:00+00:00",
+    }
+    source_receipt["receipt_sha256"] = sha256(source_receipt)
     return {
-        "version": 1,
-        "source": {
-            "revision": "a" * 40, "image": "registry/taskonaut@sha256:" + "c" * 64,
-            "exported_at": "2026-11-10T10:00:00+00:00", "database_schema": "legacy_agents",
-            "native_schema": "legacy_agents_native", "grant_sha256": current.canonical_sha256,
-            "grant_history_sha256": sha256([grant_history_entry(item) for item in history]),
+        "version": 2,
+        "source": source,
+        "target": {
+            "database_schema": "taskonaut", "native_schema": "taskonaut_native",
+            "database_identity": target_database_identity,
         },
-        "target": {"database_schema": "taskonaut", "native_schema": "taskonaut_native"},
         "grant": current.model_dump(mode="json"),
         "grant_history": [grant_history_entry(item) for item in history],
         "reference": reference,
@@ -155,11 +177,39 @@ def manifest_document():
             "requests": 2, "usage": 1, "settled_usd": reference["settled_usd"],
             "reserved_usd": reference["open_reservations_usd"],
         },
+        "carried": {
+            "present": True,
+            "source_receipt": source_receipt,
+            "source_membership": {
+                "columns": list(MEMBERSHIP_COLUMNS),
+                "rows": [
+                    [row[0], row[1], source_receipt["manifest_sha256"], json.dumps(
+                        row, sort_keys=True, separators=(",", ":"),
+                    )]
+                    for row in requests
+                ],
+            },
+            "absence": None,
+            "request_ids": sorted(row[0] for row in requests),
+            "count": len(requests),
+            "requests_sha256": source_receipt["requests_sha256"],
+        },
     }
 
 
-def manifest_bytes():
-    return json.dumps(manifest_document(), sort_keys=True, separators=(",", ":")).encode()
+def manifest_bytes(target_database_identity):
+    return json.dumps(
+        manifest_document(target_database_identity), sort_keys=True, separators=(",", ":"),
+    ).encode()
+
+
+def actual_identity(url):
+    with psycopg.connect(url) as connection:
+        system_identifier, database_oid = connection.execute(
+            "SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system()), "
+            "(SELECT oid FROM pg_database WHERE datname = current_database())"
+        ).fetchone()
+    return sha256({"system_identifier": str(system_identifier), "database_oid": int(database_oid)})
 
 
 _TEST_TMP = os.environ.get("TASKONAUT_TEST_TMP", "/data/tmp")
@@ -392,7 +442,7 @@ class FreshInstallLifecycleTests(unittest.TestCase):
     def write_manifest(self):
         directory = tempfile.TemporaryDirectory(prefix="manifest-", dir=_TEST_TMP)
         self.addCleanup(directory.cleanup)
-        raw = manifest_bytes()
+        raw = manifest_bytes(actual_identity(self.url))
         path = Path(directory.name) / "manifest.json"
         path.write_bytes(raw)
         return str(path), hashlib.sha256(raw).hexdigest()
@@ -518,6 +568,28 @@ class FreshInstallLifecycleTests(unittest.TestCase):
         self.assertEqual(self.drain_rows(), [BOOTSTRAP_ROW])
         for role in ("api", "coordinator", "broker", "worker"):
             self.require_role_bootstrap(role)
+
+    def test_receipted_schema_refuses_a_changed_catalog_listing_default(self):
+        from taskonaut.postgres import create_engine
+        from taskonaut.product_schema import ProductSchemaError, verify_product_schema
+
+        self.run_cli(["initialize"])
+
+        async def verify():
+            engine = create_engine(self.url)
+            try:
+                await verify_product_schema(engine, schema="taskonaut_native")
+            finally:
+                await engine.dispose()
+
+        asyncio.run(verify())
+        with psycopg.connect(self.url) as connection:
+            connection.execute(
+                'ALTER TABLE "taskonaut_native".taskonaut_agent_graph_publications '
+                'ALTER COLUMN listed SET DEFAULT false',
+            )
+        with self.assertRaisesRegex(ProductSchemaError, "default differs: taskonaut_agent_graph_publications.listed"):
+            asyncio.run(verify())
 
     def test_first_graph_authenticates_before_any_role_starts(self):
         self.environment.pop("TASKONAUT_INFERENCE_BUDGET")
@@ -678,7 +750,7 @@ class FreshInstallLifecycleTests(unittest.TestCase):
         with psycopg.connect(self.url) as connection:
             self.assertEqual(connection.execute(
                 'SELECT version FROM "taskonaut_native".taskonaut_schema_versions',
-            ).fetchone()[0], "taskonaut-baseline-v1")
+            ).fetchone()[0], "taskonaut-baseline-v2")
             self.assertEqual(connection.execute(
                 'SELECT revision,dirty FROM "taskonaut".schema_state',
             ).fetchone(), (SCHEMA_REVISION, 0))
@@ -758,6 +830,45 @@ class FreshInstallLifecycleTests(unittest.TestCase):
         self.assertTrue(self.marker().is_file())
         checked = self.run_cli(["check"])
         self.assertEqual(checked["model_execution"], "not_checked")
+
+    def test_activation_refuses_database_carry_missing_from_the_installation_file(self):
+        self.run_cli(["initialize"])
+        manifest_path, manifest_digest = self.write_manifest()
+        state_sha = hashlib.sha256((Path(self.directory.name) / "installation.json").read_bytes()).hexdigest()
+        arguments = self.install_arguments(manifest_path, manifest_digest, state_sha)
+        with patch.object(carry_module, "write_state", side_effect=RuntimeError("state write failed")):
+            self.run_cli(["install-financial-state", *arguments], expect_error=True)
+        self.assertIsNone(read_state(self.environment).get("financial_carry_receipt"))
+        self.assertEqual(self.count("taskonaut_financial_carry_receipt"), 1)
+        without_budget = {
+            name: value for name, value in self.environment.items()
+            if name != "TASKONAUT_INFERENCE_BUDGET"
+        }
+        self.run_cli(["activate"], environment=without_budget, expect_error=True)
+        self.assertFalse(self.marker().exists())
+        installed = self.run_cli(["install-financial-state", *arguments])
+        self.assertEqual(installed["financial_carry"], "installed")
+        self.assertIsNotNone(read_state(self.environment).get("financial_carry_receipt"))
+        with psycopg.connect(self.url) as installer:
+            installer.execute("SELECT pg_advisory_lock(hashtextextended(%s,0))",
+                              ("taskonaut-install:taskonaut_native",))
+            self.run_cli(["activate"], expect_error=True)
+            self.assertFalse(self.marker().exists())
+            self.assertEqual(self.drain_rows(), [BOOTSTRAP_ROW])
+        activated = self.run_cli(["activate"])
+        self.assertEqual(activated["installation"], "active")
+        self.assertTrue(self.marker().is_file())
+
+    def test_activation_refuses_an_unreceipted_ledger_even_without_pending_requests(self):
+        self.environment.pop("TASKONAUT_INFERENCE_BUDGET")
+        self.run_cli(["initialize"])
+        self.unsettled_request(status="completed")
+        self.assertEqual(self.count(REQUESTS), 1)
+        self.assertEqual(self.drain_rows(), [BOOTSTRAP_ROW])
+        self.run_cli(["activate"], expect_error=True)
+        self.assertFalse(self.marker().exists())
+        self.assertTrue(read_state(self.environment)["activation_pending"])
+        self.assertEqual(self.count(REQUESTS), 1)
 
     def test_financial_command_negatives_fail_before_mutation(self):
         self.run_cli(["initialize"])

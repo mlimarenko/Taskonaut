@@ -1,4 +1,4 @@
-"""Subagent step/visit provenance resolution and legacy/security boundaries (TSK-941)."""
+"""Subagent step/visit provenance resolution and legacy/security boundaries."""
 
 import unittest
 from datetime import UTC, datetime

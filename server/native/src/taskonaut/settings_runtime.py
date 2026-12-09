@@ -266,10 +266,11 @@ async def admit_automation(runtime: Any, automation_id: str, occurrence_id: str)
         from .agent_graph_contracts import GraphConfiguration
 
         config = GraphConfiguration.model_validate(snapshot["graph_configuration"])
-        turn = await runtime.database.submit(owner, snapshot["session_id"], NewMessage(
-            prompt=snapshot["prompt"], graph=config.graph, selection=config.selection, connections=snapshot["connections"],
-            request_key=f"automation:{identity}",
-        ), entry_source="schedule")
+        async with runtime.database.sessions.begin() as db:
+            turn = await runtime.database.submit(owner, snapshot["session_id"], NewMessage(
+                prompt=snapshot["prompt"], graph=config.graph, selection=config.selection,
+                connections=snapshot["connections"], request_key=f"automation:{identity}",
+            ), db=db, entry_source="schedule", selection_is_retained=True)
     except HTTPException:
         async with runtime.database.sessions.begin() as db:
             await db.execute(update(SettingAutomationRun).where(

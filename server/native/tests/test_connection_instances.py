@@ -237,6 +237,108 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(names_after[GITLAB_FIRST], "GitLab Renamed")
         self.assertEqual(names_after[GITLAB_SECOND], names_before[GITLAB_SECOND])
 
+    async def test_gitlab_read_projection_is_bound_and_revoked_with_writer(self):
+        credentials, encrypted = self.seed_gitlab(
+            GITLAB_FIRST, "GitLab", "synthetic-secret", marker="synthetic-authority",
+        )
+        writer = dict(self.pairs())[GITLAB_FIRST]
+        normal = await self.service.catalog("actor")
+        readonly = await self.service.catalog("actor", read_only=True)
+        self.assertEqual([row["id"] for row in normal], [writer.id])
+        self.assertEqual(len(readonly), 1)
+        view = readonly[0]
+        self.assertNotEqual(view["id"], writer.id)
+        self.assertTrue(view["read_only"])
+        self.assertNotIn(credentials["token"], json.dumps(normal + readonly))
+        grant, = await self.service.resolve_grants("actor", [view["id"]])
+        self.assertEqual(grant.credential, "")
+        self.assertEqual(await self.service.instance_id_for_grant(grant), GITLAB_FIRST)
+        with self.assertRaises(PermissionError):
+            await self.service.credentials_for_grant(grant, authorize=AsyncMock(), write=True)
+        from pydantic_ai.exceptions import ToolFailed
+        from pydantic_ai.tools import ToolDefinition
+
+        from taskonaut.connections import canonical_connection_operation, scoped_operation_name
+
+        operation = "gitlab_create_merge_request"
+        name = scoped_operation_name("gitlab", grant.id, operation)
+        definition = ToolDefinition(name=name, parameters_json_schema={"type": "object"}, metadata={
+            "taskonaut_connection": {"operation": operation, "grant_id": grant.id},
+        })
+        with self.assertRaisesRegex(ToolFailed, "read-only"):
+            canonical_connection_operation(SimpleNamespace(grants=[grant], goal_contract=None), name, definition)
+        self.assertEqual(dict(self.pairs())[GITLAB_FIRST], writer)
+        self.assertEqual(self.store.rows("SELECT encrypted FROM connections WHERE instance_id=?", (GITLAB_FIRST,))[0]["encrypted"], encrypted)
+        engine = create_async_engine(f"sqlite+aiosqlite:///{self.store.path}")
+        try:
+            async with async_sessionmaker(engine)() as db, db.begin():
+                self.assertEqual(await self.service.resolve_grants("actor", [grant.id], db=db), [grant])
+                self.assertEqual(await self.service.instance_id_for_grant(grant, db=db), GITLAB_FIRST)
+                selected = await self.service.selected_catalog(
+                    "actor", [grant.id], shared_session=False, surface="web", db=db,
+                )
+                self.assertEqual([(row["id"], row["instance_id"]) for row in selected], [(grant.id, GITLAB_FIRST)])
+        finally:
+            await engine.dispose()
+        self.store.execute(
+            "INSERT INTO connection_policies(instance_id,enabled,read_only,excluded_tools) VALUES(?,1,1,'[]')",
+            (GITLAB_FIRST,),
+        )
+        current = await self.service.catalog("actor", read_only=True)
+        self.assertEqual(len(current), 1)
+        self.assertNotEqual(current[0]["id"], grant.id)
+        self.assertEqual((await self.service.catalog("actor"))[0]["id"], current[0]["id"])
+        with self.assertRaises(PermissionError):
+            await self.service.instance_id_for_grant(grant)
+        self.store.execute("UPDATE connections SET encrypted=NULL WHERE instance_id=?", (GITLAB_FIRST,))
+        with self.assertRaises(HTTPException):
+            await self.service.resolve_grants("actor", [grant.id])
+        with self.assertRaises(PermissionError):
+            await self.service.instance_id_for_grant(grant)
+
+    async def test_read_only_api_catalog(self):
+        from taskonaut.api import COOKIE, create_app
+        from taskonaut.models import Base, User
+        from taskonaut.runtime import Runtime
+        from taskonaut.settings import Settings
+
+        self.seed_gitlab(GITLAB_FIRST, "GitLab", "synthetic-secret", marker="synthetic-authority")
+        runtime = Runtime(Settings(
+            _env_file=None, data_dir=Path(self.store.path).parent,
+            database_url="sqlite+aiosqlite:///:memory:", product_mode="standalone",
+            database_schema="", default_model="test", runner_bindings=[], runner_capacity=[],
+        ))
+        try:
+            async with runtime.database.engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with runtime.database.sessions.begin() as db:
+                user = User(id="actor", username="actor", display_name="Actor", password="unused", role="admin")
+                db.add(user)
+                await db.flush()
+                cookie, _ = runtime.security.issue_session(user.id, user.auth_version)
+            runtime.product_connections = self.service
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=create_app(runtime, run_dispatcher=False)),
+                base_url="http://test", cookies={COOKIE: cookie},
+            ) as client:
+                normal = await client.get("/api/connections")
+                readonly = await client.get("/api/connections?read_only=true")
+                shared = await client.get("/api/connections?shared=true")
+                shared_readonly = await client.get("/api/connections?shared=true&read_only=true")
+                self.assertEqual(normal.status_code, 200, normal.text)
+                self.assertEqual(readonly.status_code, 200, readonly.text)
+                self.assertEqual(shared.status_code, 200, shared.text)
+                self.assertEqual(shared_readonly.status_code, 200, shared_readonly.text)
+                self.assertEqual(shared.json(), normal.json())
+                self.assertEqual(shared_readonly.json(), readonly.json())
+                self.assertFalse(normal.json()[0]["read_only"])
+                self.assertTrue(readonly.json()[0]["read_only"])
+                self.assertNotEqual(normal.json()[0]["id"], readonly.json()[0]["id"])
+                self.assertNotIn("synthetic-secret", normal.text + readonly.text)
+        finally:
+            runtime.product_connections = None
+            await runtime.close()
+
     async def test_named_picker_disambiguates_shared_repository_and_private_workspace(self):
         self.seed_user("owner", "owner@example.test")
         github_ids = []

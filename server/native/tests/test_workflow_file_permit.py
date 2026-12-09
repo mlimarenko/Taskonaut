@@ -34,7 +34,7 @@ from taskonaut.agent_graph_contracts import (
     GraphReference,
 )
 from taskonaut.agent_graph_models import AgentGraphReservation
-from taskonaut.contracts import NativeToolInvocation, NewMessage
+from taskonaut.contracts import MAX_OUTPUT_HOLD, NativeToolInvocation, NewMessage
 from taskonaut.execution import AuthorizedActivity
 from taskonaut.inference_usage import InferenceUsage
 from taskonaut.model_catalog import ModelSelection
@@ -254,7 +254,7 @@ class WorkflowFilePermitTests(unittest.IsolatedAsyncioTestCase):
                     self.assertRaises(ApplicationError):
                 await interceptor.execute_activity(activity_input)
         self.assertEqual(self.store.files, {"/workspace/file.txt": b"text"})
-        self.assertEqual(receipt.output_hold, 262144)
+        self.assertEqual(receipt.output_hold, MAX_OUTPUT_HOLD)
 
     async def test_completed_call_replays_and_uncertain_claim_refuses(self):
         ctx, _ = await self._prepare("write_file", {"path": "file.txt", "content": "text"})

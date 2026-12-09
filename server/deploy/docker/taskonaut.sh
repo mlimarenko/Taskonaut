@@ -73,10 +73,15 @@ if [ "$action" = configure ]; then
     fi
     terminal=-i
     if [ -t 0 ] && [ -t 1 ]; then terminal=-it; fi
+    # Configuration validates a fresh installation, so /data stays empty. The
+    # image ships /data mode 0700 for the runtime user; a rootful host running
+    # this helper as an unprivileged account still needs to read the absent
+    # installation.json. An ephemeral world-writable tmpfs keeps that check local.
     exec docker run --rm "$terminal" --network none --user "$identity" \
+        --tmpfs /data:rw,nosuid,nodev,size=16m,mode=1777 \
         --volume "$directory:/install" --workdir /install --env HOME=/tmp \
         --env TASKONAUT_INSTALLATION_ID --env COMPOSE_PROJECT_NAME --env TASKONAUT_STATE_VOLUME \
-        --env TASKONAUT_INSTALL_TOPOLOGY --env TASKONAUT_TEMPORAL_MODE \
+        --env TASKONAUT_INSTALL_TOPOLOGY --env TASKONAUT_TEMPORAL_MODE --env TASKONAUT_BUNDLED_SERVICES \
         --env TASKONAUT_RUNNER_IMAGE --env TASKONAUT_RUNNER_STORAGE_ROOT --env TASKONAUT_RUNNER_METADATA \
         --env TASKONAUT_RUNNER_BINDINGS --env TASKONAUT_RUNNER_CAPACITY --env TASKONAUT_RUNNER_IDENTITY_TOKEN_FILE \
         --env TASKONAUT_BIND_ADDRESS --env TASKONAUT_PORT --env TASKONAUT_PUBLIC_URL --env TASKONAUT_BRANDING \
@@ -135,6 +140,16 @@ if [ "$(value SANDBOX_PROVIDER)" = docker ]; then
 fi
 stored_password=$(value TASKONAUT_TEMPORAL_DATABASE_PASSWORD)
 if [ -n "$stored_password" ]; then TASKONAUT_TEMPORAL_DATABASE_PASSWORD=$stored_password; fi
+case ":$COMPOSE_FILE:" in
+    *:compose.bundled.yaml:*)
+        bundled_database_password=$(value TASKONAUT_DATABASE_PASSWORD)
+        bundled_object_storage_password=$(value TASKONAUT_OBJECT_STORAGE_PASSWORD)
+        [ -n "$bundled_database_password" ] && [ -n "$bundled_object_storage_password" ] ||
+            fail 'The bundled services configuration lacks its generated passwords.'
+        TASKONAUT_DATABASE_PASSWORD=$bundled_database_password
+        TASKONAUT_OBJECT_STORAGE_PASSWORD=$bundled_object_storage_password
+        ;;
+esac
 valid_image "$TASKONAUT_IMAGE"
 [ -n "$COMPOSE_FILE" ] && [ -n "$COMPOSE_PROJECT_NAME" ] || fail 'The configuration lacks its Compose files or project name.'
 [ -n "$TASKONAUT_STATE_VOLUME" ] || fail 'The configuration lacks its explicit state volume; convert it before starting.'
@@ -145,6 +160,8 @@ COMPOSE_ENV_FILES=/dev/null
 export COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PATH_SEPARATOR COMPOSE_ENV_FILES TASKONAUT_IMAGE
 export TASKONAUT_BIND_ADDRESS TASKONAUT_PORT TASKONAUT_STATE_VOLUME
 if [ "${TASKONAUT_TEMPORAL_DATABASE_PASSWORD+x}" ]; then export TASKONAUT_TEMPORAL_DATABASE_PASSWORD; fi
+if [ "${TASKONAUT_DATABASE_PASSWORD+x}" ]; then export TASKONAUT_DATABASE_PASSWORD; fi
+if [ "${TASKONAUT_OBJECT_STORAGE_PASSWORD+x}" ]; then export TASKONAUT_OBJECT_STORAGE_PASSWORD; fi
 compose() { docker compose --project-directory "$directory" --env-file /dev/null --project-name "$COMPOSE_PROJECT_NAME" "$@"; }
 command_in_image() { compose run --rm --no-deps setup "$python" -m taskonaut.deployment "$@"; }
 

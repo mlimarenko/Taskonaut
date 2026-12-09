@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from temporalio.service import RPCError
 
 from .agent_graph_contracts import GraphConfiguration
+from .analytics_service import processes as analytics_processes
 from .analytics_service import report as analytics_report
 from .general_preferences import GeneralPreferences, general_preferences, preference_document
 from .input_channels import channels as input_channel_catalog
@@ -36,6 +37,7 @@ from .settings_runtime import automation_readiness, reconcile_schedule
 from .settings_views import (
     AnalyticsReport,
     AuthenticationPolicyApplied,
+    PerformanceProcesses,
     SettingsAccount,
     SettingsAccountList,
     SettingsAuthentication,
@@ -681,7 +683,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             config = body.graph_configuration
             _, manifest, _entry = await runtime.database.graphs.resolve(
                 db, user, session.id, config.graph, config.selection, entry_source="schedule",
-                verify_trigger_inputs=not body.paused,
+                verify_trigger_inputs=not body.paused, selection_source="new",
             )
             model = manifest.record_model(runtime.settings.default_model)
             row = SettingAutomation(
@@ -709,15 +711,20 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
                 raise HTTPException(404, "Automation was deleted.")
             if row.revision != body.expected_revision:
                 raise HTTPException(409, "The automation changed; reload before updating.")
-            config = body.graph_configuration or (
-                GraphConfiguration.model_validate_json(row.graph_configuration) if row.graph_configuration else None
+            saved = (
+                GraphConfiguration.model_validate_json(row.graph_configuration)
+                if row.graph_configuration else None
             )
+            config = body.graph_configuration or saved
             if config is None and not body.paused:
                 raise HTTPException(409, "This historical schedule requires an explicit published graph configuration before enabling.")
             if config is not None:
+                selection_source = (
+                    "retained" if body.graph_configuration is None or body.graph_configuration == saved else "new"
+                )
                 _, manifest, _entry = await runtime.database.graphs.resolve(
                     db, user, row.session_id, config.graph, config.selection, entry_source="schedule",
-                    verify_trigger_inputs=not body.paused,
+                    verify_trigger_inputs=not body.paused, selection_source=selection_source,
                 )
                 row.model = manifest.record_model(runtime.settings.default_model)
                 row.graph_configuration = config.model_dump_json()
@@ -758,6 +765,23 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
 
     # format=csv returns a text/csv download (a Response, which bypasses the model).
     csv_download: dict[int | str, dict[str, Any]] = {200: {"content": {"text/csv": {}}}}
+
+    @router.get(
+        "/performance/processes", operation_id="getSettingsPerformanceProcesses",
+        response_model=PerformanceProcesses,
+    )
+    async def performance_processes(
+        start: str | None = None, end: str | None = None,
+        model: str | None = Query(default=None, max_length=200),
+        status: str | None = Query(default=None, max_length=30),
+        user_id: str | None = Query(default=None, max_length=512),
+        limit: int = Query(default=20, ge=1, le=50), offset: int = Query(default=0, ge=0),
+        preset: Literal["24h", "7d", "30d", "custom"] = "7d",
+        user: User = Depends(actor),
+    ) -> PerformanceProcesses:
+        return await analytics_processes(
+            runtime, user, start, end, model, status, user_id, limit, offset, preset=preset,
+        )
 
     @router.get(
         "/usage", operation_id="getSettingsUsage", response_model=AnalyticsReport,

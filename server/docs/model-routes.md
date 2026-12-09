@@ -56,8 +56,14 @@ route. Reading the catalog never grants a role or widens authority.
 | `roles` | Authenticated application roles allowed to use the route |
 | `label` | Optional readable model name; presentation only |
 | `provider` | Optional provider label; does not select a transport or account |
+| `selectable` | Defaults to `true`. `false` removes a route from new model choices without changing its execution authority |
 | `protocol` | `responses` (default) or `decisions`; an agent step accepts only `responses` |
 | `decision_bound` | Required for admitted Decisions inference; absent keeps the route visible but refused |
+
+Use `selectable: false` to stop offering a model without invalidating published
+graphs, saved entry choices or admitted runs. The catalog retains its descriptor
+so saved selections remain readable. Replace the model before publishing a new
+graph revision. The installation default must remain selectable.
 
 ## Decisions routes
 
@@ -128,7 +134,7 @@ admitted only when the route's tariff sets `output_usd_per_million` to 0 and
 tariff refuses the route before dispatch. An output-priced bound requires a
 positive output tariff and is capped by the installation's output ceiling. The
 budget reserves the declared ceiling before dispatch and limits the full JSON
-request to 131,072 bytes or the configured request limit, whichever is smaller.
+request to 131,072 bytes or a smaller configured Decisions byte bound.
 Only typed choice questions with 2–64 unique values are admitted, and retries,
 fallbacks, tools and free-form output are refused. The request accepts text
 only: images, media and the `Typesafe-Danger-Zone-*` long-context opt-in are
@@ -190,7 +196,12 @@ Administrators open **Processes** in the sidebar to configure agent graphs
 effort, write its instructions and choose its callable tools. The editor also
 offers connector, workspace-command, condition and wait steps. Each step has
 literal, prior-output or run-context input bindings, declared output fields and
-bounded visits, inference requests and execution time. Connect every declared
+bounded visits, inference requests and execution time. An agent step may also
+set `context_tokens`; compaction then triggers at 75% of that window, and the
+window may not exceed the standing budget's input reservation. Without it,
+compaction follows that same `max_input_tokens` reservation. Only an
+installation without a standing budget uses the model's own context window.
+No global request-byte cap interferes. Connect every declared
 outcome to another node or an explicit end, then validate, save and publish.
 Choose a published revision as the workspace default, or select a revision in
 the home/chat composer. No graph is created implicitly when configuration is
@@ -320,10 +331,12 @@ override the entry model/effort only when the publication explicitly permits it.
 Questions, steering and history rollover retain the admitted pins and budgets.
 
 The model catalog lists configured, authorized routes that the gateway's model
-list still offers. Gateway routes expose no explicit reasoning-effort choices;
-provider default applies. Provider-default omission is not explicit `none`.
-Capability metadata does not prove account entitlement or that the gateway can
-reach the upstream provider.
+list still offers. On LiteLLM Responses routes for `deepseek-flash` or
+`deepseek/deepseek-flash`, select `none` to turn thinking off when the gateway
+cannot pass DeepSeek's reasoning history back between tool calls. Other gateway
+routes do not expose an explicit effort choice. Leaving effort unset uses the
+provider default, which may reason. Capability metadata does not prove account
+entitlement or upstream availability.
 
 An empty node tool list means no callable task tools. Tool lists narrow existing
 actor/connection grants; they do not create grants or place credentials in agent

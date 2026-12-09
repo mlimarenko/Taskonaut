@@ -16,7 +16,7 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from uuid import uuid4
 
 import anyio
@@ -48,7 +48,18 @@ log = logging.getLogger(__name__)
 UNSENT_CLEANUP_TIMEOUT_SECONDS = 10.0
 
 
-InferenceDenialBasis = Literal["standing_budget", "incomplete_coverage", "other"]
+InferenceDenialBasis = Literal[
+    "standing_budget", "incomplete_coverage", "graph_model_steps", "other",
+]
+TRANSPORTED_DENIAL_BASES = frozenset(get_args(InferenceDenialBasis))
+
+
+def transported_denial_basis(value: object) -> InferenceDenialBasis:
+    """Coerce an untrusted broker header value to a finite local category."""
+    if isinstance(value, str) and value in TRANSPORTED_DENIAL_BASES:
+        return cast(InferenceDenialBasis, value)
+    return "other"
+
 
 
 class InferenceAdmissionError(RuntimeError):
@@ -437,7 +448,7 @@ class ProductInferenceService:
                 ) from None
         elif budget is not None:
             try:
-                budget.validate_wire(selected_route.alias, body, len(request.content))
+                budget.validate_wire(selected_route.alias, body)
             except (ValueError, TypeError, RecursionError):
                 raise InferenceAdmissionError(
                     "The native request does not meet the standing inference budget."
@@ -452,6 +463,8 @@ class ProductInferenceService:
         return self.scope()
 
     async def admit(self, request: httpx.Request, capture: UsageCapture) -> Admission:
+        from .agent_graph_service import GraphBudgetExceeded
+
         if self.remote:
             raise InferenceAdmissionError("Only the product broker can admit inference.")
         gateway, key_hash = self.validate_request(request, capture)
@@ -547,6 +560,11 @@ class ProductInferenceService:
                         )
                         node = await self.database.graphs.authorize(db, scope)
                         graph_remaining = await self.database.graphs.remaining_seconds(db, scope, node)
+                    except GraphBudgetExceeded as error:
+                        raise InferenceAdmissionError(
+                            "Product graph admission refused; no new model request was dispatched.",
+                            basis="graph_model_steps" if error.resource == "model_steps" else "other",
+                        ) from error
                     except PermissionError as error:
                         raise InferenceAdmissionError(str(error)) from error
                 else:
@@ -669,7 +687,6 @@ class ProductInferenceService:
                 finally:
                     await admission.close()
             await drain(asyncio.create_task(cleanup()))
-            from .agent_graph_service import GraphBudgetExceeded
             if isinstance(error, GraphBudgetExceeded) or isinstance(error.__cause__, GraphBudgetExceeded):
                 await self.database.graphs.exhaust(scope)
             raise

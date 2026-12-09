@@ -1,4 +1,4 @@
-"""Private delivery from real gate decisions through mocked GitLab mutations."""
+"""Delivery with an isolated private child and mocked GitLab mutations."""
 
 import asyncio
 import hashlib
@@ -14,20 +14,35 @@ from app.connection_authority import set_policy
 from fastapi import HTTPException
 from native.tests.test_gitlab_account_authority import AccountAuthorityTests
 from native.tests.test_graph_evidence_gate import terminal_delivery_graph
+from pydantic import MISSING
 from pydantic_ai import Conversation, ConversationTypeAdapter, RunContext
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
+from sqlalchemy import select
 
+from taskonaut.acceptance import ReviewerIdentity, ReviewReceipt, acceptance_gap
+from taskonaut.acceptance_contracts import DeliverySubject, ReviewJudgment
+from taskonaut.acceptance_models import AcceptanceDispatch, AcceptanceSubmission
+from taskonaut.acceptance_service import AcceptanceSummary, ReviewOpinion, settlement_summary
 from taskonaut.agent import Authority, make_agent
-from taskonaut.agent_graph_contracts import AgentGraphDefinition, GraphReference, NodeResult
+from taskonaut.agent_graph_contracts import (
+    AgentGraphDefinition,
+    GraphReference,
+    NodeResult,
+    TerminalGateDelivery,
+)
+from taskonaut.agent_graph_delivery_result import terminal_delivery_results
 from taskonaut.agent_graph_evidence import decider_gate, record_decision, subject_version
 from taskonaut.agent_graph_models import AgentGraphAdmission
+from taskonaut.api import COOKIE, create_app
 from taskonaut.contracts import NewMessage, NewSession
 from taskonaut.effects import EffectReceipts
+from taskonaut.goal_models import Goal
 from taskonaut.goal_tools import GoalCapability
 from taskonaut.models import Session, Turn, User
+from taskonaut.runtime import Runtime
 from taskonaut.storage import ObjectStore
 from taskonaut.stores import NativeStores
 
@@ -36,8 +51,7 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await AccountAuthorityTests.asyncSetUp(self)
 
-    async def delivery(self, *, unknown=False, wrong_project=False, wrong_source=False, revoked=False,
-                       repair=False, internal=False, latest=False, change_latest=False):
+    async def publish_delivery(self, *, internal=False, latest=False):
         stores = NativeStores(self.database.settings)
         await stores.start()
         self.addAsyncCleanup(stores.close)
@@ -78,10 +92,53 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
                 await self.database.graphs.publish(definition.id, draft.version, actor, transaction=db)
                 if definition.id == target.id and latest:
                     await self.database.graphs.publish(definition.id, draft.version + 1, actor, transaction=db)
+        return objects, GraphReference(id=source.id, revision=1), target.id
+
+    async def test_shared_owner_delivery(self):
+        set_policy(self.store, self.service.security, self.gitlab, True, False)
+        await self.delivery(shared=True)
+
+    async def test_shared_delivery_rejects_foreign_participant(self):
+        _, reference, _ = await self.publish_delivery()
         actor = await self.database.user("actor")
-        session = await self.database.create_session(actor, NewSession(visibility="private"))
+        async with self.database.sessions.begin() as db:
+            db.add(User(id="other", username="other", display_name="Other", password="unused", role="user"))
+        other = await self.database.user("other")
+        session = await self.database.create_session(actor, NewSession(visibility="shared"))
+        with self.assertRaises((HTTPException, PermissionError)):
+            await self.database.submit(other, session.id, NewMessage(
+                prompt="Plan task", request_key="denied-other", graph=reference,
+            ), chat_launch=True)
+        actor.product_principal = SimpleNamespace(individual=False, machine=False)
+        with self.assertRaises((HTTPException, PermissionError)):
+            await self.database.submit(actor, session.id, NewMessage(
+                prompt="Plan task", request_key="denied-team", graph=reference,
+            ), chat_launch=True)
+        async with self.database.sessions() as db:
+            self.assertIsNone(await db.scalar(select(Turn.id).where(Turn.session_id == session.id)))
+
+    async def test_shared_delivery_rejects_a_personally_owned_gitlab_grant(self):
+        private = replace(self.grant, policy={
+            **self.grant.policy, "product": {**self.grant.policy["product"], "personal_owner": "actor"},
+        })
+        definition = terminal_delivery_graph()
+        gate = next(node for node in definition["nodes"] if node["id"] == "gate")
+        delivery = TerminalGateDelivery.model_validate({**gate["delivery"], "grant_id": self.grant.id})
+        resolve = AsyncMock(return_value=[private])
+        async with self.database.sessions() as db:
+            with (patch.object(self.database, "resolve_grants", resolve),
+                  self.assertRaisesRegex(PermissionError, "organization GitLab grant")):
+                await self.database.graphs.terminal_delivery_grant(db, "actor", delivery, shared=True)
+            resolve.assert_awaited_once_with(db, "actor", [self.grant.id], shared_session=True, surface="web")
+
+    async def delivery(self, *, unknown=False, wrong_project=False, wrong_source=False, revoked=False,
+                       repair=False, internal=False, latest=False, change_latest=False,
+                       shared=False, ci_regression=False):
+        objects, reference, target_id = await self.publish_delivery(internal=internal, latest=latest)
+        actor = await self.database.user("actor")
+        session = await self.database.create_session(actor, NewSession(visibility="shared" if shared else "private"))
         root = await self.database.submit(actor, session.id, NewMessage(
-            prompt="Plan task", request_key="root-probe", graph=GraphReference(id=source.id, revision=1),
+            prompt="Plan task", request_key="root-probe", graph=reference,
         ), chat_launch=True)
         self.assertEqual(json.loads(root.connections), [])
         async with self.database.sessions.begin() as db:
@@ -131,7 +188,7 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
         ))
         if change_latest:
             async with self.database.sessions.begin() as db:
-                await self.database.graphs.publish(target.id, 3, actor, transaction=db)
+                await self.database.graphs.publish(target_id, 3, actor, transaction=db)
                 with self.assertRaises(PermissionError):
                     await self.database.graphs.lock_terminal_delivery_pin(db, root.id)
             return
@@ -146,6 +203,13 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
         claimed = await self.database.claim_next()
         self.assertEqual(claimed.id, child_id)
         prepared = await self.database.prepare(child_id)
+        async with self.database.sessions() as db:
+            child_session = await db.get(Session, prepared.scope.session_id)
+            self.assertEqual(child_session.visibility, "private")
+            if shared:
+                other = User(id="viewer", username="viewer", display_name="Viewer", password="unused", role="user")
+                with self.assertRaises(HTTPException):
+                    await self.database.allowed_session(db, child_session.id, other)
         scope, grant = prepared.scope, prepared.scope.grants[0]
         context = RunContext(deps=scope, model=TestModel(), usage=RunUsage(), run_id=scope.root_run_id,
                              tool_call_id="read-goal", metadata={})
@@ -187,15 +251,18 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
                 posts.append(path)
                 if unknown:
                     raise httpx.ReadTimeout("Synthetic lost acknowledgement", request=request)
-                if payload["start_sha"] == base:
+                # A branch-bound repair validates the exact branch head itself
+                # and omits start_sha; a new isolated branch pins its parent.
+                parent = payload.get("start_sha", branch_head["id"])
+                if parent == base:
                     commit_id = head
-                elif payload["start_sha"] == head:
+                elif parent == head:
                     commit_id = repair_head
                 else:
                     return httpx.Response(400, json={"message": "Synthetic non-head start_sha"})
                 branch_head["id"] = commit_id
                 return httpx.Response(201, json={
-                    "id": commit_id, "parent_ids": [payload["start_sha"]], "message": payload["commit_message"],
+                    "id": commit_id, "parent_ids": [parent], "message": payload["commit_message"],
                 })
             if request.method == "GET" and path == f"/projects/9876/repository/commits/{head}":
                 return httpx.Response(200, json={"id": head, "parent_ids": [base], "message": "Implement plan"})
@@ -276,13 +343,13 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ToolFailed):
             await invoke("gitlab_create_commit", args, "commit-2")
         final_head = head
+        repair_args = {
+            "project_id": "9876", "start_sha": head, "commit_message": "Repair CI",
+            "branch": branch["name"],
+            "actions": [{"action": "update", "file_path": "plan.txt",
+                         "content": "Repaired", "last_commit_id": head}],
+        }
         if repair:
-            repair_args = {
-                "project_id": "9876", "start_sha": head, "commit_message": "Repair CI",
-                "branch": branch["name"],
-                "actions": [{"action": "update", "file_path": "plan.txt",
-                             "content": "Repaired", "last_commit_id": head}],
-            }
             _, repaired = await invoke("gitlab_create_commit", repair_args, "commit-repair")
             self.assertEqual(repaired["id"], repair_head)
             with self.assertRaises(ToolFailed):
@@ -298,32 +365,252 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
             return
         _, created = await invoke("gitlab_create_merge_request", mr, "mr-1")
         self.assertEqual(created["iid"], 5)
-        with self.assertRaises(ToolFailed):
-            await invoke("gitlab_create_merge_request", mr, "mr-2")
+        if not ci_regression:
+            with self.assertRaises(ToolFailed):
+                await invoke("gitlab_create_merge_request", mr, "mr-2")
         expected_posts = ["/projects/9876/repository/commits"]
         if repair:
             expected_posts.append("/projects/9876/repository/commits")
         expected_posts.append("/projects/9876/merge_requests")
         self.assertEqual(posts, expected_posts)
-        facts = {
-            "project_id": "9876", "iid": 5, "mr_id": 500, "source_branch": branch["name"],
-            "target_branch": "main", "sha": final_head, "pipeline_id": 3, "pipeline_source": "merge_request_event",
-            "target_protected": True, "state": "opened", "web_url": None,
-        }
-        with patch.object(self.database.acceptance, "_delivery_facts", new_callable=AsyncMock, return_value=facts):
+        async def facts(_policy, _grant, _iid, sha, _authorize, **_kwargs):
+            self.assertEqual(sha, branch_head["id"])
+            return {
+                "project_id": "9876", "iid": 5, "mr_id": 500, "source_branch": branch["name"],
+                "target_branch": "main", "sha": sha, "pipeline_id": 3 if sha == repair_head else 2,
+                "pipeline_source": "merge_request_event", "target_protected": True, "state": "opened",
+                "web_url": "https://git.example.test/installation/team/project/-/merge_requests/5",
+            }
+
+        async def read_ci(subject, _grant, authorize):
+            await authorize()
+            self.assertEqual(subject.base_sha, base)
+            self.assertEqual(subject.sha, branch_head["id"])
+            failing = ci_regression and subject.sha == head
+            pipeline = {
+                "id": subject.pipeline_id, "project_id": "9876", "sha": subject.sha,
+                "ref": "refs/merge-requests/5/head", "source": "merge_request_event",
+                "status": "failed" if failing else "success",
+            }
+            return {
+                **pipeline, "pipeline": pipeline, "complete": True, "jobs": [], "trigger_jobs": [],
+                "comparison": {"base_sha": base, "base_pipeline_id": 1 if failing else None,
+                               "state": "regression" if failing else "green",
+                               "checks": ["checks:test"] if failing else [], "degraded": []},
+            }
+
+        with (
+            patch.object(self.database.acceptance, "_delivery_facts", new=facts),
+            patch.object(self.database.acceptance, "observe_delivery_ci", new=read_ci),
+        ):
             with self.assertRaises(PermissionError):
                 await self.database.acceptance.submit(
                     scope, run_id=scope.root_run_id, call_id="accept-bad", input_id=child_id,
                     sha=final_head, report="Implemented plan", evidence=(), merge_request_iid=6,
                 )
+            if ci_regression:
+                with self.assertRaisesRegex(PermissionError, "regressed: checks:test"):
+                    await self.database.acceptance.submit(
+                        scope, run_id=scope.root_run_id, call_id="accept-red", input_id=child_id,
+                        sha=head, report="Implemented plan", evidence=(), merge_request_iid=5,
+                    )
+                async with self.database.sessions() as db:
+                    self.assertIsNone(await db.scalar(select(AcceptanceSubmission.id)))
+                _, repaired = await invoke("gitlab_create_commit", repair_args, "commit-after-red")
+                self.assertEqual(repaired["id"], repair_head)
+                self.assertEqual(posts, [
+                    "/projects/9876/repository/commits", "/projects/9876/merge_requests",
+                    "/projects/9876/repository/commits",
+                ])
+                final_head = repair_head
             submission = await self.database.acceptance.submit(
                 scope, run_id=scope.root_run_id, call_id="accept-1", input_id=child_id,
                 sha=final_head, report="Implemented plan", evidence=(), merge_request_iid=5,
             )
         self.assertTrue(submission)
+        return root, child_id
 
     async def test_exact_delivery(self):
         await self.delivery()
+
+    async def test_shared_delivery_shows_only_the_owner_a_reviewed_merge_request(self):
+        set_policy(self.store, self.service.security, self.gitlab, True, False)
+        receipt = await self.delivery(shared=True)
+        assert receipt is not None
+        root, child_id = receipt
+        actor = await self.database.user("actor")
+        judgments = tuple(ReviewJudgment(area=area, verdict="accepted", rationale="Exact head reviewed.")
+                          for area in ("technical", "product"))
+        human = acceptance_gap("external_decision_pending")
+        async with self.database.sessions.begin() as db:
+            root = await db.get(Turn, root.id)
+            child = await db.get(Turn, child_id)
+            assert root is not None and child is not None
+            parent = await self.database.allowed_session(db, root.session_id, actor, metadata_only=True)
+            goal = await db.get(Goal, child.session_id)
+            child_session = await db.get(Session, child.session_id)
+            assert goal is not None and goal.acceptance_summary is not None and child_session is not None
+            summary = AcceptanceSummary.model_validate_json(self.database.security.unseal(goal.acceptance_summary))
+            dispatch = await db.get(AcceptanceDispatch, summary.submission_id)
+            assert dispatch is not None
+            root.status = "completed"
+            child.status = "completed"
+            child.result_accepted = True
+            other = User(id="viewer", username="viewer", display_name="Viewer", password="unused", role="user")
+            db.add(other)
+            await db.flush()
+
+            async def project(viewer):
+                return await terminal_delivery_results(db, self.database, viewer, parent)
+
+            def save_summary(value, state="waiting_ci"):
+                dispatch.state, dispatch.summary = state, value.model_dump_json()
+                goal.acceptance_summary = self.database.security.seal(dispatch.summary)
+
+            pending, = await project(actor)
+            self.assertEqual(pending.state, "checking")
+            assert pending.merge_request is not None
+            self.assertEqual(pending.merge_request.iid, 5)
+
+            acceptance = self.database.acceptance
+            row, value = await acceptance.load(db, summary.submission_id)
+            subject = value.candidate.subject
+            assert isinstance(subject, DeliverySubject)
+            reviewer = ReviewerIdentity(principal_id="agent:independent", session_id="independent")
+            review = ReviewReceipt(receipt_id="review", candidate=value.candidate, issuer="taskonaut:assigned-review",
+                                   evidence_reference="review-evidence", reviewer=reviewer,
+                                   outcome="accepted", judgments=judgments)
+            opinion = ReviewOpinion(outcome="accepted", reason="Reviewed the exact head.", judgments=judgments)
+            dispatch.reviewer_turn_id = root.id
+
+            def observation(pipeline_status, check_status, comparison_state):
+                pipeline = {"id": subject.pipeline_id, "project_id": subject.project_id, "sha": subject.sha,
+                            "ref": f"refs/merge-requests/{subject.iid}/head", "source": subject.pipeline_source,
+                            "status": pipeline_status}
+                jobs = [{"id": 11, "name": "checks:test", "stage": "test", "status": check_status, "allow_failure": False}]
+                if pipeline_status == "running":
+                    jobs.append({"id": 12, "name": "advisory", "stage": "test", "status": "running", "allow_failure": True})
+                unchanged = comparison_state == "unchanged_failures"
+                comparison = {"base_sha": subject.base_sha, "base_pipeline_id": 1 if unchanged else None,
+                              "state": comparison_state, "degraded": ["checks:test"] if unchanged else [], "checks": []}
+                return {"observation": {**pipeline, "pipeline": pipeline, "complete": True, "jobs": jobs,
+                                        "trigger_jobs": [], "comparison": comparison}}
+
+            async def settle(observed):
+                with patch.object(acceptance, "check_review_consistency", new=AsyncMock()):
+                    decision, is_pending = await acceptance.decision(db, row, value, review, "review-fingerprint",
+                                                                     opinion, observed)
+                return settlement_summary(submission_id=row.id, candidate=value.candidate, decision=decision,
+                                          pending=is_pending, required_checks=decision.required_checks,
+                                          review_judgments=judgments)
+
+            comparison_pending = await settle(observation("running", "success", "pending"))
+            self.assertEqual(comparison_pending.gaps, (human,))
+            self.assertEqual([check.state for check in comparison_pending.required_checks], ["success"])
+            no_observation = await settle(None)
+            with self.assertRaises(PermissionError):
+                await settle(observation("canceled", "success", "unverifiable"))
+            ready = await settle(observation("failed", "failed", "unchanged_failures"))
+            self.assertEqual(ready.required_checks[0].baseline_pipeline_id, 1)
+            self.assertIs(ready.delivery_ci_ready, True)
+            for name, unsettled in (
+                ("no CI observation", no_observation),
+                ("CI comparison pending despite all required jobs passing", comparison_pending),
+                ("one judgment", ready.model_copy(update={"review_judgments": judgments[:1]})),
+            ):
+                with self.subTest(name=name):
+                    save_summary(unsettled)
+                    info, = await project(actor)
+                    self.assertEqual(info.state, "checking")
+                    self.assertIsNotNone(info.merge_request)
+
+            save_summary(ready)
+            info, = await project(actor)
+            self.assertEqual((info.turn_id, info.session_id, info.state),
+                             (root.id, child.session_id, "awaiting_decision"))
+            self.assertIsNotNone(info.merge_request)
+            assert info.merge_request is not None
+            self.assertEqual((info.merge_request.iid, info.merge_request.url),
+                             (5, "https://git.example.test/installation/team/project/-/merge_requests/5"))
+            await self.database.allowed_session(db, parent.id, other, metadata_only=True)
+            self.assertEqual(await project(other), [])
+            for machine, individual in [(True, True), (False, False)]:
+                actor.product_principal = SimpleNamespace(machine=machine, individual=individual)
+                self.assertEqual(await project(actor), [])
+            del actor.product_principal
+            goal.status = "paused"
+            paused, = await project(actor)
+            self.assertEqual((paused.state, paused.merge_request), ("blocked", None))
+            goal.status = "active"
+            child_session.archived = True
+            archived, = await project(actor)
+            self.assertEqual((archived.state, archived.merge_request), ("blocked", None))
+            child_session.archived = False
+            child.status = "stopped"
+            stopped, = await project(actor)
+            self.assertEqual((stopped.state, stopped.merge_request), ("blocked", None))
+            child.status = "completed"
+            goal.status = "blocked"
+            blocked, = await project(actor)
+            self.assertEqual(blocked.state, "blocked")
+            self.assertIsNotNone(blocked.merge_request)
+            goal.status = "active"
+            foreign = ready.candidate.model_copy(update={
+                "subject": ready.candidate.subject.model_copy(update={"sha": "d" * 40}),
+            })
+            goal.acceptance_summary = self.database.security.seal(
+                ready.model_copy(update={"candidate": foreign}).model_dump_json(),
+            )
+            mismatched, = await project(actor)
+            self.assertIsNone(mismatched.merge_request)
+
+            final = ready.model_copy(update={
+                "outcome": "accepted", "pending": False, "gaps": (),
+                "decision_id": self.database.acceptance.decision_id(ready.submission_id),
+                "delivery_ci_ready": MISSING,
+            })
+            goal.status = "complete"
+            child_session.archived = True
+            save_summary(final, "accepted")
+            unrecorded, = await project(actor)
+            self.assertIsNone(unrecorded.merge_request)
+            await self.database.acceptance.record(db, final.submission_id, "decision", "final", final.model_dump(mode="json"))
+            save_summary(final.model_copy(update={"candidate": foreign}), "accepted")
+            substituted, = await project(actor)
+            self.assertIsNone(substituted.merge_request)
+            save_summary(final, "accepted")
+            recorded, = await project(actor)
+            self.assertEqual((recorded.state, recorded.merge_request), ("accepted", info.merge_request))
+
+            parent_id = parent.id
+            root_id = root.id
+            parent.active_turn = None
+            parent.status = "completed"
+            db.add_all([
+                Turn(session_id=parent_id, actor_id=actor.id, request_key=f"later-{n}", request_fingerprint="later",
+                     workflow_id=f"later-{n}", prompt=root.prompt, model=root.model, status="completed",
+                     created_at="2099-01-01T00:00:00+00:00")
+                for n in range(100)
+            ])
+            owner_cookie, _ = self.database.security.issue_session(actor.id, actor.auth_version)
+            viewer_cookie, _ = self.database.security.issue_session(other.id, other.auth_version)
+
+        runtime = Runtime(self.database.settings)
+        self.addAsyncCleanup(runtime.close)
+        with patch.object(runtime, "database", self.database), patch.object(runtime, "security", self.database.security):
+            app = create_app(runtime, run_dispatcher=False)
+            async with self.original_client(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                path = f"/api/sessions/{parent_id}?include_activity=false"
+                client.cookies.set(COOKIE, owner_cookie)
+                response = await client.get(path)
+                self.assertEqual(response.status_code, 200, response.text)
+                data = response.json()
+                self.assertNotIn(root_id, [turn["id"] for turn in data["turns"]])
+                self.assertEqual(data["terminal_deliveries"], [recorded.model_dump(mode="json")])
+                client.cookies.set(COOKIE, viewer_cookie)
+                response = await client.get(path)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["terminal_deliveries"], [])
 
     async def test_internal_delivery_follows_latest(self):
         await self.delivery(internal=True, latest=True)
@@ -333,6 +620,10 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ci_repair_commit(self):
         await self.delivery(repair=True)
+
+    async def test_ci_regression_returns_to_the_executor_on_the_same_open_mr(self):
+        set_policy(self.store, self.service.security, self.gitlab, True, False)
+        await self.delivery(ci_regression=True, shared=True)
 
     async def test_unknown_commit_ack(self):
         await self.delivery(unknown=True)

@@ -1,8 +1,10 @@
 """Pydantic-owned graph administration, publication selection and run views."""
 
+from contextlib import contextmanager
 from typing import Literal, get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -14,6 +16,7 @@ from .agent_graph_contracts import (
     BuiltinToolName,
     BuiltinToolRef,
     ConnectorToolRef,
+    GraphCatalogPresence,
     GraphConnectionsPreview,
     GraphDefault,
     GraphDefaultRequest,
@@ -47,7 +50,7 @@ from .agent_graph_delivery_return import (
     start_return,
 )
 from .agent_graph_instance import chat_instance
-from .agent_graph_models import AgentGraphAdmission, AgentGraphDefault, AgentGraphDraft, AgentGraphRevision
+from .agent_graph_models import AgentGraphAdmission, AgentGraphDefault, AgentGraphDraft, AgentGraphPublication
 from .agent_graph_plan import build_plan
 from .agent_graph_predicates import validate_json_value
 from .contracts import ExecutionContext
@@ -55,6 +58,19 @@ from .gateway_catalog import GatewayCatalogError
 from .model_catalog import ModelDescriptor, describe_model, validate_selection
 from .models import Session, Turn, User
 from .settings_api import admin
+
+
+@contextmanager
+def _authoring_validation():
+    """Use the field-error response for authored graph rules, not transport failures."""
+    try:
+        yield
+    except HTTPException as error:
+        if error.status_code != 422 or not isinstance(error.detail, str):
+            raise
+        raise RequestValidationError([
+            {"loc": ["body"], "msg": error.detail, "type": "graph_authoring_rule"},
+        ]) from error
 
 
 class GraphImportRoute(APIRoute):
@@ -90,7 +106,7 @@ class GraphImportRoute(APIRoute):
         return strict_import
 
 
-def _validated_selection(service, definition, user, selection):
+def _validated_selection(service, definition, user, selection, *, retained):
     """Validate an explicit entry choice against the exact graph and route."""
     if selection is None:
         return None
@@ -102,6 +118,8 @@ def _validated_selection(service, definition, user, selection):
     try:
         route = service.database.settings.route_for(selection.model)
         route.authorize(user.role)
+        if selection != retained:
+            route.require_selectable()
         validate_selection(route, selection)
     except (ValueError, PermissionError) as error:
         raise HTTPException(422, str(error) or "The requested entry model or effort is not available.") from error
@@ -143,24 +161,28 @@ def routes(runtime, actor) -> APIRouter:
         if body.expected_version != 0:
             raise HTTPException(422, "Creation requires expected_version zero.")
         try:
-            return await service.save(body.definition, 0, user)
+            with _authoring_validation():
+                return await service.save(body.definition, 0, user)
         except IntegrityError:
             raise HTTPException(409, "Graph already exists.") from None
 
     @router.post("/api/settings/agent-graphs/validate", operation_id="validateAgentGraph")
     async def validate(body: AgentGraphDefinition, user: User = Depends(actor)) -> GraphValidation:
         admin(user)
-        service.validate(body, user)
+        with _authoring_validation():
+            service.validate_execution_support(body)
+            service.validate(body, user)
         return GraphValidation(installation_model_steps=runtime.settings.model_request_limit)
 
     @router.post("/api/settings/agent-graphs/plan", operation_id="previewAgentGraphPlan")
     async def plan(body: GraphPlanRequest, user: User = Depends(actor)) -> GraphPlan:
         admin(user)
-        service.validate(body.definition, user)
-        try:
-            result = build_plan(body.definition, body.entry_node_id, body.outcomes)
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from error
+        with _authoring_validation():
+            service.validate(body.definition, user)
+            try:
+                result = build_plan(body.definition, body.entry_node_id, body.outcomes)
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from error
         return GraphPlan(
             entry_node_id=result.entry_node_id,
             nodes=tuple(
@@ -196,7 +218,8 @@ def routes(runtime, actor) -> APIRouter:
     async def import_graph(body: GraphImport, user: User = Depends(actor)) -> GraphDraft:
         admin(user)
         try:
-            return await service.import_document(body.document, body.expected_version, user)
+            with _authoring_validation():
+                return await service.import_document(body.document, body.expected_version, user)
         except IntegrityError:
             raise HTTPException(409, "Graph already exists.") from None
 
@@ -210,7 +233,7 @@ def routes(runtime, actor) -> APIRouter:
         except ValueError:
             raise HTTPException(422, "Invalid graph revision.") from None
         async with database.sessions() as db:
-            return service.publication(await service.published(db, reference))
+            return service.publication(await service.retained(db, reference))
 
     @router.get("/api/settings/agent-graphs/{graph_id}/revisions/{revision}/export", operation_id="exportAgentGraph")
     async def export_graph(graph_id: str, revision: int, user: User = Depends(actor)) -> GraphPortable:
@@ -236,12 +259,14 @@ def routes(runtime, actor) -> APIRouter:
         admin(user)
         if graph_id != body.definition.id or body.expected_version < 1:
             raise HTTPException(422, "Graph identity and expected version must match the saved draft.")
-        return await service.save(body.definition, body.expected_version, user)
+        with _authoring_validation():
+            return await service.save(body.definition, body.expected_version, user)
 
     @router.post("/api/settings/agent-graphs/{graph_id}/publish", operation_id="publishAgentGraph")
     async def publish(graph_id: str, body: GraphPublish, user: User = Depends(actor)) -> GraphPublication:
         admin(user)
-        return await service.publish(graph_id, body.expected_version, user)
+        with _authoring_validation():
+            return await service.publish(graph_id, body.expected_version, user)
 
     @router.post("/api/settings/agent-graphs/{graph_id}/unpublish", operation_id="unpublishAgentGraph")
     async def unpublish(graph_id: str, body: GraphPublish, user: User = Depends(actor)) -> GraphDraft:
@@ -254,6 +279,14 @@ def routes(runtime, actor) -> APIRouter:
         await service.retire(graph_id)
         return Response(status_code=204)
 
+    @router.put(
+        "/api/settings/agent-graphs/{graph_id}/catalog", operation_id="setAgentGraphCatalogPresence", status_code=204,
+    )
+    async def catalog_presence(graph_id: str, body: GraphCatalogPresence, user: User = Depends(actor)) -> Response:
+        admin(user)
+        await service.set_catalog_presence(graph_id, body.revision, body.listed)
+        return Response(status_code=204)
+
     @router.get("/api/agent-graphs", operation_id="listPublishedAgentGraphs")
     async def published(user: User = Depends(actor)) -> list[GraphPublication]:
         async with database.sessions() as db:
@@ -261,12 +294,11 @@ def routes(runtime, actor) -> APIRouter:
             current: dict[str, bool] = {}
             await service.lock_selection(db)
             for row, draft in await db.execute(
-                select(AgentGraphRevision, AgentGraphDraft).join(
-                    AgentGraphDraft, AgentGraphDraft.id == AgentGraphRevision.graph_id
-                ).where(AgentGraphDraft.published_revision == AgentGraphRevision.revision).order_by(
-                    AgentGraphRevision.graph_id,
-                    AgentGraphRevision.revision,
-                )
+                select(AgentGraphPublication, AgentGraphDraft).join(
+                    AgentGraphDraft, AgentGraphDraft.id == AgentGraphPublication.graph_id
+                ).where(
+                    AgentGraphPublication.published.is_(True), AgentGraphPublication.listed.is_(True),
+                ).order_by(AgentGraphPublication.graph_id)
             ):
                 value = service.publication(row)
                 draft_definition = service.draft(draft).definition
@@ -318,6 +350,7 @@ def routes(runtime, actor) -> APIRouter:
             # part of a connection preview; only a retained model is binding.
             row, definition, _, _ = await service.effective_entry(
                 db, user, None, reference, instance.selection if instance else None, for_admission=instance is None,
+                selection_source="retained" if instance is not None else "chat",
             )
             if instance is not None and instance.mission_id is not None:
                 from .agent_graph_connections import preview_retained_connections
@@ -345,14 +378,9 @@ def routes(runtime, actor) -> APIRouter:
                 draft = await db.get(AgentGraphDraft, reference.id)
                 if draft is None or draft.published_revision != reference.revision:
                     raise HTTPException(409, "Select the current published revision.")
-            await service.select(db, reference)
-            if body.latest:
-                stored = await db.get(AgentGraphDefault, "workspace")
-                if stored is None:
-                    await db.flush()
-                    stored = await db.get(AgentGraphDefault, "workspace")
-                assert stored is not None
-                stored.revision = 0
+                await service.persist_selection(db, None, reference, None, latest=True)
+            else:
+                await service.select(db, reference)
         return GraphDefault(graph=reference, latest=body.latest)
 
     @router.get("/api/sessions/{session_id}/agent-graph", operation_id="getSessionAgentGraph")
@@ -364,9 +392,12 @@ def routes(runtime, actor) -> APIRouter:
                 return GraphSessionConfiguration(
                     graph=instance.graph, selection=instance.selection, instance=True,
                     parameters=instance.inputs.parameters, youtrack_issue=instance.inputs.youtrack_issue,
+                    pinned_graph=await service.executable_pinned_revision(db, instance.graph),
                 )
-            reference, selection = await service.selected_entry(db, user, session_id)
-            return GraphSessionConfiguration(graph=reference, selection=selection, instance=False)
+            reference, selection, pinned = await service.selected_entry(db, user, session_id)
+            return GraphSessionConfiguration(
+                graph=reference, selection=selection, instance=False, pinned_graph=pinned,
+            )
 
     @router.put("/api/sessions/{session_id}/agent-graph", operation_id="selectSessionAgentGraph")
     async def select_graph(
@@ -380,7 +411,11 @@ def routes(runtime, actor) -> APIRouter:
             publication = await service.published(db, body.graph)
             definition = service.publication(publication).definition
             service.validate(definition, user)
-            selection = _validated_selection(service, definition, user, body.selection)
+            stored_graph, stored_selection, _ = await service.stored_entry(db, session_id)
+            selection = _validated_selection(
+                service, definition, user, body.selection,
+                retained=stored_selection if stored_graph == body.graph else None,
+            )
             await service.confirm_models(definition, user, extra=selection)
             await service.select(db, body.graph, session_id, selection)
         return GraphDefault(graph=body.graph, selection=selection)

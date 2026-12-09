@@ -96,8 +96,13 @@ class BrokerAuthorityEnvelopeTests(unittest.TestCase):
         self.assertEqual(budget.headers["x-taskonaut-inference-basis"], "standing_budget")
         incomplete = _denied(InferenceAdmissionError("coverage", basis="incomplete_coverage"), 409)
         self.assertEqual(incomplete.headers["x-taskonaut-inference-basis"], "incomplete_coverage")
+        graph = _denied(InferenceAdmissionError("graph", basis="graph_model_steps"), 409)
+        self.assertEqual(graph.headers["x-taskonaut-inference-basis"], "graph_model_steps")
         general = _denied(InferenceAdmissionError("other"), 409)
         self.assertEqual(general.headers["x-taskonaut-inference-basis"], "other")
+        # A broker-supplied value that this worker does not know is never echoed.
+        unknown = _denied(SimpleNamespace(basis="provider_quota"), 409)
+        self.assertEqual(unknown.headers["x-taskonaut-inference-basis"], "other")
 
     def test_goal_free_scope_round_trips(self):
         owner, original = service(), scope(goal=False)

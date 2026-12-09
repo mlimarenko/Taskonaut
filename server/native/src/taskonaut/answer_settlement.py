@@ -413,3 +413,7 @@ class AnswerSettlement:
             session.active_turn = None
             session.status = "stopped"
             session.updated_at = turn.finished_at or now()
+            # A stopped turn can never confirm its in-flight writes. Settle them
+            # as failed attempts so the next task can claim the same target; a
+            # late authoritative receipt may still confirm them later.
+            await settle_failed_action_attempts(db, session_id)

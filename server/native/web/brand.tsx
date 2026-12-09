@@ -1,5 +1,4 @@
 import React, { useLayoutEffect, useState, useSyncExternalStore } from "react"
-import { PanelLeftClose, PanelLeftOpen } from "lucide-react"
 import { Button } from "@piping-space/ui"
 import "./brand.css"
 import { getBranding, resetSettingsBranding, updateSettingsBranding, type WorkspaceBrandingView } from "./generated/api"
@@ -186,15 +185,11 @@ export function BrandIdentity({ size = 24 }: { size?: number }) {
   return <span className="brand-identity"><BrandMark size={size} icon={icon} name={name} /><span className="brand-name">{name}</span></span>
 }
 
-export function BrandLink({ onClick }: { onClick?: React.MouseEventHandler<HTMLAnchorElement> }) {
-  const preview = useSyncExternalStore(subscribeBrandPreview, effectiveBrandPreview, () => null)
-  return <a href="#" className="brand-link" title={preview?.name ?? serverBranding?.name ?? appBrand.name} onClick={onClick}><BrandIdentity /></a>
-}
-
-export function SidebarToggle({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => void }) {
+export function BrandToggle({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => void }) {
   const { t } = useI18n()
-  const label = t(collapsed ? "common.openSidebar" : "common.closeSidebar")
-  return <Button className="sidebar-toggle" variant="ghost" size="icon-xs" aria-label={label} title={label} aria-expanded={!collapsed} aria-controls="session-sidebar" onClick={onToggle}>
-    {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-  </Button>
+  const label = t("nav.toggleSidebar")
+  return <button type="button" className="brand-link" title={label} aria-expanded={!collapsed} aria-controls="session-sidebar" onClick={onToggle}>
+    <BrandIdentity />
+    <span className="visually-hidden">{label}</span>
+  </button>
 }

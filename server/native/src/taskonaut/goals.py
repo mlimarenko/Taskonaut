@@ -29,6 +29,7 @@ from .delegation_models import DelegatedSession
 from .goal_contracts import (
     GOAL_CONTROL_TOOLS,
     INFRASTRUCTURE_WRITE_ALLOWANCES,
+    MAX_GOAL_OBJECTIVE_CHARS,
     WORKSPACE_TOOL_EFFECTS,
     EngineeringGoalTerms,
     GoalContractSnapshot,
@@ -86,8 +87,11 @@ def parse_command(prompt: str) -> tuple[str, str, int | None]:
         if not match:
             raise HTTPException(422, "Use /goal --budget <positive token count> <objective>.")
         budget, value = int(match[1]) if match[1] != "none" else None, match[2].strip()
-    if not value or len(value) > 4000:
-        raise HTTPException(422, "A goal objective must contain 1–4,000 characters. " + HELP)
+    if not value or len(value) > MAX_GOAL_OBJECTIVE_CHARS:
+        raise HTTPException(
+            422,
+            f"A goal objective must contain 1–{MAX_GOAL_OBJECTIVE_CHARS:,} characters. " + HELP,
+        )
     return action, value, budget
 
 
@@ -888,10 +892,14 @@ class Goals:
             attachments = await self.initial_attachments(db, goal)
         if goal.source_turn_id:
             graph, selection, parameters = await self.database.graphs.inherited(db, goal.source_turn_id)
-        turn = await self.database.submit(actor, goal.session_id, NewMessage(
-            prompt=prompt, request_key=key, graph=graph, selection=selection, connections=json.loads(goal.connections),
-            attachments=attachments or [], parameters=parameters or None,
-        ), db=db, chat_launch=chat_launch, trusted_graph=trusted_graph)
+        turn = await self.database.submit(
+            actor, goal.session_id, NewMessage(
+                prompt=prompt, request_key=key, graph=graph, selection=selection, connections=json.loads(goal.connections),
+                attachments=attachments or [], parameters=parameters or None,
+            ),
+            db=db, chat_launch=chat_launch, trusted_graph=trusted_graph,
+            selection_is_retained=bool(goal.source_turn_id),
+        )
         await db.flush()
         binding = await db.get(GoalTurn, turn.id)
         assert binding is not None
@@ -939,6 +947,11 @@ class Goals:
                     # previous transaction unable to authorize again.
                     await asyncio.sleep(0.5 * (attempt + 1))
                     continue
+            except HTTPException as error:
+                if error.status_code == 409 and "source model route" in str(error.detail):
+                    await self._block_continuation_failure(session_id, str(error.detail))
+                    return
+                raise
         async with self.database.sessions.begin() as db:
             goal = await db.get(Goal, session_id)
             if goal is None or goal.status != "active":
@@ -951,6 +964,20 @@ class Goals:
             if goal.status == "active":
                 self.change(goal, "blocked", "Requester or account access changed. Clear the goal and start again.")
             logger.warning("Goal tick authorization failed for %s: %s", session_id, last_error)
+
+    async def _block_continuation_failure(self, session_id: str, reason: str) -> None:
+        """A permanent inherited-route failure blocks once instead of Temporal retrying forever."""
+        async with self.database.sessions.begin() as db:
+            goal = await db.get(Goal, session_id)
+            if goal is None or goal.status != "active":
+                return
+            await db.execute(update(Session).where(
+                Session.id == session_id,
+            ).values(revision=Session.revision + 1))
+            await db.refresh(goal)
+            if goal.status == "active":
+                self.change(goal, "blocked", f"Goal continuation blocked: {reason}")
+            logger.warning("Goal continuation blocked for %s: %s", session_id, reason)
 
     async def _tick_in(self, db: AsyncSession, session_id: str) -> None:
         goal = await db.get(Goal, session_id)

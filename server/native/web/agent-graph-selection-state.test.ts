@@ -1,16 +1,16 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { GraphPublication, ModelDescriptor, ModelSelectionInput } from "./generated/api"
+import type { GraphPinnedRevision, GraphPublication, ModelDescriptor, ModelSelectionInput } from "./generated/api"
 import {
   clearGraphDraft, decodeGraphDraft, graphChoices, graphDraftStorageKey, graphLibraryOrder, graphRecoveryNeeded, graphSubmission, readGraphDraft,
-  resolveAuthoredSelection, resolveGraphSelection, selectGraphEntry, visibleGraphChoices, writeGraphDraft, type DraftStorage,
+  resolveAuthoredSelection, resolveGraphSelection, selectGraphEntry, selectPinnedEntry, visibleGraphChoices, writeGraphDraft, type DraftStorage,
 } from "./agent-graph-selection-state.ts"
 
 type Entry = GraphPublication["definition"]["nodes"][number]
 
 const model: ModelDescriptor = {
   alias: "preview-model", label: "Preview model", provider: "preview", model_id: "preview",
-  transport: "litellm", protocol: "responses", supported_efforts: ["low"],
+  transport: "litellm", protocol: "responses", selectable: true, supported_efforts: ["low"],
   default_effort: null, capability_source: null, decision_bound_configured: false,
 }
 const decisionModel: ModelDescriptor = { ...model, alias: "decisions-alias", protocol: "decisions", decision_bound_configured: true, supported_efforts: [] }
@@ -110,6 +110,18 @@ test("agent entry still requires an available model descriptor", () => {
   assert.deepEqual(selectGraphEntry(graph, [model], null).configuration, { graph: graph.graph, selection: null })
 })
 
+test("a saved hidden route stays ready while new choices omit it", () => {
+  const agentGraph = publication(entry("agent"))
+  const hiddenAgent = { ...model, selectable: false }
+  assert.deepEqual(selectGraphEntry(agentGraph, [hiddenAgent], null).configuration, { graph: agentGraph.graph, selection: null })
+  assert.equal(selectGraphEntry(agentGraph, [hiddenAgent], null).modelAvailable, true)
+
+  const decisionGraph = publication(entry("decision"))
+  const hiddenDecision = { ...decisionModel, selectable: false }
+  assert.deepEqual(selectGraphEntry(decisionGraph, [hiddenDecision], null).configuration, { graph: decisionGraph.graph, selection: null })
+  assert.equal(selectGraphEntry(decisionGraph, [hiddenDecision], null).modelAvailable, true)
+})
+
 test("the request notice can name a missing model or an unsupported effort", () => {
   const graph = publication(entry("agent"))
   const missing = selectGraphEntry(graph, [], { model: "gone", effort: null })
@@ -135,6 +147,29 @@ test("only an enabled agent override changes the submitted model", () => {
   assert.deepEqual(selectGraphEntry(graph, [model], requested).configuration, { graph: graph.graph, selection: requested })
   assert.equal(selectGraphEntry(graph, [model], { model: model.alias, effort: "high" }).configuration, null)
   assert.deepEqual(selectGraphEntry(publication(entry("agent"), false), [model], requested).configuration?.selection, null)
+})
+
+test("a browser draft cannot author a hidden route while server and fixed choices stay ready", () => {
+  const graph = publication(entry("agent"))
+  const hidden = { ...model, selectable: false }
+  const draft: ModelSelectionInput = { model: hidden.alias, effort: null }
+  const blocked = selectGraphEntry(graph, [hidden], draft, true)
+  assert.equal(blocked.modelAvailable, true)
+  assert.equal(blocked.effortSupported, true)
+  assert.equal(blocked.overrideSelectable, false)
+  assert.equal(blocked.configuration, null)
+  // The same exact route stays ready when the server retained it or when it is
+  // the published fixed model, because neither is a new explicit selection.
+  for (const requested of [draft, null]) {
+    const ready = selectGraphEntry(graph, [hidden], requested, false)
+    assert.equal(ready.overrideSelectable, true)
+    assert.deepEqual(ready.configuration, { graph: graph.graph, selection: requested })
+  }
+  // Choosing a route still offered for new selections restores admission.
+  const offered = { ...model, alias: "offered-model", label: "Offered model" }
+  const selected = selectGraphEntry(graph, [hidden, offered], { model: offered.alias, effort: null }, true)
+  assert.equal(selected.overrideSelectable, true)
+  assert.deepEqual(selected.configuration, { graph: graph.graph, selection: { model: offered.alias, effort: null } })
 })
 
 test("missing publications cannot produce an admission", () => {
@@ -363,6 +398,36 @@ test("an unavailable transient selection is retained beside the stored pin", () 
   assert.deepEqual(choices.map(choice => [choice.graph.revision, choice.available]), [
     [5, true], [4, true], [9, false],
   ])
+})
+
+test("a hidden stored pin stays admissibly projected from its authorized context", () => {
+  const hidden = revision("hidden-graph", 1, entry("agent"), "Hidden process")
+  const pin: GraphPinnedRevision = {
+    graph: hidden.graph, name: hidden.definition.name, allow_entry_override: true,
+    entry: { id: "entry", label: "Entry", kind: "agent", selection: { model: model.alias, effort: null } },
+  }
+  // The catalog omits the hidden graph, so only the stored projection resolves it.
+  assert.equal(selectGraphEntry(undefined, [model], null).configuration, null)
+  assert.deepEqual(selectPinnedEntry(pin, [model], null).configuration, { graph: pin.graph, selection: null })
+  const choices = graphChoices([], [model], pin.graph, null, [pin.graph], [pin])
+  assert.deepEqual(choices.map(choice => [choice.graph.id, choice.name, choice.available]), [["hidden-graph", "Hidden process", true]])
+})
+
+test("a pin projection never offers a hidden process the account did not store", () => {
+  const pin: GraphPinnedRevision = {
+    graph: { id: "hidden-graph", revision: 1 }, name: "Hidden process", allow_entry_override: false,
+    entry: { id: "entry", label: "Entry", kind: "agent", selection: { model: model.alias, effort: null } },
+  }
+  assert.deepEqual(graphChoices([], [model], null, null, [], [pin]), [])
+})
+
+test("a decision pin keeps its exact alias without a catalog publication", () => {
+  const pin: GraphPinnedRevision = {
+    graph: { id: "decide", revision: 1 }, name: "Decide", allow_entry_override: false,
+    entry: { id: "entry", label: "Entry", kind: "decision", selection: { model: decisionModel.alias, effort: null } },
+  }
+  assert.deepEqual(selectPinnedEntry(pin, [decisionModel], null).configuration, { graph: pin.graph, selection: null })
+  assert.equal(selectPinnedEntry(pin, [], null).configuration, null)
 })
 
 test("the configure recovery appears only when no usable process row remains", () => {

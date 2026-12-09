@@ -27,8 +27,9 @@ from taskonaut.agent_graph_contracts import (
     GraphDefault,
     GraphReference,
     GraphSelectionRequest,
+    persisted_content_digest,
 )
-from taskonaut.agent_graph_models import AgentGraphDefault, AgentGraphDraft, AgentGraphRevision
+from taskonaut.agent_graph_models import AgentGraphDefault, AgentGraphDraft, AgentGraphPublication
 from taskonaut.agent_graph_runtime import NodePolicy
 from taskonaut.agent_graph_service import AgentGraphs
 from taskonaut.connection_catalog import connection_search
@@ -248,12 +249,15 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
         async with database.sessions.begin() as db:
             if await db.get(AgentGraphDraft, definition.id) is None:
                 db.add(AgentGraphDraft(id=definition.id, version=1, definition=definition.model_dump_json(), published_revision=1))
+                db.add(AgentGraphPublication(
+                    graph_id=definition.id, revision=1, definition=definition.model_dump_json(),
+                    digest="d" * 64, author_id="actor",
+                ))
                 await db.flush()
+            revision = await db.get(AgentGraphPublication, definition.id)
+            assert revision is not None
             return await database.graphs.admit(
-                db, await db.get(Turn, "turn"),
-                AgentGraphRevision(
-                    graph_id=definition.id, revision=1, definition="{}", digest="d" * 64, author_id="actor",
-                ),
+                db, await db.get(Turn, "turn"), revision,
                 definition, grants=[grant], context=ExecutionContext("private", "web"),
             )
 
@@ -368,12 +372,23 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
         report = await self.admit(database, definition, self.grant)
         self.assertEqual([state.operation for state in report.capabilities], ["gitlab_projects"])
 
+    @staticmethod
+    async def publish_selection_fixture(db, *identities):
+        for identity in identities:
+            serialized = default_graph(allow_entry_override=True).model_copy(update={"id": identity}).model_dump_json()
+            db.add(AgentGraphDraft(id=identity, version=1, definition=serialized, published_revision=1))
+            db.add(AgentGraphPublication(
+                graph_id=identity, revision=1, definition=serialized,
+                digest=persisted_content_digest(serialized), author_id="actor",
+            ))
+        await db.flush()
+
     async def test_selection_persists_and_reloads_model_and_effort(self):
         database = await self.database()
         service = AgentGraphs(database)
         async with database.sessions.begin() as db:
             db.add(AgentGraphDefault(id="workspace", graph_id="graph", revision=1))
-            await db.flush()
+            await self.publish_selection_fixture(db, "graph")
             await service.persist_selection(
                 db, "session", GraphReference(id="graph", revision=1),
                 ModelSelection(model="test", effort="high"),
@@ -403,12 +418,15 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
         row = SimpleNamespace(definition=definition.model_dump_json(), graph_id="graph", revision=1)
         actor = SimpleNamespace(role="admin")
         with (
-            patch.object(service, "published", AsyncMock(return_value=row)),
+            patch.object(service, "retained", AsyncMock(return_value=row)),
+            patch.object(service, "executable_pinned_revision", AsyncMock(return_value=None)),
             patch.object(service, "stored_entry", AsyncMock(return_value=(
                 GraphReference(id="graph", revision=1), ModelSelection(model="test"), True,
             ))),
         ):
-            reference, selection = await service.selected_entry(AsyncMock(get=AsyncMock(return_value=row)), actor, "session")
+            reference, selection, _pin = await service.selected_entry(
+                AsyncMock(get=AsyncMock(return_value=row)), actor, "session",
+            )
         self.assertEqual((reference.id, reference.revision), ("graph", 1))
         self.assertIsNone(selection)
 
@@ -419,12 +437,15 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
         row = SimpleNamespace(definition=definition.model_dump_json(), graph_id="graph", revision=1)
         actor = SimpleNamespace(role="admin")
         with (
-            patch.object(service, "published", AsyncMock(return_value=row)),
+            patch.object(service, "retained", AsyncMock(return_value=row)),
+            patch.object(service, "executable_pinned_revision", AsyncMock(return_value=None)),
             patch.object(service, "stored_entry", AsyncMock(return_value=(
                 GraphReference(id="graph", revision=1), ModelSelection(model="test"), True,
             ))),
         ):
-            _reference, selection = await service.selected_entry(AsyncMock(get=AsyncMock(return_value=row)), actor, "session")
+            _reference, selection, _pin = await service.selected_entry(
+                AsyncMock(get=AsyncMock(return_value=row)), actor, "session",
+            )
         assert selection is not None
         self.assertEqual(selection.model, "test")
 
@@ -433,15 +454,13 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
         service = AgentGraphs(database)
         async with database.sessions.begin() as db:
             db.add(AgentGraphDefault(id="workspace", graph_id="graph", revision=1))
-            await db.flush()
+            await self.publish_selection_fixture(db, "graph", "other")
             await service.persist_selection(
                 db, "session", GraphReference(id="graph", revision=1),
                 ModelSelection(model="test", effort="high"),
             )
-        row = SimpleNamespace(definition=default_graph().model_dump_json())
-        with patch.object(service, "available", AsyncMock(return_value=row)):
-            async with database.sessions.begin() as db:
-                await service.select(db, GraphReference(id="other", revision=1), "session", None)
+        async with database.sessions.begin() as db:
+            await service.select(db, GraphReference(id="other", revision=1), "session", None)
         async with database.sessions() as db:
             reference, selection, scoped = await service.stored_entry(db, "session")
         self.assertEqual((reference.id, reference.revision), ("other", 1))
@@ -455,7 +474,7 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
         stored = ModelSelection(model="test")
         row = SimpleNamespace(definition=definition.model_dump_json())
         with (
-            patch.object(service, "available", AsyncMock(return_value=row)),
+            patch.object(service, "executable", AsyncMock(return_value=row)),
             patch.object(service, "stored_entry", AsyncMock(return_value=(
                 GraphReference(id="graph", revision=1), stored, True,
             ))),
@@ -473,7 +492,7 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
         definition = default_graph(allow_entry_override=True)
         row = SimpleNamespace(definition=definition.model_dump_json())
         with (
-            patch.object(service, "available", AsyncMock(return_value=row)),
+            patch.object(service, "executable", AsyncMock(return_value=row)),
             patch.object(service, "stored_entry", AsyncMock(return_value=(
                 GraphReference(id="graph", revision=1), None, False,
             ))),

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Archive, ChevronDown, FolderPlus, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, Pencil, Pin, Trash2 } from "lucide-react"
+import { Archive, ChevronDown, FolderPlus, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, Inbox, Pencil, Pin, Trash2 } from "lucide-react"
 import { Button, Popover, PopoverContent, PopoverTrigger } from "@piping-space/ui"
 import { ActionItem, ActionMenu, SessionMenu, sessionHash, sessionIsReadOnly, sessionKey, useSessionActions } from "./session-actions"
 import type { SessionFolder, SidebarSession } from "./session-actions"
@@ -171,15 +171,6 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
   const tree = useMemo(() => sessionTree(sessions), [sessions])
   const list = useRef<HTMLElement>(null)
   const revealedSelection = useRef(false)
-  // Reopening the rail (or a phone drawer) resumes at the current conversation
-  // instead of the top of the list; later navigation never moves the user's scroll.
-  useEffect(() => {
-    if (revealedSelection.current || !selected || !sessions.length) return
-    const row = list.current?.querySelector<HTMLElement>(".session-row.selected")
-    if (!row || row.offsetParent === null) return
-    revealedSelection.current = true
-    row.scrollIntoView({ block: "nearest", inline: "nearest" })
-  }, [selected, sessions])
   // Returning from the empty archive focuses the list immediately. Rows may
   // arrive later; move to the first one only while focus is still on the list,
   // so a user who already reached the composer keeps it.
@@ -198,7 +189,40 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
     try { localStorage.setItem(`taskonaut-subagents:${userId}`, JSON.stringify({ version: 1, expanded: next })) } catch {}
     return next
   }
-  const roots = view === "deleted" ? sessions : tree.roots
+  // A selected child must be reachable even when its parent was collapsed:
+  // open the exact ancestor chain before the scroll effect looks for the row.
+  useEffect(() => {
+    if (!selected) return
+    const selectedRow = sessions.find(row => row.id === selected || sessionHash(row) === selected
+      || (row.source === "legacy" && selected === `run=${row.id}`))
+    if (!selectedRow) return
+    const ancestors: SidebarSession[] = []
+    let parent = tree.parents.get(sessionKey(selectedRow))
+    while (parent) {
+      const key = sessionKey(parent)
+      if (ancestors.some(row => sessionKey(row) === key)) break
+      ancestors.push(parent)
+      parent = tree.parents.get(key)
+    }
+    if (!ancestors.length) return
+    setExpandedAgents(previous => {
+      const missing = ancestors.map(sessionKey).filter(key => !previous.includes(key))
+      return missing.length ? saveExpandedAgents([...previous, ...missing]) : previous
+    })
+  }, [selected, sessions, tree])
+  // Reopening the rail (or a phone drawer) resumes at the current conversation
+  // instead of the top of the list; later navigation never moves the user's scroll.
+  useEffect(() => {
+    if (revealedSelection.current || !selected || !sessions.length) return
+    const row = list.current?.querySelector<HTMLElement>(".session-row.selected")
+    if (!row || row.offsetParent === null) return
+    revealedSelection.current = true
+    row.scrollIntoView({ block: "nearest", inline: "nearest" })
+  }, [selected, sessions, expandedAgents])
+  const hiddenOrphanKeys = new Set(tree.orphans.map(sessionKey))
+  const deletedRoots = sessions.filter(row => !row.parent_session_id)
+  const displaySessions = view === "deleted" ? deletedRoots : sessions.filter(row => !hiddenOrphanKeys.has(sessionKey(row)))
+  const roots = view === "deleted" ? deletedRoots : tree.roots
   const nativeRows = roots.filter(row => !sessionIsReadOnly(row))
   const placements = new Map(nativeRows.map(row => [row, sessionPlacement(row, folders, userId)]))
   const unfiled = roots.filter(row => sessionIsReadOnly(row)
@@ -280,7 +304,7 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
       if (!readOnly && row.pinned && placements.get(row)?.kind === "folder") metaItems.push(<Pin size={12} aria-label={t('nav.pinnedSession')} />)
       if (metaStatus) metaItems.push(<span className={metaStatusClass}>{metaStatus}</span>)
       else if (hasVisiblePullRequests) metaItems.push(<PullRequestIndicators session={row} onOpen={row.deleted ? undefined : onOpenPullRequest} />)
-      else {
+      else if (!depth) {
         const updated = formatAge(row.updated_at)
         if (updated) metaItems.push(<span>{updated}</span>)
       }
@@ -288,31 +312,34 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
       const openAside = !readOnly && !row.deleted && row.parent_session_id && onOpenSideChat
         ? () => onOpenSideChat(row) : undefined
       const offset = titleOffsets.get(row.title)
-      return <div key={key} className="session-branch">
+      const dotState = !readOnly && !row.deleted ? indicatorState || (row.unread ? "unread" : "") : ""
+      return <div key={key} className={`session-branch ${depth ? "session-branch-step" : ""}`}>
       <div data-session-key={key} draggable={!busy && view !== "deleted" && userId === actionsUserId && movableSession(row)}
         onDragStart={event => startDrag(event, row)} onDragEnd={clearDrag}
         className={`session-row ${depth ? "session-child" : ""} ${descendants.length ? "session-parent" : ""} ${active ? "selected" : ""} ${row.unread ? "unread" : ""} ${dragging === row.id ? "session-dragging" : ""}`}>
-      {descendants.length > 0 && <Button type="button" variant="ghost" size="icon-xs" className="session-children-toggle"
-        aria-label={t(expanded ? 'nav.collapseAgents' : 'nav.expandAgents', { name: row.title })} aria-expanded={expanded}
-        aria-controls={`subagents-${encodeURIComponent(key)}`}
-        onClick={() => setExpandedAgents(previous => saveExpandedAgents(expanded ? previous.filter(value => value !== key) : [...previous, key]))}>
-        <ChevronDown className={expanded ? "" : "closed"} size={12} />
-      </Button>}
+      <span className="session-lead">
+        {descendants.length > 0 ? <Button type="button" variant="ghost" size="icon-xs" className="session-children-toggle"
+          aria-label={t(expanded ? 'nav.collapseAgents' : 'nav.expandAgents', { name: row.title })} aria-expanded={expanded}
+          aria-controls={`subagents-${encodeURIComponent(key)}`}
+          onClick={() => setExpandedAgents(previous => saveExpandedAgents(expanded ? previous.filter(value => value !== key) : [...previous, key]))}>
+          <ChevronDown className={expanded ? "" : "closed"} size={12} />
+        </Button> : depth ? <span className="session-step-marker" aria-hidden="true" /> : null}
+      </span>
       <a draggable={false} href={row.deleted || row.deleting ? undefined : `#${sessionHash(row)}`} title={row.title} aria-label={`${row.title} — ${statusLabel}`} aria-current={active && !row.deleted && !row.deleting ? "page" : undefined}>
          {offset === undefined ? <span className="session-title">{row.title}</span> :
            <span className="session-title session-title-distinct" aria-hidden="true">
              <span>{row.title.slice(0, offset).trimEnd()}…</span>
              <span>… {row.title.slice(offset).trimStart()}</span>
            </span>}
+         {(dotState || metaItems.length > 0) && <span className="session-row-meta">
+           {dotState && <span className={`session-indicator ${dotState}`} aria-hidden="true" />}
+           {metaItems.map((item, index) => <span className="session-meta-item" key={index}>
+             {index > 0 && <span className="session-meta-separator" aria-hidden="true">·</span>}{item}
+           </span>)}
+         </span>}
       </a>
       <div className="session-row-actions">
         <SessionMenu session={row} onOpenSideChat={openAside} />
-      </div>
-      <span className={`session-indicator ${indicatorState} ${!row.unread && !indicatorState ? "quiet" : ""}`} aria-label={statusLabel} />
-      <div className="session-row-meta">
-        {metaItems.map((item, index) => <span className="session-meta-item" key={index}>
-          {index > 0 && <span className="session-meta-separator" aria-hidden="true">·</span>}{item}
-        </span>)}
       </div>
     </div>
     {descendants.length > 0 && <div id={`subagents-${encodeURIComponent(key)}`} className="session-children" role="group" aria-label={t('nav.subagentsOf', { name: row.title })} hidden={!expanded}>{rows(descendants, depth + 1)}</div>}
@@ -327,7 +354,7 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
       onDragOver={event => { if (target) dragOver(event, target, dropKey) }}
       onDragLeave={event => leaveDrop(event, dropKey)}
       onDrop={event => { if (target) drop(event, target) }}>
-      <div className="session-group-heading"><Button variant="ghost" className="session-group-toggle" aria-expanded={expanded} aria-controls={`sessions-${encodeURIComponent(key)}`} onClick={() => toggle(key)}><span>{label}</span><small>{formatNumber(items.length)}</small><ChevronDown className={expanded ? "" : "closed"} size={12} /></Button>
+      <div className="session-group-heading"><Button variant="ghost" className="session-group-toggle" aria-expanded={expanded} aria-controls={`sessions-${encodeURIComponent(key)}`} onClick={() => toggle(key)}><ChevronDown className={expanded ? "" : "closed"} size={12} /><span className="session-group-label">{label}</span><small className="session-group-count">{formatNumber(items.length)}</small></Button>
         {folder && <ActionMenu label={t('nav.folderActions', { name: folder.name })}>{close => <>
           <ActionItem disabled={busy} onClick={() => { close(); openEditor({ action: "folder-rename", folder }) }}><Pencil />{t('nav.renameFolder')}</ActionItem>
           <ActionItem disabled={busy} onClick={() => { close(); openEditor({ action: "folder-remove", folder }) }}><Trash2 />{t('nav.removeFolder')}</ActionItem>
@@ -351,11 +378,21 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
     </div>
   }
   return <>
-    <div className="rail-caption"><span>{view === "archived" ? t('nav.archived') : view === "deleted" ? t('nav.deleted') : t('nav.sessions')} <small>{formatNumber(sessions.length)}{hasMore ? "+" : ""}</small></span><div>
-      <Button size="icon-xs" variant="ghost" disabled={busy} aria-label={t('nav.newFolder')} title={t('nav.newFolder')} onClick={() => openEditor({ action: "folder-create" })}><FolderPlus /></Button>
-      <Button size="icon-xs" variant="ghost" aria-pressed={view === "archived"} aria-label={view === "archived" ? t('nav.showActive') : t('nav.showArchived')} title={view === "archived" ? t('nav.showActive') : t('nav.showArchived')} onClick={() => onViewChange(view === "archived" ? "active" : "archived")}><Archive /></Button>
-      <Button size="icon-xs" variant="ghost" aria-pressed={view === "deleted"} aria-label={view === "deleted" ? t('nav.showActive') : t('nav.showDeleted')} title={view === "deleted" ? t('nav.showActive') : t('nav.showDeleted')} onClick={() => onViewChange(view === "deleted" ? "active" : "deleted")}><Trash2 /></Button>
-    </div></div>
+    <div className="rail-caption">
+      <span className="rail-caption-title">{view === "archived" ? t('nav.archived') : view === "deleted" ? t('nav.deleted') : t('nav.sessions')}</span>
+      <small className="rail-caption-count">{formatNumber(displaySessions.length)}{hasMore ? "+" : ""}</small>
+      <div className="rail-caption-actions">
+        <ActionMenu label={t('nav.sessions')} header>{close => <>
+          <ActionItem disabled={busy} onClick={() => { close(); openEditor({ action: "folder-create" }) }}><FolderPlus />{t('nav.newFolder')}</ActionItem>
+          <ActionItem onClick={() => { close(); onViewChange(view === "archived" ? "active" : "archived") }}>
+            {view === "archived" ? <Inbox /> : <Archive />}{view === "archived" ? t('nav.sessions') : t('nav.archived')}
+          </ActionItem>
+          <ActionItem onClick={() => { close(); onViewChange(view === "deleted" ? "active" : "deleted") }}>
+            {view === "deleted" ? <Inbox /> : <Trash2 />}{view === "deleted" ? t('nav.sessions') : t('nav.deleted')}
+          </ActionItem>
+        </>}</ActionMenu>
+      </div>
+    </div>
     {dropNotice && <p className="sidebar-drop-notice" role="status">{typeof dropNotice === 'function' ? dropNotice() : dropNotice}</p>}
     <nav ref={list} tabIndex={-1} aria-label={t('nav.conversations')} className={`session-list ${dropTarget === "unfiled" ? "session-drop-target" : ""}`}
       onDragOver={event => { if (onListBackground(event)) dragOver(event, { kind: "unfiled" }, "unfiled") }}
@@ -363,7 +400,7 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
       onDrop={event => { if (onListBackground(event)) drop(event, { kind: "unfiled" }) }}>
       {view === "archived" && !sessions.length
         ? archivedEmpty()
-        : view === "deleted" ? <>{rows(sessions)}{!sessions.length && <p className="empty-rail muted">{t('nav.noDeleted')}</p>}</> : <>
+        : view === "deleted" ? <>{rows(displaySessions)}{!displaySessions.length && <p className="empty-rail muted">{t('nav.noDeleted')}</p>}</> : <>
         {pinned.length > 0 && section("pinned", t('nav.pinned'), pinned)}
         {folders.map(folder => section(folder.id, folder.name, nativeRows.filter(row =>
           placements.get(row)?.key === folder.id).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))), folder))}

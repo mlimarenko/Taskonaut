@@ -294,6 +294,21 @@ class NodePolicy(AbstractCapability[RunScope]):
 class GraphCompaction(SummarizingCompaction[RunScope]):
     """Keep native summarization on the originating node's admitted selection."""
 
+    async def before_model_request(
+        self,
+        ctx: RunContext[RunScope],
+        request_context: ModelRequestContext,
+    ) -> ModelRequestContext:
+        """Use an agent block's window, never above the reserved input bound."""
+        declared = ctx.deps.graph.context_tokens if ctx.deps.graph is not None else None
+        window = self.context_window
+        if declared is not None:
+            window = declared if window is None else min(declared, window)
+        if window != self.context_window:
+            configured = replace(self, context_window=window)
+            return await super(GraphCompaction, configured).before_model_request(ctx, request_context)
+        return await super().before_model_request(ctx, request_context)
+
     @durable_operation("summarize")
     async def _summarize(
         self,
@@ -368,13 +383,6 @@ async def _begin_graph_visit(runtime: Any, prepared: PreparedTurn) -> PreparedTu
             db, prepared.scope.turn_id,
         )
         parallel_root = definition.uses_dag
-    if parallel_root:
-        # Concurrent root visits share one turn and session row. The stored
-        # preparation, saved conversation, computer and deferred answer belong
-        # to no single visit, so dispatch this visit from its own binding alone.
-        prepared = replace(
-            prepared, conversation=None, workspace=None, deferred_results=None,
-        )
     if prepared.scope.graph is not None and isinstance(prepared.graph_node, AgentNode) and not prepared.deferred_results:
         from .images import hydrate
 

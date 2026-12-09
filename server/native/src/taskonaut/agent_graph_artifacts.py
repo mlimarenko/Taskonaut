@@ -137,14 +137,15 @@ async def require_gate_approval(
     db: Any, database: Any, scope: Any, node: Any, definition: Any, artifact_ids: tuple[str, ...],
 ) -> None:
     """A gated handoff reaches any other consumer only after its gate approved."""
-    if isinstance(node, EvidenceGateNode):
-        return
     for gate in definition.nodes:
-        if isinstance(gate, EvidenceGateNode) and node.id not in gate.deciders and set(artifact_ids).intersection(gate.subject):
+        if (isinstance(gate, EvidenceGateNode) and node.id != gate.id and node.id not in gate.deciders
+                and set(artifact_ids).intersection(gate.subject)):
             await approved_gate_version(db, database, scope, definition, gate)
 
 
-async def resolve_needs(db: Any, database: Any, scope: Any, node: Any, definition: Any) -> dict[str, Any]:
+async def resolve_needs(
+    db: Any, database: Any, scope: Any, node: Any, definition: Any, *, outputs_only: bool = False,
+) -> dict[str, Any]:
     from .agent_graph_rework import current_visit
 
     binding = scope.graph
@@ -155,7 +156,10 @@ async def resolve_needs(db: Any, database: Any, scope: Any, node: Any, definitio
         if output.id in declarations:
             raise PermissionError("Duplicate graph output declaration.")
         declarations[output.id] = output
-    needs = [need for need in definition.needs if need.node_id == node.id]
+    needs = [
+        need for need in definition.needs
+        if need.node_id == node.id and (not outputs_only or need.artifact_ids)
+    ]
     resolved: dict[str, Any] = {}
     for need in needs:
         visit = await current_visit(db, database, definition, binding, need.source_node_id)

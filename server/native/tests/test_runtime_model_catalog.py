@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from dataclasses import make_dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -15,6 +16,7 @@ from pydantic_ai.models import ModelRequestParameters
 from taskonaut.agent import Authority
 from taskonaut.agent_graph_api import routes
 from taskonaut.agent_graph_contracts import AgentEdge, AgentGraphDefinition, AgentNode, ModelSelection
+from taskonaut.agent_graph_runtime import NodePolicy
 from taskonaut.contracts import NewMessage, NewSession
 from taskonaut.gateway_catalog import GatewayCatalogError
 from taskonaut.inference_routes import InferenceRoute
@@ -54,6 +56,16 @@ class RuntimeModelCatalogTests(unittest.IsolatedAsyncioTestCase):
         result = await self.client.get("/api/models")
         self.assertEqual([(item["alias"], item["model_id"]) for item in result.json()], [("analysis", "proxy/reasoner")])
 
+    async def test_catalog_keeps_metadata_for_an_unselectable_model(self):
+        configured = self.runtime.settings.route_for("release")
+        self.runtime.settings.route_for = {
+            "release": configured.model_copy(update={"selectable": False}),
+            "analysis": self.runtime.settings.route_for("analysis"),
+        }.__getitem__
+        result = await self.client.get("/api/models")
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual([(item["alias"], item["selectable"]) for item in result.json()], [("release", False)])
+
     async def test_proxy_failure_does_not_return_the_static_policy_or_upstream_details(self):
         self.fetch.side_effect = GatewayCatalogError("private upstream error")
         response = await self.client.get("/api/models")
@@ -67,6 +79,80 @@ class RuntimeModelCatalogTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pinned_flash_none_reaches_the_responses_wire(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        route = InferenceRoute(alias="flash", model="deepseek-flash", transport="litellm", roles=("admin",))
+        settings = Settings(
+            _env_file=None, data_dir=Path(directory.name), default_model=route.alias,
+            gateway_url="http://127.0.0.1:4141/v1", gateway_key=SecretStr("local-catalog-fixture"),
+            model_routes=[route],
+        )
+        observed = []
+
+        async def gateway(_transport, request):
+            wire = httpx if isinstance(request, httpx.Request) else sdk_httpx
+            if request.method == "GET":
+                self.assertEqual(request.url.path, "/v1/models")
+                payload = {"data": [{"id": route.model}]}
+            else:
+                self.assertEqual(request.url.path, "/v1/responses")
+                body = json.loads(request.content)
+                self.assertEqual(body["model"], route.model)
+                observed.append((body.get("reasoning") or {}).get("effort"))
+                payload = {
+                    "id": "resp_flash", "object": "response", "model": route.model, "created_at": 1,
+                    "status": "completed", "output": [{
+                        "type": "message", "id": "msg_flash", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": "Draft ready.", "annotations": []}],
+                    }], "usage": {"input_tokens": 2, "output_tokens": 2, "total_tokens": 4},
+                }
+            return wire.Response(200, headers={"content-type": "application/json"},
+                                 stream=wire.ByteStream(json.dumps(payload).encode()))
+
+        self.enterContext(patch.object(httpx.AsyncHTTPTransport, "handle_async_request", gateway))
+        self.enterContext(patch.object(sdk_httpx.AsyncHTTPTransport, "handle_async_request", gateway))
+        runtime = Runtime(settings)
+        await runtime.start()
+        self.addAsyncCleanup(runtime.close)
+        db = runtime.database
+        admin = User(id="admin", username="admin", display_name="Admin", password="unused", role="admin")
+        async with db.sessions.begin() as session:
+            session.add(admin)
+        node = AgentNode(
+            id="answer", label="Answer", selection=ModelSelection(model=route.alias, effort="none"),
+            outcomes=("done",),
+        )
+        definition = AgentGraphDefinition(
+            id="flash", name="Flash", entry_node_id=node.id, nodes=(node,),
+            edges=(AgentEdge(id="end", source_node_id=node.id, on_outcome="done", target_node_id=None),),
+        )
+        draft = await db.graphs.save(definition, 0, admin)
+        publication = await db.graphs.publish(definition.id, draft.version, admin)
+        session = await db.create_session(admin, NewSession())
+        turn = await db.submit(admin, session.id, NewMessage(prompt="Draft a reply", request_key="first",
+                                                           graph=publication.graph))
+        self.assertEqual((await db.claim_next()).id, turn.id)
+        prepared = await db.graphs.begin(await db.prepare(turn.id), runtime.objects)
+        scope = prepared.scope
+        self.assertEqual(scope.graph.selection, node.selection)
+        ctx = SimpleNamespace(run_id=scope.root_run_id, deps=scope)
+        request = make_dataclass("Request", [("model_request_parameters", ModelRequestParameters), ("model_settings", dict)])
+        configured = await NodePolicy(db).before_model_request(
+            ctx, request(ModelRequestParameters(), Authority(db).get_model_settings()(ctx)),
+        )
+        activity = InferenceActivity(db, scope, "flash-request", logical_identity="flash-visit")
+        token = INFERENCE_ACTIVITY.set(activity)
+        try:
+            response = await runtime.models[scope.model].request(
+                [ModelRequest.user_text_prompt(prepared.prompt)], configured.model_settings,
+                configured.model_request_parameters,
+            )
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
+        self.assertEqual(response.text, "Draft ready.")
+        self.assertEqual(observed, ["none"])
+
     async def test_unavailable_installation_default_does_not_block_an_authorized_dialog_step(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

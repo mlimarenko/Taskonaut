@@ -6,13 +6,20 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from fastapi import HTTPException
+from app.capabilities import descriptor_for
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_graph_historical_integrity import OLD_GRAPH
 
-from taskonaut.agent_graph_contracts import AgentGraphDefinition
+from taskonaut.agent_graph_api import routes
+from taskonaut.agent_graph_contracts import AgentGraphDefinition, GraphAuthorityPolicy
 from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphDraft
+from taskonaut.agent_graph_plan import build_plan
+from taskonaut.agent_graph_runtime import permits_wire_tool
 from taskonaut.agent_graph_service import AgentGraphs
+from taskonaut.connections import scoped_operation_name
+from taskonaut.contracts import Grant, RunScope
 from taskonaut.inference_routes import InferenceRoute
 from taskonaut.models import Base, User
 from taskonaut.product_automation_models import ProductAutomationOccurrence
@@ -34,6 +41,38 @@ def branching():
 
 
 class GraphExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_authoring_check_reports_rule_errors_and_rejects_unsupported_execution(self):
+        route = InferenceRoute(alias="test", model="test", transport="litellm")
+        settings = SimpleNamespace(model_request_limit=100, route_for=lambda alias: route)
+        database = SimpleNamespace(settings=settings)
+        database.graphs = AgentGraphs(database)
+        app = FastAPI()
+
+        async def actor():
+            return User(id="actor", username="actor", display_name="Actor", password="unused", role="admin", enabled=True)
+
+        app.include_router(routes(SimpleNamespace(database=database, settings=settings), actor))
+        endpoint = "/api/settings/agent-graphs/validate"
+        graph = branching().model_dump(mode="json")
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(endpoint, json=graph)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"valid": True, "installation_model_steps": 100})
+
+            for broken, reason in (
+                ({**graph, "limits": {**graph["limits"], "model_steps": 101}},
+                 "Graph model steps may only narrow the installation's model call ceiling."),
+                ({**graph, "result_contract": {
+                    "version": 1, "terminal_edges": ["end-left"], "inputs": [{"name": "prompt", "type": "string"}],
+                 }}, "DAG result contracts are not supported."),
+            ):
+                with self.subTest(reason=reason):
+                    response = await client.post(endpoint, json=broken)
+                    self.assertEqual(response.status_code, 422)
+                    self.assertEqual(response.json()["detail"], [
+                        {"loc": ["body"], "msg": reason, "type": "graph_authoring_rule"},
+                    ])
+
     async def test_publish_accepts_supported_branch_with_cas(self):
         assert ProductAutomationOccurrence.__table__ is not None
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -115,6 +154,49 @@ class GraphExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
         ]
         graph["needs"] = [{"node_id": "end", "source_node_id": "start", "artifact_ids": []}]
         AgentGraphs.validate_execution_support(AgentGraphDefinition.model_validate(graph))
+
+    def test_dag_search_exposes_only_the_declared_read_on_the_pinned_account(self):
+        graph = branching().model_dump(mode="json")
+        searched = "gitlab_projects"
+        graph["nodes"][0]["tools"] = [
+            {"kind": "builtin", "name": "search_tools"},
+            {"kind": "connector", "operation": searched, "grant_id": "gitlab-read"},
+        ]
+        definition = AgentGraphDefinition.model_validate(graph)
+        AgentGraphs.validate_execution_support(definition)
+        planned = next(step for step in build_plan(definition, "start").nodes if step.node_id == "start")
+        self.assertEqual(planned.tool_gaps, ())
+        scope = RunScope("session", "turn", "actor", "test", grants=[
+            Grant(
+                id=identity, kind="gitlab", revision=1, credential="", read_only=read_only,
+                policy={"product": {"account_scope": "full", "access": "organization"}},
+            )
+            for identity, read_only in (("gitlab-read", True), ("gitlab-write", False))
+        ])
+        operations = (searched, "gitlab_repository_file", "gitlab_create_commit")
+        policy = GraphAuthorityPolicy.model_validate({
+            "models": ["test"], "tools": ["search_tools", *operations],
+            "capability_pins": [
+                {"operation": operation, "digest": descriptor_for(operation).authority_digest()}
+                for operation in operations
+            ],
+            "grants": ["gitlab-read", "gitlab-write"], "deadline": "2099-01-01T00:00:00Z",
+            "visits": 3, "transitions": 3, "model_steps": 8, "inference_requests": 8, "tool_calls": 8, "output_bytes": 2048,
+        })
+        node = definition.node("start")
+        self.assertTrue(permits_wire_tool(node, scope, policy, "search_tools"))
+        for grant, operation, allowed in (
+            ("gitlab-read", searched, True), ("gitlab-write", searched, False),
+            ("gitlab-read", "gitlab_repository_file", False), ("gitlab-read", "gitlab_create_commit", False),
+        ):
+            with self.subTest(grant=grant, operation=operation):
+                tool = scoped_operation_name("gitlab", grant, operation)
+                self.assertEqual(permits_wire_tool(node, scope, policy, tool), allowed)
+        graph["nodes"][0]["tools"].append(
+            {"kind": "connector", "operation": "gitlab_create_commit", "grant_id": "gitlab-write"},
+        )
+        with self.assertRaisesRegex(HTTPException, "pinned read-only operation"):
+            AgentGraphs.validate_execution_support(AgentGraphDefinition.model_validate(graph))
 
     async def test_specific_unsupported_dag_modes_are_rejected(self):
         graph = branching().model_dump(mode="json")

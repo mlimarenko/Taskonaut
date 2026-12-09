@@ -40,7 +40,7 @@ from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.litellm import LiteLLMProvider
 from sqlalchemy import event, select
-from temporalio.exceptions import ActivityError, ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError, ChildWorkflowError
 
 from taskonaut.activities import fail_turn
 from taskonaut.agent import make_durability
@@ -54,8 +54,15 @@ from taskonaut.inference_usage import (
 )
 from taskonaut.models import Base, Session, Turn, User
 from taskonaut.product_continuation_errors import (
+    GRAPH_MODEL_STEPS_EXHAUSTED_TYPE,
+    INFERENCE_ADMISSION_DENIED_MESSAGE,
+    INFERENCE_ADMISSION_DENIED_TYPE,
+    INFERENCE_BUDGET_EXHAUSTED_MESSAGE,
+    INFERENCE_BUDGET_EXHAUSTED_TYPE,
+    INFERENCE_GRAPH_MODEL_STEPS_MESSAGE,
     INFERENCE_OVERLOAD_MESSAGE,
     INFERENCE_RATE_LIMIT_MESSAGE,
+    admission_error_type,
     public_inference_message,
 )
 from taskonaut.product_identity import ProductGrant
@@ -320,6 +327,33 @@ class GatewayCapacityOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("produced no model response", notice.lower())
         self.assertNotIn("automatic retry", notice.lower())
 
+    async def test_finite_graph_allowance_refusal_reaches_its_platform_notice(self):
+        self.assertEqual(admission_error_type("graph_model_steps"), GRAPH_MODEL_STEPS_EXHAUSTED_TYPE)
+        self.assertEqual(admission_error_type("provider_quota"), INFERENCE_ADMISSION_DENIED_TYPE)
+        model = ApplicationError(
+            "Product inference admission refused; no new model request was dispatched.",
+            type=GRAPH_MODEL_STEPS_EXHAUSTED_TYPE, non_retryable=True,
+        )
+        self.assertEqual(public_inference_message(_activity_error(model)), INFERENCE_GRAPH_MODEL_STEPS_MESSAGE)
+        child = ChildWorkflowError(
+            "child failed", namespace="ns", workflow_id="child", run_id="run",
+            workflow_type="TurnWorkflow", initiated_event_id=1, started_event_id=2, retry_state=None,
+        )
+        child.__cause__ = model
+        self.assertEqual(public_inference_message(child), INFERENCE_GRAPH_MODEL_STEPS_MESSAGE)
+        # Admission refusals still name the platform boundary; they never claim
+        # that a model response or a charge happened.
+        denied = ApplicationError(
+            "Product inference admission refused; no new model request was dispatched.",
+            type=INFERENCE_ADMISSION_DENIED_TYPE, non_retryable=True,
+        )
+        self.assertEqual(public_inference_message(denied), INFERENCE_ADMISSION_DENIED_MESSAGE)
+        budget = ApplicationError(
+            "Product inference admission refused; no new model request was dispatched.",
+            type=INFERENCE_BUDGET_EXHAUSTED_TYPE, non_retryable=True,
+        )
+        self.assertEqual(public_inference_message(budget), INFERENCE_BUDGET_EXHAUSTED_MESSAGE)
+
     async def test_only_the_sdk_category_reaches_a_neutral_notice(self):
         rate = ModelHTTPError.for_category(
             ModelRateLimitError, status_code=429, model_name="test",
@@ -341,9 +375,10 @@ class GatewayCapacityOutcomeTests(unittest.IsolatedAsyncioTestCase):
                       "automatic retry", "are retained", "wait"):
             self.assertNotIn(claim, INFERENCE_OVERLOAD_MESSAGE.lower())
 
-        # Unknown server failures, transport outcomes and admission refusals keep
-        # the existing inspect-first notice. A prior connect failure may have been
-        # retried safely; it is not promoted to a category notice.
+        # Unknown server and transport outcomes keep the existing inspect-first
+        # notice. A prior connect failure may have been retried safely; it is not
+        # promoted to a category notice. Admission refusals have their own
+        # bounded platform notice because no request was dispatched.
         server = ModelHTTPError.for_category(ModelServerError, status_code=500, model_name="test")
         connect = ModelConnectionError("test", "The connection was refused.", phase="connect")
         write = ModelConnectionError("test", "The connection dropped after write.", phase="write")
@@ -351,8 +386,9 @@ class GatewayCapacityOutcomeTests(unittest.IsolatedAsyncioTestCase):
             "Product inference admission refused; no new model request was dispatched.",
             type="TaskonautInferenceAdmissionDenied", non_retryable=True,
         )
-        for error in (server, connect, write, admission):
+        for error in (server, connect, write):
             self.assertIsNone(public_inference_message(error))
+        self.assertEqual(public_inference_message(admission), INFERENCE_ADMISSION_DENIED_MESSAGE)
 
         # A child workflow carries only its re-raised application type.
         self.assertEqual(

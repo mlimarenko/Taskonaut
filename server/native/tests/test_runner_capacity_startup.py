@@ -321,6 +321,7 @@ class CapacityStartupTests(unittest.IsolatedAsyncioTestCase):
     async def test_ordinary_created_session_prepares_pair_before_publication(self):
         from taskonaut.agent import acquire_prepared_workspace
         from taskonaut.contracts import NewSession, RunScope
+        from taskonaut.inference_routes import InferenceRoute
         from taskonaut.models import Session, Turn
 
         paired = fixtures.slot(1).model_copy(update={"desktop": PreparedDesktopSlot(
@@ -328,7 +329,8 @@ class CapacityStartupTests(unittest.IsolatedAsyncioTestCase):
         self.settings.runner_capacity = [paired]
         async with self.db.sessions() as db:
             actor = await db.get(User, "actor")
-        with patch.object(type(self.settings), "authorize_model", return_value=None):
+        route = InferenceRoute(alias="test", model="test", transport="litellm")
+        with patch.object(type(self.settings), "authorize_model", return_value=route):
             session = await self.db.create_session(actor, NewSession(model="test"))
         self.assertIsNone(session.workspace)
         scope = RunScope(session.id, "fresh-turn", "actor", "test", visibility="shared")

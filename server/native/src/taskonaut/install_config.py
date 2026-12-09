@@ -16,6 +16,8 @@ from . import deployment_checks
 from .deployment_config import SECRET_NAMES, InstallationError, build_revision, configuration, new_state
 
 ENVIRONMENT_FILE = "compose.environment.json"
+BUNDLED_DATABASE_PASSWORD = "TASKONAUT_DATABASE_PASSWORD"
+BUNDLED_OBJECT_STORAGE_PASSWORD = "TASKONAUT_OBJECT_STORAGE_PASSWORD"
 SECRETS = (
     "TASKONAUT_DATABASE_URL", "LITELLM_API_KEY", "LITELLM_TRACE_API_KEY",
     "OBJECT_STORAGE_ACCESS_KEY_ID", "OBJECT_STORAGE_SECRET_ACCESS_KEY", "OBJECT_STORAGE_SESSION_TOKEN",
@@ -172,8 +174,20 @@ def prepare_shell_storage() -> None:
         os.fsync(file.fileno())
 
 
+def bundled_credentials(environment: Mapping[str, str]) -> tuple[str, str]:
+    """Return the generated passwords of the bundled PostgreSQL and object storage."""
+    generated = []
+    for name in (BUNDLED_DATABASE_PASSWORD, BUNDLED_OBJECT_STORAGE_PASSWORD):
+        password = environment.get(name) or secrets.token_hex(24)
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", password):
+            raise InstallationError(f"Use letters, digits, underscores or hyphens for {name}.")
+        generated.append(password)
+    return generated[0], generated[1]
+
+
 def prepare(
     environment: Mapping[str, str], *, image: str, topology: str, temporal: str, secrets_from_env: bool,
+    bundled_services: bool = False,
 ) -> tuple[dict[str, str], dict | None]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/@:-]*", image):
         raise InstallationError("Select the image supplied with the release bundle.")
@@ -195,6 +209,19 @@ def prepare(
     files = ["compose.split.yaml" if topology == "split" else "compose.yaml"]
     if compose_shell(values, environment):
         files.append("compose.runner.yaml")
+    if bundled_services:
+        database_password, object_storage_password = bundled_credentials(environment)
+        values.update(
+            TASKONAUT_DATABASE_PASSWORD=database_password,
+            TASKONAUT_OBJECT_STORAGE_PASSWORD=object_storage_password,
+            TASKONAUT_DATABASE_URL=f"postgresql://taskonaut:{database_password}@app-db:5432/taskonaut",
+            OBJECT_STORAGE_BUCKET="taskonaut",
+            OBJECT_STORAGE_REGION="us-east-1",
+            OBJECT_STORAGE_ENDPOINT="http://object-storage:7070",
+            OBJECT_STORAGE_ACCESS_KEY_ID="taskonaut",
+            OBJECT_STORAGE_SECRET_ACCESS_KEY=object_storage_password,
+        )
+        files.append("compose.bundled.yaml")
     generated_temporal_password = False
     if temporal == "bundled":
         files.append("compose.temporal.yaml")
@@ -219,14 +246,22 @@ def prepare(
         ]
         if temporal == "bundled":
             services.append("temporal-namespace")
-        forwarded = [field for field in SECRETS if field != "TASKONAUT_TEMPORAL_DATABASE_PASSWORD"]
+        retained = {
+            "TASKONAUT_TEMPORAL_DATABASE_PASSWORD": generated_temporal_password,
+            BUNDLED_DATABASE_PASSWORD: bundled_services,
+            BUNDLED_OBJECT_STORAGE_PASSWORD: bundled_services,
+            "TASKONAUT_DATABASE_URL": bundled_services,
+            "OBJECT_STORAGE_ACCESS_KEY_ID": bundled_services,
+            "OBJECT_STORAGE_SECRET_ACCESS_KEY": bundled_services,
+        }
+        forwarded = [field for field in SECRETS if not retained.get(field, False)]
         if overlay is None:
             overlay = {"services": {}}
         for service in services:
             overlay["services"].setdefault(service, {}).setdefault("environment", {}).update(dict.fromkeys(forwarded))
         values = {
             field: value for field, value in values.items()
-            if field not in SECRETS or field == "TASKONAUT_TEMPORAL_DATABASE_PASSWORD" and generated_temporal_password
+            if field not in SECRETS or retained.get(field, False)
         }
     if overlay is not None:
         files.append(ENVIRONMENT_FILE)
@@ -282,6 +317,10 @@ def main() -> None:
     parser.add_argument("--temporal", choices=["external", "bundled"])
     parser.add_argument("--from-env", action="store_true", help="Use exported settings without prompting.")
     parser.add_argument("--secrets-from-env", action="store_true", help="Keep credentials in the invoking environment.")
+    parser.add_argument(
+        "--bundled-services", action="store_true",
+        help="Run PostgreSQL and S3-compatible object storage in the Compose project.",
+    )
     args = parser.parse_args()
     try:
         directory = args.directory.resolve(strict=True)
@@ -320,6 +359,7 @@ def main() -> None:
                 if not args.secrets_from_env:
                     values["TEMPORAL_API_KEY"] = prompt("Temporal API key (blank if not required)",
                                                        values["TEMPORAL_API_KEY"], secret=True)
+        bundled_services = args.bundled_services or os.environ.get("TASKONAUT_BUNDLED_SERVICES", "").lower() == "true"
         values.update(
             TASKONAUT_BUILD_SHA=build_revision(os.environ),
             COMPOSE_PROJECT_NAME=os.environ.get("COMPOSE_PROJECT_NAME", ""),
@@ -328,8 +368,10 @@ def main() -> None:
         for field in ("TASKONAUT_RUNNER_IMAGE", "TASKONAUT_RUNNER_METADATA", "TASKONAUT_RUNNER_STORAGE_ROOT"):
             if field in os.environ:
                 values[field] = os.environ[field]
-        configured, overlay = prepare(values, image=args.image, topology=topology, temporal=temporal,
-                                      secrets_from_env=args.secrets_from_env)
+        configured, overlay = prepare(
+            values, image=args.image, topology=topology, temporal=temporal,
+            secrets_from_env=args.secrets_from_env, bundled_services=bundled_services,
+        )
         write_configuration(directory, configured, overlay)
     except InstallationError as error:
         parser.exit(1, str(error) + "\n")

@@ -254,7 +254,7 @@ test("renaming a gate outcome moves its result mapping and keeps both outcomes m
   assert.equal(removeNodeOutcome(renamed, "gate", "blocked"), renamed)
 })
 
-test("unconfigured outcomes stay distinct from explicit terminal transitions (TSK-933)", () => {
+test("unconfigured outcomes stay distinct from explicit terminal transitions", () => {
   const start = { ...createGraphNode("agent", "start", "gpt-5"), outcomes: ["done", "retry", "missing_edge"] }
   const next = createGraphNode("agent", "next", "gpt-5")
   const def = buildGraph(

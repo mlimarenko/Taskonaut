@@ -738,10 +738,8 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                 context.latest = None
                 response = await self.transport.handle_async_request(proxied)
                 if response.headers.get("x-taskonaut-inference-denied") == "1":
-                    from .product_inference import InferenceAdmissionError
-                    basis = response.headers.get("x-taskonaut-inference-basis", "other")
-                    if basis not in {"standing_budget", "incomplete_coverage"}:
-                        basis = "other"
+                    from .product_inference import InferenceAdmissionError, transported_denial_basis
+                    basis = transported_denial_basis(response.headers.get("x-taskonaut-inference-basis"))
                     context.admission_error = InferenceAdmissionError(
                         "Product broker admission refused.", basis=basis,
                     )

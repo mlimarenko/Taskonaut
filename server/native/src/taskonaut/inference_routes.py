@@ -79,6 +79,7 @@ class InferenceRoute(BaseModel):
     roles: tuple[str, ...] = Field(default=("admin", "member"), min_length=1, max_length=32)
     label: str | None = Field(default=None, min_length=1, max_length=120)
     provider: str | None = Field(default=None, min_length=1, max_length=80)
+    selectable: bool = Field(default=True, strict=True)
     protocol: InferenceProtocol = "responses"
     # Absent means the route is visible but not admitted for inference.
     decision_bound: DecisionBound | None = None
@@ -113,6 +114,10 @@ class InferenceRoute(BaseModel):
     def authorize(self, role: str) -> None:
         if role not in self.roles:
             raise PermissionError("The selected model/account is not permitted for this role.")
+
+    def require_selectable(self) -> None:
+        if not self.selectable:
+            raise ValueError("This model is not offered for new selections.")
 
     @property
     def subscription_scope(self) -> tuple[str, str]:

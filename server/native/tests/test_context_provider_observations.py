@@ -47,10 +47,11 @@ class ProviderObservationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_gitlab_project_pagination_header(self):
         credentials = {"base_url": "https://git.example.test", "token": "synthetic-token", "account_scope": "full"}
-        adapter = GitLab(SimpleNamespace(credentials=AsyncMock(return_value=credentials)))
         original = httpx.AsyncClient
         for header, has_more, complete in ((None, None, False), ("", False, True), ("2", True, False)):
             with self.subTest(header=header):
+                adapter = GitLab(SimpleNamespace(credentials=AsyncMock(return_value=credentials)))
+                self.addAsyncCleanup(adapter.close)
                 headers = {} if header is None else {"x-next-page": header}
                 transport = httpx.MockTransport(lambda request, headers=headers: httpx.Response(200, json=[], headers=headers))
                 with patch("app.gitlab.httpx.AsyncClient", side_effect=lambda transport=transport, **kw: original(transport=transport, **kw)):

@@ -216,7 +216,7 @@ export type NodeRemovalImpact = {
   nextEntryNode: { id: string; label: string } | null
 }
 
-/** Preview the exact draft consequences of deleting one node before confirming (TSK-939). */
+/** Preview the exact draft consequences of deleting one node before confirming. */
 export function describeNodeRemoval(definition: AgentGraphDefinitionOutput, nodeId: string): NodeRemovalImpact | null {
   if (nodeRemovalBlock(definition, nodeId)) return null
   const targetNode = definition.nodes.find(node => node.id === nodeId)
@@ -326,7 +326,7 @@ export type DeletedNodeSnapshot = {
   previousResultContract: AgentGraphDefinitionOutput["result_contract"] | undefined
 }
 
-/** Delete a node and return both the next draft and a surgical undo snapshot (TSK-939). */
+/** Delete a node and return both the next draft and a surgical undo snapshot. */
 export function removeGraphNodeWithSnapshot(
   definition: AgentGraphDefinitionOutput,
   nodeId: string,
@@ -380,7 +380,7 @@ export function removeGraphNodeWithSnapshot(
 
 /**
  * Surgically restore a deleted node, its transitions, artifact references, and
- * entry status WITHOUT reverting other unsaved draft edits (TSK-939).
+ * entry status WITHOUT reverting other unsaved draft edits.
  */
 export function undoNodeRemoval(
   current: AgentGraphDefinitionOutput,
@@ -472,7 +472,7 @@ export type ValidationDisplayKind = "idle" | "running" | "passed" | "stale" | "f
 
 /**
  * Resolve the active validation status from the latest attempt and current draft
- * serialization (TSK-955). A failed retry or a subsequent edit never keeps a
+ * serialization. A failed retry or a subsequent edit never keeps a
  * prior 200 result as the active passed status.
  */
 export function resolveValidationDisplay(record: ValidationRecord, currentSource: string): {

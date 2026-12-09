@@ -292,6 +292,62 @@ class GraphResultWireTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(value, NodeResult)
         self.assertEqual(value.data, {"request": {"question": "Which branch?"}})
 
+        # A text artifact is a string; the model retries a structured value
+        # before the visit settles. A json artifact keeps its structure.
+        typed = OutputSchema.build([graph_result_output(node, (), {"request": "text"}), DeferredToolRequests])
+        typed_validator = typed.toolset.processors["final_result"].validator
+        typed_value = typed_validator.validate_python({
+            "outcome": "question", "summary": "Need a decision.",
+            "data": {"request": "Which branch?"},
+        })
+        self.assertEqual(typed_value.data, {"request": "Which branch?"})
+        with self.assertRaises(ValidationError):
+            typed_validator.validate_python({
+                "outcome": "question", "summary": "Need a decision.",
+                "data": {"request": {"question": "Which branch?"}},
+            })
+        structured = OutputSchema.build([graph_result_output(node, (), {"request": "json"}), DeferredToolRequests])
+        structured_validator = structured.toolset.processors["final_result"].validator
+        structured_value = structured_validator.validate_python({
+            "outcome": "question", "summary": "Need a decision.",
+            "data": {"request": {"question": "Which branch?"}},
+        })
+        self.assertEqual(structured_value.data, {"request": {"question": "Which branch?"}})
+
+    async def test_malformed_final_result_is_retried(self):
+        from pydantic_ai import Agent
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        node = AgentNode(
+            id="step",
+            label="Step",
+            selection=ModelSelection(model="test", effort=None),
+            outputs=("request",),
+            outcomes=("question",),
+        )
+        valid = {
+            "outcome": "question", "summary": "Need a decision.",
+            "data": {"request": "Which branch?"},
+        }
+        malformed = '{"outcome": "question", "summary": "Need a decision.",\n}'
+        calls = []
+
+        def model(_messages, _info):
+            calls.append(len(calls) + 1)
+            wire = malformed if len(calls) == 1 else valid
+            return ModelResponse(parts=[ToolCallPart("final_result", wire)])
+
+        agent = Agent(FunctionModel(model), retries=2)
+        async with agent.iter("Run the step", output_type=[
+            graph_result_output(node, ()), DeferredToolRequests,
+        ]) as run:
+            async for _ in run:
+                pass
+        self.assertEqual(len(calls), 2)
+        self.assertIsInstance(run.result.output, NodeResult)
+        self.assertEqual(run.result.output.data, valid["data"])
+
     async def test_sdk_does_not_repeat_an_action_and_leaves_terminal_outcomes_to_the_contract(self):
         from jsonschema import Draft202012Validator
         from pydantic_ai import Agent

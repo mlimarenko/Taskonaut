@@ -11,18 +11,21 @@ from .financial_carry import (
     RECEIPT,
     REQUEST_COLUMNS,
     REQUESTS,
-    TARGET_DATABASE,
-    TARGET_NATIVE,
     USAGE,
     USAGE_COLUMNS,
     Manifest,
+    TargetSchemas,
     _db_rows,
     _lock,
     _preflight,
+    _qualify,
     _receipt_fields,
     _row_hash,
+    _schema,
     _schema_receipt_ready,
     _state_sha256,
+    actual_database_identity,
+    bind_carried_request_membership,
     compare_reference,
     sha256,
 )
@@ -37,33 +40,40 @@ SCHEDULER_FIELDS = frozenset({"recovery_attempts", "next_attempt_at"})
 def scheduler_repairs(
     manifest: Manifest, requests: list[list[Any]], usage: list[list[Any]],
 ) -> list[dict[str, Any]]:
-    expected = {row["id"]: row for row in manifest.requests}
+    expected_ledger = {row["id"]: row for row in manifest.requests}
     actual = [dict(zip(REQUEST_COLUMNS, row, strict=True)) for row in requests]
-    if len(actual) != len(expected) or {row["id"] for row in actual} != set(expected):
-        raise InstallationError("The carried request membership differs from the protected manifest.")
+    actual_by_id = {row["id"]: row for row in actual}
+    if len(actual) != len(actual_by_id) or set(actual_by_id) != set(expected_ledger):
+        raise InstallationError("The protected ledger differs from the financial carry manifest.")
     if _row_hash(USAGE_COLUMNS, usage) != _row_hash(
         USAGE_COLUMNS, [[row[key] for key in USAGE_COLUMNS] for row in manifest.usage],
     ):
-        raise InstallationError("The carried usage rows differ from the protected manifest.")
+        raise InstallationError("The imported usage rows differ from the protected manifest.")
     repairs = []
-    for row in actual:
-        original = expected[row["id"]]
+    for request_id, original in expected_ledger.items():
+        row = actual_by_id[request_id]
         changed = {key for key in REQUEST_COLUMNS if row[key] != original[key]}
         if changed - SCHEDULER_FIELDS:
-            raise InstallationError("A carried request differs outside recovery-scheduler metadata.")
+            raise InstallationError("An imported request differs outside recovery-scheduler metadata.")
         if changed:
             if (type(row["recovery_attempts"]) is not int
                     or row["recovery_attempts"] < original["recovery_attempts"]):
-                raise InstallationError("The carried recovery attempt counter is inconsistent.")
-            repairs.append({"id": row["id"], **{key: original[key] for key in SCHEDULER_FIELDS}})
+                raise InstallationError("An imported recovery attempt counter is inconsistent.")
+            repairs.append({"id": request_id, **{key: original[key] for key in SCHEDULER_FIELDS}})
     return sorted(repairs, key=lambda row: row["id"])
 
 
 async def repair_financial_recovery_metadata(
     engine: AsyncEngine, environment: Mapping[str, str], *, manifest: Manifest,
-    installation_sha256: str, task_queue: str, expected_plan_sha256: str | None = None,
+    target: TargetSchemas, installation_sha256: str, task_queue: str,
+    expected_plan_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Plan by default; apply only the exact plan under the operator's stopped window."""
+    if (manifest.target.product_schema, manifest.target.native_schema) != (
+            target.product_schema, target.native_schema):
+        raise InstallationError("The financial manifest target differs from the protected installation target.")
+    native_schema = _schema(target.native_schema, "target native schema")
+    product_schema = _schema(target.product_schema, "target product schema")
     state = read_state(environment)
     if (not state or not isinstance(state.get("financial_carry_receipt"), dict)
             or _state_sha256(environment) != installation_sha256):
@@ -75,20 +85,30 @@ async def repair_financial_recovery_metadata(
         raise InstallationError("The operating grant or history differs from the protected manifest.")
     async with engine.begin() as connection:
         await connection.execute(text("SET LOCAL lock_timeout = '5s'"))
-        await _lock(connection, TARGET_NATIVE, 726940, "native schema")
-        await _lock(connection, TARGET_DATABASE, 726941, "product schema")
-        await _lock(connection, TARGET_DATABASE, 726940, "product schema")
-        await _schema_receipt_ready(connection, TARGET_NATIVE)
+        await _lock(connection, native_schema, 726940, "native schema")
+        await _lock(connection, product_schema, 726941, "product schema")
+        await _lock(connection, product_schema, 726940, "product schema")
+        actual = await actual_database_identity(connection)
+        if actual != manifest.target.database_identity:
+            raise InstallationError(
+                "The target database actual identity differs from the pinned financial manifest target.",
+            )
+        if actual == manifest.document["source"]["database_identity"]:
+            raise InstallationError(
+                "The financial manifest source and target are the same actual database; "
+                "a DSN alias is not a migration.",
+            )
+        await _schema_receipt_ready(connection, native_schema)
         await connection.execute(text(
-            f'SELECT id FROM "{TARGET_NATIVE}"."{ProductDrainState.__tablename__}" WHERE id=1 FOR SHARE'
+            f'SELECT id FROM {_qualify(native_schema, ProductDrainState.__tablename__)} WHERE id=1 FOR SHARE'
         ))
-        await require_untouched_bootstrap(connection, native_schema=TARGET_NATIVE, task_queue=task_queue)
+        await require_untouched_bootstrap(connection, native_schema=native_schema, task_queue=task_queue)
         await connection.execute(text(
-            f'LOCK TABLE "{TARGET_NATIVE}"."{REQUESTS}", "{TARGET_NATIVE}"."{USAGE}", '
-            f'"{TARGET_NATIVE}"."{RECEIPT}" IN SHARE ROW EXCLUSIVE MODE'
+            f'LOCK TABLE {_qualify(native_schema, REQUESTS)}, {_qualify(native_schema, USAGE)}, '
+            f'{_qualify(native_schema, RECEIPT)} IN SHARE ROW EXCLUSIVE MODE'
         ))
         receipt = (await connection.execute(text(
-            f'SELECT * FROM "{TARGET_NATIVE}"."{RECEIPT}" WHERE manifest_sha256=:manifest'
+            f'SELECT * FROM {_qualify(native_schema, RECEIPT)} WHERE manifest_sha256=:manifest'
         ), {"manifest": manifest.raw_sha256})).mappings().one_or_none()
         if receipt is None:
             raise InstallationError("The original financial carry receipt is missing.")
@@ -96,8 +116,8 @@ async def repair_financial_recovery_metadata(
         if (dict(receipt) != {**fields, "receipt_sha256": sha256(fields)}
                 or carry.get("db_receipt_sha256") != receipt["receipt_sha256"]):
             raise InstallationError("The original carry receipt does not match the protected manifest and state.")
-        requests = await _db_rows(connection, TARGET_NATIVE, REQUESTS, REQUEST_COLUMNS)
-        usage = await _db_rows(connection, TARGET_NATIVE, USAGE, USAGE_COLUMNS)
+        requests = await _db_rows(connection, native_schema, REQUESTS, REQUEST_COLUMNS)
+        usage = await _db_rows(connection, native_schema, USAGE, USAGE_COLUMNS)
         repairs = scheduler_repairs(manifest, requests, usage)
         standing = await read_standing_budget(connection, manifest.grant.budget)
         compare_reference(standing, manifest.reference)
@@ -105,6 +125,8 @@ async def repair_financial_recovery_metadata(
             "manifest_sha256": manifest.raw_sha256,
             "installation_sha256": installation_sha256,
             "db_receipt_sha256": receipt["receipt_sha256"],
+            "carried_count": receipt["carried_count"],
+            "carried_sha256": receipt["carried_sha256"],
             "before_requests_sha256": _row_hash(REQUEST_COLUMNS, requests),
             "before_usage_sha256": _row_hash(USAGE_COLUMNS, usage),
             "repair_count": len(repairs),
@@ -117,13 +139,13 @@ async def repair_financial_recovery_metadata(
                 raise InstallationError("The financial recovery repair plan changed; inspect a new plan.")
             for repair in repairs:
                 await connection.execute(text(
-                    f'UPDATE "{TARGET_NATIVE}"."{REQUESTS}" '
+                    f'UPDATE {_qualify(native_schema, REQUESTS)} '
                     'SET recovery_attempts=:recovery_attempts, next_attempt_at=:next_attempt_at WHERE id=:id'
                 ), repair)
-            from .financial_carry import _verify_db_receipt_from_state, bind_carried_request_membership
+            await bind_carried_request_membership(connection, manifest, native_schema)
+            from .financial_carry import _verify_db_receipt_from_state
 
-            await bind_carried_request_membership(connection, manifest)
-            await _verify_db_receipt_from_state(connection, carry)
+            await _verify_db_receipt_from_state(connection, carry, native_schema)
             compare_reference(await read_standing_budget(connection, manifest.grant.budget), manifest.reference)
         if read_state(environment) != state or _state_sha256(environment) != installation_sha256:
             raise InstallationError("The protected installation state changed during the financial repair.")

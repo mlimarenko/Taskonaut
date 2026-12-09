@@ -66,7 +66,7 @@ class _Engine:
 
 class FreshBaselineTests(unittest.IsolatedAsyncioTestCase):
     def test_baseline_identity_and_inventory(self):
-        self.assertEqual(PRODUCT_SCHEMA_VERSION, "taskonaut-baseline-v1")
+        self.assertEqual(PRODUCT_SCHEMA_VERSION, "taskonaut-baseline-v2")
         self.assertEqual(RECEIPTS, "taskonaut_schema_versions")
         metadata = application_metadata("native")
         self.assertIn("native.taskonaut_users", metadata.tables)

@@ -85,6 +85,27 @@ def readiness(
     return Readiness("wait" if waits else "ready", tuple(waits))
 
 
+def visit_readiness(
+    definition: AgentGraphDefinition, node_id: str, *, outcomes: Mapping[str, str], artifacts: Collection[str],
+) -> Readiness:
+    """A reviewer waits for the same context the evidence snapshot will read."""
+    from .agent_graph_contracts import EvidenceGateNode
+
+    needs = [need for need in definition.needs if need.node_id == node_id]
+    contexts = [
+        need for gate in definition.nodes
+        if isinstance(gate, EvidenceGateNode) and (gate.id == node_id or node_id in gate.deciders)
+        for need in definition.needs if need.node_id == gate.id and need.artifact_ids
+    ]
+    waits = list(readiness((*needs, *contexts), completed=outcomes, artifacts=artifacts).waits)
+    context_ids = {identity for need in contexts for identity in need.artifact_ids}
+    for gate in definition.nodes:
+        if (isinstance(gate, EvidenceGateNode) and context_ids.intersection(gate.subject)
+                and outcomes.get(gate.id) != gate.success_outcome):
+            waits.append(NeedWait(gate.id, ()))
+    return Readiness("wait" if waits else "ready", tuple(dict.fromkeys(waits)))
+
+
 @dataclass(frozen=True, slots=True)
 class PlannedNode:
     node_id: str
@@ -245,7 +266,7 @@ def build_plan(
             for item in definition.artifact_outputs
             if item.node_id in planned
         }
-        state = readiness(needs, completed=planned, artifacts=declared)
+        state = visit_readiness(definition, node_id, outcomes={key: selected[key] for key in planned}, artifacts=declared)
         if state.state == "wait":
             states[node_id], waves[node_id] = "blocked", None
             waits[node_id] = state.waits

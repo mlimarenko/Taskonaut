@@ -31,10 +31,11 @@ export class ApiError extends Error {
     if (this.kind === "response") return t("common.errorResponse")
     return responseFailure(this.status)
   }
-  private knownDetailKey(): "budget.errorIncomplete" | "budget.errorExhausted" | "budget.errorPersonalAccount" | null {
+  private knownDetailKey(): "budget.errorIncomplete" | "budget.errorExhausted" | "budget.errorPersonalAccount" | "chat.deliveryPrivateOnly" | null {
     if (this.details === "The standing inference budget has incomplete coverage.") return "budget.errorIncomplete"
     if (this.details === "The standing inference budget is exhausted.") return "budget.errorExhausted"
     if (this.details === "Personal spending requires the current individual account.") return "budget.errorPersonalAccount"
+    if (this.status === 409 && this.details === "This process requires a private chat.") return "chat.deliveryPrivateOnly"
     return null
   }
   /** An HTTP 429 with no application-owned explanation; its outcome is unknown. */

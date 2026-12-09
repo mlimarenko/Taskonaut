@@ -24,6 +24,7 @@ from taskonaut.acceptance import (
     evaluate_acceptance,
 )
 from taskonaut.acceptance_contracts import (
+    DeliveryAcceptancePolicy,
     DeploymentSubject,
     OperationSubject,
     RequiredDeliverable,
@@ -200,6 +201,19 @@ class TargetHarness(unittest.IsolatedAsyncioTestCase):
         }
         value.update(overrides)
         return value
+
+
+class DeliveryPolicyTests(unittest.TestCase):
+    def test_an_optional_sonar_project_is_retained_and_omitted_when_absent(self):
+        policy = DeliveryAcceptancePolicy(
+            grant_id="grant", project_id="77", target_branch="main",
+            sonar_project="example:example-app",
+        )
+        self.assertEqual(policy.sonar_project, "example:example-app")
+        self.assertIn("sonar_project", policy.model_dump())
+        self.assertNotIn("sonar_project", DeliveryAcceptancePolicy(
+            grant_id="grant", project_id="77", target_branch="main",
+        ).model_dump())
 
 
 class DeploymentAcceptanceTests(TargetHarness):

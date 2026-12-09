@@ -56,7 +56,7 @@ const tailHeight = 60
 
 // Caption geometry. The estimate only reserves room; the browser renders the
 // text it was given, so every figure below stays a little generous.
-// Matches >= 12px CSS font size (TSK-935).
+// Matches >= 12px CSS font size.
 const captionAdvance = 7.2
 const captionLineHeight = 16
 const captionPad = 6
@@ -235,7 +235,7 @@ export type TopologyRoute = {
   /** Where the arrow leaves the source card and where its head lands. */
   start: { x: number; y: number }
   tip: { x: number; y: number }
-  /** The caption is never rotated 90 degrees; kept false for readability (TSK-935). */
+  /** The caption is never rotated 90 degrees; kept false for readability. */
   rotate: boolean
   /** True when the route travels through the side gutter (self-loop, return, or long-span). */
   gutter: boolean

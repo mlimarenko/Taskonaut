@@ -598,7 +598,7 @@ class YouTrackIssueScopeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(compatible_issue_node(deterministic, scope))
         self.assertFalse(compatible_issue_node(deterministic.model_copy(update={"grant_id": self.other.id}), scope))
 
-    async def test_new_publication_hides_weak_revision_but_preserves_history(self):
+    async def test_new_publication_hides_the_superseded_weak_revision(self):
         from taskonaut.agent_graph_api import routes
 
         node = AgentNode(id="agent", label="Agent", selection=ModelSelection(model="test"),
@@ -638,6 +638,12 @@ class YouTrackIssueScopeTests(unittest.IsolatedAsyncioTestCase):
                                       target_node_id=None) for outcome in child.outcomes),
             )
             await self.database.graphs.save(parent, 0, self.user)
+            if revision == 1:
+                # Publishing must not create a pin whose exact target is gone.
+                with self.assertRaises(HTTPException) as pin_error:
+                    await self.database.graphs.publish(parent_id, 1, self.user)
+                self.assertIn("not available", pin_error.exception.detail.lower())
+                continue
             await self.database.graphs.publish(parent_id, 1, self.user)
             with self.assertRaises(HTTPException) as child_error:
                 await self.database.submit(self.user, "historical", NewMessage(
@@ -647,12 +653,15 @@ class YouTrackIssueScopeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(child_error.exception.status_code, 422)
             self.assertIn("subworkflow", child_error.exception.detail.lower())
         async with self.database.sessions() as db:
-            history = await self.database.graphs.published(db, GraphReference(id="protected", revision=1))
-            self.assertEqual(history.revision, 1)
+            # The superseded head is refused, never repointed at revision 2.
+            with self.assertRaises(HTTPException):
+                await self.database.graphs.published(db, GraphReference(id="protected", revision=1))
             self.assertEqual((await self.database.graphs.available(
                 db, GraphReference(id="protected", revision=2))).revision, 2)
             self.assertEqual((await self.database.graphs.available(
-                db, GraphReference(id="unchanged", revision=1))).revision, 1)
+                db, GraphReference(id="unchanged", revision=2))).revision, 2)
+            with self.assertRaises(HTTPException):
+                await self.database.graphs.available(db, GraphReference(id="unchanged", revision=1))
         async def actor():
             return self.user
 

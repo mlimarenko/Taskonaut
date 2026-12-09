@@ -64,8 +64,20 @@
 .panel-tab-content.tab-side-chat { overflow: hidden; }
 .panel-tab-content:focus-visible, .panel-tab [role="tab"]:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
 .panel-add-menu { padding: 8px; width: min(280px, calc(100vw - 24px)); background: var(--ui-glass-elevated); color: var(--ui-foreground); border-color: var(--ui-border); }
-.panel-add-search { display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--ui-border); padding: 0 8px 8px; margin-bottom: 5px; color: var(--ui-muted); }
-.panel-add-search input { min-width: 0; border: 0; background: transparent; box-shadow: none; padding-inline: 0; font-size: 13px; }
+.panel-add-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  margin: 0 4px 8px;
+  padding: 0 8px;
+  border: 1px solid var(--ui-control-border);
+  border-radius: var(--ui-radius-field);
+  color: var(--ui-muted);
+}
+.panel-add-search input { min-width: 0; height: 32px; border: 0; background: transparent; box-shadow: none; padding-inline: 0; font-size: 13px; }
+.panel-add-search:has(input:focus-visible) { border-color: var(--ui-focus-color, var(--ui-primary)); outline: 2px solid var(--ui-focus-color, var(--ui-primary)); outline-offset: 0; }
+.panel-add-search input:focus-visible { outline: none; box-shadow: none; }
 .panel-add-menu [role="menuitem"] { display: flex; align-items: center; justify-content: flex-start; gap: 10px; width: 100%; min-height: 44px; height: auto; padding: 8px 10px; text-align: left; font-weight: 400; }
 .panel-add-menu [role="menuitem"] > svg { flex: none; }
 .panel-add-menu [role="menuitem"] > span { display: grid; font-size: 13px; }

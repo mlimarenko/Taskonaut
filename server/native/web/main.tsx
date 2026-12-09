@@ -21,7 +21,7 @@ import "./model-selection.css"
 import "./process-launch.css"
 import { ApiError, csrfToken, setCsrf, SendFailure } from "./api"
 import { getMe, listPullRequestStatuses, startOidcSignIn, listSessionFolders, markSessionRead, type Me, type PullRequestStatus } from "./generated/api"
-import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, getSessionActivity, getSessionPlan, listSessionMessages, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type PendingRequests as Pending, type PlanStep, type SessionDetail } from "./generated/api"
+import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, getSessionActivity, getSessionPlan, listSessionMessages, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type PendingRequests as Pending, type PlanStep, type SessionDetail, type TerminalDeliveryResult } from "./generated/api"
 import { LaunchBlockerNotice, ProcessLaunchControl, useLaunchBlocker, useLaunchParameters, type LaunchFocusTarget } from "./process-launch"
 import { launchBlockerError, messageLaunchFields } from "./process-launch-state"
 import { useTaskConnections } from "./task-connections"
@@ -33,7 +33,7 @@ import { AttachButton, AttachmentPreviews, useAttachments, useFileDrop, FileDrop
 import slackLogo from "./assets/slack-logo.svg"
 import { Home } from "./home"
 import { clearHomeDraft, homeSessionStorage } from "./home-draft"
-import { appBrand, BrandIdentity, BrandLink, BrandMark, SidebarToggle, useDocumentTitle } from "./brand"
+import { appBrand, BrandIdentity, BrandMark, BrandToggle, useDocumentTitle } from "./brand"
 import { initializeAppearance } from "./appearance"
 import { AppearanceToggle } from "./appearance-toggle"
 import { initializeRum } from "./rum"
@@ -132,6 +132,8 @@ function openSessionReference(session: SessionReference) {
 }
 type StoredPaletteReturn = PaletteSearchSnapshot & { authScopeKey: string }
 const paletteReturnStore = new PaletteReturnStore<StoredPaletteReturn>()
+/** Internal delivery, review and plan children are part of one user process. */
+const INTERNAL_SESSION_TITLES = new Set(["Approved delivery", "Acceptance review", "Спланировать доработку", "Диагностировать ошибку"])
 function currentPaletteReturnId(): number | undefined {
   const state = history.state
   return state && typeof state === "object" && typeof (state as { taskonautPaletteReturnId?: unknown }).taskonautPaletteReturnId === "number"
@@ -483,9 +485,9 @@ function App() {
     <NavigationDrawer open={mobileNav} onOpenChange={setMobileNav}>
     <NavigationDrawerContent label={t('nav.workspaceNavigation')}>
       <SidebarResizeHandle enabled={!sidebarHidden} />
-      <div className="sidebar-brand-row"><SidebarToggle collapsed={sidebarHidden} onToggle={toggleSidebar} /><BrandLink onClick={closeNavigation} /><Button variant="ghost" size="icon-sm" className="rail-palette-trigger" aria-label={t('nav.searchCommands')} title={t('nav.searchCommandsShortcut')} aria-haspopup="dialog" aria-controls={COMMAND_PALETTE_ID} onClick={() => { closeNavigation(); setPaletteOpen(true) }}><Search size={15} aria-hidden="true" /></Button></div>
+      <div className="sidebar-brand-row"><BrandToggle collapsed={sidebarHidden} onToggle={toggleSidebar} /><Button variant="ghost" size="icon-sm" className="rail-palette-trigger" aria-label={t('nav.searchCommands')} title={t('nav.searchCommandsShortcut')} aria-haspopup="dialog" aria-controls={COMMAND_PALETTE_ID} onClick={() => { closeNavigation(); setPaletteOpen(true) }}><Search size={15} aria-hidden="true" /></Button></div>
       <ShellNavigation onNewChat={newSession} showProcesses={processesVisible} processesOpen={processesOpen} onNavigate={closeNavigation} />
-      <SessionSidebar key={me.user.id} sessions={sessions.map(row => ({ ...sessionUpdates.apply(row), pull_requests: sessionIsReadOnly(row) ? [] : prStates[row.id] ?? [] }))} folders={folders} selected={settingsOpen ? "" : nativeSelected || selected} userId={me.user.id} view={listView}
+      <SessionSidebar key={me.user.id} sessions={sessions.map(row => ({ ...sessionUpdates.apply(row), pull_requests: sessionIsReadOnly(row) ? [] : prStates[row.id] ?? [] })).filter(row => !INTERNAL_SESSION_TITLES.has(row.title ?? ""))} folders={folders} selected={settingsOpen ? "" : nativeSelected || selected} userId={me.user.id} view={listView}
         hasMore={inventoryState.hasMore} loading={inventoryState.loading} loaded={inventoryState.loaded} failed={Boolean(historyError)} notice={inventoryState.notice} onLoadMore={() => {
           ++refreshVersion.current
           setInventoryState(previous => ({ ...previous, loading: true }))
@@ -679,10 +681,34 @@ function SlackDeliveryNotice({ delivery, onRetry }: { delivery: NonNullable<Sess
   </div>
 }
 
+function TerminalDeliveryReply({ delivery }: { delivery: TerminalDeliveryResult }) {
+  const { t } = useI18n()
+  const mr = delivery.merge_request
+  const states = {
+    running: "chat.terminalDeliveryRunning",
+    checking: "chat.terminalDeliveryChecking",
+    blocked: "chat.terminalDeliveryBlocked",
+    awaiting_decision: "chat.terminalDeliveryAwaitingDecision",
+    accepted: "chat.terminalDeliveryAccepted",
+  } as const
+  return <div className="terminal-delivery-result">
+    <span role="status">{mr && delivery.state === "blocked" ? t("chat.terminalDeliveryBlockedWithMr") : t(states[delivery.state])}</span>
+    <Button asChild variant="outline" size="sm">
+      <a href={mr?.url ?? `#${sessionReferenceHash({ id: delivery.session_id })}`}
+        target={mr ? "_blank" : undefined} rel={mr ? "noreferrer" : undefined}>
+        {mr ? t("chat.terminalDeliveryMergeRequest", { iid: mr.iid }) : t("chat.terminalDeliveryDetails")}
+      </a>
+    </Button>
+  </div>
+}
+
 type RelatedTab = Extract<WorkspaceTab, { kind: "subagent" | "side-chat" }>
 
 function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest, pullRequests, onPRUpdated, sideMode = false, visible = true, onTitle, onSession, onOpenFile, onOpenAction, onOpenRelatedTab, initial, resolved, originalSessionId, authorityKey, targetMessageId }: { id: string; me: Me; connectionVersion: string; refreshList: () => Promise<void>; workspaceRequest: WorkspaceRequest | null; pullRequests: PullRequestStatus[]; onPRUpdated: () => void; sideMode?: boolean; visible?: boolean; onTitle?: (title: string) => void; onSession?: (session: Session | null) => void; onOpenFile?: OpenFile; onOpenAction?: (action: ActionSelection) => void; onOpenRelatedTab?: (tab: RelatedTab) => void; initial?: NewConversation; resolved?: View; originalSessionId?: string; authorityKey?: string; targetMessageId?: string }) {
   const { t } = useI18n()
+  const authorName = (name?: string | null) => name === "Shared password sign-in"
+    ? t('chat.sharedPasswordUser')
+    : name === "Local preview" ? t('chat.localPreviewUser') : name
   const [view, setView] = useState<View | null>(() => initial ? { session: initial.session, turns: [initial.turn] } : resolved?.messages != null ? resolved : null)
   const [messages, setMessages] = useState<Message[]>(() => initial ? [firstMessage(initial)] : resolved?.messages ?? [])
   const [historyState, setHistoryState] = useState<{ complete: boolean; loading: boolean; error: unknown }>(() => ({
@@ -1098,7 +1124,9 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     let retry: ReturnType<typeof setTimeout> | undefined
     const stream = new EventSource(`/api/sessions/${encodeURIComponent(id)}/events?turn_id=${encodeURIComponent(activeId)}&offset=${liveNow.current.offset + 1}`)
     const current = () => !closed && auth === csrfToken() && version === sensitiveVersion.current && visibleNow.current
-    const refreshSaved = () => { if (current()) void load(undefined, true).catch(reason => { if (current()) setLoadError(reason) }) }
+    // Stream events can follow a status transition after an in-flight poll began.
+    // Start a fresh read so that poll cannot hide the terminal state.
+    const refreshSaved = () => { if (current()) void load().catch(reason => { if (current()) setLoadError(reason) }) }
     stream.onmessage = event => {
       if (!current() || !/^\d+$/.test(event.lastEventId)) return
       try {
@@ -1314,12 +1342,14 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     turn.id === message.turn_id && waitsBehindActive(turn, active, sendingNow.has(turn.id))))
   const visibleMessages = orderedWorkMessages(messages.filter(message =>
     (message.role !== "system" || message.source === "delegation") && !queued.some(item => item.id === message.id)), view.turns)
+  const lastAnswers = new Map(visibleMessages.filter(isSavedAnswer).map(message => [message.turn_id, message.id]))
+  const deliveryReplies = new Map(view.terminal_deliveries?.map(delivery => [lastAnswers.get(delivery.turn_id), delivery]))
   const segments = workSegments(visibleMessages, view.turns)
   // Missing inputs in an unfinished history are not evidence of continuations.
   const unanchored = unanchoredWorkSegments(visibleMessages,
     historyState.complete ? view.turns : view.turns.filter(turn => turn.id === active?.id))
   const workPlacement = positionWorkSegments(visibleMessages, segments, unanchored)
-  // Every failed root turn owns its own inline state in its own work segment (TSK-944).
+  // Every failed root turn owns its own inline state in its own work segment.
   const failuresByRoot = failedTurnsByRoot(view.turns)
   const failedTurn = newestFailedTurn(view.turns)
   const failedRootId = failedTurn ? rootTurn(failedTurn, view.turns)?.id : undefined
@@ -1391,10 +1421,10 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   function renderProgress(segment: WorkSegment) {
     const turnId = segment.turn.id
     const linkedVisit = stepLink?.turnId === turnId ? stepLink.ordinal : null
-    const trace = !segment.earlier && visible && !space ? (show: boolean, onHideFocus: () => void) => <AgentGraphRun
+    const trace = !segment.earlier && visible && !space ? (show: boolean, onHideFocus: () => void, openRequested: boolean, onOpenConsumed: () => void, collapseRevision: number) => <AgentGraphRun
        turnId={turnId} sessionId={id} linkedVisit={linkedVisit} active={turnId === activeRootId} savedAnswer={segment.hasFinalAnswer} scope={graphScope}
       models={graph.catalog.data?.models ?? []} publications={graph.catalog.data?.publications ?? []}
-       onProgress={turnId === activeRootId ? followWork : undefined}
+       openRequested={openRequested} onOpenConsumed={onOpenConsumed} collapseRevision={collapseRevision} onProgress={turnId === activeRootId ? followWork : undefined}
       onOpenArtifact={sideMode ? onOpenFile : openOutput} admin={me.user.role === "admin"} show={show} onHideFocus={onHideFocus} /> : undefined
     return <TurnProgress key={`${authorityKey}:${connectionVersion}:${segment.id}`}
          segment={segment} runNumber={runNumbers.get(turnId)!} visible={visible && !space} trace={trace}
@@ -1470,6 +1500,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
            {[...visibleMessages.flatMap(message => {
             const turn = view.turns.find(item => item.id === message.turn_id)
             const taskonautReply = message.role === "assistant" && message.source !== "delegation"
+            const delivery = deliveryReplies.get(message.id)
             return [
               ...(workPlacement.before.get(message.id)?.map(renderProgress) ?? []),
               <article key={`message:${message.id}`} className={`message ${message.role}${highlightedMessageId === String(message.id) ? " message-target" : ""}`}
@@ -1477,7 +1508,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
               data-turn-id={message.turn_id}>
               <div className="message-author">{message.source === "slack" && <img src={slackLogo} width={14} height={14} alt="Slack" />}
                 {taskonautReply && <BrandMark size={22} />}
-                {message.source === "delegation" ? t('chat.parentAgent') : message.role === "assistant" ? appBrand.name : (message.is_self ?? message.author_id === me.user.id) ? (message.author_name ? t('chat.authorYou', { name: message.author_name }) : t('chat.you')) : message.author_name || t('chat.unknownSender')}
+                {message.source === "delegation" ? t('chat.parentAgent') : message.role === "assistant" ? appBrand.name : (message.is_self ?? message.author_id === me.user.id) ? (message.author_name ? t('chat.authorYou', { name: authorName(message.author_name) || message.author_name }) : t('chat.you')) : authorName(message.author_name) || t('chat.unknownSender')}
                 {message.source_timestamp && Number.isFinite(new Date(Number(message.source_timestamp) * 1000).valueOf()) && <time className="message-source-time" dateTime={new Date(Number(message.source_timestamp) * 1000).toISOString()} title={formatDate(Number(message.source_timestamp) * 1000, { dateStyle: 'short', timeStyle: 'short' })}>{formatDate(Number(message.source_timestamp) * 1000, { hour: "numeric", minute: "2-digit" })}</time>}
                 {message.source_url && <a className="message-source-link" href={message.source_url} target="_blank" rel="noreferrer" aria-label={t('chat.openSourceMessage')} title={t('chat.openSourceMessage')}><ExternalLink size={12} /></a>}
                 {message.role === "user" && turn && waitsBehindActive(turn, active, sendingNow.has(turn.id)) && <span className="status">{t('nav.queued')}</span>}
@@ -1492,6 +1523,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
                 {message.legacy_review_required && <p>{t('chat.legacyReview')}</p>}
                 {message.attachment_status?.filter(file => file.error || file.preview_error).map((file, index) => <p role="status" key={file.file_id ?? index}>{file.name || t('chat.slackAttachment')}: {file.error ? t('chat.slackFileUnavailable') : t('chat.slackPreviewUnavailable')}</p>)}
               </div>
+              {delivery && <TerminalDeliveryReply delivery={delivery} />}
               {message.role === "user" && message.sent_as_goal && <GoalMessageLabel />}
               </article>,
               ...(workPlacement.after.get(message.id)?.map(renderProgress) ?? []),

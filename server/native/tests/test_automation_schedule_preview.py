@@ -3,6 +3,7 @@
 import unittest
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 from app.automation_definitions import Timing
@@ -232,6 +233,57 @@ class SchedulePreviewAssemblyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["last_outcome"]["scheduled_at"], "2026-01-02T08:00:00Z")
         self.assertIsNone(result["last_outcome"]["admitted_at"])
         self.assertEqual(result["last_outcome"]["recorded_at"], "2026-01-02T08:16:00+00:00")
+
+
+class AutomationPreviewPinTests(unittest.IsolatedAsyncioTestCase):
+    """The automation preview projects its own saved exact pin, not a catalog."""
+
+    async def test_preview_projects_the_saved_pinned_graph(self):
+        from taskonaut.agent_graph_contracts import GraphPinnedEntry, GraphPinnedRevision, GraphReference
+        from taskonaut.model_catalog import ModelSelection
+
+        pin = GraphPinnedRevision(
+            graph=GraphReference(id="hidden", revision=2), name="Hidden process",
+            entry=GraphPinnedEntry(
+                id="worker", label="Worker", kind="agent",
+                selection=ModelSelection(model="test", effort=None),
+            ),
+            allow_entry_override=False,
+        )
+        definition = AutomationDefinition(
+            name="Review", prompt="Review the change.",
+            triggers=[{"id": "t1", "schedule": {"frequency": "daily", "time": "09:00"}}],
+            graph=GraphReference(id="hidden", revision=2),
+        )
+        row = {
+            "id": "a" * 32, "owner_id": "owner", "revision": 1, "paused": 0,
+            "definition": definition.model_dump_json(),
+        }
+
+        class Session:
+            async def __aenter__(self):
+                return SimpleNamespace(get=AsyncMock(return_value=None))
+
+            async def __aexit__(self, *_args):
+                return False
+
+        service = object.__new__(ProductAutomationService)
+        service.database = SimpleNamespace(
+            sessions=Session,
+            graphs=SimpleNamespace(executable_pinned_revision=AsyncMock(return_value=pin)),
+        )
+        service.identity = SimpleNamespace(require_current=AsyncMock(return_value=SimpleNamespace(id="owner")))
+        service._row = AsyncMock(return_value=row)
+        service.blockers = AsyncMock(return_value=[])
+        service._schedule_view = AsyncMock(return_value=None)
+
+        result = await service.preview(SimpleNamespace(), "a" * 32)
+        self.assertEqual(result["pinned_graph"]["graph"], {"id": "hidden", "revision": 2})
+        self.assertEqual(result["pinned_graph"]["name"], "Hidden process")
+        self.assertEqual(result["pinned_graph"]["entry"], {
+            "id": "worker", "label": "Worker", "kind": "agent",
+            "selection": {"model": "test", "effort": None},
+        })
 
 
 if __name__ == "__main__":

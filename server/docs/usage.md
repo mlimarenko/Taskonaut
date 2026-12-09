@@ -62,7 +62,7 @@ work, **Clear goal** to stop and remove it, or **Expand goal** to edit it in the
 side panel. The original message keeps its **Sent as goal** label after editing
 or clearing. No token budget is set by default; the editor's **Goal details**
 contains the optional budget.
-Objectives accept up to 4,000 characters. Follow-up messages steer the work
+Objectives accept up to 8,000 characters. Follow-up messages steer the work
 without replacing the objective. Questions and approval requests still require
 their normal answers; goal mode never grants additional permissions.
 If a queued follow-up uses a different requester, model, or account selection,
@@ -606,6 +606,10 @@ another account of the same type without replacing the first. For example, keep
 a read-only GitLab account for project searches and a separate account for
 changes in one project. Limit that account in GitLab; its Taskonaut name does
 not restrict its permissions.
+
+IronRAG discovery and search can take tens of seconds. Discovery scans the
+entire library catalog, so each connector operation is limited to 120 seconds.
+A long wait within this limit does not mean the operation is stuck.
 
 Use **Connections** beside either composer to select access for the task. A
 saved flow uses the selected grants, not every account of that type. Renaming

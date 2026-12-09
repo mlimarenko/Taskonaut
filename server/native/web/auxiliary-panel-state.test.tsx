@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { AuxiliaryPanelNotice, auxiliaryPanelMode, initialAuxiliaryReadState } from "./auxiliary-panel-state"
 import { setLocale, t } from "./i18n"
 
-test("TSK-954: HTTP 503 with no prior data enters error mode, never empty mode", () => {
+test("HTTP 503 with no prior data enters error mode, never empty mode", () => {
   const state = { loaded: false, loading: false, error: new Error("503 Service Unavailable") }
   assert.equal(auxiliaryPanelMode(state, false), "error")
   setLocale("ru")
@@ -19,7 +19,7 @@ test("TSK-954: HTTP 503 with no prior data enters error mode, never empty mode",
   assert.ok(!html.includes(t("graphRun.panelStale")))
 })
 
-test("TSK-954: refresh failure with prior data enters stale mode and shows stale notice + Retry", () => {
+test("refresh failure with prior data enters stale mode and shows stale notice + Retry", () => {
   const state = { loaded: true, loading: false, error: new Error("503 Service Unavailable") }
   assert.equal(auxiliaryPanelMode(state, true), "stale")
   setLocale("en")
@@ -31,7 +31,7 @@ test("TSK-954: refresh failure with prior data enters stale mode and shows stale
   assert.ok(html.includes(t("graphRun.panelRetry")))
 })
 
-test("TSK-954: empty mode only appears after a successful empty response", () => {
+test("empty mode only appears after a successful empty response", () => {
   assert.equal(auxiliaryPanelMode(initialAuxiliaryReadState, false), "loading")
   assert.equal(auxiliaryPanelMode({ loaded: false, loading: true, error: null }, false), "loading")
   assert.equal(auxiliaryPanelMode({ loaded: true, loading: false, error: null }, false), "empty")

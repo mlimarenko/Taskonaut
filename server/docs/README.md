@@ -2,6 +2,8 @@
 
 [Project overview](../../README.md) · [First installation](../deploy/docker/README.md#first-installation)
 
+User-facing guides in two languages: [English](../../docs/en/README.md) · [Русский](../../docs/ru/README.md).
+
 ## Install and operate
 
 | Guide | Purpose |

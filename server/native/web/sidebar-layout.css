@@ -9,13 +9,13 @@
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  max-height: 40px;
+  max-height: 36px;
   overflow: hidden;
   overflow-wrap: anywhere;
   white-space: normal;
   text-overflow: clip;
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 13px;
+  line-height: 18px;
 }
 .sidebar .session-title-distinct { display: grid; }
 .sidebar .session-title-distinct > span {
@@ -24,7 +24,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.session-menu-caption { padding: 6px 10px 8px; overflow-wrap: anywhere; font-size: var(--ui-text-meta); color: var(--ui-muted); }
+.session-menu-caption { padding: 6px 8px 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ui-text-meta); color: var(--ui-muted); }
 
 /* Session list header: the divisions inside the rail, not another toolbar.
    The top rule separates the workspace tools from the conversation list. */
@@ -388,4 +388,215 @@
 
 @media (max-width: 600px), (pointer: coarse) {
   .sidebar .rail-palette-trigger { min-width: 44px; min-height: 44px; }
+}
+
+/* Hierarchy pass: one leading slot, one title line, and the status/time line
+   inside the link. The section caption is an eyebrow; groups are disclosures. */
+.sidebar > .rail-caption {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  margin: 8px 0 2px;
+  padding: 6px 2px 2px 6px;
+}
+.sidebar .rail-caption-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--ui-muted);
+}
+.sidebar .rail-caption-count {
+  font-size: 11px;
+  color: var(--ui-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sidebar .rail-caption-actions { margin-inline-start: auto; display: flex; align-items: center; }
+.sidebar .rail-caption-actions .session-menu-trigger {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  color: var(--ui-muted);
+}
+
+.sidebar .session-group-toggle {
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  min-height: 28px;
+  padding: 2px 6px;
+  color: var(--ui-muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+.sidebar .session-group-label { text-align: start; }
+.sidebar .session-group-count { font-size: 11px; font-weight: 400; color: var(--ui-muted); font-variant-numeric: tabular-nums; }
+.sidebar .session-group-toggle svg { opacity: .8; }
+
+.sidebar .session-row {
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  column-gap: 4px;
+  min-height: 44px;
+  padding: 3px 6px;
+  margin-block: 1px;
+}
+.sidebar .session-row > a {
+  grid-column: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+  padding: 2px 8px 2px 2px;
+  min-height: 0;
+  line-height: 18px;
+}
+.sidebar .session-lead {
+  grid-column: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+}
+.sidebar .session-children-toggle {
+  position: static;
+  inset: auto;
+  width: 18px;
+  height: 18px;
+  min-inline-size: 18px;
+  min-block-size: 18px;
+  padding: 0;
+}
+.sidebar .session-row.session-parent > a { padding-inline-start: 2px; }
+.sidebar .session-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  max-height: 36px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-overflow: clip;
+  font-size: 13px;
+  line-height: 18px;
+}
+.sidebar .session-title-distinct { display: grid; }
+.sidebar .session-title-distinct > span {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sidebar .session-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 5px;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ui-muted);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.sidebar .session-row-meta .session-meta-item { gap: 5px; white-space: nowrap; }
+.sidebar .session-row-meta .session-meta-item + .session-meta-item .session-meta-separator { margin-inline-start: 5px; }
+.sidebar .session-indicator {
+  width: 6px;
+  height: 6px;
+  margin: 0;
+  flex: none;
+  background: var(--ui-control-border);
+}
+.sidebar .session-indicator.unread { background: var(--ui-primary); }
+.sidebar .session-step-marker {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--ui-border);
+}
+.sidebar .session-row.selected > a[href]::before { content: none; }
+.sidebar .session-row.selected::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 9999px;
+  background: var(--ui-primary);
+}
+
+.sidebar .session-children {
+  position: relative;
+  margin-inline-start: 17px;
+  padding-inline-start: 10px;
+  border-inline-start: 0;
+}
+.sidebar .session-children::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  top: -2px;
+  bottom: 8px;
+  width: 1px;
+  background: var(--ui-border);
+}
+.sidebar .session-child {
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  min-height: 30px;
+  margin-block: 0;
+  padding: 2px 4px;
+}
+.sidebar .session-child > a {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px;
+}
+.sidebar .session-child .session-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  max-height: 30px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-overflow: clip;
+  font-size: 12px;
+  line-height: 15px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.sidebar .session-child .session-row-meta {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  font-size: 11px;
+  line-height: 14px;
+}
+.sidebar .session-child .session-indicator { width: 5px; height: 5px; }
+.sidebar .session-child .session-step-marker { width: 3px; height: 3px; }
+
+@media (hover: hover) and (pointer: fine) and (min-width: 601px) {
+  .sidebar .session-row > a { padding-inline-end: 8px; }
+  .sidebar .session-row .session-row-meta { min-height: 0; padding-inline-end: 8px; }
+  .sidebar .session-child .session-row-meta { padding-inline-end: 0; }
+  .sidebar .session-row:is(:hover, :focus-within) .session-row-actions {
+    background: var(--ui-secondary);
+    border-radius: var(--ui-radius-row);
+  }
+  .sidebar .session-row.selected .session-row-actions { background: var(--ui-selection); }
+}
+@media (hover: none), (pointer: coarse), (max-width: 600px) {
+  .sidebar .session-row { grid-template-columns: 18px minmax(0, 1fr) 44px; padding-block: 4px; }
+  .sidebar .session-child { grid-template-columns: 10px minmax(0, 1fr) 44px; }
+  .sidebar .session-row > a { grid-column: 2; padding-inline-end: 2px; min-height: 36px; justify-content: center; }
+  .sidebar .session-children-toggle { width: 44px; height: 44px; min-inline-size: 44px; min-block-size: 44px; }
+  .sidebar .session-children { margin-inline-start: 22px; padding-inline-start: 8px; }
+  .sidebar .session-row-actions { grid-column: 3; grid-row: 1; }
 }

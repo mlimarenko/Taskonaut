@@ -1,10 +1,9 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from "react"
-import { Archive, Check, ChevronRight, Copy, Download, Folder, FolderPlus, History, Mail, Monitor, MoreHorizontal, PanelRightOpen, Pencil, Pin, RotateCcw, Trash2, X } from "lucide-react"
+import { Archive, Check, ChevronRight, Copy, Folder, FolderPlus, History, Mail, MoreHorizontal, PanelRightOpen, Pencil, Pin, RotateCcw, Trash2, X } from "lucide-react"
 import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Popover, PopoverContent, PopoverTrigger } from "@piping-space/ui"
 import { createSessionFolder, deleteSessionFolder, renameSessionFolder, type PullRequestStatus, type SessionFolderView } from "./generated/api"
 import { deleteSession, restoreSession, updateSession, type SessionEdit } from "./generated/api"
 import { sessionUpdatePatch, type SessionUpdates } from "./session-updates"
-import { downloadDebugTrace } from "./debug-trace"
 import { ApiError } from "./api"
 import { useI18n, t as translate, localizedError } from "./i18n"
 
@@ -61,7 +60,7 @@ export function ActionMenu({ label, caption, children, header = false }: {
         const index = items.indexOf(document.activeElement as HTMLButtonElement)
         items[event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
           : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus()
-    }}>{caption && <p className="session-menu-caption" role="presentation">{caption}</p>}{children(() => setOpen(false), () => trigger.current)}</PopoverContent>
+    }}>{caption && <p className="session-menu-caption" role="presentation" title={caption}>{caption}</p>}{children(() => setOpen(false), () => trigger.current)}</PopoverContent>
   </Popover>
 }
 export function ActionItem({ children, onClick, disabled, className }: { children: React.ReactNode; onClick: () => void; disabled?: boolean; className?: string }) {
@@ -75,21 +74,7 @@ export function SessionMenu({ session, header = false, onOpenSideChat, onOpenPan
   const { t } = useI18n()
   const actions = useSessionActions()
   const row = actions.optimisticSession(session)
-  const [traceBusy, setTraceBusy] = useState(false)
-  const [traceError, setTraceError] = useState<unknown>(null)
   const owner = row.can_manage ?? row.owner_id === actions.userId
-  const exportTrace = async (close: () => void) => {
-    setTraceBusy(true)
-    setTraceError(null)
-    try {
-      await downloadDebugTrace(row.id)
-      close()
-    } catch (error) {
-      setTraceError(error)
-    } finally {
-      setTraceBusy(false)
-    }
-  }
   return <ActionMenu header={header} caption={row.title} label={t('nav.sessionActionsFor', { name: row.title })}>{(close, getOpener) => {
     if (sessionIsReadOnly(row)) return <>
       <ActionItem disabled={row.deleted || row.deleting} onClick={() => { close(); location.hash = sessionHash(row) }}><History />{t('nav.openHistory')}</ActionItem>
@@ -106,19 +91,16 @@ export function SessionMenu({ session, header = false, onOpenSideChat, onOpenPan
       {parentChatHref && <Button asChild role="menuitem" variant="ghost" className="session-menu-mobile-only">
         <a href={parentChatHref} onClick={close}>{t('chat.parentChat')}</a>
       </Button>}
-      <ActionItem disabled={traceBusy} onClick={() => void exportTrace(close)}><Download />{traceBusy ? t('nav.preparingTrace') : t('nav.getTrace')}</ActionItem>
-      {traceError != null && <p className="error" role="alert">{localizedError(traceError)}</p>}
       {row.deleted ? <ActionItem disabled={!owner || actions.busy} onClick={() => editor("restore")}><RotateCcw />{t('nav.restoreSession')}</ActionItem> : <>
         {onOpenSideChat && <ActionItem onClick={() => { close(); onOpenSideChat() }}><PanelRightOpen />{t('nav.openSideChat')}</ActionItem>}
-        <ActionItem disabled={actions.busy} onClick={() => editor("move")}><Folder />{t('nav.folder')}<ChevronRight className="trailing" /></ActionItem>
         <ActionItem disabled={!owner || actions.busy} onClick={() => editor("rename")}><Pencil />{t('nav.rename')}</ActionItem>
+        <ActionItem disabled={actions.busy} onClick={() => editor("move")}><Folder />{t('nav.folder')}<ChevronRight className="trailing" /></ActionItem>
         <ActionItem onClick={() => { close(); actions.copy(row) }}><Copy />{t('nav.copySessionLink')}</ActionItem>
-        <ActionItem onClick={() => { close(); actions.openComputer(row.id) }}><Monitor />{t('nav.openComputer')}</ActionItem>
-        <ActionItem disabled={actions.busy} onClick={() => { close(); void actions.edit(row, { unread: !row.unread }, () => translate(row.unread ? 'nav.markedRead' : 'nav.markedUnread')) }}><Mail />{row.unread ? t('nav.markRead') : t('nav.markUnread')}</ActionItem>
         <ActionItem disabled={actions.busy} onClick={() => { close(); void actions.edit(row, { pinned: !row.pinned }, () => translate(row.pinned ? 'nav.sessionUnpinned' : 'nav.sessionPinned')) }}><Pin />{row.pinned ? t('nav.unpin') : t('nav.pin')}</ActionItem>
+        <ActionItem disabled={actions.busy} onClick={() => { close(); void actions.edit(row, { unread: !row.unread }, () => translate(row.unread ? 'nav.markedRead' : 'nav.markedUnread')) }}><Mail />{row.unread ? t('nav.markRead') : t('nav.markUnread')}</ActionItem>
         <hr />
         <ActionItem disabled={!owner || actions.busy} onClick={() => editor("archive")}><Archive />{row.archived ? t('nav.restoreArchive') : t('nav.archive')}</ActionItem>
-        <ActionItem disabled={!owner || actions.busy} onClick={() => editor("delete")}><Trash2 />{t('nav.deleteSessionAction')}</ActionItem>
+        <ActionItem disabled={!owner || actions.busy} onClick={() => editor("delete")} className="menu-danger"><Trash2 />{t('nav.deleteSessionAction')}</ActionItem>
       </>}
     </>
   }}</ActionMenu>

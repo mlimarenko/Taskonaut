@@ -141,7 +141,7 @@ def operating_amendment_fixture(directory):
     state_digest = hashlib.sha256((Path(directory) / "installation.json").read_bytes()).hexdigest()
     predecessor_env = {**env, "TASKONAUT_INFERENCE_BUDGET": current_budget.model_dump_json()}
     predecessor_path, predecessor_hash = private_json(directory, "predecessor.json", predecessor_env)
-    amended = grant(amended_budget, predecessor=current_budget, acceptance="acceptance/TSK-730",
+    amended = grant(amended_budget, predecessor=current_budget, acceptance="acceptance/DEMO",
                     source_revision=source_revision, target_revision=target_revision,
                     predecessor_configuration_sha256=predecessor_hash,
                     source_state_sha256=state_digest)
@@ -166,7 +166,7 @@ class OperatingGrantChainTests(unittest.TestCase):
         self.amended_budget = operating_budget(
             max_input_tokens=524288, request_bytes=131072, tariffs=OPERATING_TARIFFS)
         self.amended = grant(
-            self.amended_budget, predecessor=self.previous_budget, acceptance="acceptance/TSK-730")
+            self.amended_budget, predecessor=self.previous_budget, acceptance="acceptance/DEMO")
 
     def test_amendment_tightens_bounds_adds_aliases_and_prices_reservations(self):
         validate_amendment(self.previous, self.amended)
@@ -227,6 +227,14 @@ class OperatingGrantChainTests(unittest.TestCase):
         validate_amendment(self.previous, grant(
             raised, predecessor=self.previous_budget, acceptance="acceptance/output-8192"))
 
+    def test_amendment_raises_cost_ceiling_only_with_a_new_owner_acceptance(self):
+        raised = operating_budget(max_cost_usd=Decimal(50), tariffs=OPERATING_TARIFFS)
+        validate_amendment(self.previous, grant(
+            raised, predecessor=self.previous_budget, acceptance="acceptance/cap-50"))
+        with self.assertRaises(ValueError):
+            grant(operating_budget(max_cost_usd=Decimal("50.01"), tariffs=OPERATING_TARIFFS),
+                  predecessor=self.previous_budget, acceptance="acceptance/cap-over-hard-limit")
+
     def test_amendment_retains_every_existing_alias_at_its_exact_price(self):
         removed = operating_budget(
             max_input_tokens=524288, request_bytes=131072,
@@ -265,14 +273,12 @@ class OperatingGrantChainTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_grant_chain([self.previous, wrong_tail])
 
-    def test_amended_wire_bound_and_output_ceiling(self):
+    def test_response_admission_keeps_the_output_ceiling_without_a_byte_cap(self):
         wire = {"max_output_tokens": 1024, "num_retries": 0, "disable_fallbacks": True}
-        self.amended_budget.validate_wire("gpt-6.1-sol", wire, 131072)
-        with self.assertRaises(ValueError):
-            self.amended_budget.validate_wire("gpt-6.1-sol", wire, 131073)
+        self.amended_budget.validate_wire("gpt-6.1-sol", wire)
         with self.assertRaises(ValueError):
             self.amended_budget.validate_wire(
-                "gpt-6.1-sol", {**wire, "max_output_tokens": 1025}, 131072)
+                "gpt-6.1-sol", {**wire, "max_output_tokens": 1025})
 
     def test_history_entry_binds_the_full_previous_grant(self):
         entry = grant_history_entry(self.previous)
@@ -608,7 +614,7 @@ class OperatingGrantTests(unittest.IsolatedAsyncioTestCase):
                 state_digest2 = hashlib.sha256(
                     (Path(directory) / "installation.json").read_bytes()).hexdigest()
                 second = grant(second_budget, predecessor=fixture.amended_budget,
-                               acceptance="acceptance/TSK-730-second",
+                               acceptance="acceptance/DEMO-second",
                                source_revision=fixture.source_revision,
                                target_revision=fixture.target_revision,
                                predecessor_configuration_sha256=predecessor2_hash,
@@ -709,7 +715,7 @@ class OperatingGrantTests(unittest.IsolatedAsyncioTestCase):
         previous = grant(previous_budget)
         amended_budget = operating_budget(max_input_tokens=524288, request_bytes=131072,
                                           tariffs=OPERATING_TARIFFS)
-        amended = grant(amended_budget, predecessor=previous_budget, acceptance="acceptance/TSK-730")
+        amended = grant(amended_budget, predecessor=previous_budget, acceptance="acceptance/DEMO")
         state = {"operating_inference_grant": amended.model_dump(mode="json"),
                  "operating_inference_grant_history": [grant_history_entry(previous)]}
         validate_operating_budget(amended_budget, state)
@@ -745,7 +751,7 @@ class OperatingGrantTests(unittest.IsolatedAsyncioTestCase):
 
         amended_budget = operating_budget(max_input_tokens=524288, request_bytes=131072,
                                           tariffs=OPERATING_TARIFFS)
-        amended = grant(amended_budget, predecessor=operating_budget(), acceptance="acceptance/TSK-730")
+        amended = grant(amended_budget, predecessor=operating_budget(), acceptance="acceptance/DEMO")
         token = _operating_candidate.set({"operating_inference_grant": amended.model_dump(mode="json")})
         metered = [
             InferenceRoute(alias="deepseek", model="deepseek-chat", transport="litellm"),
@@ -806,20 +812,34 @@ class BudgetWireTests(unittest.TestCase):
 
     def test_missing_or_oversized_output_ceiling_is_refused(self):
         policy = budget()
-        policy.validate_wire("test", self.wire(), 256)
+        policy.validate_wire("test", self.wire())
         for change in ({"max_output_tokens": None}, {"max_output_tokens": 101}, {"max_output_tokens": True}):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                policy.validate_wire("test", self.wire(**change), 256)
+                policy.validate_wire("test", self.wire(**change))
 
     def test_gateway_retries_and_fallbacks_are_not_reserved(self):
         policy = budget()
         for change in ({"num_retries": 1}, {"disable_fallbacks": False}, {"num_retries": None}):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                policy.validate_wire("test", self.wire(**change), 256)
+                policy.validate_wire("test", self.wire(**change))
+
+    def test_standing_budget_does_not_cap_response_request_bytes(self):
+        policy = budget()
+        huge = self.wire(input=[{"role": "user", "content": [
+            {"type": "input_text", "text": "x" * (256 * 1024)}]}])
+        policy.validate_wire("test", huge)
+        without_bound = InferenceBudget.model_validate({
+            "output_limit": 100, "max_input_tokens": 1024,
+            "max_cost_usd": Decimal("0.001"),
+            "tariffs": ({"alias": "test", "input_usd_per_million": Decimal("0.5"),
+                         "output_usd_per_million": Decimal(1)},),
+        })
+        self.assertIsNone(without_bound.request_bytes)
+        without_bound.validate_wire("test", huge)
 
     def test_request_without_a_tariff_is_refused(self):
         with self.assertRaises(ValueError):
-            budget().validate_wire("unpriced", self.wire(), 256)
+            budget().validate_wire("unpriced", self.wire())
 
     def test_digest_binds_the_tariff_and_ceiling(self):
         policy = budget()
@@ -960,6 +980,65 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
             INFERENCE_ACTIVITY.reset(token)
         self.assertEqual(response.status_code, 409)
         self.assertEqual(activity.admission_error.basis, "standing_budget")
+
+    async def test_broker_basis_header_is_coerced_to_a_known_category(self):
+        class DeniedBroker(httpx.AsyncBaseTransport):
+            def __init__(self, basis):
+                self.basis = basis
+
+            async def handle_async_request(self, request):
+                return httpx.Response(
+                    409, request=request,
+                    headers={
+                        "x-taskonaut-inference-denied": "1",
+                        "x-taskonaut-inference-basis": self.basis,
+                    },
+                )
+
+        self.database.product_inference = SimpleNamespace(
+            remote=True, proxy_request=lambda request, capture: request,
+        )
+        for header, expected in (
+            ("graph_model_steps", "graph_model_steps"),
+            ("provider_quota", "other"),
+        ):
+            with self.subTest(header=header):
+                activity = InferenceActivity(self.database, self.scope, "split", logical_identity="split")
+                token = INFERENCE_ACTIVITY.set(activity)
+                try:
+                    response = await InferenceUsageTransport(
+                        DeniedBroker(header), require_admission=True,
+                    ).handle_async_request(httpx.Request(
+                        "POST", "https://example.invalid/responses", json={"model": "test"},
+                    ))
+                finally:
+                    INFERENCE_ACTIVITY.reset(token)
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(activity.admission_error.basis, expected)
+
+    async def test_graph_allowance_refusal_keeps_its_finite_basis(self):
+        from taskonaut.agent_graph_service import GraphBudgetExceeded
+
+        self.database.graphs = SimpleNamespace(
+            admit_inference=AsyncMock(side_effect=[
+                GraphBudgetExceeded(
+                    "The finite graph dispatch allowance is exhausted.", resource="model_steps",
+                ),
+                GraphBudgetExceeded("The finite graph deadline is exhausted."),
+            ]),
+            exhaust=AsyncMock(),
+        )
+        self.scope.graph = SimpleNamespace(
+            run_id="turn", invocation_id=None, visit=1, manifest_digest="b" * 64,
+            graph=SimpleNamespace(revision=1), node_id="node", policy_digest="c" * 64,
+            selection=None,
+        )
+        self.scope.authority_id = None
+        for identity, basis in (("graph-refused", "graph_model_steps"), ("graph-other", "other")):
+            with self.subTest(basis=basis), self.assertRaises(InferenceAdmissionError) as caught:
+                await self.admit(identity)
+            self.assertEqual(caught.exception.basis, basis)
+        self.assertEqual(self.database.graphs.exhaust.await_count, 2)
 
     async def test_amended_budget_keeps_failed_reservation_and_refuses_second_worst_case(self):
         amended_budget = operating_budget(max_input_tokens=524288, request_bytes=131072,

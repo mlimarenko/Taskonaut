@@ -13,6 +13,7 @@ const model: ModelDescriptor = {
   alias: "gpt-5",
   provider: "openai",
   protocol: "responses",
+  selectable: true,
   supported_efforts: ["low", "medium", "high"],
   default_effort: "medium",
 }

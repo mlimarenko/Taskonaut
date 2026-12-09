@@ -42,6 +42,7 @@ with workflow.unsafe.imports_passed_through():
     from temporalio.exceptions import ApplicationError, WorkflowAlreadyStartedError
     from temporalio.service import RPCError, RPCStatusCode
 
+    from .agent_graph_contracts import GraphPinnedRevision
     from .contracts import RunScope
     from .models import Effect, Message, Session, Turn, User, now
     from .product_automation_context_models import ProductAutomationExecutionContext as ExecutionContext
@@ -258,6 +259,9 @@ class ProductAutomationPreview(BaseModel):
     migration_changes: list[str]
     capabilities: ProductAutomationCapabilities
     schedule: ProductAutomationSchedule | None = None
+    # The exact saved graph pin's entry metadata from this automation's own
+    # authorized context; a hidden catalog row stays editable and runnable.
+    pinned_graph: GraphPinnedRevision | None = None
 
 
 class ProductAutomationHistoryEntry(BaseModel):
@@ -509,7 +513,9 @@ class ProductAutomationService:
         if len(definition.prompt) > 500_000:
             result.append("prompt_exceeds_native_limit")
         try:
-            await self.graph_configuration(db, row["owner_id"], definition)
+            await self.graph_configuration(
+                db, row["owner_id"], definition, selection_source="retained",
+            )
         except (HTTPException, PermissionError, ValueError):
             result.append("published_graph_requires_explicit_owner_configuration")
         if await self._old_active(db, row["id"]):
@@ -523,6 +529,18 @@ class ProductAutomationService:
                 if not used and (timing.run_at is None or timing.run_at <= datetime.now(UTC)):
                     result.append(f"once_requires_future_time:{trigger.id}")
         return result
+
+    @staticmethod
+    def _selection_source(
+        action: Action, definition: Definition, previous: Definition,
+    ) -> Literal["new", "retained"]:
+        """Retain only an edit that keeps this automation's exact graph and choice."""
+        if (
+            action == "update" and definition.graph == previous.graph
+            and definition.selection == previous.selection
+        ):
+            return "retained"
+        return "new"
 
     def normalize_definition(self, definition: Definition, previous: Definition | None = None) -> Definition:
         """Preserve the canonical save contract without provider-name choices."""
@@ -540,7 +558,10 @@ class ProductAutomationService:
                     raise HTTPException(422, "Choose a future date and time for a one-time trigger.")
         return result
 
-    async def graph_configuration(self, db: AsyncSession, owner_id: str, definition: Definition) -> None:
+    async def graph_configuration(
+        self, db: AsyncSession, owner_id: str, definition: Definition, *,
+        selection_source: Literal["new", "retained"],
+    ) -> None:
         if definition.graph is None or definition.model:
             raise HTTPException(409, "This historical schedule requires an explicit graph configuration update before activation.")
         owner = await db.get(User, owner_id, populate_existing=True)
@@ -548,7 +569,7 @@ class ProductAutomationService:
             raise HTTPException(403, "The schedule owner is unavailable.")
         from .agent_graph_contracts import AgentGraphDefinition
 
-        revision = await self.database.graphs.available(db, definition.graph)
+        revision = await self.database.graphs.executable(db, definition.graph)
         manifest = AgentGraphDefinition.model_validate_json(revision.definition)
         if not manifest.entries:
             if any(trigger.event and trigger.event.webhook_mapping is not None for trigger in definition.triggers):
@@ -557,7 +578,7 @@ class ProductAutomationService:
             # recorded session behavior.
             await self.database.graphs.resolve(
                 db, owner, definition.session_id or "", definition.graph, definition.selection,
-                verify_trigger_inputs=True,
+                selection_source=selection_source, verify_trigger_inputs=True,
             )
             return
         for trigger in definition.triggers:
@@ -567,6 +588,7 @@ class ProductAutomationService:
                 await self.database.graphs.resolve(
                     db, owner, definition.session_id or "", definition.graph, definition.selection,
                     entry_source="schedule", entry_schedule=trigger.schedule, verify_trigger_inputs=True,
+                    selection_source=selection_source,
                 )
                 continue
             declared = [
@@ -582,6 +604,7 @@ class ProductAutomationService:
                     db, owner, definition.session_id or "", definition.graph, definition.selection,
                     entry_source="event", entry_connections=(entry.connection_id,) if entry.connection_id else (),
                     entry_event=trigger.event, verify_trigger_inputs=True,
+                    selection_source=selection_source,
                 )
 
     @staticmethod
@@ -676,7 +699,11 @@ class ProductAutomationService:
     async def _execution_context(
         self, db: AsyncSession, binding: Binding, principal: Any, definition: Definition,
     ) -> tuple[list[str], dict]:
-        await self.graph_configuration(db, binding.owner_id, definition)
+        await self.graph_configuration(
+            db, binding.owner_id, definition, selection_source="retained",
+        )
+        if definition.graph is not None:
+            await self.database.graphs.retain(db, definition.graph)
         saved = await db.get(ExecutionContext, (binding.id, binding.generation))
         if saved is None:
             raise HTTPException(409, "Execution selections require explicit owner reauthorization.")
@@ -862,6 +889,10 @@ class ProductAutomationService:
             binding = await db.get(Binding, identity)
             blockers = await self.blockers(db, row, definition, principal=principal) if owner else ["owner_action_required"]
             schedule = await self._schedule_view(db, row, definition, binding, principal, limit=occurrences)
+            pinned_graph = (
+                await self.database.graphs.executable_pinned_revision(db, definition.graph)
+                if definition.graph is not None else None
+            )
             result = {
                 "id": identity, "owner_id": row["owner_id"], "revision": row["revision"],
                 "definition": definition.model_dump(mode="json"), "legacy_paused": bool(row["paused"]),
@@ -873,6 +904,7 @@ class ProductAutomationService:
                 "legacy_fence": "pause_and_revision_plus_native_harness_marker",
                 "migration_changes": ["pause_legacy", "set_native_harness", "capture_current_owner_grant"],
                 "schedule": schedule,
+                "pinned_graph": pinned_graph.model_dump(mode="json") if pinned_graph is not None else None,
                 "capabilities": {
                     "update": owner, "migrate": not blockers and (
                         binding is None or binding.sync_state == "blocked" or binding.state == "deleted"
@@ -1335,12 +1367,12 @@ class ProductAutomationService:
                     definition = identified or _definition(row)
                 assert identity is not None
                 binding = await db.get(Binding, identity)
-                previous_harness = _definition(row).harness
+                previous = _definition(row)
                 if action == "update":
                     if not isinstance(body, Save):
                         raise HTTPException(422, "An update requires a complete definition.")
                     definition = identified or self.normalize_definition(Definition.model_validate(body.definition.model_dump()), definition)
-                    definition.harness = CORE_IDENTITY if binding else previous_harness
+                    definition.harness = CORE_IDENTITY if binding else previous.harness
                     if self.events is not None:
                         await self.events.remove_receivers(db, identity, definition)
                 if action in {"migrate", "enable"}:
@@ -1366,7 +1398,15 @@ class ProductAutomationService:
                 if action in {"create", "update"} and definition.session_id:
                     await self.database.automation_session(db, principal.id, definition.session_id)
                 if action in {"create", "update"}:
-                    await self.graph_configuration(db, principal.id, definition)
+                    await self.graph_configuration(
+                        db, principal.id, definition,
+                        selection_source=self._selection_source(action, definition, previous),
+                    )
+                    if definition.graph is not None:
+                        await self.database.graphs.require_catalog_choice(
+                            db, definition.graph, saved=previous.graph if action == "update" else None,
+                        )
+                        await self.database.graphs.retain(db, definition.graph)
                 revision = row["revision"] + (action != "create")
                 if action != "create":
                     await db.execute(text(
@@ -1400,7 +1440,7 @@ class ProductAutomationService:
                     "id": identity, "revision": revision, "outcome": "saved",
                     "legacy_paused": True, "native_state": binding.state if binding else "not_migrated",
                     "sync_state": "pending" if binding else "not_migrated",
-                    "previous_harness": previous_harness if action == "migrate" else None,
+                    "previous_harness": previous.harness if action == "migrate" else None,
                 }
                 db.add(Operation(
                     owner_id=principal.id, operation_scope=operation_scope, request_key=body.request_key,

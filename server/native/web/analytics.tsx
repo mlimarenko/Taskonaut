@@ -7,6 +7,7 @@ import { getBillingReport, getSettingsPerformance, getSettingsUsage } from "./ge
 import type { BillingReport } from "./generated/api"
 import { AnalyticsChart, AnalyticsDatePicker, AnalyticsLegend, AnalyticsMetrics, ReportTable } from "./analytics-shared"
 import { StartupPerformance } from "./performance"
+import { ProcessExplorer } from "./process-explorer"
 import { timingReason, timingSource } from "./performance-labels"
 import { presetAnalyticsRange } from "./analytics-dates"
 import type { AnalyticsRange } from "./analytics-dates"
@@ -430,7 +431,10 @@ export function AnalyticsPage({ kind, productMode, headingRef }: { kind: ReportK
       {resource.error ? <div className="ns-empty" role="alert"><h2>{t("usage.loadFailed")}</h2><p>{localizedError(resource.error)}</p><Button variant="outline" onClick={refresh}>{t("usage.retry")}</Button></div>
         : !resource.data ? <p className="analytics-status" role="status">{t("usage.loading")}</p> : <>
           {resource.billing?.scope === "organization" && resource.billing.standing_budget && <StandingBudget budget={resource.billing.standing_budget} />}
-          {kind === "performance" ? <PerformanceReport data={resource.data} empty={emptyReport} filtered={filtersActive} /> : view === "overall" ? <OverallReport data={resource.data} /> : view === "users" ? <UsersReport data={resource.data} search={search} onSearch={setSearch} sort={userSort} onSort={setUserSort} /> : <UsageHistory data={resource.data} exportUrl={exportUrl} />}
+          {kind === "performance" ? <>
+            <PerformanceReport data={resource.data} empty={emptyReport} filtered={filtersActive} />
+            {!emptyReport && <ProcessExplorer range={range} filters={filters} revision={revision} />}
+          </> : view === "overall" ? <OverallReport data={resource.data} /> : view === "users" ? <UsersReport data={resource.data} search={search} onSearch={setSearch} sort={userSort} onSort={setUserSort} /> : <UsageHistory data={resource.data} exportUrl={exportUrl} />}
           {kind === "performance" ? !emptyReport && <section className="analytics-section"><h2>{t("usage.turns")}</h2><TurnTable data={resource.data} performance offset={offset} onOffset={setOffset} loading={resource.loading} /></section>
             : view === "history" && <details className="analytics-breakdown"><summary>{t(resource.data.capabilities?.unified_billing ? "usage.turnDetails" : "usage.turns")}</summary><Button asChild variant="ghost" size="sm"><a href={exportUrl("turns")} download><Download size={14} />{t("usage.exportTurnsCsv")}</a></Button><TurnTable data={resource.data} performance={false} offset={offset} onOffset={setOffset} loading={resource.loading} /></details>}
           {(kind !== "usage" || view !== "users") && <details className="analytics-methodology"><summary>{t("usage.aboutData")}</summary>

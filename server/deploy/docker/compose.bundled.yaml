@@ -1,0 +1,70 @@
+# Bundled PostgreSQL and S3-compatible object storage for a self-contained
+# installation. The configuration helper generates both passwords, stores them
+# in .env and appends this file after compose.yaml and compose.temporal.yaml.
+services:
+  setup:
+    depends_on:
+      app-db:
+        condition: service_healthy
+      object-storage-init:
+        condition: service_completed_successfully
+  app-db:
+    image: postgres:19-alpine@sha256:8e81a484097154610d0b72f2fd1b70e1f8c31fd6b743b6d0da8b2a8c1ab2ea1d
+    environment:
+      POSTGRES_USER: taskonaut
+      POSTGRES_PASSWORD: ${TASKONAUT_DATABASE_PASSWORD:?The bundled database password is missing from the configuration}
+      POSTGRES_DB: taskonaut
+    volumes:
+      - app-db-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskonaut -d taskonaut"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+    restart: unless-stopped
+    stop_grace_period: 60s
+  object-storage:
+    image: versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158
+    environment:
+      ROOT_ACCESS_KEY: taskonaut
+      ROOT_SECRET_KEY: ${TASKONAUT_OBJECT_STORAGE_PASSWORD:?The bundled object storage password is missing from the configuration}
+      VGW_BACKEND: posix
+      VGW_BACKEND_ARGS: /data/s3
+      VGW_PORT: ":7070"
+      VGW_IAM_DIR: /data/iam
+      VGW_VERSIONING_DIR: /data/versioning
+    volumes:
+      - object-storage-data:/data/s3
+      - object-storage-iam:/data/iam
+      - object-storage-versioning:/data/versioning
+    restart: unless-stopped
+    stop_grace_period: 60s
+  object-storage-init:
+    image: amazon/aws-cli:2.43.5@sha256:3919b7efc68a94246b3b602a2dfb80ebfe4335374bce8132ba2f5fea6892e184
+    environment:
+      AWS_ACCESS_KEY_ID: taskonaut
+      AWS_SECRET_ACCESS_KEY: ${TASKONAUT_OBJECT_STORAGE_PASSWORD:?The bundled object storage password is missing from the configuration}
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: "true"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        attempt=0
+        until aws --endpoint-url http://object-storage:7070 s3api head-bucket --bucket taskonaut >/dev/null 2>&1; do
+          attempt=$$((attempt + 1))
+          if [ "$$attempt" -ge 60 ]; then
+            printf '%s\n' 'Object storage did not become ready.' >&2
+            exit 1
+          fi
+          aws --endpoint-url http://object-storage:7070 s3api create-bucket --bucket taskonaut >/dev/null 2>&1 || true
+          sleep 2
+        done
+    depends_on:
+      object-storage:
+        condition: service_started
+    restart: "no"
+volumes:
+  app-db-data:
+  object-storage-data:
+  object-storage-iam:
+  object-storage-versioning:

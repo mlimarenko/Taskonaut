@@ -150,6 +150,13 @@ class PlanEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return {row["node_id"]: row for row in response.json()["nodes"]}
 
+    def assert_authoring_error(self, response, message):
+        self.assertEqual(response.status_code, 422)
+        error, = response.json()["detail"]
+        self.assertEqual(error["loc"], ["body"])
+        self.assertEqual(error["type"], "graph_authoring_rule")
+        self.assertIn(message, error["msg"])
+
     async def test_selected_outcome_activates_targets_and_needs_wait(self):
         rows = self.rows(await self.plan(branching_graph()))
         self.assertEqual((rows["start"]["state"], rows["start"]["wave"]), ("planned", 1))
@@ -210,14 +217,11 @@ class PlanEndpointTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plan_rejects_unknown_entry_outcome_and_node(self):
         unknown_entry = await self.plan(fan_graph(), entry="missing")
-        self.assertEqual(unknown_entry.status_code, 422)
-        self.assertIn("unknown node 'missing'", unknown_entry.json()["detail"])
+        self.assert_authoring_error(unknown_entry, "unknown node 'missing'")
         unknown_outcome = await self.plan(fan_graph(), outcomes={"start": "absent"})
-        self.assertEqual(unknown_outcome.status_code, 422)
-        self.assertIn("has no outcome 'absent'", unknown_outcome.json()["detail"])
+        self.assert_authoring_error(unknown_outcome, "has no outcome 'absent'")
         unknown_node = await self.plan(fan_graph(), outcomes={"absent": "done"})
-        self.assertEqual(unknown_node.status_code, 422)
-        self.assertIn("unknown nodes: absent", unknown_node.json()["detail"])
+        self.assert_authoring_error(unknown_node, "unknown nodes: absent")
 
     async def test_historical_cycle_loads_but_plan_reports_the_cycle(self):
         historical = serial_cycle_graph()
@@ -229,8 +233,7 @@ class PlanEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("needs", historical)
 
         response = await self.plan(historical)
-        self.assertEqual(response.status_code, 422)
-        self.assertIn("Graph contains a cycle: 'start' -> 'loop' -> 'start'", response.json()["detail"])
+        self.assert_authoring_error(response, "Graph contains a cycle: 'start' -> 'loop' -> 'start'")
 
     async def test_plan_is_admin_only_and_reuses_validation_fences(self):
         self.actor.role = "member"

@@ -18,7 +18,7 @@ test("a readable shared session has its own rail placement instead of disappeari
   assert.equal(sessionPlacement(row({ created_by_me: true }), [], "me").kind, "recent")
   assert.equal(sessionPlacement(row({ participated: true }), [], "me").kind, "participated")
   assert.equal(sessionPlacement(row(), [], "me").kind, "shared")
-  assert.equal(sessionPlacement(row(), [], "me").label, "Shared with you")
+  assert.equal(sessionPlacement(row(), [], "me").label, "Shared")
   assert.equal(sessionPlacement(row({ pinned: true }), [], "me").kind, "pinned")
   // A readable shared row is listed but never becomes a drag source.
   assert.equal(movableSession(row({ can_manage: false })), false)

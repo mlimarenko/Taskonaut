@@ -1,4 +1,4 @@
-"""Best-effort internal API errors sent to an explicitly configured mesh origin."""
+"""Best-effort internal API errors sent to an explicitly configured Sentry origin."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,8 +18,9 @@ from dns.exception import DNSException
 from opentelemetry import trace
 
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-_MESH_ORIGIN = re.compile(
-    rf"http://(?P<host>{_DNS_LABEL}\.{_DNS_LABEL}\.svc(?:\.cluster\.local)?):(?P<port>[1-9][0-9]{{0,4}})"
+_ORIGIN = re.compile(
+    rf"(?P<scheme>https?)://(?P<host>{_DNS_LABEL}(?:\.{_DNS_LABEL})*)"
+    rf"(?::(?P<port>[1-9][0-9]{{0,4}}))?"
 )
 _MAX_DSN_BYTES = 2048
 _QUEUE_CAPACITY = 16
@@ -28,11 +30,15 @@ _SEND_INTERVAL = 1.0
 
 @dataclass(frozen=True)
 class ApiErrorReporting:
-    mesh_origin: str
+    origin: str
     dsn_file: Path
     release: str
     environment: str
     service: str
+
+
+def _default_port(scheme: str) -> int:
+    return 443 if scheme == "https" else 80
 
 
 @dataclass(frozen=True)
@@ -63,9 +69,10 @@ def _read_dsn(path: Path) -> str:
 
 class ApiErrorReporter:
     def __init__(
-        self, host: str, port: int, project: str, key: str, *,
+        self, scheme: str, host: str, port: int, project: str, key: str, *,
         release: str, environment: str, service: str,
     ):
+        self._scheme = scheme
         self._host = host
         self._port = port
         self._project = project
@@ -73,12 +80,18 @@ class ApiErrorReporter:
         self._release = release
         self._environment = environment
         self._service = service
+        self._tls = ssl.create_default_context() if scheme == "https" else None
         self._queue: asyncio.Queue[_TraceContext] = asyncio.Queue(_QUEUE_CAPACITY)
 
     @classmethod
     def from_settings(cls, settings: ApiErrorReporting) -> ApiErrorReporter | None:
-        origin = _MESH_ORIGIN.fullmatch(settings.mesh_origin)
-        if origin is None or not 1 <= (port := int(origin["port"])) <= 65535:
+        origin = _ORIGIN.fullmatch(settings.origin)
+        if origin is None:
+            return None
+
+        scheme = origin["scheme"]
+        port = int(origin["port"] or _default_port(scheme))
+        if not 1 <= port <= 65535:
             return None
 
         host = origin["host"]
@@ -86,13 +99,23 @@ class ApiErrorReporter:
             dsn = _read_dsn(settings.dsn_file)
         except (OSError, UnicodeError, ValueError):
             return None
-        match = re.fullmatch(rf"http://([A-Za-z0-9_-]{{1,128}})@{re.escape(host)}:{port}/([1-9][0-9]{{0,19}})", dsn)
-        if match is None:
-            return None
-        return cls(
-            host, port, match[2], match[1],
-            release=settings.release, environment=settings.environment, service=settings.service,
+        match = re.fullmatch(
+            rf"(?P<scheme>https?)://(?P<key>[A-Za-z0-9_-]{{1,128}})@{re.escape(host)}"
+            rf"(?::(?P<port>[1-9][0-9]{{0,4}}))?/(?P<project>[1-9][0-9]{{0,19}})",
+            dsn,
         )
+        if match is None or match["scheme"] != scheme:
+            return None
+        dsn_port = int(match["port"] or _default_port(match["scheme"]))
+        if not 1 <= dsn_port <= 65535 or dsn_port != port:
+            return None
+        try:
+            return cls(
+                scheme, host, port, match["project"], match["key"],
+                release=settings.release, environment=settings.environment, service=settings.service,
+            )
+        except OSError:
+            return None
 
     def record(self) -> None:
         context = _active_trace()
@@ -135,9 +158,13 @@ class ApiErrorReporter:
         ))
         # Send one fixed HTTP request through the sidecar. Remote headers, reason
         # phrases and bodies never reach an HTTP client's diagnostics.
+        authority = (
+            self._host if self._port == _default_port(self._scheme)
+            else f"{self._host}:{self._port}"
+        )
         head = (
             f"POST /api/{self._project}/envelope/ HTTP/1.1\r\n"
-            f"Host: {self._host}:{self._port}\r\n"
+            f"Host: {authority}\r\n"
             "Content-Type: application/x-sentry-envelope\r\n"
             f"Content-Length: {len(body)}\r\n"
             f"X-Sentry-Auth: Sentry sentry_version=7, sentry_key={self._key}\r\n"
@@ -150,6 +177,7 @@ class ApiErrorReporter:
             try:
                 reader, writer = await asyncio.open_connection(
                     address, self._port, family=family, flags=socket.AI_NUMERICHOST, limit=1024,
+                    **({"ssl": self._tls, "server_hostname": self._host} if self._tls else {}),
                 )
                 break
             except OSError:

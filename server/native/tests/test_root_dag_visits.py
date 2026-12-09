@@ -36,6 +36,10 @@ from taskonaut.graph_frontier import GraphFrontier, GraphTerminalReceipt
 from taskonaut.history_handoff import HistoryLimits
 from taskonaut.live_events import PUBLIC_TOPIC
 from taskonaut.model_catalog import ModelSelection
+from taskonaut.product_continuation_errors import (
+    GRAPH_MODEL_STEPS_EXHAUSTED_TYPE,
+    INFERENCE_GRAPH_MODEL_STEPS_MESSAGE,
+)
 from taskonaut.product_drain import DrainDecision
 from taskonaut.workflow import TurnWorkflow
 
@@ -387,6 +391,34 @@ class RootVisitUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([ordinal for _id, ordinal in harness.started], [1])
         self.assertEqual(len(harness.failed), 1)
         self.assertEqual(harness.saved, [])
+
+    async def test_failed_child_reports_its_finite_graph_allowance(self):
+        harness = CoordinatorHarness("turn")
+
+        async def start(*args, **kwargs):
+            ordinal = kwargs["args"][3]
+            harness.started.append((kwargs["id"], ordinal))
+            failure = child_failure()
+            failure.__cause__ = ApplicationError(
+                "Product inference admission refused; no new model request was dispatched.",
+                type=GRAPH_MODEL_STEPS_EXHAUSTED_TYPE, non_retryable=True,
+            )
+            return FakeHandle(error=failure)
+
+        async def wait(tasks, *, return_when):
+            return list(tasks), set()
+
+        harness.start = start
+        harness.wait = wait
+        harness.frontiers = [
+            GraphFrontier(ready_visits=(1,), status="active"),
+            GraphFrontier(ready_visits=(1,), status="active"),  # never settled
+        ]
+        result = await harness.run()
+
+        self.assertEqual(result, {"turn_id": "turn", "status": "failed"})
+        self.assertEqual(len(harness.failed), 1)
+        self.assertEqual(harness.failed[0][1], INFERENCE_GRAPH_MODEL_STEPS_MESSAGE)
 
     async def test_two_terminal_leaves_settle_once_in_either_completion_order(self):
         async def run(order: tuple[int, ...]) -> tuple[str, str, "CoordinatorHarness"]:

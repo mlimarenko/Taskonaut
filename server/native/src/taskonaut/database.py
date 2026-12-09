@@ -480,7 +480,7 @@ class Database:
         model = body.model or ""
         if body.model is not None:
             try:
-                self.settings.authorize_model(model, actor.role)
+                self.settings.authorize_model(model, actor.role).require_selectable()
             except ValueError as error:
                 raise HTTPException(422, str(error)) from error
             except PermissionError as error:
@@ -634,6 +634,7 @@ class Database:
         entry_event: Any = None,
         chat_launch: bool = False,
         trusted_graph: bool = False,
+        selection_is_retained: bool = False,
     ) -> Turn:
         admitted_at = now()
         body.validate_event(actor.id)
@@ -656,8 +657,10 @@ class Database:
                 entry_schedule=entry_schedule, entry_event=entry_event,
                 chat_launch=chat_launch,
                 trusted_graph=trusted_graph,
+                selection_is_retained=selection_is_retained,
             )
-        if swarm_generated or automation_generated or delegated_authority is not None or acceptance_submission_id is not None or trusted_graph:
+        if (swarm_generated or automation_generated or delegated_authority is not None
+                or acceptance_submission_id is not None or trusted_graph or selection_is_retained):
             raise ValueError("Generated input requires its admission transaction.")
         try:
             return await self._submit(
@@ -693,6 +696,7 @@ class Database:
         entry_event: Any = None,
         chat_launch: bool = False,
         trusted_graph: bool = False,
+        selection_is_retained: bool = False,
     ) -> Turn:
         if db is None and not swarm_generated and not automation_generated and delegated_authority is None:
             await self.prefetch_session_audiences(actor, [session_id])
@@ -801,7 +805,7 @@ class Database:
                     and body.graph is None and body.selection is None
                 ) else None
                 if pending_pin is not None:
-                    revision = await self.graphs.published(transaction, GraphReference(
+                    revision = await self.graphs.retained(transaction, GraphReference(
                         id=pending_pin.graph_id, revision=pending_pin.revision,
                     ))
                     manifest = AgentGraphDefinition.model_validate_json(pending_pin.manifest)
@@ -810,11 +814,16 @@ class Database:
                 else:
                     # A retained launch already owns its model, including no override.
                     session_hint = None if instance is not None or swarm_generated else session_id
+                    retained_selection = (
+                        selection_is_retained or instance is not None or swarm_generated
+                        or automation_generated or delegated_authority is not None
+                    )
                     revision, manifest, entry_node_id = await self.graphs.resolve(
                         transaction, actor, session_hint, requested_graph, requested_model,
                         entry_source=entry_source, entry_connections=entry_connections,
                         entry_schedule=entry_schedule, entry_event=entry_event,
                         trusted=trusted_graph,
+                        selection_source="retained" if retained_selection else "chat",
                     )
                 model = manifest.record_model(self.settings.default_model, entry_node_id)
                 member = await transaction.get(SwarmMember, session_id) if mission is not None else None
@@ -948,8 +957,10 @@ class Database:
                     transaction, turn, revision, manifest, grants=grants, context=context,
                     entry_node_id=entry_node_id,
                     trusted=trusted_graph,
-                    web_launch=(dialog and body.reply_to is None
-                                and not getattr(getattr(actor, "product_principal", None), "machine", False)),
+                    web_launch=(dialog and body.reply_to is None and (
+                        getattr(actor, "product_principal", None) is None
+                        or actor.product_principal.individual
+                    )),
                 )
                 if dialog and instance is None:
                     from .agent_graph_contracts import GraphReference
@@ -1112,17 +1123,16 @@ class Database:
             cast(Any, actor).product_grant = grant
             if graph is None:
                 raise HTTPException(409, "The saved schedule has no published graph; explicitly update its configuration.")
-            _, manifest, entry_node_id = await self.graphs.resolve(
+            await self.graphs.resolve(
                 db, actor, session_id or "", graph, selection,
                 entry_source=entry_source, entry_connections=entry_connections,
-                entry_schedule=entry_schedule, entry_event=entry_event,
+                entry_schedule=entry_schedule, entry_event=entry_event, selection_source="retained",
             )
-            model = manifest.record_model(self.settings.default_model, entry_node_id)
             if session_id:
                 session = await self.automation_session(db, actor.id, session_id)
             else:
                 session = await self.create_session(actor, NewSession(
-                    title=title, model=model, visibility="shared",
+                    title=title, visibility="shared",
                 ), db=db)
                 session.surface = "automation"
             turn = await self.submit(actor, session.id, NewMessage(
@@ -1546,7 +1556,7 @@ class Database:
                 ):
                     conversation = self.security.unseal(session.conversation).decode()
                 elif session.conversation:
-                    conversation = await self.public_conversation(db, turn, scope)
+                    conversation = await self.public_conversation(db, turn, scope, include_attachments=True)
             turn.status = "running"
             turn.accepted_at = turn.accepted_at or now()
             session.status = "running"
@@ -1636,7 +1646,9 @@ class Database:
             guidance_input_id=None,
         )
 
-    async def public_conversation(self, db: AsyncSession, turn: Turn, scope: RunScope) -> str | None:
+    async def public_conversation(
+        self, db: AsyncSession, turn: Turn, scope: RunScope, *, include_attachments: bool,
+    ) -> str | None:
         """Project published chat context, never another native run's private history."""
         from .message_sources import public_messages
 
@@ -1657,7 +1669,7 @@ class Database:
             else:
                 history.append(ModelRequest(parts=[UserPromptPart(
                     content=f"Earlier public message by {message.author_id}:\n{content}",
-                )], metadata={"taskonaut_public_turn": message.turn_id}))
+                )], metadata={"taskonaut_public_turn": message.turn_id} if include_attachments else None))
         return ConversationTypeAdapter.dump_json(Conversation(
             messages=history, conversation_id=scope.conversation_id,
         )).decode()
@@ -1881,6 +1893,7 @@ class Database:
                 Turn.status.in_(["queued", "starting", "running", "waiting", "steering",
                                  "signal_sent", "accepted"]),
             ).values(status="stopped", finished_at=now()))
+            await settle_failed_action_attempts(db, session_id)
             # Keep ownership until execution/cleanup acknowledges Stop; don't admit competing work.
             return workflow_id
 
@@ -1977,6 +1990,15 @@ class Database:
             assert session is not None
             if session.deleted:
                 return
+            descendants = {session_id}
+            for _ in range(8):
+                children = set(await db.scalars(select(DelegatedSession.session_id).where(
+                    DelegatedSession.parent_session_id.in_(descendants),
+                    DelegatedSession.session_id.not_in(descendants),
+                )))
+                if not children:
+                    break
+                descendants |= children
             if mission is not None:
                 await self.swarms.stop_in(
                     db, mission, "attention", "A team conversation was deleted. Restore it before resuming.",
@@ -1989,10 +2011,23 @@ class Database:
             # An answer already being saved retains its confirmed outcome.
             if session.status != "saving":
                 session.status = "stopped"
+            for child_id in sorted(descendants - {session_id}):
+                child = await db.get(Session, child_id, populate_existing=True)
+                if child is None or child.deleted:
+                    continue
+                child.deleted = True
+                child.updated_at = now()
+                if child.status != "saving":
+                    child.status = "stopped"
+                child_goal = await db.get(Goal, child_id, populate_existing=True)
+                if child_goal is not None and child_goal.status == "active":
+                    self.goals.change(child_goal, "paused", "The parent conversation was deleted.")
             await db.execute(update(Turn).where(
-                Turn.session_id == session_id,
+                Turn.session_id.in_(sorted(descendants)),
                 Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
             ).values(status="stopped", finished_at=now()))
+            for descendant_id in sorted(descendants):
+                await settle_failed_action_attempts(db, descendant_id)
 
     async def restore_session(self, actor: User, session_id: str) -> None:
         await self.prefetch_session_audiences(actor, [session_id], deleted=True)

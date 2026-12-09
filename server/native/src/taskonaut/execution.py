@@ -29,6 +29,7 @@ from .contracts import (
 from .database import Database
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
 from .performance import computer_timing
+from .product_continuation_errors import admission_error_type
 from .telemetry import activity_attributes
 
 DECISION_ACTIVITY = "taskonaut_execute_decision_node_v1"
@@ -515,14 +516,10 @@ class AuthorizedActivity(ActivityInboundInterceptor):
                 return result
         except Exception as error:
             if usage.admission_error is not None:
-                basis = getattr(usage.admission_error, "basis", "other")
-                error_type = (
-                    "TaskonautInferenceBudgetExhausted"
-                    if basis == "standing_budget" else "TaskonautInferenceAdmissionDenied"
-                )
                 raise ApplicationError(
                     "Product inference admission refused; no new model request was dispatched.",
-                    type=error_type, non_retryable=True,
+                    type=admission_error_type(getattr(usage.admission_error, "basis", "other")),
+                    non_retryable=True,
                 ) from error
             raise
         finally:

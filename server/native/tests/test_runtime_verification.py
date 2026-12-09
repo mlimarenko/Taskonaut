@@ -35,6 +35,7 @@ from taskonaut.delegation import DelegationService
 from taskonaut.delegation_models import DelegatedSession, DelegatedTurn
 from taskonaut.deployment_config import InstallationError
 from taskonaut.goal_models import Goal, GoalTurn
+from taskonaut.inference_routes import InferenceRoute
 from taskonaut.models import Artifact, Base, Session, Turn, User
 from taskonaut.runtime_verification import context, receipt
 from taskonaut.runtime_verification_contracts import OperatorRuntimeObservation, SelfRuntimeBinding
@@ -62,8 +63,12 @@ class RuntimeVerificationTests(unittest.IsolatedAsyncioTestCase):
             probe_artifact_id=self.artifact_id, expected_bytes=len(self.content),
             expected_sha256=hashlib.sha256(self.content).hexdigest(),
         )
-        settings = Settings(_env_file=None, data_dir=self.directory, product_mode="standalone",
-                            self_runtime_binding=self.binding)
+        settings = Settings(
+            _env_file=None, data_dir=self.directory, product_mode="standalone",
+            self_runtime_binding=self.binding, default_model="test",
+            model_routes=[InferenceRoute(alias="test", model="test", transport="litellm")],
+        )
+        settings.provision_models(("test",))
         self.database = Database(settings, Security(Fernet.generate_key()))
         self.addAsyncCleanup(self.database.engine.dispose)
         self.service = AcceptanceService(self.database)
@@ -132,9 +137,6 @@ class RuntimeVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.check_patch = patch.object(self.service, "check", new=check)
         self.check_patch.start()
         self.addCleanup(self.check_patch.stop)
-        model_patch = patch.object(Settings, "authorize_model", return_value=None)
-        model_patch.start()
-        self.addCleanup(model_patch.stop)
         self.live_patch = patch("taskonaut.runtime_operator.current_installation", new=AsyncMock(return_value=self.installation))
         self.live_patch.start()
         self.addCleanup(self.live_patch.stop)

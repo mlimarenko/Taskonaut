@@ -29,7 +29,10 @@ from .inference_wire import MAX_DECISION_REQUEST_BYTES, validate_decision_wire, 
 # 1024 tokens for any non-trivial source change. The request ceiling still
 # bounds every response; the standing cost ceiling is unchanged.
 DEFAULT_OUTPUT_LIMIT = 8192
-MAX_OPERATING_COST_USD = Decimal(10)
+# One owner-approved operating grant may cover up to this ceiling. A new
+# acceptance or a recorded maintenance approval is still required to raise an
+# existing grant; the ceiling itself never widens by restart or amendment alone.
+MAX_OPERATING_COST_USD = Decimal(50)
 
 
 class StandingInferenceBudget(BaseModel):
@@ -70,7 +73,10 @@ class InferenceBudget(BaseModel):
 
     output_limit: int = Field(default=DEFAULT_OUTPUT_LIMIT, ge=1, le=DEFAULT_OUTPUT_LIMIT, strict=True)
     max_input_tokens: int = Field(ge=1024, strict=True)
-    request_bytes: int = Field(ge=1024, le=1024 * 1024, strict=True)
+    # Optional Decisions byte bound. Responses are bounded by the model's own
+    # context window and the graph node's compaction policy, never by a global
+    # request-byte cap. None uses the protocol's Decisions limit.
+    request_bytes: int | None = Field(default=None, ge=1024, le=1024 * 1024, strict=True)
     max_cost_usd: Decimal = Field(gt=0, allow_inf_nan=False)
     # None includes all recorded history. A scoped operating allowance requires
     # its protected grant; its explicit start never advances on restart.
@@ -126,11 +132,9 @@ class InferenceBudget(BaseModel):
             + Decimal(output_tokens) * tariff.output_usd_per_million
         ) / Decimal(1_000_000)
 
-    def validate_wire(self, alias: str, body: dict[str, Any], byte_count: int) -> None:
+    def validate_wire(self, alias: str, body: dict[str, Any]) -> None:
         if self.tariff(alias) is None:
             raise ValueError("This model route has no admitted tariff.")
-        if byte_count > self.request_bytes:
-            raise ValueError("The request exceeds the admitted input bound.")
         validate_wire(body, output_limit=self.output_limit)
         if (
             type(body.get("num_retries")) is not int
@@ -165,7 +169,7 @@ class InferenceBudget(BaseModel):
                 raise ValueError("An output-bound Decisions route needs an output tariff.")
             if type(output_tokens) is not int or not 1 <= output_tokens <= self.output_limit:
                 raise ValueError("The Decisions bound is outside the admitted output ceiling.")
-        if byte_count > min(self.request_bytes, MAX_DECISION_REQUEST_BYTES):
+        if byte_count > min(self.request_bytes or MAX_DECISION_REQUEST_BYTES, MAX_DECISION_REQUEST_BYTES):
             raise ValueError("The Decisions request exceeds the admitted input bound.")
         validate_decision_wire(body, output_tokens=output_tokens)
 
@@ -194,7 +198,8 @@ class OperatingInferenceGrant(BaseModel):
             self.budget.since is None
             or self.budget.since.utcoffset() != timedelta(0)
             or self.budget.max_cost_usd > MAX_OPERATING_COST_USD
-            or self.budget.max_input_tokens < self.budget.request_bytes * 4
+            or (self.budget.request_bytes is not None
+                and self.budget.max_input_tokens < self.budget.request_bytes * 4)
             or not self.budget.tariffs
             or self.budget.digest != self.budget_digest
             or self.predecessor_budget.digest != self.predecessor_digest
@@ -240,15 +245,23 @@ def validate_amendment(previous: OperatingInferenceGrant, amended: OperatingInfe
         or amended.owner_reference != previous.owner_reference
         or amended.acceptance_reference == previous.acceptance_reference
         or amended_budget.since != previous_budget.since
-        or amended_budget.max_cost_usd != previous_budget.max_cost_usd
-        # An owner amendment may raise the per-response output ceiling up to
-        # the hard cap; it may never lower or otherwise rewrite it implicitly.
+        # A new owner acceptance may raise the ceiling up to the hard cap; it
+        # may never lower the ceiling or silently rewrite another protected term.
+        or amended_budget.max_cost_usd < previous_budget.max_cost_usd
         or amended_budget.output_limit < previous_budget.output_limit
         or amended.predecessor_digest != previous.budget_digest
         or amended.predecessor_budget != previous_budget
         or amended_budget.max_input_tokens > previous_budget.max_input_tokens
-        or amended_budget.request_bytes > previous_budget.request_bytes
-        or amended_budget.max_input_tokens < amended_budget.request_bytes * 4
+        or (previous_budget.request_bytes is None) != (amended_budget.request_bytes is None)
+        or (
+            amended_budget.request_bytes is not None
+            and previous_budget.request_bytes is not None
+            and amended_budget.request_bytes > previous_budget.request_bytes
+        )
+        or (
+            amended_budget.request_bytes is not None
+            and amended_budget.max_input_tokens < amended_budget.request_bytes * 4
+        )
         or amended_budget.digest == previous_budget.digest
     ):
         raise ValueError("The operating grant amendment changes protected terms.")

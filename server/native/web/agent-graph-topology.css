@@ -333,14 +333,14 @@
 .agent-graph-node-badge-unvisited {
   color: var(--ui-muted);
 }
-/* Focus ring stays visually distinct from selection (TSK-936). */
+/* Focus ring stays visually distinct from selection. */
 .agent-graph-node:focus-visible {
   outline: 2px solid var(--ui-primary);
   outline-offset: 3px;
   z-index: 5;
 }
 
-/* Route role geometry: distinguishable without color, including forced-colors (TSK-932). */
+/* Route role geometry: distinguishable without color, including forced-colors. */
 .agent-graph-topology .agent-graph-role-start {
   border-inline-start-width: 4px;
   border-inline-start-color: var(--agent-graph-start);
@@ -375,10 +375,17 @@
 }
 
 .agent-graph-node-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
+  display: grid;
+  flex: 1;
+  align-content: center;
+  gap: 3px;
   min-width: 0;
+}
+.agent-graph-node-icons {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 16px;
 }
 .agent-graph-node-glyph {
   display: inline-flex;
@@ -386,7 +393,7 @@
   align-items: center;
   justify-content: center;
   width: 16px;
-  height: 18px;
+  height: 16px;
   color: var(--ui-muted);
 }
 .agent-graph-node-glyph svg {
@@ -394,15 +401,13 @@
   height: 16px;
 }
 .agent-graph-node-name {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
   min-width: 0;
   overflow: hidden;
-  overflow-wrap: anywhere;
   font-size: 13px;
   font-weight: 600;
   line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .agent-graph-node-roles {
   display: inline-flex;
@@ -428,8 +433,6 @@
   align-items: center;
   gap: 4px 8px;
   min-width: 0;
-  margin-top: auto;
-  padding-inline-start: 24px;
 }
 .agent-graph-node-badge {
   display: inline-flex;
@@ -452,6 +455,17 @@
 .agent-graph-node-badge-active {
   color: var(--ui-primary);
   font-weight: 600;
+}
+.agent-graph-node-delivery {
+  flex: none;
+  margin-inline-start: auto;
+  overflow: hidden;
+  color: var(--ui-primary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .agent-graph-node-entry .agent-graph-node-glyph,
 .agent-graph-node-visited .agent-graph-node-glyph {
@@ -495,7 +509,7 @@
 .agent-graph-node-port-in { top: -5px; }
 .agent-graph-node-port-out { bottom: -5px; }
 
-/* Equivalent readable route list for 320px / narrow viewports (TSK-934). */
+/* Equivalent readable route list for 320px / narrow viewports. */
 .agent-graph-topology-list {
   display: grid;
   gap: 8px;

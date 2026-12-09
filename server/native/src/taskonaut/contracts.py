@@ -233,6 +233,9 @@ class PreparedTurn:
     graph_node: GraphNode | None = None
     # None denotes a historical preparation without a projected edge contract.
     contract_outcomes: tuple[str, ...] | None = None
+    # Declared artifact id -> artifact type for this node. Text and file
+    # artifacts are strings; json artifacts stay structured.
+    artifact_outputs: dict[str, str] = field(default_factory=dict)
     guidance_input_id: str | None = None
     # Admitted context receipt, retained across checkpoints and resume.
     context: ContextReceipt | None = None

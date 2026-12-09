@@ -8,7 +8,7 @@ import { parsePortableDocument, portableImportBody } from "./agent-graph-editor-
 import { useMutation } from "./settings-state"
 import { WorkflowErrors } from "./workflow-errors"
 
-export function GraphImportDialog({ drafts, onImported }: { drafts: GraphDraft[]; onImported: (draft: GraphDraft) => void }) {
+export function GraphImportDialog({ drafts, onImported, trigger }: { drafts: GraphDraft[]; onImported: (draft: GraphDraft) => void; trigger?: React.ReactNode }) {
   const { t } = useI18n()
   const id = useId()
   const [open, setOpen] = useState(false)
@@ -19,7 +19,7 @@ export function GraphImportDialog({ drafts, onImported }: { drafts: GraphDraft[]
   const busy = mutation.busy || reading
   const dismiss = () => { setOpen(false); setFile(null); setError(null); mutation.reset() }
   return <Dialog open={open} onOpenChange={next => { if (busy) return; if (next) setOpen(true); else dismiss() }}>
-    <DialogTrigger asChild><Button variant="outline">{t("editor.import")}</Button></DialogTrigger>
+    <DialogTrigger asChild>{trigger ?? <Button variant="outline">{t("editor.import")}</Button>}</DialogTrigger>
     <DialogContent className="native-settings-dialog agent-graph-import" data-slot="dialog-content" closeLabel={t("common.close")}>
       <DialogHeader data-slot="dialog-header"><DialogTitle>{t("editor.import")}</DialogTitle><DialogDescription data-slot="dialog-description">{t("editor.importHelp")}</DialogDescription></DialogHeader>
       <div className="ns-field">

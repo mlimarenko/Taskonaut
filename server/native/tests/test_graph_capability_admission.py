@@ -18,7 +18,7 @@ from taskonaut.agent_graph_contracts import (
     ConnectorToolRef,
     GraphPublication,
 )
-from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphDraft, AgentGraphRevision
+from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphDraft, AgentGraphPublication
 from taskonaut.contracts import ExecutionContext, Grant, RunScope
 from taskonaut.database import Database
 from taskonaut.inference_routes import InferenceRoute
@@ -66,8 +66,8 @@ def tool_graph(tools: tuple, graph_id: str = "graph") -> AgentGraphDefinition:
     )
 
 
-def revision(graph_id: str = "graph") -> AgentGraphRevision:
-    return AgentGraphRevision(
+def revision(graph_id: str = "graph") -> AgentGraphPublication:
+    return AgentGraphPublication(
         graph_id=graph_id, revision=1, definition="{}", digest="d" * 64, author_id="actor",
     )
 
@@ -426,7 +426,7 @@ class HistoricalToolDigestTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_published_export_keeps_the_authored_shape(self):
         from taskonaut.agent_graph_contracts import GraphReference, persisted_content_digest
-        from taskonaut.agent_graph_models import AgentGraphDraft, AgentGraphRevision
+        from taskonaut.agent_graph_models import AgentGraphDraft, AgentGraphPublication
 
         historical = {
             "id": "example", "name": "Example", "entry_node_id": "worker",
@@ -444,7 +444,7 @@ class HistoricalToolDigestTests(unittest.IsolatedAsyncioTestCase):
         digest = persisted_content_digest(json.dumps(historical))
         async with self.database.sessions.begin() as db:
             db.add(AgentGraphDraft(id="example", version=2, definition=json.dumps(historical), published_revision=1))
-            db.add(AgentGraphRevision(
+            db.add(AgentGraphPublication(
                 graph_id="example", revision=1, definition=json.dumps(historical), digest=digest,
                 author_id="original",
             ))

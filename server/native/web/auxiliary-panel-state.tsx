@@ -2,7 +2,7 @@ import React from "react"
 import { Button } from "@piping-space/ui"
 import { useI18n } from "./i18n"
 
-/** Independent read state for an auxiliary panel tab (Plan or Activity) (TSK-954). */
+/** Independent read state for an auxiliary panel tab (Plan or Activity). */
 export type AuxiliaryReadState = {
   loaded: boolean
   loading: boolean

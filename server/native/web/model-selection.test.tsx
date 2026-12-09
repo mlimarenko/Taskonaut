@@ -1,0 +1,60 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import React from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import type { ModelDescriptor } from "./generated/api"
+import { agentModelOptions, defaultAgentModel, FixedModelLabel, ModelSelectionControl, selectableModels } from "./model-selection"
+import { setLocale } from "./i18n"
+
+function descriptor(alias: string, overrides: Partial<ModelDescriptor> = {}): ModelDescriptor {
+  return {
+    alias, label: `${alias} label`, provider: "test", model_id: alias,
+    transport: "litellm", protocol: "responses", selectable: true,
+    supported_efforts: ["low"], default_effort: null, capability_source: null,
+    decision_bound_configured: false,
+    ...overrides,
+  }
+}
+
+const flash = descriptor("deepseek-flash", { label: "DeepSeek Flash" })
+const pro = descriptor("deepseek-pro", { label: "DeepSeek Pro", selectable: false, supported_efforts: ["low", "high"] })
+const decisions = descriptor("decisions", { protocol: "decisions", decision_bound_configured: true, supported_efforts: [] })
+
+test("new model options keep catalog order and omit routes hidden from selection", () => {
+  assert.deepEqual(agentModelOptions([pro, decisions, flash]).map(model => model.alias), ["deepseek-flash"])
+  assert.deepEqual(selectableModels([pro, flash, decisions]).map(model => model.alias), ["deepseek-flash", "decisions"])
+})
+
+test("a new graph and a new agent step start from the first selectable agent route", () => {
+  assert.equal(defaultAgentModel([pro, decisions, flash]), "deepseek-flash")
+  assert.equal(defaultAgentModel([pro, decisions]), "")
+})
+
+test("a saved hidden choice keeps its label and model switch while its effort stays read-only", () => {
+  setLocale("en")
+  const fixed = renderToStaticMarkup(
+    <FixedModelLabel models={[pro, flash]} value={{ model: "deepseek-pro", effort: null }} />,
+  )
+  assert.match(fixed, /DeepSeek Pro/)
+  assert.doesNotMatch(fixed, /Model unavailable/)
+
+  const control = renderToStaticMarkup(
+    <ModelSelectionControl models={[pro, flash]} value={{ model: "deepseek-pro", effort: "high" }} onChange={() => {}} />,
+  )
+  assert.match(control, /DeepSeek Pro/)
+  assert.match(control, /High/)
+  assert.doesNotMatch(control, /no longer available/)
+  assert.doesNotMatch(trigger(control, "Model"), /disabled=""/)
+  assert.match(trigger(control, "Reasoning effort"), /disabled=""/)
+
+  const selectable = renderToStaticMarkup(
+    <ModelSelectionControl models={[pro, flash]} value={{ model: "deepseek-flash", effort: "low" }} onChange={() => {}} />,
+  )
+  assert.doesNotMatch(trigger(selectable, "Reasoning effort"), /disabled=""/)
+})
+
+function trigger(markup: string, label: string): string {
+  const tag = markup.match(new RegExp(`<button[^>]*aria-label="${label}"[^>]*>`))?.[0]
+  assert.ok(tag, `expected a ${label} select trigger`)
+  return tag
+}

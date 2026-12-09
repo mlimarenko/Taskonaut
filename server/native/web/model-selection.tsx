@@ -10,6 +10,25 @@ export function effortLabel(effort: ReasoningEffort): string {
       : effort === 'high' ? t('chat.effortHigh') : effort === 'xhigh' ? t('chat.effortExtraHigh') : effort === 'max' ? t('chat.effortMaximum') : effort
 }
 
+/**
+ * New model choices offer only routes the catalog marks selectable. A hidden
+ * descriptor stays in the full catalog so a saved pin or fixed graph selection
+ * keeps its label and readiness.
+ */
+export function selectableModels(models: readonly ModelDescriptor[]): ModelDescriptor[] {
+  return models.filter(model => model.selectable)
+}
+
+/** Editable agent steps and launch overrides never offer a decision-only route. */
+export function agentModelOptions(models: readonly ModelDescriptor[]): ModelDescriptor[] {
+  return selectableModels(models).filter(model => model.protocol !== "decisions")
+}
+
+/** The model a new graph and a new agent step start from. */
+export function defaultAgentModel(models: readonly ModelDescriptor[]): string {
+  return agentModelOptions(models)[0]?.alias ?? ""
+}
+
 export function ModelSelectionControl({ models, value, onChange, disabled = false, compact = false, label }: {
   models: readonly ModelDescriptor[]
   value: ModelSelectionInput
@@ -21,8 +40,10 @@ export function ModelSelectionControl({ models, value, onChange, disabled = fals
   const { t } = useI18n()
   label = label ?? t('chat.model')
   const id = useId()
-  const agentModels = models.filter(model => model.protocol !== "decisions")
-  const selected = agentModels.find(model => model.alias === value.model)
+  const agentModels = agentModelOptions(models)
+  // The full catalog resolves a saved hidden agent route for the label, effort
+  // list and availability error; only the option list stays limited to new choices.
+  const selected = models.find(model => model.alias === value.model && model.protocol !== "decisions")
   const available = selected !== undefined
   const efforts = selected?.supported_efforts ?? []
   const effort = value.effort ?? null
@@ -41,7 +62,9 @@ export function ModelSelectionControl({ models, value, onChange, disabled = fals
     </div>
     {efforts.length > 0 || effort !== null ? <div className="model-selection-field">
       <Label htmlFor={`${id}-effort`} className={compact ? "sr-only" : undefined}>{t('chat.reasoningEffort')}</Label>
-      <Select value={effort ?? "provider-default"} disabled={disabled || !available} onValueChange={next => {
+      {/* A changed effort is a new selection, so a hidden saved route keeps its
+          effort read-only until the operator moves to a selectable model. */}
+      <Select value={effort ?? "provider-default"} disabled={disabled || !available || selected?.selectable !== true} onValueChange={next => {
         const supportedEffort = efforts.find(item => item === next)
         if (next === "provider-default" || supportedEffort) onChange({ model: value.model, effort: supportedEffort ?? null })
       }}>

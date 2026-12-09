@@ -26,7 +26,6 @@ from .agent_graph_models import (
     AgentGraphAdmission,
     AgentGraphClosure,
     AgentGraphInvocation,
-    AgentGraphRevision,
     AgentGraphVisit,
 )
 from .commentary import public_text_parts
@@ -151,7 +150,6 @@ async def resolve_visit_provenance(
         (row.turn_id, row.ordinal): row
         for row in await db.scalars(select(AgentGraphVisit).where(AgentGraphVisit.turn_id.in_(root_turn_ids)))
     }
-    revision_keys: set[tuple[str, int]] = set()
     invocation_ids: set[str] = set()
     matched: list[tuple[tuple[str, int], AgentGraphAdmission, AgentGraphVisit]] = []
     for ref in references:
@@ -164,13 +162,6 @@ async def resolve_visit_provenance(
         matched.append((ref, admission, visit))
         if visit.invocation_id:
             invocation_ids.add(visit.invocation_id)
-        else:
-            revision_keys.add((admission.graph_id, admission.revision))
-    revisions: dict[tuple[str, int], str] = {}
-    for graph_id, rev in revision_keys:
-        row = await db.get(AgentGraphRevision, (graph_id, rev))
-        if row is not None:
-            revisions[(graph_id, rev)] = row.definition
     invocations: dict[str, AgentGraphInvocation] = {}
     closures: dict[tuple[str, str, int], str] = {}
     if invocation_ids:
@@ -188,7 +179,9 @@ async def resolve_visit_provenance(
             if inv is not None:
                 raw_def = closures.get((inv.root_turn_id, inv.graph_id, inv.revision))
         else:
-            raw_def = revisions.get((admission.graph_id, admission.revision))
+            # The admission retains the exact manifest that produced this visit;
+            # a later publication of the same graph must not change provenance.
+            raw_def = admission.manifest
         resolved[ref] = {
             "source_turn_id": admission.root_turn_id,
             "source_step_ordinal": visit.ordinal,

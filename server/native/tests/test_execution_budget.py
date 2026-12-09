@@ -149,3 +149,12 @@ class RetryBudgetTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_unknown_budget_keeps_the_previous_retry(self):
         self.assertEqual(await self.calls(self.READ, None), 3)
+
+    async def test_a_hung_read_is_bounded_even_with_an_unknown_budget(self):
+        async def handler(_args):
+            await asyncio.sleep(5)
+
+        caller = ToolCaller(RetryPolicy(attempts=1, backoff=timedelta(seconds=0)))
+        with patch("taskonaut.tools.tool_caller.TOOL_CALL_TIMEOUT_SECONDS", 0.05):
+            with self.assertRaises(ToolFailed):
+                await caller.call(ToolCallPart(self.READ.name, {}), self.READ, {}, handler)

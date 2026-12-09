@@ -10,6 +10,7 @@ import { currentWorkTool, liveWorkText, workItems, type AgentProgress, type Tool
 import type { ActionSelection } from "./workspace-types"
 import { useI18n, t, formatDate, formatNumber } from "./i18n"
 import { closeDetailsOnEscape, closeLayerOnEscape } from "./disclosure"
+import { runInspectorOpenRequested } from "./agent-graph-run"
 import { toolLabel } from "./tool-labels"
 import { TurnFailure, type TurnFailureInput } from "./turn-failure"
 import "./turn-progress.css"
@@ -124,7 +125,7 @@ function AgentWork({ agent, now, onOpen, onOpenVisit, ...controls }: {
         {working && <span className="running-dot" aria-hidden="true" />}
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
       </Button></CollapsibleTrigger>
-      {onOpen && <Button type="button" variant="ghost" size="icon-sm"
+      {onOpen && agent.messages.length > 0 && <Button type="button" variant="ghost" size="icon-sm"
         aria-label={t("workspace.openAgentDetails", { name: agent.name })} onClick={() => onOpen(agent)}><ExternalLink size={13} /></Button>}
     </div>
     <CollapsibleContent className="work-agent-history">
@@ -163,7 +164,7 @@ export function TurnProgress({ segment, runNumber, entry, live, visible, request
   runStatusInBar?: boolean
   /** The failed turn this segment belongs to, with its diagnostics entry. */
   failure?: TurnFailureInput
-  trace?: (show: boolean, onHideFocus: () => void) => React.ReactNode
+  trace?: (show: boolean, onHideFocus: () => void, openRequested: boolean, onOpenConsumed: () => void, collapseRevision: number) => React.ReactNode
   currentTrace: boolean
   linkedVisit: number | null
   onOpenVisit?: (turnId: string, ordinal: number) => void
@@ -176,6 +177,8 @@ export function TurnProgress({ segment, runNumber, entry, live, visible, request
   const preview = visible ? liveWorkText(segment, live) : undefined
   // The preview stays in the thread. Saved activity opens on demand.
   const [disclosure, setDisclosure] = useState({ linked: linkedVisit, open: linkedVisit !== null })
+  const [inspectorRequested, setInspectorRequested] = useState(false)
+  const [collapseRevision, setCollapseRevision] = useState(0)
   const open = disclosure.open || (linkedVisit !== null && linkedVisit !== disclosure.linked)
   if (disclosure.linked !== linkedVisit) setDisclosure({ linked: linkedVisit, open })
   const disclosureId = useId()
@@ -183,6 +186,17 @@ export function TurnProgress({ segment, runNumber, entry, live, visible, request
   const [copyState, setCopyState] = useState<"copied" | "failed">()
   const [now, setNow] = useState(Date.now)
   const requested = useRef("")
+  useEffect(() => {
+    if (!trace || earlier) return
+    const onOpenRequested = (event: Event) => {
+      const detail = (event as CustomEvent<{ turnId?: string }>).detail
+      if (detail?.turnId !== turn.id) return
+      setDisclosure({ linked: linkedVisit, open: true })
+      setInspectorRequested(true)
+    }
+    window.addEventListener(runInspectorOpenRequested, onOpenRequested)
+    return () => window.removeEventListener(runInspectorOpenRequested, onOpenRequested)
+  }, [trace, earlier, linkedVisit, turn.id])
   useEffect(() => {
     if (!running || !visible || statusInBar) return
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
@@ -218,10 +232,18 @@ export function TurnProgress({ segment, runNumber, entry, live, visible, request
     ? t("workspace.agentsWorking", { count: continuingAgents.length, names: continuingAgents.map(agent => agent.name).join(", ") })
     : !items.length && currentTool ? `${toolLabel(currentTool.name)}…` : undefined
   if (turn.status === "queued") return null
-  return <Collapsible asChild open={open} onOpenChange={open => setDisclosure({ linked: linkedVisit, open })}
+  return <Collapsible asChild open={open} onOpenChange={open => {
+    setDisclosure({ linked: linkedVisit, open })
+    if (!open) {
+      setInspectorRequested(false)
+      setCollapseRevision(revision => revision + 1)
+    }
+  }}
     onKeyDown={event => {
       if (open) closeLayerOnEscape(event, () => {
         setDisclosure({ linked: linkedVisit, open: false })
+        setInspectorRequested(false)
+        setCollapseRevision(revision => revision + 1)
         trigger.current?.focus({ preventScroll: true })
       })
     }}><section className={`turn-progress ${running ? "is-working" : "is-finished"}`}
@@ -246,7 +268,8 @@ export function TurnProgress({ segment, runNumber, entry, live, visible, request
         </span>
       </Button>
     </CollapsibleTrigger>
-    {trace && (currentTrace || open) && trace(running || open, () => trigger.current?.focus({ preventScroll: true }))}
+    {trace && (currentTrace || open) && trace(running || open, () => trigger.current?.focus({ preventScroll: true }),
+      inspectorRequested, () => setInspectorRequested(false), collapseRevision)}
     {!trace && onOpenRunInspector && open && <div className="turn-progress-inspector-link">
       <Button type="button" variant="outline" size="sm" onClick={onOpenRunInspector}>{t("graphRun.openRunInspector")}</Button>
     </div>}

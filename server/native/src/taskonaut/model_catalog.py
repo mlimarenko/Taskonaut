@@ -37,6 +37,7 @@ class ModelDescriptor(BaseModel):
     model_id: str
     transport: InferenceTransport
     protocol: InferenceProtocol
+    selectable: bool
     supported_efforts: tuple[ReasoningEffort, ...]
     default_effort: ReasoningEffort | None
     capability_source: str | None
@@ -49,6 +50,7 @@ OPENAI_CATALOG_SOURCE = (
     "https://github.com/openai/codex/blob/970111f6cb62cc02fe36a82ea7d71b37a2889c97/"
     "codex-rs/models-manager/models.json"
 )
+DEEPSEEK_THINKING_SOURCE = "https://api-docs.deepseek.com/guides/thinking_mode/"
 _STANDARD = (ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.XHIGH)
 _EXTENDED = (*_STANDARD, ReasoningEffort.MAX)
 _OPENAI_MODELS: dict[str, tuple[str, tuple[ReasoningEffort, ...], ReasoningEffort]] = {
@@ -74,7 +76,14 @@ _SDK_EFFORTS = _literal_values(SDKReasoningEffort)
 
 def describe_model(route: InferenceRoute) -> ModelDescriptor:
     known = _OPENAI_MODELS.get(route.model) if route.transport == "openai_subscription" else None
-    efforts = tuple(value for value in known[1] if value.value in _SDK_EFFORTS) if known else ()
+    flash = (
+        route.transport == "litellm" and route.protocol == "responses"
+        and route.model.removeprefix("deepseek/") == "deepseek-flash"
+    )
+    # The gateway can turn thinking off explicitly. Omitted effort still
+    # leaves the provider default in effect for existing graph selections.
+    supported = known[1] if known else ((ReasoningEffort.NONE,) if flash else ())
+    efforts = tuple(value for value in supported if value.value in _SDK_EFFORTS)
     default = known[2] if known and known[2] in efforts else None
     return ModelDescriptor(
         alias=route.alias,
@@ -83,9 +92,10 @@ def describe_model(route: InferenceRoute) -> ModelDescriptor:
         model_id=route.model,
         transport=route.transport,
         protocol=route.protocol,
+        selectable=route.selectable,
         supported_efforts=efforts,
         default_effort=default,
-        capability_source=OPENAI_CATALOG_SOURCE if known else None,
+        capability_source=OPENAI_CATALOG_SOURCE if known else (DEEPSEEK_THINKING_SOURCE if flash else None),
         decision_bound_configured=route.decision_bound is not None,
     )
 

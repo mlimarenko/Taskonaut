@@ -14,7 +14,7 @@ from taskonaut.agent_graph_contracts import AgentGraphDefinition, GraphReference
 from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
     AgentGraphDraft,
-    AgentGraphRevision,
+    AgentGraphPublication,
     AgentGraphRun,
     AgentGraphVisit,
 )
@@ -115,7 +115,7 @@ class HistoricalIntegrityTests(unittest.IsolatedAsyncioTestCase):
             )
             db.add(AgentGraphDraft(id="example", version=1, definition=graph_text, published_revision=1))
             db.add(
-                AgentGraphRevision(
+                AgentGraphPublication(
                     graph_id="example",
                     revision=1,
                     definition=definition

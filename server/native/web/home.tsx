@@ -39,8 +39,12 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
   const sentRef = useRef(false)
   const graph = useAgentGraphSelection(`${authScope}:${connectionVersion}`, undefined, true, null, graphDraftStorageKey(userId))
   const parameters = useLaunchParameters(graph, authScope, { initial: initialDraft.current.parameters, onChange: setSavedParams })
+  const deliveryRequiresIndividual = graph.publication?.definition.nodes.some(
+    node => node.kind === "evidence_gate" && node.delivery != null,
+  ) ?? false
   const privateSession = privateOverride ?? initiallyPrivate
   const isPrivate = individual && privateSession
+  const privacyIssue = deliveryRequiresIndividual && !individual ? "chat.deliveryIndividualSignIn" : null
   const connections = useTaskConnections(authScope, graph.reference, isPrivate ? "private" : "shared", undefined, {
     initial: initialDraft.current.youtrackIssue,
     onChange: setSavedIssue,
@@ -74,7 +78,7 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
   // A failure of the next-request parameters is reported by their own control,
   // so it must not claim the whole workspace is unavailable.
   const workspaceUnavailable = Boolean(workspaceError)
-  const unavailable = Boolean(workspaceError || graph.catalog.error)
+  const unavailable = Boolean(workspaceError || (graph.catalog.error && !graph.catalog.data))
   const fileDrop = useFileDrop(pictures.add, setError, busy || unavailable)
   function retryAvailability() {
     setError(null)
@@ -104,7 +108,7 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
   }, [accountsReady, error])
 
   async function send(prompt = draft) {
-    if (unavailable) return
+    if (unavailable || privacyIssue) return
     if (prompt.trim() === "/goal") { setGoalMode(true); setDraft(""); setComposerFocus(value => value + 1); return }
     if (goalMode && !prompt.trim()) return
     // The graph notice explains an unloaded catalog and the send action is
@@ -189,11 +193,12 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
            process={<ProcessLaunchControl graph={graph} parameters={parameters} connections={connections} disabled={busy} hiddenGraphIds={preferences?.hidden_graph_ids}
              open={launchSettingsOpen} onOpenChange={setLaunchSettingsOpen} focusTarget={launchFocus} />}
            mode={goalMode ? <GoalChip disabled={busy} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} /> : undefined}
-           send={<ComposerSubmit disabled={busy || unavailable || !graph.ready || pictures.uploading || pictures.hasErrors || !accountsReady || (!draft.trim() && (goalMode || !pictures.files.length))} />}
+            send={<ComposerSubmit disabled={busy || unavailable || privacyIssue !== null || !graph.ready || pictures.uploading || pictures.hasErrors || !accountsReady || (!draft.trim() && (goalMode || !pictures.files.length))} />}
            notice={<>
              {!workspaceUnavailable && <>
                <AgentGraphSelectionNotice state={graph} admin={admin} hiddenGraphIds={preferences?.hidden_graph_ids} />
-               <LaunchBlockerNotice blocker={blocker} connections={connections} onOpenSettings={openLaunchSettings} />
+                {privacyIssue ? <p className="notice" role="status">{t(privacyIssue)}</p>
+                  : <LaunchBlockerNotice blocker={blocker} connections={connections} onOpenSettings={openLaunchSettings} />}
              </>}
              {busy && <p role="status">{t('chat.sending')}</p>}
              {pictures.uploading && <p role="status">{t('chat.uploadingFiles')}</p>}

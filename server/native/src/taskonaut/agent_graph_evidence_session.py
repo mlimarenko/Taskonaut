@@ -129,7 +129,8 @@ async def evidence_parent_scope(
         raise PermissionError("An isolated evidence visit cannot replace an engineering goal order.")
     context = await database.execution_context(db, session, turn_id=root.id)
     parent_grants = await database.resolve_grants(
-        db, scope.actor_id, json.loads(root.connections), shared_session=False, surface=context.surface,
+        db, scope.actor_id, json.loads(root.connections),
+        shared_session=context.visibility == "shared", surface=context.surface,
     )
     child = await db.get(Turn, receipt.child_turn_id)
     if (
@@ -183,10 +184,10 @@ async def isolated_preparation(
     if (
         binding is None or binding.invocation_id is not None or binding.run_id != scope.turn_id
         or scope.authority_id != root_authority_id(scope.turn_id)
-        or scope.authority.visibility != "private" or scope.authority.surface != "web"
+        or scope.authority.visibility not in ("private", "shared") or scope.authority.surface != "web"
         or scope.goal_generation is not None or scope.swarm_id is not None or scope.delegation_depth
     ):
-        raise PermissionError("An isolated evidence visit requires the original private web order.")
+        raise PermissionError("An isolated evidence visit requires the original web order.")
     graphs = database.graphs
     await graphs.lock_run(db, binding.run_id)
     admission = await db.get(AgentGraphAdmission, scope.turn_id)

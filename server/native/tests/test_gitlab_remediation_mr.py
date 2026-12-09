@@ -227,6 +227,35 @@ class RemediationMergeRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fixture.post_mrs, 1)
         self.assertEqual(result["source_sha"], COMMIT)
 
+    async def test_delivery_merge_request_accepts_normalized_description(self):
+        fixture = Fixture()
+        branch = "taskonaut/fresh"
+        fixture.branches[branch] = COMMIT
+        respond = fixture.respond
+
+        def delivery_response(request):
+            response = respond(request)
+            data = response.json()
+            if isinstance(data, dict) and data.get("source_branch") == branch:
+                data.update(source_project_id=int(PROJECT), target_project_id=int(PROJECT), sha=COMMIT)
+                if isinstance(data.get("description"), str):
+                    data["description"] = data["description"].rstrip("\n")
+                return httpx.Response(response.status_code, json=data)
+            return response
+
+        fixture.respond = delivery_response
+        adapter, client_patch = self.adapter(fixture)
+        adapter.lifecycle = SimpleNamespace(
+            delivery_constraint={"project_id": PROJECT, "target_ref": "main", "commit": {
+                "project_id": PROJECT, "branch": branch, "id": COMMIT, "start_sha": BASE,
+            }},
+            prepare=AsyncMock(), acknowledge=AsyncMock(), observe=AsyncMock(),
+        )
+        with client_patch:
+            result = await adapter_call(adapter, "gitlab_create_merge_request", mr_args(branch))
+        self.assertEqual(fixture.post_mrs, 1)
+        self.assertEqual(result["source_sha"], COMMIT)
+
     async def test_remediation_branch_requires_default_based_commit(self):
         fixture = Fixture()
         adapter, client_patch = self.adapter(fixture)

@@ -79,7 +79,7 @@ test("an incomplete installation identity still starts from a valid preview", ()
   assert.deepEqual(brandPreviewFromIdentity("Acme", "nonsense"), { name: "Acme", monogram: "A", accent: "blue" })
 })
 
-test("the tab icon uses uploaded assets first and safely escapes monogram SVG fallback", () => {
+test("the tab icon uses its own favicon and falls back to the monogram, independent of the logo", () => {
   const url = brandFaviconDataUrl("<&", "#315bcb", "#ffffff")
   assert.ok(url.startsWith("data:image/svg+xml,"))
   const svg = decodeURIComponent(url.slice("data:image/svg+xml,".length))
@@ -89,9 +89,19 @@ test("the tab icon uses uploaded assets first and safely escapes monogram SVG fa
   assert.ok(svg.includes("&lt;&amp;"))
   assert.equal(svg.includes("<&"), false)
 
-  const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-  assert.equal(brandPreviewMarkIcon({ name: "Acme", monogram: "A", accent: "violet", logoDataUrl: png }), png)
-  assert.equal(brandPreviewTabIcon({ name: "Acme", monogram: "A", accent: "violet", logoDataUrl: png }), png)
+  const logo = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+  const favicon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
+  const identity = { name: "Acme", monogram: "A", accent: "violet" } as const
+
+  assert.equal(brandPreviewMarkIcon({ ...identity, logoDataUrl: logo }), logo)
+  assert.equal(brandPreviewTabIcon({ ...identity, faviconDataUrl: favicon }), favicon)
+  assert.equal(brandPreviewTabIcon({ ...identity, logoDataUrl: logo, faviconDataUrl: favicon }), favicon)
+
+  const monogramTabIcon = brandPreviewTabIcon({ ...identity, logoDataUrl: logo })
+  assert.notEqual(monogramTabIcon, logo)
+  assert.ok(monogramTabIcon.startsWith("data:image/svg+xml,"))
+  assert.equal(brandPreviewTabIcon({ ...identity, logoDataUrl: logo, faviconDataUrl: null }), monogramTabIcon)
+  assert.equal(brandPreviewMarkIcon({ ...identity, faviconDataUrl: favicon }).startsWith("data:image/svg+xml,"), true)
 })
 
 test("the browser preview round-trips and clears only its own Taskonaut key", () => withStorage(store => {

@@ -207,6 +207,38 @@ export function setConnectorToolsDefault<T extends GraphNode>(node: T, value: bo
   return { ...node, connector_tools_default: value, connector_reads_only: value && node.connector_reads_only === true, tools: node.tools.filter(tool => tool.kind !== "connector") } as T
 }
 
+/** Select or clear every tool of one connected instance as one pinned group. */
+export function setConnectorGrantTools<T extends GraphNode>(node: T, grantId: string, tools: readonly NodeTool[], selected: boolean): T {
+  if (node.kind !== "agent") return node
+  const refs = tools.flatMap(tool => tool.kind === "connector" ? [{ ...tool, grant_id: grantId }] : [])
+  if (!refs.length) return node
+  const refKeys = new Set(refs.map(toolRefKey))
+  const operations = new Set(refs.map(ref => ref.operation))
+  const retained = node.tools.filter(item => {
+    if (refKeys.has(toolRefKey(item))) return false
+    if (item.kind !== "connector" || !operations.has(item.operation)) return true
+    return item.grant_id != null && item.grant_id !== grantId
+  })
+  const merged = selected ? [...retained, ...refs] : retained
+  const seen = new Set<string>()
+  return { ...node, connector_tools_default: false, connector_reads_only: false,
+    tools: merged.filter(item => { const key = toolRefKey(item); if (seen.has(key)) return false; seen.add(key); return true }) } as T
+}
+
+/** Replace default-all with an explicit snapshot of the connected connector tools. */
+export function materializeConnectorTools<T extends GraphNode>(node: T, tools: readonly NodeTool[]): T {
+  if (node.kind !== "agent") return node
+  const seen = new Set<string>()
+  const connectors = tools.filter(tool => tool.kind === "connector").filter(tool => {
+    const key = toolRefKey(tool)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+  return { ...node, connector_tools_default: false, connector_reads_only: false,
+    tools: [...node.tools.filter(tool => tool.kind === "builtin"), ...connectors] } as T
+}
+
 /** Selecting a connector tool under the all switch narrows atomically to an explicit subset. */
 export function toggleNodeTool<T extends GraphNode>(node: T, tool: NodeTool, selected: boolean): T {
   if (node.kind !== "agent") return node

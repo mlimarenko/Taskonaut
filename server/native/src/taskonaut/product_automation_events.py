@@ -203,7 +203,7 @@ class ProductAutomationEvents:
 
         if definition.graph is None:
             raise HTTPException(409, "Select a published graph for the event source.")
-        revision = await self.service.database.graphs.available(db, definition.graph)
+        revision = await self.service.database.graphs.executable(db, definition.graph)
         manifest = AgentGraphDefinition.model_validate_json(revision.definition)
         if not manifest.entries:
             return None

@@ -92,7 +92,7 @@ export function GoalEditor({ goal, canControl, busy, onSubmit, onCommand, sessio
     <WorkflowErrors error={error} />
     <div className="goal-editor-fields">
       <label htmlFor={`${id}-objective`}>{t("goals.objective")}</label>
-      <Textarea id={`${id}-objective`} className="goal-editor-objective" value={objective} onChange={event => setObjective(event.target.value)} maxLength={4000} required readOnly={!canControl} disabled={saving} placeholder={t("goals.objectivePlaceholder")} />
+      <Textarea id={`${id}-objective`} className="goal-editor-objective" value={objective} onChange={event => setObjective(event.target.value)} maxLength={8000} required readOnly={!canControl} disabled={saving} placeholder={t("goals.objectivePlaceholder")} />
       <label htmlFor={`${id}-budget`}>{t("goals.tokenBudget")}</label>
       <Input id={`${id}-budget`} type="number" min={1} max={999999999} step={1} value={budget} onChange={event => setBudget(event.target.value)} readOnly={!canControl} disabled={saving} placeholder={t("goals.noTokenLimit")} />
       {canControl && (goal.status === "active" || goal.status === "paused") && <p className="muted">{t(goal.status === "active" ? "goals.saveActive" : "goals.savePaused")}</p>}

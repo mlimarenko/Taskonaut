@@ -138,7 +138,6 @@ class SwarmService:
                 body = NewMessage(**request.model_dump(include=set(NewMessage.model_fields)))
                 turn = await self.database.submit(actor, root.id, body, db=db, received_at=received_at)
                 root.model = turn.model
-                models = models or [turn.model]
                 grants = await self.database.resolve_grants(
                     db, actor.id, request.connections, shared_session=root.visibility == "shared",
                 )
@@ -157,14 +156,15 @@ class SwarmService:
                 db.add(SwarmTurn(turn_id=turn.id, mission_id=mission.id, generation=1, generated=False))
                 await self.post(db, mission, "goal", request.prompt, "goal", None)
                 for index in range(request.workers):
+                    chosen = models[index % len(models)] if models else None
                     member_session = await self.database.create_session(actor, NewSession(
                         title=f"Agent {index + 1} · {root.title}"[:300],
-                        visibility=request.visibility, model=models[index % len(models)],
+                        visibility=request.visibility, model=chosen,
                     ), db=db)
                     await db.flush()
                     member = SwarmMember(
                         session_id=member_session.id, mission_id=mission.id,
-                        name=f"Agent {index + 1}", position=index + 1, model=member_session.model,
+                        name=f"Agent {index + 1}", position=index + 1, model=chosen or turn.model,
                     )
                     db.add(member)
                     await db.flush()

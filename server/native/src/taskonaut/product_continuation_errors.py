@@ -12,6 +12,33 @@ INFERENCE_OVERLOAD_MESSAGE = (
     "Check Activity to see what already ran before another request. The model gateway reported "
     "an overload for this step, so it may have stopped before or during the model response."
 )
+INFERENCE_GRAPH_MODEL_STEPS_MESSAGE = (
+    "This task reached the process model-step limit. The next model request was not sent. "
+    "Check Activity to see what already ran before another request."
+)
+INFERENCE_ADMISSION_DENIED_MESSAGE = (
+    "The installation refused the next model request before dispatch, so it was not sent. "
+    "Check the inference budget and the model route, then try again."
+)
+INFERENCE_BUDGET_EXHAUSTED_MESSAGE = (
+    "The installation's standing inference budget is exhausted. The next model request was not sent. "
+    "Increase the budget before retrying."
+)
+INFERENCE_ADMISSION_DENIED_TYPE = "TaskonautInferenceAdmissionDenied"
+INFERENCE_BUDGET_EXHAUSTED_TYPE = "TaskonautInferenceBudgetExhausted"
+GRAPH_MODEL_STEPS_EXHAUSTED_TYPE = "TaskonautGraphModelStepsExhausted"
+ADMISSION_ERROR_TYPES = {
+    "standing_budget": INFERENCE_BUDGET_EXHAUSTED_TYPE,
+    "graph_model_steps": GRAPH_MODEL_STEPS_EXHAUSTED_TYPE,
+}
+
+
+def admission_error_type(basis: object) -> str:
+    """One finite application type for an admission refusal category."""
+    if isinstance(basis, str) and basis in ADMISSION_ERROR_TYPES:
+        return ADMISSION_ERROR_TYPES[basis]
+    return INFERENCE_ADMISSION_DENIED_TYPE
+
 MESSAGES = {
     "workspace_checkpoint_missing": (
         "This conversation's computer expired without a current, verified checkpoint. "
@@ -90,7 +117,7 @@ def public_inference_message(error: BaseException) -> str | None:
     an unavailable server response. The notice therefore never claims that no
     model response, action or charge occurred. A child workflow carries only its
     re-raised application type, so that trusted class name is accepted too.
-    Unknown sends and admission refusals keep the generic inspect-first notice.
+    Unknown sends and unknown admission refusals keep the generic inspect-first notice.
     """
     trusted_overload = {"ModelOverloadedError"}
     seen: set[int] = set()
@@ -108,6 +135,12 @@ def public_inference_message(error: BaseException) -> str | None:
                 return INFERENCE_OVERLOAD_MESSAGE
             if current.type == "ModelRateLimitError":
                 return INFERENCE_RATE_LIMIT_MESSAGE
+            if current.type == GRAPH_MODEL_STEPS_EXHAUSTED_TYPE:
+                return INFERENCE_GRAPH_MODEL_STEPS_MESSAGE
+            if current.type == INFERENCE_BUDGET_EXHAUSTED_TYPE:
+                return INFERENCE_BUDGET_EXHAUSTED_MESSAGE
+            if current.type == INFERENCE_ADMISSION_DENIED_TYPE:
+                return INFERENCE_ADMISSION_DENIED_MESSAGE
         cause = getattr(current, "cause", None) or current.__cause__
         current = cause if isinstance(cause, BaseException) else None
     return None

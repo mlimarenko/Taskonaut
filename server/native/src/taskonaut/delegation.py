@@ -220,7 +220,7 @@ class DelegationService:
                               "owner_direction_object": value.owner_direction_object,
                               "contract": scope.goal_contract.model_dump(mode="json") if scope.goal_contract else None,
                               "report_object": value.report_object, "evidence_objects": value.evidence_objects,
-                              "git_reads": isinstance(subject, GitSubject | DeliverySubject)})
+                              "git_reads": isinstance(subject, GitSubject | DeliverySubject)}, ensure_ascii=False)
             )
             turn = await database.submit(actor, child.id, NewMessage(
                 prompt=prompt, request_key="acceptance-review:" + submission_id,

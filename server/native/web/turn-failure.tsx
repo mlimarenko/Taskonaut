@@ -25,7 +25,7 @@ export function newestFailedTurn(turns: readonly Turn[]): Turn | undefined {
 }
 
 /**
- * Every failed root turn keeps its own failure record inline in the transcript (TSK-944).
+ * Every failed root turn keeps its own failure record inline in the transcript.
  * A later failed or successful turn never erases or overwrites an earlier turn's failure.
  */
 export function failedTurnsByRoot(turns: readonly Turn[]): Map<string, Turn> {

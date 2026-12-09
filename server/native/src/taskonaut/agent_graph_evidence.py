@@ -149,6 +149,15 @@ async def subject_version(
         if not prompt:
             raise PermissionError("The evidence criteria prompt is unavailable.")
     criteria = database.graphs.resolve_inputs(gate, {}, prompt, definition)
+    from .agent_graph_artifacts import resolve_needs
+
+    # Ordering-only needs include the reviewers that are still about to vote.
+    # Their writes never enter the evidence snapshot they are asked to decide.
+    context = await resolve_needs(db, database, scope, gate, definition, outputs_only=True)
+    if context:
+        if "graph_outputs" in criteria:
+            raise PermissionError("The gate used the reserved evidence context key.")
+        criteria["graph_outputs"] = context
     material: dict[str, Any] = {
         "artifacts": artifact_digests,
         "criteria": criteria,

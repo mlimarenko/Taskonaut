@@ -258,4 +258,6 @@ def configure_logging(*, stream: Any = None, force: bool = False, level: int = l
             # Uvicorn's default dictConfig disables propagation; passing
             # log_config=None keeps this setting, so descendant loggers reach us.
             installed.propagate = True
+        from . import otlp_logs
+        otlp_logs.configure()
         _CONFIGURED = True

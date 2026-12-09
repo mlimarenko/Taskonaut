@@ -210,6 +210,10 @@ class AutomationConnectionSelectionTests(unittest.IsolatedAsyncioTestCase):
                 available=AsyncMock(return_value=SimpleNamespace(
                     definition=historical_graph().model_dump_json(),
                 )),
+                executable=AsyncMock(return_value=SimpleNamespace(
+                    definition=historical_graph().model_dump_json(),
+                )),
+                retain=AsyncMock(return_value=SimpleNamespace()),
             ),
         )
         self.database = database
@@ -330,7 +334,7 @@ class AutomationConnectionSelectionTests(unittest.IsolatedAsyncioTestCase):
         connections = PlanfixConnections([planfix_grant(A), planfix_grant(B)])
         service = self.service_for(connections)
         manifest = planfix_graph()
-        service.database.graphs.available = AsyncMock(
+        service.database.graphs.executable = AsyncMock(
             return_value=SimpleNamespace(definition=manifest.model_dump_json()),
         )
         service.database.graphs.resolve = AsyncMock(return_value=(None, manifest, "read"))
@@ -421,7 +425,7 @@ class AutomationConnectionSelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(connections.selections, [[A, B]])
         # A historical revision without entries is read through the production
         # availability check, not decoded from a synthetic object.
-        reference = events.service.database.graphs.available.await_args.args[1]
+        reference = events.service.database.graphs.executable.await_args.args[1]
         self.assertEqual((reference.id, reference.revision), ("review", 1))
 
     async def test_slack_authority_refuses_absent_ambiguous_or_unselected_accounts(self):

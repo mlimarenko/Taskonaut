@@ -1,5 +1,5 @@
-@import "medeo-font/sans.css";
-@import "medeo-font/mono.css";
+@import "medeo-font/sans-full.css";
+@import "medeo-font/mono-full.css";
 
 @font-face { font-family: "Geist"; src: url("./assets/fonts/geist-variable.woff2") format("woff2"); font-weight: 100 900; font-style: normal; font-display: swap; }
 @font-face { font-family: "Geist Mono"; src: url("./assets/fonts/geist-mono-variable.woff2") format("woff2"); font-weight: 100 900; font-style: normal; font-display: swap; }
@@ -53,15 +53,17 @@ legend { margin-bottom: 12px; font-weight: 500; }
 .session-group-toggle small { margin-left: auto; }
 .session-group-toggle .closed { transform: rotate(-90deg); }
 .folder-empty { font-size: var(--ui-text-meta); padding: 4px 10px 8px 29px; color: var(--ui-muted); }
-.native-session-menu { width: 252px; max-width: calc(100vw - 24px); padding: 6px; max-height: var(--radix-popover-content-available-height); overflow-y: auto; z-index: 80; }
-.native-session-menu [role="menuitem"] { display: flex; width: 100%; justify-content: flex-start; gap: 10px; font-weight: 400; min-height: 38px; }
+.native-session-menu { width: 224px; max-width: calc(100vw - 24px); padding: 4px; max-height: var(--radix-popover-content-available-height); overflow-y: auto; z-index: 80; }
+.native-session-menu [role="menuitem"] { display: flex; width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px; font-size: 13px; font-weight: 400; min-height: 34px; white-space: nowrap; overflow: hidden; }
+.native-session-menu [role="menuitem"] .trailing { margin-left: auto; }
+.native-session-menu [role="menuitem"].menu-danger { color: var(--ui-danger, #e35d5d); }
 .native-session-menu .session-menu-mobile-only { display: none; }
 @media (max-width: 600px) {
   .native-session-menu .session-menu-mobile-only { display: flex; }
   .native-session-menu [role="menuitem"] { min-height: 44px; }
 }
 .native-session-menu svg, .folder-choices svg { width: 16px; height: 16px; flex: none; }
-.native-session-menu hr { border-top: 1px solid var(--ui-border); margin: 6px; }
+.native-session-menu hr { border-top: 1px solid var(--ui-border); margin: 4px 6px; }
 .trailing { margin-left: auto; }
 .sidebar-editor { max-height: calc(100dvh - 32px); overflow-y: auto; }
 .folder-choices { display: grid; gap: 6px; }
@@ -145,6 +147,8 @@ legend { margin-bottom: 12px; font-weight: 500; }
 .message.assistant .message-author { color: var(--ui-foreground); font-size: var(--ui-text-control); font-weight: 650; }
 .message-content { white-space: pre-wrap; overflow-wrap: anywhere; line-height: var(--ui-line-height-body); }
 .message.assistant .message-content { max-inline-size: 68ch; white-space: normal; line-height: 1.65; }
+.terminal-delivery-result { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-block-start: 12px; }
+.terminal-delivery-result a { min-block-size: 44px; max-inline-size: 100%; white-space: normal; }
 .message-content p { margin-bottom: 12px; }
 .message-content > :last-child { margin-block-end: 0; }
 .message-content h2 { font-size: 22px; font-weight: 650; line-height: 1.3; letter-spacing: -.02em; margin-block: 1em .4em; }

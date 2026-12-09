@@ -58,6 +58,32 @@ class TaskonautInstallationTests(unittest.TestCase):
         with self.assertRaises(InstallationError):
             self.prepare(TASKONAUT_STATE_VOLUME="../invalid")
 
+    def test_bundled_services_own_database_and_object_storage(self):
+        environment = dict(
+            self.environment(),
+            TASKONAUT_DATABASE_URL="postgresql://external.example/taskonaut",
+            OBJECT_STORAGE_ENDPOINT="https://storage.example",
+        )
+        options = {"image": "example.invalid/taskonaut:latest", "topology": "standalone",
+                   "temporal": "bundled", "secrets_from_env": True}
+        values, overlay = prepare(environment, **options, bundled_services=True)
+        self.assertIn("compose.bundled.yaml", values["COMPOSE_FILE"].split(":"))
+        self.assertEqual(values["TASKONAUT_DATABASE_URL"].split("@")[1], "app-db:5432/taskonaut")
+        self.assertTrue(values["TASKONAUT_DATABASE_URL"].startswith("postgresql://taskonaut:"))
+        self.assertEqual(values["OBJECT_STORAGE_ENDPOINT"], "http://object-storage:7070")
+        self.assertEqual(values["OBJECT_STORAGE_BUCKET"], "taskonaut")
+        self.assertEqual(values["OBJECT_STORAGE_ACCESS_KEY_ID"], "taskonaut")
+        self.assertEqual(len(values["TASKONAUT_DATABASE_PASSWORD"]), 48)
+        self.assertEqual(len(values["TASKONAUT_OBJECT_STORAGE_PASSWORD"]), 48)
+        self.assertEqual(values["OBJECT_STORAGE_SECRET_ACCESS_KEY"], values["TASKONAUT_OBJECT_STORAGE_PASSWORD"])
+        forwarded = overlay["services"]["app"]["environment"]
+        self.assertNotIn("TASKONAUT_DATABASE_URL", forwarded)
+        self.assertNotIn("OBJECT_STORAGE_ACCESS_KEY_ID", forwarded)
+        self.assertNotIn("OBJECT_STORAGE_SECRET_ACCESS_KEY", forwarded)
+        with self.assertRaises(InstallationError):
+            prepare({**environment, "TASKONAUT_DATABASE_PASSWORD": "not a password"}, **options,
+                    bundled_services=True)
+
     def test_packaged_shell_uses_the_verified_image_and_only_its_project_volumes(self):
         image = "registry.example/runner@sha256:" + "1" * 64
         environment = dict(
@@ -168,11 +194,11 @@ class DeploymentConfigurationTests(unittest.TestCase):
             "TASKONAUT_PUBLIC_URL": "https://example.invalid",
         }
 
-    def test_native_api_requires_explicit_mesh_origin_and_dsn_file(self):
+    def test_native_api_requires_explicit_reporting_origin_and_dsn_file(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "dsn"
             path.write_text("http://fixture@receiver.fixture.svc:8000/42", encoding="ascii")
-            origin = {"TASKONAUT_ERROR_REPORTING_MESH_ORIGIN": "http://receiver.fixture.svc:8000"}
+            origin = {"TASKONAUT_ERROR_REPORTING_ORIGIN": "http://receiver.fixture.svc:8000"}
             dsn_file = {"TASKONAUT_ERROR_REPORTING_DSN_FILE": str(path)}
             environment = {
                 **self.existing_environment(), "DATA_DIR": directory, "TASKONAUT_RUNTIME_ROLE": "api",

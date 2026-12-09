@@ -1,4 +1,4 @@
-"""Server-side search and filtering across full authorized Skills & Automations catalogs (TSK-956)."""
+"""Server-side search and filtering across full authorized Skills & Automations catalogs."""
 
 import json
 import tempfile

@@ -86,7 +86,7 @@ class AutomationRootTests(unittest.IsolatedAsyncioTestCase):
             allowed_session=AsyncMock(return_value=self.session),
             execution_context=AsyncMock(return_value=SimpleNamespace(visibility="private", surface="web")),
             resolve_grants=AsyncMock(return_value=[]),
-            graphs=SimpleNamespace(resolve=self.resolve, available=available),
+            graphs=SimpleNamespace(resolve=self.resolve, available=available, executable=available),
             settings=SimpleNamespace(default_model="record-only", temporal_queue="test"),
             engine=SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
         )
@@ -215,6 +215,64 @@ class AutomationRootTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(row.paused)
                     self.assertEqual(edited.json()["graph_configuration"], configuration)
 
+    def test_saved_selection_source_requires_the_exact_saved_edit(self):
+        def saved(model, revision=1):
+            return Definition.model_validate({
+                "name": "Saved check",
+                "prompt": "Run check",
+                "triggers": [{"id": "hourly", "schedule": {
+                    "frequency": "hourly", "time": "09:00", "timezone": "UTC",
+                }}],
+                "graph": {"id": "schedule", "revision": revision},
+                "selection": {"model": model},
+            })
+
+        current = saved("selected")
+        same = saved("selected")
+        changed_choice = saved("other")
+        changed_graph = saved("selected", revision=2)
+        source = ProductAutomationService._selection_source
+        self.assertEqual(source("create", same, same), "new")
+        self.assertEqual(source("update", same, current), "retained")
+        self.assertEqual(source("update", changed_choice, current), "new")
+        self.assertEqual(source("update", changed_graph, current), "new")
+
+    async def test_settings_create_requires_a_new_choice_and_unchanged_edit_retains(self):
+        resolved = graph(roots()[0])
+        self.resolve.return_value = (None, resolved, resolved.entry_node_id)
+        configuration = {"graph": {"id": "schedule", "revision": 1}, "selection": {"model": "selected", "effort": None}}
+        with (
+            patch("taskonaut.settings_api.automation_readiness", AsyncMock(return_value={"create": True})),
+            patch("taskonaut.settings_api.reconcile_schedule", AsyncMock()),
+        ):
+            created = await self.client.post("/api/settings/automations", json={
+                "name": "Saved check", "prompt": "Run", "session_id": "session",
+                "graph_configuration": configuration, "interval_minutes": 5, "paused": True,
+            })
+            self.assertEqual(created.status_code, 201, created.text)
+            self.assertEqual(self.resolve.await_args.kwargs["selection_source"], "new")
+            body = created.json()
+            pause = await self.client.patch(f"/api/settings/automations/{body['id']}", json={
+                "paused": True, "expected_revision": body["revision"],
+            })
+            self.assertEqual(pause.status_code, 200, pause.text)
+            self.assertEqual(self.resolve.await_args.kwargs["selection_source"], "retained")
+            unchanged = await self.client.patch(f"/api/settings/automations/{body['id']}", json={
+                "paused": True, "expected_revision": pause.json()["revision"],
+                "graph_configuration": configuration,
+            })
+            self.assertEqual(unchanged.status_code, 200, unchanged.text)
+            self.assertEqual(self.resolve.await_args.kwargs["selection_source"], "retained")
+            moved = await self.client.patch(f"/api/settings/automations/{body['id']}", json={
+                "paused": True, "expected_revision": unchanged.json()["revision"],
+                "graph_configuration": {
+                    "graph": {"id": "schedule", "revision": 2},
+                    "selection": {"model": "selected", "effort": None},
+                },
+            })
+            self.assertEqual(moved.status_code, 200, moved.text)
+            self.assertEqual(self.resolve.await_args.kwargs["selection_source"], "new")
+
     async def test_product_schedule_validates_non_agent_roots_without_selecting_a_model(self):
         definition = Definition(name="Check", prompt="Run check", graph=GraphReference(id="schedule", revision=1))
         async with self.sessions() as db:
@@ -222,7 +280,9 @@ class AutomationRootTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(kind=node.kind):
                     resolved = graph(node)
                     self.resolve.return_value = (None, resolved, resolved.entry_node_id)
-                    await self.service.graph_configuration(db, self.actor.id, definition)
+                    await self.service.graph_configuration(
+                        db, self.actor.id, definition, selection_source="retained",
+                    )
 
     async def test_disabled_product_owner_is_rejected_before_graph_resolution(self):
         async with self.sessions.begin() as db:
@@ -231,7 +291,9 @@ class AutomationRootTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             with self.assertRaises(HTTPException) as caught:
                 await self.service.graph_configuration(
-                    db, self.actor.id, Definition(name="Check", prompt="Run check", graph=GraphReference(id="schedule", revision=1)),
+                    db, self.actor.id,
+                    Definition(name="Check", prompt="Run check", graph=GraphReference(id="schedule", revision=1)),
+                    selection_source="retained",
                 )
         self.assertEqual(caught.exception.status_code, 403)
         self.resolve.assert_not_awaited()

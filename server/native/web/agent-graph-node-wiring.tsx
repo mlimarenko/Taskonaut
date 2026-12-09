@@ -313,7 +313,7 @@ function NeedDialog({ definition, node, handoff, need, sourceOptions, unavailabl
 export function NodeTransitionsPanel({ definition, nodeId, onChange, disabled = false, onOpenTransition, requestedOutcome, onEscapeRoute }: AgentGraphNodeWiringProps & {
   /** Opens the incoming source route in the editor; the list stays readable without it. */
   onOpenTransition?: (sourceId: string, outcome: string) => void
-  /** Opens and focuses a specific outcome's target control when clicked on the graph (TSK-937). */
+  /** Opens and focuses a specific outcome's target control when clicked on the graph. */
   requestedOutcome?: { outcome: string; nonce: number } | null
   /** Called when Escape closes an opened route editor without saving, to return focus to the graph edge. */
   onEscapeRoute?: () => void

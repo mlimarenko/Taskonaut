@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 
+from fastapi import HTTPException
+
 from taskonaut.goals import Goals, _GoalAuthorizationRace
 
 
@@ -77,3 +79,29 @@ class GoalTickRetryTests(IsolatedAsyncioTestCase):
         status, reason = database.blocked[0]
         self.assertEqual(status, "blocked")
         self.assertIn("Requester or account access changed", reason)
+
+    async def test_unavailable_source_model_route_blocks_once(self):
+        database = _FencedDatabase()
+        goals = _goals(database)
+
+        async def tick_in(db, session_id):
+            raise HTTPException(409, "The generated task's source model route is unavailable.")
+
+        goals._tick_in = tick_in
+        await goals.tick("session")
+        self.assertEqual(len(database.blocked), 1)
+        status, reason = database.blocked[0]
+        self.assertEqual(status, "blocked")
+        self.assertIn("source model route is unavailable", reason)
+
+    async def test_other_http_failures_still_reach_the_callers(self):
+        database = _FencedDatabase()
+        goals = _goals(database)
+
+        async def tick_in(db, session_id):
+            raise HTTPException(503, "database is restarting")
+
+        goals._tick_in = tick_in
+        with self.assertRaises(HTTPException):
+            await goals.tick("session")
+        self.assertEqual(database.blocked, [])

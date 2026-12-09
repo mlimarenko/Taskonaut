@@ -577,6 +577,23 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(verdict.epoch, 2)
 
+    async def test_stop_settles_the_pending_effect_of_the_stopped_turn(self):
+        await self.scope("first", "turn-first")
+        async with self.database.sessions.begin() as db:
+            actor = await db.get(User, "actor")
+            assert actor is not None
+            db.add(Effect(
+                id="pending-effect", session_id="first", turn_id="turn-first", actor_id="actor",
+                tool_name="gitlab_create_commit", arguments=self.security.seal("{}"),
+                fingerprint="f" * 64, state="pending",
+            ))
+        await self.database.stop(actor, "first")
+        async with self.database.sessions() as db:
+            row = await db.get(Effect, "pending-effect")
+            assert row is not None
+            self.assertEqual(row.state, "failed")
+            self.assertIsNotNone(row.settled_at)
+
     async def test_an_expired_claim_of_the_same_turn_is_renewed(self):
         scope = await self.scope("first", "turn-first")
         one = hashlib.sha256(b"one").hexdigest()

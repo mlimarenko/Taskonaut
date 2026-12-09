@@ -338,7 +338,7 @@ def load_product_config(environment: Mapping[str, str] | None = None) -> Product
     old_prefix = source.object_storage_prefix
     if prefix == old_prefix or prefix.startswith(old_prefix + "/") or old_prefix.startswith(prefix + "/"):
         raise ProductConfigurationError("Native and product object prefixes must be separate.")
-    reporter_origin = env.get("TASKONAUT_ERROR_REPORTING_MESH_ORIGIN")
+    reporter_origin = env.get("TASKONAUT_ERROR_REPORTING_ORIGIN")
     reporter_file = env.get("TASKONAUT_ERROR_REPORTING_DSN_FILE")
     reporter = (
         ApiErrorReporting(

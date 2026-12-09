@@ -152,7 +152,10 @@ class DecisionAdmissionTests(unittest.IsolatedAsyncioTestCase):
             ),
             _check_product_turn=AsyncMock(), scope_grants=AsyncMock(return_value=[]),
             tracer=SimpleNamespace(start_span=lambda *_args, **_kwargs: INVALID_SPAN),
-            acceptance=SimpleNamespace(authorize_reviewer=AsyncMock()),
+            acceptance=SimpleNamespace(
+                authorize_reviewer=AsyncMock(),
+                authorize_review_decision=AsyncMock(),
+            ),
         )
         self.service = ProductInferenceService(
             self.database,
@@ -255,8 +258,8 @@ class DecisionAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.database.settings.inference_budget = self.budget.model_copy(update={"request_bytes": 1024})
         await self.refused(body=decision_body(input="x" * 1024))
 
-    async def test_budget_above_ten_dollars_refuses_before_dispatch(self):
-        self.database.settings.inference_budget = self.budget.model_copy(update={"max_cost_usd": Decimal("10.01")})
+    async def test_budget_above_fifty_dollars_refuses_before_dispatch(self):
+        self.database.settings.inference_budget = self.budget.model_copy(update={"max_cost_usd": Decimal("50.01")})
         await self.refused()
 
     async def test_allowed_choice_reserves_the_bound_before_transport(self):
@@ -296,6 +299,12 @@ class DecisionAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.sent), 1)
         async with self.sessions() as db:
             self.assertEqual(len(list((await db.scalars(select(ProductInferenceRequest))).all())), 1)
+
+    async def test_reviewer_decision_refusal_prevents_reservation_and_transport(self):
+        authorization = self.database.acceptance.authorize_review_decision
+        authorization.side_effect = PermissionError("The structured review decision is not assigned.")
+        await self.refused()
+        authorization.assert_awaited_once()
 
     def free_output_budget(self, *, output_price=Decimal(0)):
         return InferenceBudget(

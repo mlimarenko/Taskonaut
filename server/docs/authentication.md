@@ -138,7 +138,7 @@ introspection.
 historical migration target. `server/app/schema_migrations.py` keeps
 `SCHEMA_REVISION = 2` and lists `external_identities` in `COMPONENTS`;
 `server/app/schema_initializers.py` creates the table only when it is absent.
-The native baseline is `taskonaut-baseline-v1` in
+The native baseline is `taskonaut-baseline-v2` in
 `server/native/src/taskonaut/product_schema.py`. There is no in-place conversion
 from the historical `access_identities` relation and no revision 23. Provisioning
 admits only an empty source namespace or the exact clean/dirty baseline receipt;

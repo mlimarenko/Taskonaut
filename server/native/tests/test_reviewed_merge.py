@@ -568,6 +568,22 @@ class ReviewedDeliveryTests(ReviewedDelivery):
     async def asyncSetUp(self):
         await self.initialize_delivery()
 
+    async def test_sonar_observation_from_the_delivery_turn_joins_the_review_material(self):
+        await self.enable_structured_review()
+        submission_id = await self.submit()
+        reviewer_scope = await self.open_review(submission_id)
+        await self.read_review_file(reviewer_scope)
+        async with self.database.sessions.begin() as db:
+            await self.service.record(db, submission_id, "review_sonar", "delivery", {
+                "head": HEAD, "project_key": "example:app", "branch": SOURCE_BRANCH,
+                "findings": [{"rule": "docker:S6471", "message": "Pin the image."}],
+            })
+        async with self.database.sessions() as db:
+            row, value = await self.service.load(db, submission_id)
+            material = json.loads(await self.service._review_material(db, row, value, reviewer_scope))
+        self.assertEqual([item["project_key"] for item in material["sonar_observations"]], ["example:app"])
+        self.assertEqual(material["sonar_observations"][0]["findings"][0]["rule"], "docker:S6471")
+
     async def test_real_dispatch_merges_once_then_settles(self):
         await self.assert_pinned_delivery_merges()
 
@@ -1748,6 +1764,9 @@ class ReviewedDeliveryTests(ReviewedDelivery):
                     await self.service.authorize_review_decision(db, judge, dispatch, forged, key, 1)
                 with self.assertRaisesRegex(PermissionError, "not the assigned operation"):
                     await self.service.authorize_review_decision(db, judge, dispatch, sent[0], key, 2)
+                await self.service.authorize_review_decision(
+                    db, judge, dispatch, sent[0], key + ":retry:test", 1,
+                )
             await self.finish_review(scope, opinion.model_copy(update={"reason": "A different Flash note."}))
         self.assertEqual(len(sent), 1)
         wire = sent[0]

@@ -191,27 +191,29 @@ async def install_financial_state_command(args: argparse.Namespace, environment:
     """Run a manifest-pinned financial operation without starting a runtime owner."""
     from .deployment_checks import settings as installation_settings
     from .financial_carry import (
-        TARGET_DATABASE,
-        TARGET_NATIVE,
         install_financial_state,
         load_manifest,
+        target_schemas,
     )
     from .inference_budget import InferenceBudget
     from .postgres import create_engine
 
-    manifest, _digest = load_manifest(args.manifest, args.manifest_sha256)
-    if (manifest.document["source"]["image"] != args.source_image
-            or manifest.document["source"]["revision"] != args.source_revision):
-        raise InstallationError("The financial manifest source image/revision differs from the command pins.")
     state = read_state(environment)
-    if state is None or (state["product_schema"], state["native_schema"]) != (TARGET_DATABASE, TARGET_NATIVE):
-        raise InstallationError("Financial carry requires the canonical taskonaut/taskonaut_native installation.")
+    if state is None:
+        raise InstallationError("Run the initialization service first.")
     # The carry runs from the persisted installation, not a serving environment:
     # configuration() supplies the recorded keys and refuses a conflicting
-    # schema, scope or budget before any mutation.
+    # schema, scope or budget before any mutation. The target schema pair comes
+    # from that validated state; the physical database identity is checked on
+    # the locked connection before any write.
     with preactivation_provisioning():
         values = configuration(environment, state, role="worker")
         configured = installation_settings(values)
+    target = target_schemas(state, values)
+    manifest, _digest = load_manifest(args.manifest, args.manifest_sha256, target=target)
+    if (manifest.document["source"]["image"] != args.source_image
+            or manifest.document["source"]["revision"] != args.source_revision):
+        raise InstallationError("The financial manifest source image/revision differs from the command pins.")
     try:
         raw_budget = json.loads(values.get("TASKONAUT_INFERENCE_BUDGET", "null"))
         budget = InferenceBudget.model_validate(raw_budget) if raw_budget is not None else None
@@ -230,13 +232,13 @@ async def install_financial_state_command(args: argparse.Namespace, environment:
                 from .financial_carry_repair import repair_financial_recovery_metadata
 
                 return await repair_financial_recovery_metadata(
-                    engine, environment, manifest=manifest,
+                    engine, environment, manifest=manifest, target=target,
                     installation_sha256=args.installation_sha256,
                     task_queue=values["TASKONAUT_NATIVE_TASK_QUEUE"],
                     expected_plan_sha256=args.apply_plan_sha256,
                 )
             return await install_financial_state(
-                engine, environment, manifest=manifest, state_sha256=args.state_sha256,
+                engine, environment, manifest=manifest, state_sha256=args.state_sha256, target=target,
             )
         finally:
             await engine.dispose()
@@ -277,7 +279,7 @@ async def recover_maintenance_bootstrap(environment: dict[str, str]) -> dict:
         )
     require_financial_state(state)
     if installed_schema_receipt(state) != PRODUCT_SCHEMA_VERSION:
-        raise InstallationError("The protected native schema receipt is not the fresh v1 baseline.")
+        raise InstallationError(f"The protected native schema receipt is not {PRODUCT_SCHEMA_VERSION}.")
     recorded = state["revision"]
     if not isinstance(recorded, str) or not re.fullmatch(r"[0-9a-f]{40}", recorded):
         raise InstallationError("The protected installation revision is invalid.")
@@ -310,30 +312,27 @@ async def recover_maintenance_bootstrap(environment: dict[str, str]) -> dict:
 
 
 async def activate(environment: dict[str, str], state: dict, values: dict[str, str]) -> dict:
-    grant, _carry = require_financial_state(state)
-    if state.get("activation_pending") and grant is not None:
+    require_financial_state(state)
+    if state.get("activation_pending"):
         # One-time preactivation gate: the imported rows, receipt and standing
         # projection must match before ingress opens. After activation new
         # budgeted usage is ordinary product data, so this frozen snapshot is
-        # never compared again by serving, restart or maintenance.
-        from .financial_carry import TARGET_DATABASE, TARGET_NATIVE, verify_activation_carry
+        # never compared again by serving, restart or maintenance. A database
+        # receipt left by an interrupted import is refused even when the file
+        # has no grant and no configured budget.
+        from .financial_carry import target_schemas, verify_activation_carry
         from .inference_budget import InferenceBudget
         from .postgres import create_engine
 
-        if (values.get("TASKONAUT_DATABASE_SCHEMA"), values.get("TASKONAUT_NATIVE_DATABASE_SCHEMA")) != (
-            TARGET_DATABASE, TARGET_NATIVE,
-        ):
-            raise InstallationError("The protected financial carry requires the canonical taskonaut/taskonaut_native installation.")
+        target = target_schemas(state, values)
         try:
             raw_budget = json.loads(values.get("TASKONAUT_INFERENCE_BUDGET", "null"))
             budget = InferenceBudget.model_validate(raw_budget) if raw_budget is not None else None
         except (ValueError, TypeError):
             budget = None
-        if budget is None:
-            raise InstallationError("Activation requires the protected grant's exact budget.")
         engine = create_engine(values["TASKONAUT_DATABASE_URL"])
         try:
-            await verify_activation_carry(engine, state, budget)
+            await verify_activation_carry(engine, state, budget, target)
         finally:
             await engine.dispose()
     await require_default_graph(values)
@@ -879,7 +878,10 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
     if args.command == "activate":
         if state["phase"] != "initialized" or state["revision"] != values["TASKONAUT_BUILD_SHA"]:
             raise InstallationError("Activation requires the initialized image revision.")
-        return await activate(environment, state, values)
+        async with deployment_bootstrap.installation_lock(values):
+            if read_state(environment) != state:
+                raise InstallationError("The installation state changed.")
+            return await activate(environment, state, values)
     if args.command == "status":
         return await control(values, "status")
     if args.command == "install-first-graph":
@@ -1111,7 +1113,7 @@ async def require_default_graph(values: dict[str, str]) -> None:
             reference = await runtime.database.graphs.selected(db)
             if reference is None:
                 raise InstallationError("Explicitly configure a published default graph before reopening admission.")
-            publication = await runtime.database.graphs.published(db, reference)
+            publication = await runtime.database.graphs.executable(db, reference)
             from .agent_graph_contracts import AgentGraphDefinition
             from .models import User
             author = await db.get(User, publication.author_id)

@@ -1,21 +1,85 @@
 # Changelog
 
+## 0.0.4
+
+### Install
+
+- Docker Hub publishes `pipingspace/taskonaut-server` and
+  `pipingspace/taskonaut-runner`. `install.sh` downloads the release bundle,
+  verifies its SHA-256, and starts Taskonaut with PostgreSQL, S3-compatible
+  object storage and Temporal in one Compose project. Existing database,
+  storage and Temporal services remain supported.
+- Install the release with:
+
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/v0.0.4/server/deploy/docker/install.sh | sh -s -- --version 0.0.4
+  ```
+
+### Runs and delivery
+
+- Long runs no longer hit a global request-byte cap: compaction follows the
+  standing input reservation, and an agent step may narrow that window with
+  `context_tokens`. Without a standing budget, the model's own window applies.
+  A complete delivery plan may now be up to 8,000 characters.
+- Processes that deliver a result now start in a private chat by default. A
+  shared chat explains the restriction before sending, and the server rejects
+  a shared launch without creating a run.
+- An owner-approved operating grant amendment may now raise the standing
+  ceiling up to USD 50; the fixed start, prices and prior receipts stay intact.
+- A goal whose inherited source model route has become unavailable is blocked
+  once with that reason instead of retrying the same continuation forever.
+
+### Observability
+
+- The internal API error reporter accepts a public HTTPS GlitchTip DSN from a
+  Docker installation that has no service mesh. The DSN must match the
+  configured reporting origin, and TLS verifies the host name.
+
+### Connections and docs
+
+- The IronRAG connector accepts the source's full catalog latency: one
+  120-second bound covers discovery and search instead of a 20-second
+  per-message limit that cut off healthy requests.
+- The README lists all fourteen connectors with their scope and links IronRAG
+  and Piping to their repositories. The UI tour is an English synthetic
+  recording of the flow constructor, connections and process settings.
+
 ## 0.0.3
 
-- Route manually submitted bugs and feature requests without a model call.
-  Independent evidence gates can ask for clarification or stop the task before
-  implementation.
-- An approved plan can start a private delivery session scoped to one GitLab
-  project in a split installation. Acceptance requires CI, technical and product
-  judgments, and a human decision for the same merge request head. Taskonaut
-  does not merge this request. See the [reviewed delivery guide](server/docs/reviewed-delivery.md).
-- Revisit only the steps affected by a rejected review. A developer can return
-  a rejected merge request to a configured private review process without
-  changing the existing request.
-- Generic webhooks can start a published graph with named, typed inputs and
-  suppress repeated delivery of the same object version.
-- The workspace footer shows the running version, the public GitHub source, a
-  newer public release when one exists, and the OpenAPI document.
+### Chat and processes
+
+- Shared conversations you can read now appear in the sidebar. Browser Back
+  and Forward keep the conversation open when you jump between messages or
+  run steps. An unsent new-chat draft survives navigation.
+- Pick a process and fill in its inputs from the chat composer. Process authors
+  can add example prompts that fill the draft without sending it.
+- Pan the process diagram by dragging it. Select a step in a published
+  process to see its saved settings, including an agent's model, tools, inputs,
+  and full instructions. The same inspector is available on narrow screens.
+- The run inspector shows step visits, their inputs and results, and where
+  files came from. A workspace default can follow the latest publication while
+  existing runs keep their admitted revision. Internal processes stay out of
+  the launch picker.
+
+### Workspace settings
+
+- Administrators can set the app name, logo, favicon, and accent for the whole
+  installation, including the sign-in page.
+- Opt in to browser notifications for runs that need your input, finish, or
+  fail while the tab is in the background. The footer shows the installed
+  version, links to the source and OpenAPI, and indicates a newer public
+  release when one exists.
+
+### Reviewed delivery and upgrades
+
+- Technical and product reviewers can use a configured JEV Decisions route to
+  judge the evidence for the exact merge request head after CI. The run still
+  stops for a human decision.
+  See [reviewed delivery](https://github.com/mlimarenko/taskonaut/blob/v0.0.3/server/docs/reviewed-delivery.md)
+  and [model route setup](https://github.com/mlimarenko/taskonaut/blob/v0.0.3/server/docs/model-routes.md).
+- The Compose upgrade checks the server image's manifest digest and source
+  revision before stopping the old services. It checks each replacement
+  container before starting it and leaves the runner image unchanged.
 
 ## 0.0.2
 

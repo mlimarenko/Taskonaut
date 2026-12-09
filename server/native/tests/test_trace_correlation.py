@@ -247,9 +247,54 @@ class ApiErrorReporterTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("request", event)
         self.assertNotIn(b"private", request.lower())
 
+    async def test_public_https_destination_requires_a_matching_origin_and_uses_tls(self):
+        host = "glitchtip.example.org"
+        origin = f"https://{host}"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "dsn"
+            for candidate in (
+                f"http://fixture@{host}/9",
+                f"https://fixture@{host}:8443/9",
+                "https://fixture@other.example.org/9",
+            ):
+                path.write_text(candidate, encoding="ascii")
+                self.assertIsNone(ApiErrorReporter.from_settings(
+                    ApiErrorReporting(origin, path, **REPORT_METADATA),
+                ))
+            path.write_text(f"https://fixture@{host}/9\n", encoding="ascii")
+            context = Mock()
+            with patch("taskonaut.error_reporting.ssl.create_default_context", return_value=context):
+                reporter = ApiErrorReporter.from_settings(
+                    ApiErrorReporting(origin, path, **REPORT_METADATA),
+                )
+
+        assert reporter is not None
+        with trace.use_span(trace.NonRecordingSpan(span_context())):
+            reporter.record()
+        report = reporter._queue.get_nowait()
+        reader = AsyncMock()
+        writer = Mock()
+        writer.drain = AsyncMock()
+        answers = Mock()
+        answers.addresses_and_families.return_value = (("192.0.2.1", socket.AF_INET),)
+        resolver = Mock(resolve_name=AsyncMock(return_value=answers))
+        with (
+            patch("taskonaut.error_reporting.Resolver", return_value=resolver),
+            patch("taskonaut.error_reporting.asyncio.open_connection", return_value=(reader, writer)) as connect,
+        ):
+            await reporter._send(report)
+        connect.assert_awaited_once_with(
+            "192.0.2.1", 443, family=socket.AF_INET, flags=socket.AI_NUMERICHOST,
+            limit=1024, ssl=context, server_hostname=host,
+        )
+        request = writer.write.call_args.args[0]
+        headers, _ = request.split(b"\r\n\r\n")
+        self.assertTrue(headers.startswith(b"POST /api/9/envelope/ HTTP/1.1\r\n"))
+        self.assertIn(f"Host: {host}".encode(), headers)
+
     async def test_record_refuses_publication_without_a_valid_trace(self):
         reporter = ApiErrorReporter(
-            "receiver.fixture.svc", 8000, "42", "fixture", **REPORT_METADATA,
+            "http", "receiver.fixture.svc", 8000, "42", "fixture", **REPORT_METADATA,
         )
         reporter.record()
         self.assertTrue(reporter._queue.empty())
@@ -263,7 +308,7 @@ class ApiErrorReporterTests(unittest.IsolatedAsyncioTestCase):
     async def test_internal_error_captures_the_request_span(self):
         tracer, exporter = recording_tracer()
         reporter = ApiErrorReporter(
-            "receiver.fixture.svc", 8000, "42", "fixture", **REPORT_METADATA,
+            "http", "receiver.fixture.svc", 8000, "42", "fixture", **REPORT_METADATA,
         )
         async with traced_app(
             tracer, raise_app_exceptions=False, report_internal_error=reporter.record,
@@ -302,7 +347,7 @@ class ApiErrorReporterTests(unittest.IsolatedAsyncioTestCase):
                 outcomes.append("finished")
 
         reporter = ApiErrorReporter(
-            "receiver.fixture.svc", 8000, "42", "fixture", **REPORT_METADATA,
+            "http", "receiver.fixture.svc", 8000, "42", "fixture", **REPORT_METADATA,
         )
         with trace.use_span(trace.NonRecordingSpan(span_context())):
             reporter.record()

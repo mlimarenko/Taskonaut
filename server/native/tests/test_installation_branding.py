@@ -224,7 +224,7 @@ class InstallationBrandingTests(unittest.IsolatedAsyncioTestCase):
         # Unauthenticated PUT is rejected.
         unauth = await client.put(
             "/api/settings/branding",
-            json={"name": "Printum AI", "monogram": "P", "accent": "#894eef"},
+            json={"name": "Example AI", "monogram": "P", "accent": "#894eef"},
         )
         self.assertEqual(unauth.status_code, 401)
 
@@ -235,7 +235,7 @@ class InstallationBrandingTests(unittest.IsolatedAsyncioTestCase):
         store = WorkspaceBrandingStore(runtime.objects, runtime.settings.branding)
         png_url = "data:image/png;base64," + mark_png(32)
         saved, customized = await store.save(WorkspaceBrandingPayload(
-            name="Printum Workspace",
+            name="Example Workspace",
             monogram="PW",
             accent="#894EEF",
             logo_data_url=png_url,
@@ -247,7 +247,7 @@ class InstallationBrandingTests(unittest.IsolatedAsyncioTestCase):
         fresh_store = WorkspaceBrandingStore(runtime.objects, runtime.settings.branding)
         reloaded, is_custom = await fresh_store.current()
         self.assertTrue(is_custom)
-        self.assertEqual((reloaded.name, reloaded.monogram, reloaded.accent), ("Printum Workspace", "PW", "#894eef"))
+        self.assertEqual((reloaded.name, reloaded.monogram, reloaded.accent), ("Example Workspace", "PW", "#894eef"))
 
         bad_svg = "data:image/svg+xml;base64," + base64.b64encode(b"<svg><script>alert(1)</script></svg>").decode("ascii")
         with self.assertRaises(ValueError):

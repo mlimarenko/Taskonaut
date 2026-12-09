@@ -143,6 +143,8 @@ test("connection-scoped tool names keep their grant out of the label", () => {
   setLocale("en")
   assert.equal(toolIdentity("gitlab_b5400c9d_projects"), "gitlab_projects")
   assert.equal(toolLabel("gitlab_b5400c9d_projects"), "GitLab · Projects")
+  assert.equal(toolLabel("gitlab_api_read"), "GitLab · API read")
+  assert.equal(toolLabel("gitlab_ci_checks"), "GitLab · CI checks")
   assert.equal(toolLabel("read_file"), t("workspace.toolReadFile"))
   assert.doesNotMatch(toolLabel("unknown_b5400c9d_operation"), /b5400c9d/)
 })

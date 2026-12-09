@@ -6,7 +6,8 @@ import asyncio
 import json
 from collections import defaultdict
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from cryptography.fernet import InvalidToken
@@ -29,6 +30,7 @@ from .analytics import (
     utc,
 )
 from .analytics_identity import ReportIdentities, report_identities
+from .agent_graph_models import AgentGraphAdmission
 from .inference_usage import InferenceUsage
 from .models import Effect, ProductTurnAuthority, Session, Turn, User
 from .pr_publications import PRPublication, verified_status
@@ -708,3 +710,157 @@ async def report(
     if fresh.role != "admin" or fresh.auth_version != user.auth_version:
         raise HTTPException(401, "Your access changed. Sign in again.")
     return response
+
+
+def _duration_ms(start: str | None, end: str | None) -> float | None:
+    first, last = utc(start), utc(end)
+    if first is None or last is None or last < first:
+        return None
+    return (last - first).total_seconds() * 1000
+
+
+def _known_int(values: list[int | None]) -> int | None:
+    known = [value for value in values if value is not None]
+    return sum(known) if known else None
+
+
+def _step_cost_view(cost: Any) -> dict[str, Any]:
+    return {
+        "state": cost.state, "known_usd": cost.known_usd,
+        "priced_attempts": cost.priced_attempts, "unpriced_attempts": cost.unpriced_attempts,
+        "pending_attempts": cost.pending_attempts, "not_dispatched_attempts": cost.not_dispatched_attempts,
+    }
+
+
+def _process_cost_view(steps: list[Any]) -> dict[str, Any]:
+    costs = [step.cost for step in steps]
+    states = {cost.state for cost in costs}
+    state = "unknown" if not costs or "unknown" in states else "partial" if "partial" in states else "complete"
+    amounts = [Decimal(cost.known_usd) for cost in costs if cost.known_usd is not None]
+    return {
+        "state": state,
+        "known_usd": format(sum(amounts), "f") if amounts else None,
+        "priced_attempts": sum(cost.priced_attempts for cost in costs),
+        "unpriced_attempts": sum(cost.unpriced_attempts for cost in costs),
+        "pending_attempts": sum(cost.pending_attempts for cost in costs),
+        "not_dispatched_attempts": sum(cost.not_dispatched_attempts for cost in costs),
+    }
+
+
+def _performance_step(step: Any, next_start: str | None, finished_at: str | None, now: str) -> dict[str, Any]:
+    duration = _duration_ms(step.started_at, next_start or finished_at or now)
+    attempts = []
+    model_ms = 0.0
+    for attempt in step.attempts:
+        attempt_duration = _duration_ms(attempt.started_at, attempt.finished_at)
+        attempts.append({
+            "id": attempt.id, "phase": attempt.phase, "status": attempt.status,
+            "model": attempt.model, "response_model": attempt.response_model,
+            "effort": attempt.effort, "started_at": attempt.started_at,
+            "finished_at": attempt.finished_at, "duration_ms": attempt_duration,
+            "input_tokens": attempt.input_tokens, "output_tokens": attempt.output_tokens,
+            "cost_usd": attempt.cost_usd, "cost_status": attempt.cost_status,
+            "cost_source": attempt.cost_source, "reserved_usd": attempt.reserved_usd,
+        })
+        if attempt_duration is not None:
+            model_ms += attempt_duration
+    if duration is not None:
+        model_ms = min(model_ms, duration)
+    return {
+        "ordinal": step.ordinal, "node_id": step.node_id, "node_kind": step.node_kind,
+        "operation": step.operation,
+        "model": step.selection.model if step.selection is not None else None,
+        "effort": step.selection.effort if step.selection is not None else None,
+        "started_at": step.started_at, "duration_ms": duration,
+        "model_ms": model_ms, "other_ms": max(0.0, (duration or 0.0) - model_ms),
+        "inference_requests": step.inference_requests,
+        "attempts_limited": step.attempts_limited,
+        "input_tokens": step.input_tokens, "output_tokens": step.output_tokens,
+        "reasoning_tokens": step.reasoning_tokens,
+        "cost": _step_cost_view(step.cost), "attempts": attempts,
+    }
+
+
+async def processes(
+    runtime: Any, user: User, start: str | None, end: str | None, model: str | None,
+    status: str | None, user_id: str | None, limit: int, offset: int, *, preset: str = "7d",
+) -> dict[str, Any]:
+    """Process, step and provider-attempt timings for the Performance explorer.
+
+    This is an admin-only read. It deliberately projects timings, tokens and
+    prices only; prompts, outputs, plans and context bodies never leave the
+    step service.
+    """
+    if user.role != "admin" or not user.enabled:
+        raise HTTPException(403, "Administrator access is required.")
+    try:
+        period = report_range(preset, start, end)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    lower, upper = period.start.isoformat(), period.end.isoformat()
+    identities = await report_identities(runtime)
+    actor_ids = identities.actors(user_id)
+    async with runtime.database.sessions() as db:
+        query = select(
+            Turn.id, Turn.session_id, Turn.actor_id, Turn.model, Turn.status,
+            Turn.created_at, Turn.finished_at,
+        ).join(
+            AgentGraphAdmission, AgentGraphAdmission.turn_id == Turn.id,
+        ).where(Turn.created_at >= lower, Turn.created_at < upper)
+        query = filtered(query, model, status, actor_ids)
+        total = await db.scalar(select(func.count()).select_from(query.subquery())) or 0
+        rows = list((await db.execute(
+            query.order_by(Turn.created_at.desc()).limit(limit).offset(offset),
+        )).all())
+        if not rows:
+            return {"processes": [], "total": total, "limit": limit, "offset": offset}
+        session_ids = {row.session_id for row in rows}
+        titles = dict((await db.execute(
+            select(Session.id, Session.title).where(Session.id.in_(session_ids)),
+        )).all()) if session_ids else {}
+        admissions = {
+            row.turn_id: row for row in await db.scalars(select(AgentGraphAdmission).where(
+                AgentGraphAdmission.turn_id.in_([row.id for row in rows]),
+            ))
+        }
+        processes: list[dict[str, Any]] = []
+        now = datetime.now(UTC).isoformat()
+        for row in rows:
+            admission = admissions.get(row.id)
+            if admission is None:
+                continue
+            manifest = json.loads(admission.manifest) if admission.manifest else {}
+            if not isinstance(manifest, dict):
+                manifest = {}
+            name = manifest.get("name") if isinstance(manifest.get("name"), str) else admission.graph_id
+            try:
+                detail = await runtime.database.graphs.steps(
+                    db, row.id, limit=100, objects=None, viewer_id=None,
+                )
+                step_rows = list(detail.steps)
+            except PermissionError:
+                step_rows = []
+            step_views = [
+                _performance_step(
+                    step, step_rows[index + 1].started_at if index + 1 < len(step_rows) else None,
+                    row.finished_at, now,
+                )
+                for index, step in enumerate(step_rows)
+            ]
+            processes.append({
+                "turn_id": row.id, "session_id": row.session_id,
+                "session_title": titles.get(row.session_id) or None,
+                "actor_id": row.actor_id, "status": row.status, "model": row.model,
+                "created_at": row.created_at, "finished_at": row.finished_at,
+                "duration_ms": _duration_ms(row.created_at, row.finished_at or now),
+                "input_tokens": _known_int([step.input_tokens for step in step_rows]),
+                "output_tokens": _known_int([step.output_tokens for step in step_rows]),
+                "reasoning_tokens": _known_int([step.reasoning_tokens for step in step_rows]),
+                "cost": _process_cost_view(step_rows),
+                "graph": {"id": admission.graph_id, "name": name, "revision": admission.revision},
+                "steps": step_views,
+            })
+    fresh = await runtime.database.user(user.id)
+    if fresh.role != "admin" or fresh.auth_version != user.auth_version:
+        raise HTTPException(401, "Your access changed. Sign in again.")
+    return {"processes": processes, "total": total, "limit": limit, "offset": offset}

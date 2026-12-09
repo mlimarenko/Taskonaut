@@ -162,7 +162,7 @@ export function outcomeEdges(definition: AgentGraphDefinitionOutput, nodeId: str
 export type OutcomeTransitionState = "unconfigured" | "end" | "targets"
 
 /**
- * Contract distinction (TSK-933):
+ * Contract distinction:
  * - Missing edge record for a declared outcome => "unconfigured" (invalid draft warning)
  * - Explicit edge with target_node_id === null => "end" (valid explicit terminal)
  * - One or more target_node_id !== null edges => "targets"

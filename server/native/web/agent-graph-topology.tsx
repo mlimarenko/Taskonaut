@@ -19,6 +19,8 @@ export type TopologyNode = {
   label: string
   modelLabel: string
   kind?: TopologyKind
+  /** The gate starts this process after approval; the graph itself stays read-only. */
+  delivery?: string
   /** Declared outcomes that have no stored transition edge in the draft. */
   unconfiguredOutcomes?: readonly string[]
 }
@@ -463,7 +465,7 @@ export function AgentGraphTopology({
           })}
         </svg>
 
-        {/* Nodes render BEFORE edge buttons in DOM order so keyboard traversal lands on a node first (TSK-936). */}
+        {/* Nodes render BEFORE edge buttons in DOM order so keyboard traversal lands on a node first. */}
         {layout.order.map(id => {
           const node = byId.get(id)
           const point = layout.placements.get(id)
@@ -478,7 +480,12 @@ export function AgentGraphTopology({
           const isRouteSource = highlightedRoute?.source === id
           const isRouteTarget = highlightedRoute?.target === id
           const visitText = unvisited ? t("graphRun.nodeNotExecuted") : count ? t("graphs.visits", { count }) : null
-          const title = [node.label, kindText && kindText !== node.modelLabel ? kindText : null, node.modelLabel,
+          const roleText = [
+            summary.role === "start" || summary.role === "start-end" ? t("graphs.role.start") : null,
+            summary.role === "end" || summary.role === "start-end" ? t("graphs.role.end") : null,
+            summary.mixed ? t("graphs.role.mixed") : null,
+          ].filter(Boolean).join(" · ")
+          const title = [node.label, roleText, kindText && kindText !== node.modelLabel ? kindText : null, node.modelLabel,
             summary.unconfiguredCount > 0 ? t("graphs.role.unconfiguredCount", { count: summary.unconfiguredCount }) : null,
             visitText].filter(Boolean).join(" · ")
           return <Button key={id} type="button" variant="outline" disabled={selectionDisabled || unvisited}
@@ -492,11 +499,14 @@ export function AgentGraphTopology({
             onClick={() => { if (!unvisited) onSelect(id) }}>
             {incoming.has(id) && <span className="agent-graph-node-port agent-graph-node-port-in" aria-hidden="true" />}
             <span className="agent-graph-node-head">
-              <span className="agent-graph-node-glyph"><Glyph aria-hidden="true" /></span>
+              <span className="agent-graph-node-icons">
+                <span className="agent-graph-node-glyph"><Glyph aria-hidden="true" /></span>
+                {renderRoleMarkers(summary)}
+                {node.delivery && <span className="agent-graph-node-delivery" title={t("graphs.deliveryHint")}>{t("graphs.deliveryBadge")}</span>}
+              </span>
               <span className="agent-graph-node-name">{node.label}</span>
             </span>
             <span className="agent-graph-node-state">
-              {renderRoleMarkers(summary)}
               {summary.unconfiguredCount > 0 && <span className="agent-graph-node-badge agent-graph-node-badge-warning">
                 <AlertTriangle size={12} aria-hidden="true" />
                 {summary.unconfiguredCount === 1 ? t("graphs.role.unconfigured") : t("graphs.role.unconfiguredCount", { count: summary.unconfiguredCount })}

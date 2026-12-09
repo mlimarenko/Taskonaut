@@ -56,7 +56,7 @@ from taskonaut.agent_graph_contracts import (
 from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
     AgentGraphDraft,
-    AgentGraphRevision,
+    AgentGraphPublication,
     AgentGraphRun,
     AgentGraphVisit,
 )
@@ -314,7 +314,7 @@ class DecisionNodeProof(unittest.IsolatedAsyncioTestCase):
             draft = await self.graphs.save(manifest, 0, actor)
             publication = await self.graphs.publish(manifest.id, draft.version, actor)
             async with self.sessions.begin() as db:
-                revision = await db.get(AgentGraphRevision, (publication.graph.id, publication.graph.revision))
+                revision = await db.get(AgentGraphPublication, publication.graph.id)
                 assert revision is not None
                 turn = await db.get(Turn, "turn")
                 assert turn is not None
@@ -323,13 +323,14 @@ class DecisionNodeProof(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(node, DecisionNode)
             self.publication = publication
         else:
-            revision = AgentGraphRevision(
+            revision = AgentGraphPublication(
                 graph_id=manifest.id, revision=1, definition="{}", digest="a" * 64, author_id="actor",
             )
             async with self.sessions.begin() as db:
                 turn = await db.get(Turn, "turn")
                 assert turn is not None
                 db.add(AgentGraphDraft(id=manifest.id, version=1, definition=manifest.model_dump_json(), published_revision=1))
+                db.add(revision)
                 await db.flush()
                 await self.graphs.admit(db, turn, revision, manifest, grants=[])
                 binding, node = await self.graphs.binding(db, "turn")
@@ -454,9 +455,10 @@ class DecisionNodeProof(unittest.IsolatedAsyncioTestCase):
                 id=manifest.id, version=1, definition=manifest.model_dump_json(), published_revision=1,
             ))
             await db.flush()
-            revision = AgentGraphRevision(
+            revision = AgentGraphPublication(
                 graph_id=manifest.id, revision=1, definition="{}", digest="a" * 64, author_id="actor",
             )
+            db.add(revision)
             await self.graphs.admit(db, turn, revision, manifest, grants=[])
             binding, node = await self.graphs.binding(db, "turn")
             admission = await db.get(AgentGraphAdmission, "turn")

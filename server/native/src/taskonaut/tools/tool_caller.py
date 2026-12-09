@@ -49,6 +49,8 @@ class Outcome(StrEnum):
 
 MIN_ATTEMPT_SECONDS = 1.0
 """Shortest remaining window in which one more read attempt is still meaningful."""
+TOOL_CALL_TIMEOUT_SECONDS = 120.0
+"""A provider or queue call cannot hold one tool attempt forever."""
 
 
 @dataclass(frozen=True)
@@ -81,7 +83,12 @@ class ToolCaller:
     ) -> Any:
         for attempt in range(1, self.policy.attempts + 1):
             try:
-                return await handler(args)
+                remaining = execution_budget.remaining()
+                bound = TOOL_CALL_TIMEOUT_SECONDS
+                if remaining is not None:
+                    bound = min(bound, max(MIN_ATTEMPT_SECONDS, remaining))
+                async with asyncio.timeout(bound):
+                    return await handler(args)
             except asyncio.CancelledError:
                 raise
             except (

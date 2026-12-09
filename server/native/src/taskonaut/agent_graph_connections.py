@@ -32,7 +32,7 @@ from .agent_graph_contracts import (
     WaitNode,
     YouTrackIssueScope,
 )
-from .agent_graph_models import AgentGraphRevision
+from .agent_graph_models import AgentGraphPublicationRow
 from .connection_policy import ConnectionPolicy
 from .contracts import ExecutionContext, Grant
 from .models import Connection, User
@@ -354,7 +354,7 @@ def _retained_gaps(
 
 
 async def _plan(
-    database: Database, db: AsyncSession, actor: User, revision: AgentGraphRevision,
+    database: Database, db: AsyncSession, actor: User, revision: AgentGraphPublicationRow,
     manifest: AgentGraphDefinition, context: ExecutionContext,
     initial_ids: Sequence[str] | None, youtrack_issue: YouTrackIssueScope | None,
     *, preview: bool = False,
@@ -491,7 +491,7 @@ async def resolve_process_connections(
     database: Database,
     db: AsyncSession,
     actor: User,
-    revision: AgentGraphRevision,
+    revision: AgentGraphPublicationRow,
     manifest: AgentGraphDefinition,
     context: ExecutionContext,
     *,
@@ -555,7 +555,7 @@ async def preview_process_connections(
     database: Database,
     db: AsyncSession,
     actor: User,
-    revision: AgentGraphRevision,
+    revision: AgentGraphPublicationRow,
     manifest: AgentGraphDefinition,
     context: ExecutionContext,
     *,

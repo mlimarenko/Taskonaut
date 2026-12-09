@@ -111,7 +111,7 @@ test("a queued newer turn keeps the failed turn as the failure owner", () => {
   assert.equal(newestFailedTurn([queued]), undefined)
 })
 
-test("TSK-944: every failed root turn keeps its own failure reason across multiple turns", () => {
+test("every failed root turn keeps its own failure reason across multiple turns", () => {
   const turn3Success = failedTurn({ id: "turn-3", status: "completed", error: null })
   const turn2Failed = failedTurn({ id: "turn-2", status: "failed", error: "Second failure" })
   const turn1ChildFailed = failedTurn({ id: "turn-1-child", parent_turn: "turn-1", status: "failed", error: "First continuation failure" })

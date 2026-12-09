@@ -143,6 +143,10 @@ export type AcceptanceSummary = {
      */
     decision_id: string | null;
     /**
+     * Delivery Ci Ready
+     */
+    delivery_ci_ready?: true;
+    /**
      * Gaps
      */
     gaps: Array<AcceptanceGap>;
@@ -5397,6 +5401,20 @@ export type DeliveryFailure = {
 };
 
 /**
+ * DeliveryMergeRequest
+ */
+export type DeliveryMergeRequest = {
+    /**
+     * Iid
+     */
+    iid: number;
+    /**
+     * Url
+     */
+    url: string;
+};
+
+/**
  * DeliveryReturnOptions
  */
 export type DeliveryReturnOptions = {
@@ -5513,6 +5531,10 @@ export type DeliveryStep = {
  * protection. A caller cannot supply or edit these claims.
  */
 export type DeliverySubject = {
+    /**
+     * Base Sha
+     */
+    base_sha?: string | null;
     /**
      * Grant Id
      */
@@ -6178,11 +6200,13 @@ export type EventTriggerOutput = {
  * Independent evidence decisions bound to one exact version of a handoff.
  *
  * ``subject`` names artifact declarations whose retained versions are reviewed;
- * ``inputs`` carries the authored criteria under review. An ordinary agent
- * decider receives exactly those declared materials through its own needs and
- * records its decision through ``submit_evidence_decision``. A typed Decisions
- * decider instead selects one authored ``verdicts`` choice over the same
- * material; the host records the authored explanation and repair step. The gate
+ * ``inputs`` carries the authored criteria under review. Inline outputs
+ * needed by the gate are additional criteria, not subjects it approves.
+ * Deciders must wait for the context producers and any gates that approve
+ * those outputs. An ordinary agent records its decision through
+ * ``submit_evidence_decision``. A typed Decisions decider instead selects one
+ * authored ``verdicts`` choice; the host records the authored explanation
+ * and repair step. The gate
  * never approves its own subject, and a changed artifact, criterion or SHA
  * changes the version digest so earlier decisions stop applying.
  */
@@ -6258,11 +6282,13 @@ export type EvidenceGateNodeInput = {
  * Independent evidence decisions bound to one exact version of a handoff.
  *
  * ``subject`` names artifact declarations whose retained versions are reviewed;
- * ``inputs`` carries the authored criteria under review. An ordinary agent
- * decider receives exactly those declared materials through its own needs and
- * records its decision through ``submit_evidence_decision``. A typed Decisions
- * decider instead selects one authored ``verdicts`` choice over the same
- * material; the host records the authored explanation and repair step. The gate
+ * ``inputs`` carries the authored criteria under review. Inline outputs
+ * needed by the gate are additional criteria, not subjects it approves.
+ * Deciders must wait for the context producers and any gates that approve
+ * those outputs. An ordinary agent records its decision through
+ * ``submit_evidence_decision``. A typed Decisions decider instead selects one
+ * authored ``verdicts`` choice; the host records the authored explanation
+ * and repair step. The gate
  * never approves its own subject, and a changed artifact, criterion or SHA
  * changes the version digest so earlier decisions stop applying.
  */
@@ -7729,6 +7755,20 @@ export type GraphCapabilityState = {
 };
 
 /**
+ * GraphCatalogPresence
+ */
+export type GraphCatalogPresence = {
+    /**
+     * Listed
+     */
+    listed: boolean;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * GraphConfiguration
  */
 export type GraphConfigurationInput = {
@@ -8075,6 +8115,48 @@ export type GraphParameterOutput = {
      * Type
      */
     type: 'string' | 'integer' | 'boolean';
+};
+
+/**
+ * GraphPinnedEntry
+ *
+ * The dialog entry of one exact pin, without its executable definition.
+ */
+export type GraphPinnedEntry = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: 'agent' | 'decision' | 'deterministic' | 'workspace' | 'condition' | 'wait' | 'subworkflow' | 'evidence_gate';
+    /**
+     * Label
+     */
+    label: string;
+    selection: ModelSelectionOutput | null;
+};
+
+/**
+ * GraphPinnedRevision
+ *
+ * Exact current-or-retained metadata behind an authorized stored pin.
+ *
+ * It is served only inside a context that already authorizes that pin. It
+ * never discloses the revision's instructions, tools, policies or routes.
+ */
+export type GraphPinnedRevision = {
+    /**
+     * Allow Entry Override
+     */
+    allow_entry_override: boolean;
+    entry: GraphPinnedEntry;
+    graph: GraphReference;
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
@@ -8489,6 +8571,7 @@ export type GraphSessionConfiguration = {
     parameters: {
         [key: string]: unknown | string | number | boolean;
     };
+    pinned_graph: GraphPinnedRevision | null;
     selection: ModelSelectionOutput | null;
     youtrack_issue: YouTrackIssueScope | null;
 };
@@ -10363,6 +10446,10 @@ export type ModelDescriptor = {
      */
     provider: string;
     /**
+     * Selectable
+     */
+    selectable: boolean;
+    /**
      * Supported Efforts
      */
     supported_efforts: Array<ReasoningEffort>;
@@ -10564,6 +10651,10 @@ export type NewSwarm = {
  */
 export type NodeLimitsInput = {
     /**
+     * Context Tokens
+     */
+    context_tokens?: number | null;
+    /**
      * Deadline Seconds
      */
     deadline_seconds?: number;
@@ -10581,6 +10672,10 @@ export type NodeLimitsInput = {
  * NodeLimits
  */
 export type NodeLimitsOutput = {
+    /**
+     * Context Tokens
+     */
+    context_tokens?: number | null;
     /**
      * Deadline Seconds
      */
@@ -11133,6 +11228,275 @@ export type PendingToolCall = {
      * Tool Name
      */
     tool_name: string;
+};
+
+/**
+ * PerformanceProcess
+ */
+export type PerformanceProcess = {
+    /**
+     * Actor Id
+     */
+    actor_id: string;
+    cost: PerformanceProcessCost;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Duration Ms
+     */
+    duration_ms: number | null;
+    /**
+     * Finished At
+     */
+    finished_at: string | null;
+    graph: PerformanceProcessGraph;
+    /**
+     * Input Tokens
+     */
+    input_tokens: number | null;
+    /**
+     * Model
+     */
+    model: string;
+    /**
+     * Output Tokens
+     */
+    output_tokens: number | null;
+    /**
+     * Reasoning Tokens
+     */
+    reasoning_tokens: number | null;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * Session Title
+     */
+    session_title: string | null;
+    /**
+     * Status
+     */
+    status: string;
+    /**
+     * Steps
+     */
+    steps: Array<PerformanceProcessStep>;
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
+ * PerformanceProcessAttempt
+ */
+export type PerformanceProcessAttempt = {
+    /**
+     * Cost Source
+     */
+    cost_source: string | null;
+    /**
+     * Cost Status
+     */
+    cost_status: string;
+    /**
+     * Cost Usd
+     */
+    cost_usd: string | null;
+    /**
+     * Duration Ms
+     */
+    duration_ms: number | null;
+    /**
+     * Effort
+     */
+    effort: string | null;
+    /**
+     * Finished At
+     */
+    finished_at: string | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Input Tokens
+     */
+    input_tokens: number | null;
+    /**
+     * Model
+     */
+    model: string;
+    /**
+     * Output Tokens
+     */
+    output_tokens: number | null;
+    /**
+     * Phase
+     */
+    phase: string;
+    /**
+     * Reserved Usd
+     */
+    reserved_usd: string | null;
+    /**
+     * Response Model
+     */
+    response_model: string | null;
+    /**
+     * Started At
+     */
+    started_at: string;
+    /**
+     * Status
+     */
+    status: string;
+};
+
+/**
+ * PerformanceProcessCost
+ *
+ * Known subtotal and coverage for one step or the whole run.
+ */
+export type PerformanceProcessCost = {
+    /**
+     * Known Usd
+     */
+    known_usd: string | null;
+    /**
+     * Not Dispatched Attempts
+     */
+    not_dispatched_attempts: number;
+    /**
+     * Pending Attempts
+     */
+    pending_attempts: number;
+    /**
+     * Priced Attempts
+     */
+    priced_attempts: number;
+    /**
+     * State
+     */
+    state: 'complete' | 'partial' | 'unknown';
+    /**
+     * Unpriced Attempts
+     */
+    unpriced_attempts: number;
+};
+
+/**
+ * PerformanceProcessGraph
+ */
+export type PerformanceProcessGraph = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
+ * PerformanceProcessStep
+ */
+export type PerformanceProcessStep = {
+    /**
+     * Attempts
+     */
+    attempts: Array<PerformanceProcessAttempt>;
+    /**
+     * Attempts Limited
+     */
+    attempts_limited: boolean;
+    cost: PerformanceProcessCost;
+    /**
+     * Duration Ms
+     */
+    duration_ms: number | null;
+    /**
+     * Effort
+     */
+    effort: string | null;
+    /**
+     * Inference Requests
+     */
+    inference_requests: number;
+    /**
+     * Input Tokens
+     */
+    input_tokens: number | null;
+    /**
+     * Model
+     */
+    model: string | null;
+    /**
+     * Model Ms
+     */
+    model_ms: number;
+    /**
+     * Node Id
+     */
+    node_id: string;
+    /**
+     * Node Kind
+     */
+    node_kind: string;
+    /**
+     * Operation
+     */
+    operation: string | null;
+    /**
+     * Ordinal
+     */
+    ordinal: number;
+    /**
+     * Other Ms
+     */
+    other_ms: number;
+    /**
+     * Output Tokens
+     */
+    output_tokens: number | null;
+    /**
+     * Reasoning Tokens
+     */
+    reasoning_tokens: number | null;
+    /**
+     * Started At
+     */
+    started_at: string;
+};
+
+/**
+ * PerformanceProcesses
+ */
+export type PerformanceProcesses = {
+    /**
+     * Limit
+     */
+    limit: number;
+    /**
+     * Offset
+     */
+    offset: number;
+    /**
+     * Processes
+     */
+    processes: Array<PerformanceProcess>;
+    /**
+     * Total
+     */
+    total: number;
 };
 
 /**
@@ -11742,6 +12106,7 @@ export type ProductAutomationPreview = {
      * Owner Id
      */
     owner_id: string;
+    pinned_graph: GraphPinnedRevision | null;
     /**
      * Revision
      */
@@ -14443,6 +14808,10 @@ export type Repository = {
  */
 export type RequiredCheckResult = {
     /**
+     * Baseline Pipeline Id
+     */
+    baseline_pipeline_id?: number | null;
+    /**
      * Name
      */
     name: string;
@@ -15292,6 +15661,10 @@ export type SessionDetail = {
     reference: SessionReference | null;
     session: SessionDetailSession;
     slack_delivery: SlackDeliveryStatus | null;
+    /**
+     * Terminal Deliveries
+     */
+    terminal_deliveries: Array<TerminalDeliveryResult>;
     /**
      * Transcript Version
      */
@@ -17435,6 +17808,25 @@ export type SwarmStarted = {
 };
 
 /**
+ * TerminalDeliveryResult
+ */
+export type TerminalDeliveryResult = {
+    merge_request: DeliveryMergeRequest | null;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * State
+     */
+    state: 'running' | 'checking' | 'blocked' | 'awaiting_decision' | 'accepted';
+    /**
+     * Turn Id
+     */
+    turn_id: string;
+};
+
+/**
  * TerminalGateDelivery
  *
  * Explicit delivery terms; authority is still checked at launch and dispatch.
@@ -19258,6 +19650,10 @@ export type AppGitlabArgs = {
  */
 export type AppGitlabFile = {
     /**
+     * End Line
+     */
+    end_line?: number | null;
+    /**
      * File Path
      */
     file_path: string;
@@ -19269,6 +19665,10 @@ export type AppGitlabFile = {
      * Ref
      */
     ref: string;
+    /**
+     * Start Line
+     */
+    start_line?: number;
 };
 
 /**
@@ -19782,6 +20182,10 @@ export type SessionDetailWritable = {
     session: SessionDetailSession;
     slack_delivery: SlackDeliveryStatus | null;
     /**
+     * Terminal Deliveries
+     */
+    terminal_deliveries: Array<TerminalDeliveryResult>;
+    /**
      * Transcript Version
      */
     transcript_version: string | null;
@@ -20242,6 +20646,10 @@ export type ListConnectionsData = {
          * Shared
          */
         shared?: boolean;
+        /**
+         * Read Only
+         */
+        read_only?: boolean;
     };
     url: '/api/connections';
 };
@@ -24560,6 +24968,36 @@ export type SaveAgentGraphDraftResponses = {
 
 export type SaveAgentGraphDraftResponse = SaveAgentGraphDraftResponses[keyof SaveAgentGraphDraftResponses];
 
+export type SetAgentGraphCatalogPresenceData = {
+    body: GraphCatalogPresence;
+    path: {
+        /**
+         * Graph Id
+         */
+        graph_id: string;
+    };
+    query?: never;
+    url: '/api/settings/agent-graphs/{graph_id}/catalog';
+};
+
+export type SetAgentGraphCatalogPresenceErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type SetAgentGraphCatalogPresenceError = SetAgentGraphCatalogPresenceErrors[keyof SetAgentGraphCatalogPresenceErrors];
+
+export type SetAgentGraphCatalogPresenceResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type SetAgentGraphCatalogPresenceResponse = SetAgentGraphCatalogPresenceResponses[keyof SetAgentGraphCatalogPresenceResponses];
+
 export type PublishAgentGraphData = {
     body: GraphPublish;
     path: {
@@ -25159,6 +25597,64 @@ export type GetSettingsPerformanceResponses = {
 };
 
 export type GetSettingsPerformanceResponse = GetSettingsPerformanceResponses[keyof GetSettingsPerformanceResponses];
+
+export type GetSettingsPerformanceProcessesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Start
+         */
+        start?: string | null;
+        /**
+         * End
+         */
+        end?: string | null;
+        /**
+         * Model
+         */
+        model?: string | null;
+        /**
+         * Status
+         */
+        status?: string | null;
+        /**
+         * User Id
+         */
+        user_id?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+        /**
+         * Offset
+         */
+        offset?: number;
+        /**
+         * Preset
+         */
+        preset?: '24h' | '7d' | '30d' | 'custom';
+    };
+    url: '/api/settings/performance/processes';
+};
+
+export type GetSettingsPerformanceProcessesErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetSettingsPerformanceProcessesError = GetSettingsPerformanceProcessesErrors[keyof GetSettingsPerformanceProcessesErrors];
+
+export type GetSettingsPerformanceProcessesResponses = {
+    /**
+     * Successful Response
+     */
+    200: PerformanceProcesses;
+};
+
+export type GetSettingsPerformanceProcessesResponse = GetSettingsPerformanceProcessesResponses[keyof GetSettingsPerformanceProcessesResponses];
 
 export type ListSettingsSecretsData = {
     body?: never;

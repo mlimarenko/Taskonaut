@@ -1,6 +1,6 @@
-"""Durable graph configuration, immutable admitted manifests and serial cursors."""
+"""Durable graph configuration, its current publication and admitted evidence."""
 
-from sqlalchemy import DDL, ForeignKey, Integer, String, Table, Text, UniqueConstraint, event
+from sqlalchemy import DDL, Boolean, ForeignKey, Integer, String, Table, Text, UniqueConstraint, event, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .models import Base, now
@@ -11,10 +11,43 @@ class AgentGraphDraft(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     version: Mapped[int] = mapped_column(Integer)
     definition: Mapped[str] = mapped_column(Text)
+    # Pointer to the current publication row's revision; publish owns both in
+    # one transaction. Draft edits never touch it, so a saved draft is not live.
     published_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
+class AgentGraphPublication(Base):
+    """One mutable current publication per graph; publish replaces it in place.
+
+    The row is keyed by ``graph_id`` only. ``revision`` is the monotonically
+    increasing publication version used by default selections and by the current
+    process API. A previous publication is not retained here: admitted runs
+    retain their exact manifest in ``taskonaut_agent_graph_admissions`` and their
+    pinned dependency bytes in ``taskonaut_agent_graph_closures``.
+    """
+
+    __tablename__ = "taskonaut_agent_graph_publications"
+    graph_id: Mapped[str] = mapped_column(ForeignKey("taskonaut_agent_graph_drafts.id"), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer)
+    definition: Mapped[str] = mapped_column(Text)
+    digest: Mapped[str] = mapped_column(String(64))
+    author_id: Mapped[str] = mapped_column(String(512))
+    created_at: Mapped[str] = mapped_column(String(40), default=now)
+    # Unpublish retires the current head without releasing its version number,
+    # so a later publish cannot reuse an exact revision a pin still names.
+    published: Mapped[bool] = mapped_column(Boolean, default=True)
+    listed: Mapped[bool] = mapped_column(Boolean, server_default=true())
+
+
 class AgentGraphRevision(Base):
+    """Immutable historical publication evidence retained for exact pins.
+
+    Current publish never writes this table. A transferred installation may
+    retain exported revisions here so an exact dependency pin can still resolve
+    the bytes it was authored against; an unresolvable pin is refused instead of
+    being repointed at the current publication.
+    """
+
     __tablename__ = "taskonaut_agent_graph_revisions"
     graph_id: Mapped[str] = mapped_column(ForeignKey("taskonaut_agent_graph_drafts.id"), primary_key=True)
     revision: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -22,6 +55,11 @@ class AgentGraphRevision(Base):
     digest: Mapped[str] = mapped_column(String(64))
     author_id: Mapped[str] = mapped_column(String(512))
     created_at: Mapped[str] = mapped_column(String(40), default=now)
+
+
+# A current publication and a retained historical revision expose the same
+# immutable public fields; execution-only resolvers accept either.
+AgentGraphPublicationRow = AgentGraphPublication | AgentGraphRevision
 
 
 class AgentGraphDefault(Base):

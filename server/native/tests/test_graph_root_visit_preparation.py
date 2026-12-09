@@ -5,13 +5,20 @@ import tempfile
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from cryptography.fernet import Fernet
+from fastapi import HTTPException
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+from PIL import Image
 from pydantic import TypeAdapter
-from pydantic_ai import Conversation, ConversationTypeAdapter
+from pydantic_ai import Agent, Conversation, ConversationTypeAdapter
+from pydantic_ai.models.openai import OpenAIResponsesModel
+from pydantic_ai.providers.litellm import LiteLLMProvider
+from test_wire_user_attribution import CapturingTransport
 
 from taskonaut import activities
 from taskonaut.agent_graph_contracts import (
@@ -29,7 +36,8 @@ from taskonaut.contracts import PreparedTurn, RunScope
 from taskonaut.database import Database
 from taskonaut.inference_routes import InferenceRoute
 from taskonaut.inference_usage import InferenceUsage
-from taskonaut.models import Session, Turn, User
+from taskonaut.inference_wire import validate_wire
+from taskonaut.models import Message, Session, Turn, TurnImage, Upload, User
 from taskonaut.security import Security
 from taskonaut.settings import Settings
 from taskonaut.storage import ObjectStore
@@ -132,7 +140,7 @@ class RootVisitPreparationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.database.engine.dispose()
 
-    async def admit(self, turn_id="root", entry_override=OVERRIDE_MODEL, definition=None):
+    async def admit(self, turn_id="root", entry_override=OVERRIDE_MODEL, definition=None, *, prompt=None):
         definition = definition or forked_graph()
         async with self.database.sessions.begin() as db:
             from taskonaut.agent_graph_models import AgentGraphDraft
@@ -145,7 +153,8 @@ class RootVisitPreparationTests(unittest.IsolatedAsyncioTestCase):
             turn = Turn(
                 id=turn_id, session_id="session", actor_id="actor", model=entry_override,
                 status="queued", request_key=turn_id, request_fingerprint=turn_id,
-                prompt=self.security.seal(f"{turn_id} prompt"), workflow_id=f"turn-{turn_id}",
+                prompt=self.security.seal(prompt if prompt is not None else f"{turn_id} prompt"),
+                workflow_id=f"turn-{turn_id}",
                 connections="[]",
             )
             db.add(turn)
@@ -336,7 +345,8 @@ class RootVisitPreparationTests(unittest.IsolatedAsyncioTestCase):
         # begin would carry the earlier same-node conversation, the session
         # computer and the caller-supplied deferred answer into the visit.
         peer_input = replace(
-            peer, deferred_results={"calls": {"sibling": {}}, "approvals": {}},
+            peer, conversation="sibling deferred conversation",
+            deferred_results={"calls": {"sibling": {}}, "approvals": {}},
         )
         begun_entry = await self.begin(entry)
         begun_peer = await self.begin(peer_input)
@@ -349,6 +359,78 @@ class RootVisitPreparationTests(unittest.IsolatedAsyncioTestCase):
             turn = await db.get(Turn, "root")
             self.assertEqual(turn.preparation, stored_preparation)
             self.assertEqual(turn.deferred_results, stored_deferred)
+
+    async def test_follow_up_dispatch_keeps_the_public_chat_without_repeating_the_new_prompt(self):
+        first = "Проверь описание образца из проекта demo-notes."
+        question = "Какой результат ожидается?"
+        follow_up = "В том же проекте нужен только список пропущенных заголовков."
+        await self.admit("initial", prompt=first)
+        with BytesIO() as stream:
+            Image.new("RGB", (1, 1)).save(stream, format="PNG")
+            png = stream.getvalue()
+        digest = await self.objects.put(png)
+        async with self.database.sessions.begin() as db:
+            initial = await db.get(Turn, "initial")
+            initial.status = "completed"
+            db.add(Session(id="other-session", owner_id="actor", model=OVERRIDE_MODEL,
+                           visibility="private", surface="web", status="completed"))
+            db.add(Upload(id="old-image", owner_id="actor", session_id="session", name="old.png",
+                          media_type="image/png", digest=digest, size=len(png)))
+            await db.flush()
+            db.add(TurnImage(turn_id="initial", upload_id="old-image", position=0))
+            db.add(Turn(id="other-turn", session_id="other-session", actor_id="actor", model=OVERRIDE_MODEL,
+                        status="completed", request_key="other", request_fingerprint="other",
+                        prompt=self.security.seal("Не относится к этому разговору."), workflow_id="turn-other"))
+            await db.flush()
+            db.add_all([
+                Message(session_id=session_id, turn_id=turn_id, role=role, author_id=author,
+                        content=self.security.seal(text), identity=f"{role}:{turn_id}")
+                for session_id, turn_id, role, author, text in (
+                    ("session", "initial", "user", "actor", first),
+                    ("session", "initial", "assistant", None, question),
+                    ("other-session", "other-turn", "user", "actor", "Не относится к этому разговору."),
+                )
+            ])
+
+        await self.admit("follow-up", prompt=follow_up)
+        async with self.database.sessions.begin() as db:
+            db.add(Message(session_id="session", turn_id="follow-up", role="user", author_id="actor",
+                           content=self.security.seal(follow_up), identity="user:follow-up"))
+        begun = await self.begin(await self.prepare(1, "follow-up"))
+        self.assertIsNotNone(begun.conversation, "Dispatch discarded the earlier chat.")
+        conversation = ConversationTypeAdapter.validate_json(begun.conversation)
+
+        transport = CapturingTransport()
+        async with AsyncOpenAI(
+            base_url="https://llm.example.invalid/v1", api_key="local-test",
+            http_client=DefaultAsyncHttpxClient(transport=transport), max_retries=0,
+        ) as client:
+            model = OpenAIResponsesModel("gpt-6.1-sol", provider=LiteLLMProvider(openai_client=client))
+            await Agent(model).run(begun.prompt, conversation=conversation, model_settings={"max_tokens": 64})
+        self.assertEqual(len(transport.requests), 1)
+        wire = json.loads(transport.requests[0].content)
+        validate_wire(wire, output_limit=64)  # The retained image must not make text input inadmissible.
+        self.assertEqual([item["role"] for item in wire["input"]], ["user", "assistant", "user"])
+        texts = [
+            content if isinstance(content, str) else "\n".join(part["text"] for part in content)
+            for content in (item["content"] for item in wire["input"])
+        ]
+        self.assertEqual(texts[:2], [f"Earlier public message by actor:\n{first}", question])
+        self.assertTrue(texts[2].startswith(follow_up + "\n\n"))
+        self.assertEqual(sum(text.count(follow_up) for text in texts), 1)
+
+        async with self.database.sessions.begin() as db:
+            db.add(TurnImage(turn_id="follow-up", upload_id="old-image", position=0))
+        with_current_attachment = await self.begin(begun)
+        self.assertEqual([item.upload_id for item in with_current_attachment.images], ["old-image"])
+
+        async with self.database.sessions.begin() as db:
+            (await db.get(Session, "session")).deleted = True
+        with patch.object(self.database, "public_conversation", new_callable=AsyncMock) as read_history:
+            with self.assertRaises(HTTPException) as refused:
+                await self.begin(begun)
+            self.assertEqual(refused.exception.status_code, 404)
+            read_history.assert_not_awaited()
 
     async def test_serial_begin_still_persists_the_single_preparation(self):
         await self.admit(turn_id="serial", definition=serial_graph())

@@ -137,6 +137,9 @@ export function ProductHistory(props: ProductHistoryProps) {
 
 function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true, historicalOnly = false, targetMessageId }: ProductHistoryProps) {
   const { t } = useI18n()
+  const authorName = (name?: string | null) => name === "Shared password sign-in"
+    ? t('chat.sharedPasswordUser')
+    : name === "Local preview" ? t('chat.localPreviewUser') : name
   const [visible, setVisible] = useState(!document.hidden)
   const [revision, setRevision] = useState(0), [authorityRevision, setAuthorityRevision] = useState(0)
   const [messageOffset, setMessageOffset] = useState(0), [childOffset, setChildOffset] = useState(0), [fileOffset, setFileOffset] = useState(0)
@@ -319,7 +322,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
             {messages.loading ? <p className="ph-muted" role="status">{t("workspace.historyLoadingMessages")}</p>
               : messages.error ? <Notice error>{localizedError(messages.error)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
               : messages.data?.messages.length ? messages.data.messages.map(message => <article className={`ph-message ph-${message.role}${highlightedMessageId === String(message.id) ? " message-target" : ""}`} data-message-id={String(message.id)} tabIndex={-1} key={message.id}>
-                <div className="ph-message-meta">{message.source === "slack" && <img src={slackLogo} width={14} height={14} alt="Slack" />}<strong>{message.role === "assistant" ? appBrand.name : message.is_self ? `${message.author_name || ""}${message.author_name ? " · " : ""}${t("workspace.historyYou")}` : message.author_name || t("workspace.historyUnknownSender")}</strong>
+                <div className="ph-message-meta">{message.source === "slack" && <img src={slackLogo} width={14} height={14} alt="Slack" />}<strong>{message.role === "assistant" ? appBrand.name : message.is_self ? `${authorName(message.author_name) || ""}${message.author_name ? " · " : ""}${t("workspace.historyYou")}` : authorName(message.author_name) || t("workspace.historyUnknownSender")}</strong>
                   <time dateTime={message.created_at}>{timestamp(message.created_at)}</time>
                   {message.status && !["completed", "done"].includes(message.status) && <span>{historyStatus(message.status)}</span>}
                 </div>

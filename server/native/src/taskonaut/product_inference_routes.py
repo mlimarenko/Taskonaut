@@ -23,7 +23,7 @@ from starlette.responses import Response, StreamingResponse
 from .contracts import RunScope
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
 from .models import now
-from .product_inference import InferenceAdmissionError, drain
+from .product_inference import InferenceAdmissionError, drain, transported_denial_basis
 from .telemetry import PROPAGATOR, attached
 
 if TYPE_CHECKING:
@@ -38,9 +38,7 @@ BASIS_HEADER = "x-taskonaut-inference-basis"
 
 
 def _denied(error: Exception | None = None, status_code: int = 409) -> Response:
-    basis = getattr(error, "basis", "other")
-    if basis not in {"standing_budget", "incomplete_coverage"}:
-        basis = "other"
+    basis = transported_denial_basis(getattr(error, "basis", "other"))
     return Response(
         status_code=status_code,
         headers={DENIED_HEADER: "1", BASIS_HEADER: basis},
@@ -194,14 +192,18 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
 
         async def stream():
             try:
-                iterator = upstream.aiter_raw()
-                while True:
-                    with attached(correlation):
-                        try:
-                            chunk = await anext(iterator)
-                        except StopAsyncIteration:
-                            break
-                    yield chunk
+                # The client read timeout is per socket read. A provider that
+                # sends keep-alive chunks can hold a response open forever, so
+                # the whole forwarded body also has one hard wall-clock bound.
+                async with asyncio.timeout(service.database.settings.model_timeout_seconds):
+                    iterator = upstream.aiter_raw()
+                    while True:
+                        with attached(correlation):
+                            try:
+                                chunk = await anext(iterator)
+                            except StopAsyncIteration:
+                                break
+                        yield chunk
             finally:
                 async def close():
                     try:

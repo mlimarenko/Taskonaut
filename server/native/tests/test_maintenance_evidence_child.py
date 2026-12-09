@@ -3,7 +3,7 @@
 The root visit is executed in a child Turn/Session, while the maintenance
 activity is invoked with the original root turn id. The boundary must accept
 that exact persisted child ownership and reject a foreign or forged child
-scope. The production fix belongs to the TSK-850 executor; this file is the
+scope. The production fix belongs to the DEMO executor; this file is the
 test-only regression.
 """
 

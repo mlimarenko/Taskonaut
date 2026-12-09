@@ -385,15 +385,16 @@ class FindingsTests(SonarTest):
         self.assertEqual(result["findings"][0], {
             "key": "AYissue1", "rule": "python:S1234", "type": "BUG", "severity": "MAJOR",
             "status": "OPEN", "component": "taskonaut:src/app.py", "line": 10,
+            "message": "untrusted finding text",
             "link": "https://sonar.example.test/project/issues?"
                     "id=taskonaut&issues=AYissue1&branch=release%2F1.0",
         })
         self.assertEqual(result["source"]["link"],
                          "https://sonar.example.test/project/issues?id=taskonaut&branch=release%2F1.0")
         serialized = json.dumps(result)
-        self.assertNotIn("untrusted", serialized)
-        self.assertNotIn("message", serialized)
+        self.assertIn("untrusted finding text", serialized)
         self.assertNotIn("comments", serialized)
+        self.assertNotIn("flows", serialized)
 
         _, metadata = source_capture("sonarqube_project_findings", result)
         self.assertEqual(metadata["source_revision"], SHA)
@@ -403,6 +404,18 @@ class FindingsTests(SonarTest):
             "branch": "release/1.0", "branch_scope": "branch", "analysis_key": "AYanalysis1",
         })
         self.assertEqual(metadata["source_coordinates"]["link"], result["source"]["link"])
+
+    async def test_a_finding_message_is_required_and_bounded(self):
+        for message in (None, "", "x" * 1001, "bad\x00text"):
+            row = issue_row(1)
+            if message is None:
+                row.pop("message")
+            else:
+                row["message"] = message
+            with self.route(analyses=[analysis_body(), analysis_body()],
+                            pages=[finding_page([row], total=1)]):
+                with self.assertRaises(ConnectorError):
+                    await adapter_call(self.adapter(), "sonarqube_project_findings", self.arguments())
 
     async def test_the_main_branch_is_read_without_a_branch_parameter(self):
         requests = []
@@ -427,8 +440,16 @@ class FindingsTests(SonarTest):
         self.assertEqual(result["branch"], {"name": "main", "scope": "main"})
         self.assertTrue(result["coverage"]["clean"])
 
-    async def test_non_main_analysis_must_carry_its_branch_label(self):
-        with self.route(analyses=[analysis_body(branch=None)]):
+    async def test_non_main_analysis_may_omit_the_branch_label(self):
+        with self.route(analyses=[analysis_body(branch=None), analysis_body(branch=None)],
+                        pages=[finding_page([], total=0)]):
+            result = await adapter_call(self.adapter(), "sonarqube_project_findings", self.arguments())
+        self.assertEqual(result["branch"], {"name": "release/1.0", "scope": "branch"})
+        self.assertEqual(result["analysis"]["revision"], SHA)
+        self.assertTrue(result["coverage"]["clean"])
+
+    async def test_an_analysis_from_another_branch_is_refused(self):
+        with self.route(analyses=[analysis_body(branch="other")]):
             with self.assertRaises(ConnectorError) as caught:
                 await adapter_call(self.adapter(), "sonarqube_project_findings", self.arguments())
         self.assertEqual(caught.exception.code, "invalid_context_identity")
@@ -875,19 +896,19 @@ class SonarQubeWriteOperationTests(unittest.IsolatedAsyncioTestCase):
             seen.append((request.method, request.url.path, dict(request.url.params)))
             if request.method == "POST":
                 return httpx.Response(204)
-            return httpx.Response(200, json={"qualityGate": {"name": "piping.space way", "default": False}})
+            return httpx.Response(200, json={"qualityGate": {"name": "example way", "default": False}})
 
         with self.transport(respond):
             result = await adapter_call(self.adapter(),
                 "sonarqube_quality_gate_select",
-                {"project_key": "taskonaut", "gate_name": "piping.space way"},
+                {"project_key": "taskonaut", "gate_name": "example way"},
             )
         self.assertEqual(seen, [
-            ("POST", "/api/qualitygates/select", {"projectKey": "taskonaut", "gateName": "piping.space way"}),
+            ("POST", "/api/qualitygates/select", {"projectKey": "taskonaut", "gateName": "example way"}),
             ("GET", "/api/qualitygates/get_by_project", {"project": "taskonaut"}),
         ])
         self.assertEqual(result["project"], {"key": "taskonaut"})
-        self.assertEqual(result["quality_gate"], {"name": "piping.space way", "is_default": False})
+        self.assertEqual(result["quality_gate"], {"name": "example way", "is_default": False})
         self.assertTrue(result["complete"])
 
     async def test_quality_gate_select_conflicts_on_a_different_readback_name(self):
@@ -902,7 +923,7 @@ class SonarQubeWriteOperationTests(unittest.IsolatedAsyncioTestCase):
         with self.transport(respond), self.assertRaises(ConnectorError) as error:
             await adapter_call(self.adapter(),
                 "sonarqube_quality_gate_select",
-                {"project_key": "taskonaut", "gate_name": "piping.space way"},
+                {"project_key": "taskonaut", "gate_name": "example way"},
             )
         self.assertEqual(error.exception.code, "outcome_conflict")
         self.assertEqual(seen, ["POST", "GET"])
@@ -917,7 +938,7 @@ class SonarQubeWriteOperationTests(unittest.IsolatedAsyncioTestCase):
         with self.transport(respond), self.assertRaises(ConnectorError) as error:
             await adapter_call(self.adapter(),
                 "sonarqube_quality_gate_select",
-                {"project_key": "taskonaut", "gate_name": "piping.space way"},
+                {"project_key": "taskonaut", "gate_name": "example way"},
             )
         self.assertEqual(seen, ["POST"])
         self.assertEqual(error.exception.status_code, 403)
@@ -943,17 +964,17 @@ class SonarQubeWriteOperationTests(unittest.IsolatedAsyncioTestCase):
 
         def respond(request):
             seen.append(request.method)
-            return httpx.Response(200, json={"qualityGate": {"name": "piping.space way", "default": True}})
+            return httpx.Response(200, json={"qualityGate": {"name": "example way", "default": True}})
 
         with self.transport(respond):
             outcome, basis, observed = await self.adapter().reconcile(
                 {"path": "qualitygates/select",
-                 "desired": {"project_key": "taskonaut", "gate_name": "piping.space way"}},
+                 "desired": {"project_key": "taskonaut", "gate_name": "example way"}},
                 None, credentials=WRITE_CREDENTIALS,
             )
         self.assertEqual(seen, ["GET"])
         self.assertEqual((outcome, basis), ("confirmed", "current_state"))
-        self.assertEqual(observed, {"name": "piping.space way", "is_default": True})
+        self.assertEqual(observed, {"name": "example way", "is_default": True})
 
     async def test_quality_gate_reconciliation_reports_a_different_name_as_conflict(self):
         def respond(request):
@@ -962,7 +983,7 @@ class SonarQubeWriteOperationTests(unittest.IsolatedAsyncioTestCase):
         with self.transport(respond):
             outcome, basis, observed = await self.adapter().reconcile(
                 {"path": "qualitygates/select",
-                 "desired": {"project_key": "taskonaut", "gate_name": "piping.space way"}},
+                 "desired": {"project_key": "taskonaut", "gate_name": "example way"}},
                 None, credentials=WRITE_CREDENTIALS,
             )
         self.assertEqual((outcome, basis), ("conflict", "current_state"))
@@ -1090,7 +1111,7 @@ class SonarQubeWriteOperationTests(unittest.IsolatedAsyncioTestCase):
 
         with self.transport(respond):
             for op, args in (
-                ("sonarqube_quality_gate_select", {"project_key": "taskonaut", "gate_name": "piping.space way"}),
+                ("sonarqube_quality_gate_select", {"project_key": "taskonaut", "gate_name": "example way"}),
                 ("sonarqube_project_exclusions_set", {"project_key": "taskonaut", "setting_key": "sonar.exclusions", "value": "dist/**"}),
             ):
                 with self.subTest(op=op):

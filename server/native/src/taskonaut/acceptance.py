@@ -61,6 +61,7 @@ class RequiredCheckResult(AcceptanceValue):
 
     name: Identifier
     state: CheckState | Literal["missing"]
+    baseline_pipeline_id: int | None = Field(default=None, gt=0, exclude_if=lambda value: value is None)
 
 
 class Candidate(AcceptanceValue):
@@ -200,6 +201,14 @@ class CheckReceipt(Receipt):
     kind: Literal["check"] = "check"
     check: Identifier
     state: CheckState
+    baseline_pipeline_id: int | None = Field(default=None, gt=0, exclude_if=lambda value: value is None)
+
+    def meets_requirement(self, subject: AcceptanceSubject) -> bool:
+        return self.state == "success" or (
+            self.state == "failed" and self.baseline_pipeline_id is not None
+            and isinstance(subject, DeliverySubject) and subject.base_sha is not None
+            and self.issuer == "taskonaut:gitlab-observer"
+        )
 
 
 class RuntimeReceipt(Receipt):
@@ -349,6 +358,7 @@ class AcceptanceDecision(AcceptanceValue):
     advisories: tuple[str, ...]
     receipt_ids: tuple[str, ...]
     required_checks: tuple[RequiredCheckResult, ...] = ()
+    delivery_ci_ready: bool = Field(default=False, exclude=True)
 
     @property
     def accepted(self) -> bool:
@@ -684,13 +694,21 @@ def evaluate_acceptance(
         for name in sorted(names):
             checks = [receipt for receipt in selected if isinstance(receipt, CheckReceipt) and receipt.check == name]
             state: CheckState | Literal["missing"]
+            baseline_pipeline_id = None
             if not checks:
                 destination.append(f"check_missing:{name}")
                 state = "missing"
             else:
-                states = sorted({check.state for check in checks if check.state != "success"})
+                states = sorted({check.state for check in checks
+                                 if not check.meets_requirement(policy.candidate.subject)})
                 if not states:
-                    state = "success"
+                    previous = {check.baseline_pipeline_id for check in checks if check.state == "failed"}
+                    if previous:
+                        baseline_pipeline_id = min(item for item in previous if item is not None)
+                        advisories.append(f"check_not_successful:{name}:failed")
+                        state = "failed"
+                    else:
+                        state = "success"
                 elif required and set(states) <= {"pending", "running"}:
                     destination.append(f"check_pending:{name}")
                     state = "pending" if "pending" in states else "running"
@@ -698,7 +716,9 @@ def evaluate_acceptance(
                     destination.append(f"check_not_successful:{name}:{','.join(states)}")
                     state = states[0] if len(states) == 1 else "failed"
             if required:
-                required_results.append(RequiredCheckResult(name=name, state=state))
+                required_results.append(RequiredCheckResult(
+                    name=name, state=state, baseline_pipeline_id=baseline_pipeline_id,
+                ))
 
     if policy.delivery is not None:
         expected = policy.candidate.subject

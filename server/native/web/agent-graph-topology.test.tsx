@@ -17,7 +17,7 @@ const { AgentGraphTopology, classifyNodeRole } = await import("./agent-graph-top
 
 setLocale("en")
 
-test("classifyNodeRole distinguishes start, intermediate, terminal end, mixed, start+end and unconfigured draft warnings (TSK-932)", () => {
+test("classifyNodeRole distinguishes start, intermediate, terminal end, mixed, start+end and unconfigured draft warnings", () => {
   const edges = [
     { source: "start", target: "mid" },
     { source: "mid", target: "mixed" },
@@ -43,13 +43,13 @@ test("classifyNodeRole distinguishes start, intermediate, terminal end, mixed, s
   )
 })
 
-test("topology renders an open legend, places nodes before edge buttons in DOM order with roving tabindex, and never rotates captions 90 degrees (TSK-932, TSK-935, TSK-936)", () => {
+test("topology renders an open legend, places nodes before edge buttons in DOM order with roving tabindex, and never rotates captions 90 degrees", () => {
   const markup = renderToStaticMarkup(
     <Tooltip.Provider><AgentGraphTopology
       nodes={[
         { id: "start", kind: "agent", label: "Intake", modelLabel: "GPT-5" },
         { id: "review", kind: "condition", label: "Review", modelLabel: "Condition", unconfiguredOutcomes: ["escalate"] },
-        { id: "finish", kind: "deterministic", label: "Finish", modelLabel: "Deterministic" },
+        { id: "finish", kind: "deterministic", label: "Finish", modelLabel: "Deterministic", delivery: "example-delivery" },
       ]}
       edges={[
         { id: "e1", source: "start", target: "review", label: "submitted" },
@@ -73,7 +73,7 @@ test("topology renders an open legend, places nodes before edge buttons in DOM o
   // No 90-degree rotated captions.
   assert.doesNotMatch(markup, /rotate\(-90deg\)/)
 
-  // Nodes appear before edge buttons in DOM order (TSK-936).
+  // Nodes appear before edge buttons in DOM order.
   const firstNodeIndex = markup.indexOf('data-topology-node="start"')
   const firstEdgeIndex = markup.indexOf('data-topology-edge=')
   assert.ok(firstNodeIndex > 0 && firstEdgeIndex > firstNodeIndex, "nodes render before edge buttons in DOM order")
@@ -93,4 +93,7 @@ test("topology renders an open legend, places nodes before edge buttons in DOM o
   assert.match(markup, /agent-graph-role-end/)
   assert.match(markup, /agent-graph-node-unconfigured/)
   assert.match(markup, /Transition missing/)
+  // A gate that starts delivery says so on its face; the preparation graph stays read-only.
+  assert.match(markup, /agent-graph-node-delivery[^>]*title="Approval starts the delivery process/)
+  assert.match(markup, />MR delivery</)
 })

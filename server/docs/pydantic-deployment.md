@@ -128,7 +128,7 @@ state and image.
 
 The first command provisions the native side of an installation whose source
 baseline already exists. It prepares the source under exclusive ownership, creates
-the native schema and its single `taskonaut-baseline-v1` receipt in one
+the native schema and its single `taskonaut-baseline-v2` receipt in one
 transaction, provisions the SDK receipt with `NativeStores.start(provision=True)`,
 installs and verifies the source-continuation fence, and finalizes the source
 revision clean. The native schema must be empty or already carry that exact

@@ -42,7 +42,7 @@ from sqlalchemy.schema import CreateIndex
 
 from .models import Base
 
-PRODUCT_SCHEMA_VERSION = "taskonaut-baseline-v1"
+PRODUCT_SCHEMA_VERSION = "taskonaut-baseline-v2"
 # Retained only as the transition arm's predecessor comparison; a fresh schema
 # never carries this receipt.
 INFERENCE_BUDGET_SCHEMA_VERSION = "2026-11-03-inference-budget-v27"
@@ -138,7 +138,7 @@ def reject_unmigrated_product_relations(connection, schema: str) -> None:
         raise ProductSchemaError("Unsupported database for product schema verification.")
     if LEGACY_RELATIONS.intersection(names):
         raise ProductSchemaError(
-            "Old product relations are present; the fresh v1 installer refuses to adopt a "
+            "Old product relations are present; the fresh baseline installer refuses to adopt a "
             "partially migrated schema. Install into an empty schema."
         )
 
@@ -250,11 +250,13 @@ def canonicalize_index_names(metadata: MetaData) -> None:
 
 def _manifest(metadata: MetaData) -> str:
     dialect = postgresql.dialect()
+    ddl = dialect.ddl_compiler(dialect, None)
     document = [{
         "table": table.name,
         "columns": [{
             "name": column.name, "type": str(column.type.compile(dialect=dialect)),
             "nullable": column.nullable, "primary_key": column.primary_key,
+            "server_default": ddl.get_column_default_string(column),
             "foreign_keys": sorted(key.target_fullname for key in column.foreign_keys),
         } for column in table.columns],
         "unique": sorted(
@@ -349,6 +351,7 @@ async def _verify(
     if not structure:
         return
     dialect = postgresql.dialect()
+    ddl = dialect.ddl_compiler(dialect, None)
     for table in metadata.sorted_tables:
         if not await _has_table(connection, schema, table.name):
             raise ProductSchemaError(f"Required native table is missing: {table.name}.")
@@ -369,6 +372,9 @@ async def _verify(
                     raise ProductSchemaError(f"Canonical identity column is too narrow: {table.name}.{column.name}.")
             elif str(saved["type"].compile(dialect=dialect)) != str(column.type.compile(dialect=dialect)):
                 raise ProductSchemaError(f"Native column type differs: {table.name}.{column.name}.")
+            default = ddl.get_column_default_string(column)
+            if default is not None and saved.get("default") != default:
+                raise ProductSchemaError(f"Native column default differs: {table.name}.{column.name}.")
         primary = await connection.run_sync(
             lambda conn, name=table.name: inspect(conn).get_pk_constraint(name, schema=schema)
         )

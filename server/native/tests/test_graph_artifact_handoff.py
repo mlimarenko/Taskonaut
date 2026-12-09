@@ -23,6 +23,7 @@ from taskonaut.agent_graph_artifacts import (
     record_artifact_creation,
 )
 from taskonaut.agent_graph_contracts import (
+    AgentGraphDefinition,
     BuiltinToolRef,
     GraphBinding,
     GraphReference,
@@ -266,25 +267,20 @@ class GraphArtifactHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.database.sessions = self.sessions
         self.database.authorize_scope = AsyncMock()
         self.database.graphs = self.graphs
-        producer = SimpleNamespace(id="writer", outcomes=("done",))
-        first = SimpleNamespace(id="first", outcomes=("done",))
-        second = SimpleNamespace(id="second", outcomes=("done",))
-        nodes = {item.id: item for item in (producer, first, second)}
-        definition = SimpleNamespace(
-            artifact_outputs=[SimpleNamespace(id="brief", node_id="writer", name="brief.md", type="file")],
-            needs=[SimpleNamespace(node_id=name, source_node_id="writer", artifact_ids=("brief",))
-                   for name in ("first", "second")],
-            nodes=(),
-            node=nodes.__getitem__,
-        )
+        definition = AgentGraphDefinition.model_validate({
+            **branching().model_dump(mode="json"),
+            "artifact_outputs": [{"id": "brief", "node_id": "start", "name": "brief.md", "type": "file"}],
+            "needs": [{"node_id": node, "source_node_id": "start", "artifact_ids": ["brief"]}
+                      for node in ("left", "right")],
+        })
         self.graphs.definition_for = AsyncMock(return_value=(None, definition, {}))
-        self.graphs.authorize = AsyncMock(side_effect=lambda db, scope: nodes[scope.graph.node_id])
-        instructions = describe_inputs(definition, {}, "writer")
+        self.graphs.authorize = AsyncMock(side_effect=lambda db, scope: definition.node(scope.graph.node_id))
+        instructions = describe_inputs(definition, {}, "start")
         self.assertIn('"id": "brief", "name": "brief.md", "type": "file"', instructions)
         self.assertIn("NodeResult.data[declaration id]", instructions)
         capability = artifact_capability(self.database, objects)
         write, read = capability.tools[2:]
-        producer_scope = Scope(graph=SimpleNamespace(run_id="root", visit=10, invocation_id=None, node_id="writer"))
+        producer_scope = Scope(graph=SimpleNamespace(run_id="root", visit=10, invocation_id=None, node_id="start"))
         with self.assertRaises(PermissionError):
             await write(SimpleNamespace(deps=producer_scope), "foreign", "secret")
         with self.assertRaises(ValueError):
@@ -298,14 +294,14 @@ class GraphArtifactHandoffTests(unittest.IsolatedAsyncioTestCase):
             output = NodeResult(outcome="done", summary="done", artifacts=(artifact_id,), data={"brief": artifact_id})
             raw = output.model_dump_json()
             db.add(AgentGraphVisit(
-                turn_id="root", ordinal=10, node_id="writer", output=security.seal(raw),
+                turn_id="root", ordinal=10, node_id="start", output=security.seal(raw),
                 output_digest=persisted_content_digest(raw),
             ))
-        for ordinal, name in ((11, "first"), (12, "second")):
+        for ordinal, name in ((11, "left"), (12, "right")):
             scope = Scope(graph=SimpleNamespace(run_id="root", visit=ordinal, invocation_id=None, node_id=name))
             response = await read(SimpleNamespace(deps=scope), artifact_id)
             self.assertEqual(base64.b64decode(response["base64"]), secret.encode())
-        denied = Scope(graph=SimpleNamespace(run_id="root", visit=13, invocation_id=None, node_id="writer"))
+        denied = Scope(graph=SimpleNamespace(run_id="root", visit=13, invocation_id=None, node_id="start"))
         with patch.object(objects, "get", wraps=objects.get) as get:
             with self.assertRaises(PermissionError):
                 await read(SimpleNamespace(deps=denied), artifact_id)

@@ -289,8 +289,12 @@ class Settings(BaseSettings):
                     raise ValueError("An input-only Decisions route requires a free output tariff.")
                 if bound.max_input_tokens is None or bound.max_input_tokens > budget.max_input_tokens:
                     raise ValueError("A Decisions input bound may not exceed the admitted input ceiling.")
-        if aliases and self.default_model and self.policy_route(self.default_model).protocol != "responses":
-            raise ValueError("The default model must use the Responses protocol.")
+        if aliases and self.default_model:
+            default_route = self.policy_route(self.default_model)
+            if default_route.protocol != "responses":
+                raise ValueError("The default model must use the Responses protocol.")
+            if not default_route.selectable:
+                raise ValueError("The default model must be offered for new selections.")
         if policy := self.inference_acceptance:
             try:
                 route = self.policy_route(policy.selection.model)

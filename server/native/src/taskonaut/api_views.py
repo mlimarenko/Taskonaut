@@ -12,6 +12,7 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.ask_user import AskUserRequest
 
 from .acceptance_service import AcceptanceSummary
+from .agent_graph_delivery_result import TerminalDeliveryResult
 from .connection_policy import ConnectionPolicy
 from .general_preferences import GeneralPreferences
 from .goal_contracts import GoalContractSnapshot
@@ -391,6 +392,7 @@ class SessionDetail(ApiView):
     goal: GoalView | None = None
     session: SessionDetailSession
     turns: list[SessionTurn]
+    terminal_deliveries: list[TerminalDeliveryResult] = Field(default_factory=list)
     has_unsettled_effects: bool
     effects: list[SessionEffect]
     transcript_version: str | None = None

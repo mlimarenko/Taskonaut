@@ -524,7 +524,7 @@ function AutomationDialog({ id, mode, canCreate, eventChoices, onMode, onSaved, 
       <HistoryRows id={id!} version={historyVersion} />
     </>}
     {mode !== "review" && models.data && (mode === "new" ? canCreate : ready && caps?.update) && <DefinitionEditor
-      key={mode === "new" ? "new" : automationEditorKey(ready!.id, editorVersion)} existing={mode === "new" ? undefined : ready!.definition} authScope={`${models.data.user.id}:${models.data.user.role}:${csrfToken()}`} admin={models.data.user.role === "admin"} eventChoices={eventChoices}
+      key={mode === "new" ? "new" : automationEditorKey(ready!.id, editorVersion)} existing={mode === "new" ? undefined : ready!.definition} pinnedGraph={mode === "new" ? null : ready!.pinned_graph} authScope={`${models.data.user.id}:${models.data.user.role}:${csrfToken()}`} admin={models.data.user.role === "admin"} eventChoices={eventChoices}
       chats={(chats.data ?? []).filter(chat => chat.owner_id === models.data!.user.id && chat.visibility === "shared" && chat.surface === "web" && !chat.archived && !chat.deleted)} chatError={chats.error} chatLoading={chats.loading} onRefreshChats={chats.refresh}
       environments={environments.data ?? []} environmentError={environments.error} environmentLoading={environments.loading} onRefreshEnvironments={environments.refresh} busy={busy} saveDisabled={editConflict}
       connections={connections.data ?? []} connectionError={connections.error} connectionLoading={connections.loading} onRefreshConnections={connections.refresh}
@@ -688,8 +688,8 @@ export function EventFields({ event, choices, disabled, requireWebhookMapping = 
   </div>
 }
 
-export function DefinitionEditor({ existing, authScope, admin = false, chats = [], chatError = "", chatLoading = false, onRefreshChats, eventChoices = {}, environments = [], environmentError = "", environmentLoading = false, onRefreshEnvironments, connections = [], connectionError = "", connectionLoading = false, onRefreshConnections, busy, saveDisabled = false, onCancel, onSave }: {
-  existing?: AutomationDefinition; authScope: string; admin?: boolean; busy: boolean; saveDisabled?: boolean
+export function DefinitionEditor({ existing, pinnedGraph = null, authScope, admin = false, chats = [], chatError = "", chatLoading = false, onRefreshChats, eventChoices = {}, environments = [], environmentError = "", environmentLoading = false, onRefreshEnvironments, connections = [], connectionError = "", connectionLoading = false, onRefreshConnections, busy, saveDisabled = false, onCancel, onSave }: {
+  existing?: AutomationDefinition; pinnedGraph?: AutomationPreview["pinned_graph"]; authScope: string; admin?: boolean; busy: boolean; saveDisabled?: boolean
   chats?: SessionListItem[]; chatError?: string; chatLoading?: boolean; onRefreshChats?: () => void
   eventChoices?: Record<string, [string, string][]>
   environments?: AutomationEnvironment[]; environmentError?: string; environmentLoading?: boolean; onRefreshEnvironments?: () => void
@@ -703,7 +703,7 @@ export function DefinitionEditor({ existing, authScope, admin = false, chats = [
     self_management: { instructions: false, schedule: false },
     triggers: [{ id: crypto.randomUUID(), schedule: { ...automationDefaultSchedule(), cron: "", run_at: null } }],
   })
-  const graph = useAgentGraphSelection(authScope, undefined, true, existing?.graph ? { graph: existing.graph, selection: existing.selection } : null)
+  const graph = useAgentGraphSelection(authScope, undefined, true, existing?.graph ? { graph: existing.graph, selection: existing.selection } : null, undefined, pinnedGraph)
   const [error, setError] = useState<unknown>(null), nameRef = useRef<HTMLInputElement>(null)
   const [metadata, setMetadata] = useState(() => Object.entries(existing?.metadata ?? {}).map(([key, value]) => ({ id: crypto.randomUUID(), key, value })))
   const capEdited = useRef(Boolean(existing))

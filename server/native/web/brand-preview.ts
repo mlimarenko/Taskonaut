@@ -328,10 +328,9 @@ export function applyBrandOverrideStyle(accent: string | null): void {
   document.head.appendChild(style)
 }
 
-/** A tab icon from the uploaded favicon/logo or the derived light accent token. */
+/** A tab icon from the uploaded favicon or the derived light accent monogram. */
 export function brandPreviewTabIcon(value: BrandPreviewValue): string {
   if (value.faviconDataUrl) return value.faviconDataUrl
-  if (value.logoDataUrl) return value.logoDataUrl
   const light = brandPalette(value.accent, "light")
   return brandFaviconDataUrl(value.monogram, light.accent, light.on)
 }

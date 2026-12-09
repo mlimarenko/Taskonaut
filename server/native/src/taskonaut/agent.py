@@ -894,6 +894,7 @@ def make_agent(
     else:
         workspace_capability = workspace
     durability = make_durability(settings, models, computer=True)
+    budget = getattr(settings, "inference_budget", None)
     default_model = models.get(settings.default_model, settings.default_model)
     authority = Authority(database)
     node_policy = NodePolicy(database)
@@ -952,7 +953,13 @@ def make_agent(
             settings_capability(database),
             StepPersistence(store=stores.steps, capture_frontier=True),
             DurableConversationSearch(SnapshotHistorySource(stores.steps), scope="conversation"),
-            GraphCompaction(max_fraction=0.75, keep_messages=20, receipts=True),
+            # The standing budget's input bound is the worst-case reservation;
+            # compaction must keep every request inside it. A graph node may
+            # lower this window but never raise it above the reserved bound.
+            GraphCompaction(
+                max_fraction=0.75, keep_messages=20, receipts=True,
+                context_window=budget.max_input_tokens if budget is not None else None,
+            ),
             DurableQuestions(answerer=None, id="ask_user"),
             SetToolMetadata(tools=READ_TOOLS, temporal=READ_TOOL_TEMPORAL),
             node_policy,

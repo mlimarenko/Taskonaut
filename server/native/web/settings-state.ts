@@ -16,12 +16,26 @@ export function useResource<T>(path: string | null, load: (signal: AbortSignal) 
   useEffect(() => {
     if (!path) { setState({ path, loading: false, error: "" }); return }
     const controller = new AbortController()
+    let timer: number | undefined
+    const transient = (error: unknown) => error instanceof ApiError
+      ? error.status >= 500 || error.status === 429
+      : error instanceof TypeError
+    const load = (attempt: number) => {
+      void loader.current(controller.signal).then(
+        data => { if (!controller.signal.aborted) setState({ path, data, loading: false, error: "" }) },
+        error => {
+          if (controller.signal.aborted) return
+          if (attempt === 0 && transient(error)) {
+            timer = window.setTimeout(() => load(1), 400)
+            return
+          }
+          setState({ path, loading: false, error })
+        },
+      )
+    }
     setState(previous => ({ path, data: previous.path === path ? previous.data : undefined, loading: true, error: "" }))
-    void loader.current(controller.signal).then(
-      data => { if (!controller.signal.aborted) setState({ path, data, loading: false, error: "" }) },
-      error => { if (!controller.signal.aborted) setState({ path, loading: false, error }) },
-    )
-    return () => controller.abort()
+    load(0)
+    return () => { controller.abort(); if (timer !== undefined) window.clearTimeout(timer) }
   }, [path, revision])
   const refresh = useCallback(() => setRevision(value => value + 1), [])
   return { data: state.path === path ? state.data : undefined, loading: state.path !== path || state.loading, error: state.path === path && state.error ? errorText(state.error) : "", refresh }

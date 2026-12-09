@@ -30,7 +30,8 @@ a process hides it and prevents new starts; it does not delete its audit history
 3. Use independent reviewers for the task description, diagnosis and plan.
    Give each reviewer the artifacts it must decide on. The approved end of the
    plan gate can hand off to a [separate delivery process](#delivery-after-approval).
-4. Publish the preparation revision. In a new private chat, select that
+4. Publish the preparation revision. In a new private or shared web chat you
+   own, select that
    revision, choose the task type and send the task. This does not change the
    workspace default. If the task is unclear, the run ends with the reviewer's
    question. If it delivers a merge request, review the exact head, check the
@@ -70,12 +71,16 @@ data from approved gates in the retained step's explicit dependencies. A
 control edge by itself does not carry data. Returning work does not transfer
 approval or update the existing MR.
 
-An eligible private web run gives reviewers and the approved next agent step
+An eligible web run gives reviewers and the approved next agent step
 separate sessions. They receive only the declared inputs, files and connection
 grants, not the author's conversation or computer. Reviewers cannot write graph
 files. Approved steps may write their own declared graph outputs, but the
 gate does not grant GitLab writes, merge or deployment. Use the delivery
 contract below for those operations.
+
+In a shared chat, both preparation connections and the delivery connection must
+be organization accounts explicitly available to shared chats. The delivery
+connection stays out of preparation and is held by the private delivery child.
 
 ### Delivery after approval
 
@@ -87,7 +92,8 @@ declare the selected account's commit and merge-request operations and
 `submit_acceptance_candidate`; only the bounded GitLab project reads are allowed.
 The preparation graph and reviewers do not receive the delivery account.
 
-The host pins these terms at private web launch and rechecks them before
+The host pins these terms when the owner launches from a private or shared web
+chat and rechecks them before
 dispatch. A blocked or stale gate does not start delivery. The child submits
 only its own confirmed merge request and head for structured technical and
 product review and an external human decision; it does not merge. GitLab
@@ -101,6 +107,14 @@ dispatch this delivery.
    merge request with `gitlab_create_merge_request` on an isolated branch.
 2. The executor submits the exact merge request head with
    `submit_acceptance_candidate`, passing the merge request IID and head SHA.
+   For a merge request opened by terminal delivery, the host checks the
+   `merge_request_event` pipeline before accepting the submission. A new
+   failure, including a failed advisory job, returns to the executor. The
+   executor may make at most two repairs on the same isolated branch.
+   A failed check is non-blocking only when comparable GitLab evidence shows
+   its diagnostics are unchanged or reduced from the exact base push. The
+   check is still reported as failed. Pending, cancelled, or unverifiable CI
+   does not establish readiness.
 3. The host reads the merge request from GitLab and builds the immutable
    `DeliverySubject`: admitted grant and origin, project, merge request IID and
    permanent ID, source and target branch, exact head SHA, head pipeline and the

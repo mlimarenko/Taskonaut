@@ -76,13 +76,15 @@ def public_record(kind: str, value: dict) -> dict:
         "next_action", "decision_id", "settled_at", "code", "category",
         "manifest_digest", "artifact_digest", "resource", "intent_digest", "observed_state_digest",
         "data_preserved", "recovery", "satisfied",
-        "grant_id", "iid", "mr_id", "source_branch", "target_branch",
+        "grant_id", "iid", "mr_id", "source_branch", "target_branch", "base_sha",
         "target_sha256", "merge_commit_sha", "result_sha256",
-        "note_id", "note_url", "pipeline_id", "decision", "user_id", "username", "provider",
+        "note_id", "note_url", "pipeline_id", "base_pipeline_id", "baseline_pipeline_id",
+        "decision", "user_id", "username", "provider",
         "area", "verdict", "rationale",
     }
-    list_keys = {"covered_items", "advisories", "receipt_references", "evidence_objects", "entrypoints"}
+    list_keys = {"covered_items", "advisories", "receipt_references", "evidence_objects", "entrypoints", "checks", "degraded"}
     tree_keys = {"candidate", "subject", "reviewer", "receipt", "opinion", "conflicting_opinion", "observation", "pipeline",
+                 "comparison",
                  "binding", "observer", "installation", "native_owner", "probe"}
 
     def project(data: dict, depth: int = 0) -> dict:

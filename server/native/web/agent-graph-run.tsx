@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { Copy } from "lucide-react"
+import { ChevronRight, Copy } from "lucide-react"
 import { Button } from "@piping-space/ui"
 import { Badge } from "@/components/ui/badge"
 import {
@@ -33,7 +33,7 @@ const pageBudget = 20
 const dataCharacterLimit = 20000
 
 const stepLinkChanged = "taskonaut:graph-step-change"
-const runInspectorOpenRequested = "taskonaut:open-run-inspector"
+export const runInspectorOpenRequested = "taskonaut:open-run-inspector"
 const stepSearch = () => window.location.search
 function subscribeStepLink(notify: () => void) {
   window.addEventListener("popstate", notify)
@@ -143,6 +143,14 @@ function CopyValue({ value, label }: { value: string; label: string }) {
   </span>
 }
 
+/** One inspector disclosure heading: a full-width summary with a rotating cue. */
+function SectionSummary({ children, focusKey }: { children: React.ReactNode; focusKey?: string }) {
+  return <summary data-run-focus={focusKey}>
+    <ChevronRight className="agent-graph-section-chevron" size={14} aria-hidden="true" />
+    <span className="agent-graph-section-title">{children}</span>
+  </summary>
+}
+
 const waitModes = { timer: "graphs.waitTimer", read_predicate: "graphs.waitPredicate", question: "graphs.waitQuestion", approval: "graphs.waitApproval", external_event: "graphs.waitExternalEvent" } as const
 const waitStates = { waiting: "graphs.waitStateWaiting", deferred: "graphs.waitStateDeferred", satisfied: "graphs.waitStateSatisfied", timeout: "graphs.waitStateTimeout", unavailable: "graphs.waitStateUnavailable" } as const
 
@@ -167,7 +175,7 @@ function ResultTechnical({ result }: { result: NonNullable<GraphRunStatus["resul
     acceptance: t("graphs.resultEvidence.acceptance"),
   }
   return <details className="agent-graph-result-technical" onKeyDown={closeDetailsOnEscape}>
-    <summary data-run-focus="result">{t("graphRun.resultTechnical")}</summary>
+    <SectionSummary focusKey="result">{t("graphRun.resultTechnical")}</SectionSummary>
     <dl>
       <dt>{t("graphs.resultTerminalEdge")}</dt><dd><CopyValue value={result.terminal_edge} label={t("graphs.resultTerminalEdge")} /></dd>
       <dt>{t("graphs.resultCondition")}</dt><dd>{result.contract.predicate ? <code>{result.contract.predicate}</code> : t("graphs.none")}</dd>
@@ -379,90 +387,92 @@ function VisitDetail({ step, turnId, label, isFallbackLabel, pending, files, fil
         </li>)}
       </ul>
     </section>}
-    <details className="agent-graph-step-section">
-      <summary>{t("graphRun.stepParameters")}</summary>
-      <dl>
-        <dt>{t("graphs.rationale.nodeKind")}</dt><dd>{t(nodeKindLabelKeys[step.node_kind])}{step.operation ? <> · <code>{step.operation}</code></> : null}</dd>
-        {accepted && <><dt>{t("graphs.rationale.acceptedModel")}</dt><dd>{accepted.label}{accepted.effort ? ` · ${effortLabel(accepted.effort)}` : ""}</dd></>}
-        {requested.length > 0 && <><dt>{t("graphs.rationale.recordedModels")}</dt><dd>{requested.join(", ")}</dd></>}
-        {answered.length > 0 && <><dt>{t("graphs.rationale.responseModels")}</dt><dd>{answered.join(", ")}</dd></>}
-        {step.reasoning_tokens !== null && <><dt>{t("graphs.rationale.reasoningTokens")}</dt><dd>{formatNumber(step.reasoning_tokens)}</dd></>}
-        {step.plan && <>
-          <dt>{t("graphs.rationale.planKind")}</dt><dd>{t(nodeKindLabelKeys[step.plan.kind])} · {step.plan.graph.id} r{formatNumber(step.plan.graph.revision)}</dd>
-          <dt>{t("graphs.rationale.planItems")}</dt><dd>{formatNumber(step.plan.items)} · {t("graphs.rationale.planConcurrency")}: {formatNumber(step.plan.max_concurrency)}</dd>
-          <dt>{t("graphs.rationale.planPolicy")}</dt><dd>{step.plan.on_error} · {t(`graphs.rationale.workspace.${step.plan.workspace}`)}</dd>
-          <dt>{t("graphs.rationale.planDeadline")}</dt><dd>{formatDate(step.plan.deadline, { dateStyle: "medium", timeStyle: "medium" })}</dd>
-        </>}
-        {step.context && <><dt>{t("graphs.context.status")}</dt><dd><Badge variant="outline">{t(contextStates[step.context.status])}</Badge></dd></>}
-      </dl>
-      {planMissing(step) && <p className="error">{t("graphs.rationale.planMissing")}</p>}
-      {step.context && (step.context.used.length > 0 || step.context.refreshed.length > 0) && <details className="agent-graph-step-more">
-        <summary>{t("graphs.context.title")}</summary>
+    <div className="agent-graph-step-sections">
+      <details className="agent-graph-step-section">
+        <SectionSummary>{t("graphRun.stepParameters")}</SectionSummary>
         <dl>
-          <dt>{t("graphs.context.manifest")}</dt><dd><CopyValue value={step.context.manifest.artifact_id} label={t("graphs.context.manifest")} />
-            <CopyValue value={step.context.manifest.digest} label={t("graphs.visitDigest")} /></dd>
-          <dt>{t("graphs.context.used")}</dt><dd>{step.context.used.length
-            ? <ul className="agent-graph-context-revisions">{step.context.used.map(item => <li key={item.facet}>{contextRevisionText(item)}</li>)}</ul>
-            : <span className="muted">{t("graphs.context.none")}</span>}</dd>
-          <dt>{t("graphs.context.refreshed")}</dt><dd>{step.context.refreshed.length
-            ? <ul className="agent-graph-context-revisions">{step.context.refreshed.map(item => <li key={item.facet}>{contextRevisionText(item)}</li>)}</ul>
-            : <span className="muted">{t("graphs.context.none")}</span>}</dd>
+          <dt>{t("graphs.rationale.nodeKind")}</dt><dd>{t(nodeKindLabelKeys[step.node_kind])}{step.operation ? <> · <code>{step.operation}</code></> : null}</dd>
+          {accepted && <><dt>{t("graphs.rationale.acceptedModel")}</dt><dd>{accepted.label}{accepted.effort ? ` · ${effortLabel(accepted.effort)}` : ""}</dd></>}
+          {requested.length > 0 && <><dt>{t("graphs.rationale.recordedModels")}</dt><dd>{requested.join(", ")}</dd></>}
+          {answered.length > 0 && <><dt>{t("graphs.rationale.responseModels")}</dt><dd>{answered.join(", ")}</dd></>}
+          {step.reasoning_tokens !== null && <><dt>{t("graphs.rationale.reasoningTokens")}</dt><dd>{formatNumber(step.reasoning_tokens)}</dd></>}
+          {step.plan && <>
+            <dt>{t("graphs.rationale.planKind")}</dt><dd>{t(nodeKindLabelKeys[step.plan.kind])} · {step.plan.graph.id} r{formatNumber(step.plan.graph.revision)}</dd>
+            <dt>{t("graphs.rationale.planItems")}</dt><dd>{formatNumber(step.plan.items)} · {t("graphs.rationale.planConcurrency")}: {formatNumber(step.plan.max_concurrency)}</dd>
+            <dt>{t("graphs.rationale.planPolicy")}</dt><dd>{step.plan.on_error} · {t(`graphs.rationale.workspace.${step.plan.workspace}`)}</dd>
+            <dt>{t("graphs.rationale.planDeadline")}</dt><dd>{formatDate(step.plan.deadline, { dateStyle: "medium", timeStyle: "medium" })}</dd>
+          </>}
+          {step.context && <><dt>{t("graphs.context.status")}</dt><dd><Badge variant="outline">{t(contextStates[step.context.status])}</Badge></dd></>}
         </dl>
-      </details>}
-      <p className="muted agent-graph-note">{t("graphs.rationale.hypothesisBody")}</p>
-    </details>
-    <details className="agent-graph-step-section">
-      <summary>{t("graphRun.stepOutput")}</summary>
-      {shownOutput === null ? <p className="muted">{t("graphs.visitDataEmpty")}</p>
-        : <pre className="agent-graph-data" tabIndex={0} aria-label={t("graphs.visitData")}><code>{shownOutput}</code></pre>}
-      {truncated && <p className="muted" role="status">{t("graphs.visitDataTruncated", { length: formatNumber(dataCharacterLimit) })}</p>}
-      {step.missing.length > 0 && <section aria-label={t("graphs.visitMissing")}>
-        <h4>{t("graphs.visitMissing")}</h4>
-        <ul className="agent-graph-missing">{step.missing.map(code => <li key={code}>{missingLabels[code] ?? <code>{code}</code>}</li>)}</ul>
-      </section>}
-    </details>
-    <details className="agent-graph-step-section">
-      <summary>{t("graphRun.usageShort")}</summary>
-      <VisitUsage step={step} />
-    </details>
-    <details className="agent-graph-step-section">
-      <summary>{t("graphs.visitArtifacts")}</summary>
-      {step.artifacts.length ? <ul className="agent-graph-artifacts">{step.artifacts.map(id => {
-        const file = filesById.get(id)
-        const resource: OutputResource | null = file ? {
-          kind: "artifact", id: file.id, name: file.name, url: `/api/files/${encodeURIComponent(file.id)}`,
-          media_type: file.media_type, size: file.size,
-          origin: { kind: "step-created", turnId, ordinal: step.ordinal, stepLabel: label },
-        } : null
-        return <li key={id}>
-          {resource && onOpenArtifact
-            ? <Button type="button" size="sm" variant="outline" onClick={() => onOpenArtifact(resource, sessionId)}>{t("graphs.visitArtifactOpen", { name: resource.name })}</Button>
-            : resource ? <span>{resource.name}</span> : <code>{id}</code>}
-          {!resource && files && <small className="muted">{t("graphs.visitArtifactUnknown", { id })}</small>}
-        </li>
-      })}</ul> : <p className="muted">{t("graphs.visitNoArtifacts")}</p>}
-      {filesLoading && <p className="muted" role="status">{t("graphs.visitArtifactsLoading")}</p>}
-      {filesError && <p className="error" role="alert">{t("graphs.visitArtifactsUnavailable")} <Button type="button" size="sm" variant="ghost" onClick={retryFiles}>{t("graphs.retryArtifacts")}</Button></p>}
-      {step.wait && <WaitProgress wait={step.wait} />}
-    </details>
-    <details className="agent-graph-visit-technical" onKeyDown={closeDetailsOnEscape}>
-      <summary>{t("graphRun.visitTechnical")}</summary>
-      <dl>
-        <dt>{t("graphRun.nodeId")}</dt><dd><CopyValue value={step.node_id} label={t("graphRun.nodeId")} /></dd>
-        <dt>{t("graphs.visitDigest")}</dt><dd>{step.output_digest ? <CopyValue value={step.output_digest} label={t("graphs.visitDigest")} /> : t("workspace.notRecorded")}</dd>
-        <dt>{t("graphs.visitConversation")}</dt><dd>{step.conversation_ref ? <CopyValue value={step.conversation_ref} label={t("graphs.visitConversation")} /> : t("workspace.notRecorded")}</dd>
-        {step.effect_id && <><dt>{t("graphRun.effectId")}</dt><dd><CopyValue value={step.effect_id} label={t("graphRun.effectId")} /></dd></>}
-        <dt>{t("graphs.visitNext")}</dt><dd>{step.next_visit === null ? t("graphs.none") : formatNumber(step.next_visit)}</dd>
-        <dt>{t("graphs.visitAttempts")}</dt><dd>{formatNumber(step.inference_requests)}</dd>
-        <dt>{t("graphs.visitReservations")}</dt><dd>{t("graphs.model")}: {formatNumber(step.model_reservations)} · {t("graphs.toolCalls")}: {formatNumber(step.tool_reservations)}</dd>
-        <dt>{t("graphs.visitTokens")}</dt><dd>{tokenText(step.input_tokens)} / {tokenText(step.output_tokens)}</dd>
-        <dt>{t("graphs.visitCost")}</dt><dd>{step.cost_usd !== null && Number.isFinite(Number(step.cost_usd)) ? dollars(Number(step.cost_usd)) : t("graphs.usage.unknown")}</dd>
-      </dl>
-    </details>
+        {planMissing(step) && <p className="error">{t("graphs.rationale.planMissing")}</p>}
+        {step.context && (step.context.used.length > 0 || step.context.refreshed.length > 0) && <details className="agent-graph-step-more">
+          <SectionSummary>{t("graphs.context.title")}</SectionSummary>
+          <dl>
+            <dt>{t("graphs.context.manifest")}</dt><dd><CopyValue value={step.context.manifest.artifact_id} label={t("graphs.context.manifest")} />
+              <CopyValue value={step.context.manifest.digest} label={t("graphs.visitDigest")} /></dd>
+            <dt>{t("graphs.context.used")}</dt><dd>{step.context.used.length
+              ? <ul className="agent-graph-context-revisions">{step.context.used.map(item => <li key={item.facet}>{contextRevisionText(item)}</li>)}</ul>
+              : <span className="muted">{t("graphs.context.none")}</span>}</dd>
+            <dt>{t("graphs.context.refreshed")}</dt><dd>{step.context.refreshed.length
+              ? <ul className="agent-graph-context-revisions">{step.context.refreshed.map(item => <li key={item.facet}>{contextRevisionText(item)}</li>)}</ul>
+              : <span className="muted">{t("graphs.context.none")}</span>}</dd>
+          </dl>
+        </details>}
+        <p className="muted agent-graph-note">{t("graphs.rationale.hypothesisBody")}</p>
+      </details>
+      <details className="agent-graph-step-section">
+        <SectionSummary>{t("graphRun.stepOutput")}</SectionSummary>
+        {shownOutput === null ? <p className="muted">{t("graphs.visitDataEmpty")}</p>
+          : <pre className="agent-graph-data" tabIndex={0} aria-label={t("graphs.visitData")}><code>{shownOutput}</code></pre>}
+        {truncated && <p className="muted" role="status">{t("graphs.visitDataTruncated", { length: formatNumber(dataCharacterLimit) })}</p>}
+        {step.missing.length > 0 && <section aria-label={t("graphs.visitMissing")}>
+          <h4>{t("graphs.visitMissing")}</h4>
+          <ul className="agent-graph-missing">{step.missing.map(code => <li key={code}>{missingLabels[code] ?? <code>{code}</code>}</li>)}</ul>
+        </section>}
+      </details>
+      <details className="agent-graph-step-section">
+        <SectionSummary>{t("graphRun.usageShort")}</SectionSummary>
+        <VisitUsage step={step} />
+      </details>
+      <details className="agent-graph-step-section">
+        <SectionSummary>{t("graphs.visitArtifacts")}</SectionSummary>
+        {step.artifacts.length ? <ul className="agent-graph-artifacts">{step.artifacts.map(id => {
+          const file = filesById.get(id)
+          const resource: OutputResource | null = file ? {
+            kind: "artifact", id: file.id, name: file.name, url: `/api/files/${encodeURIComponent(file.id)}`,
+            media_type: file.media_type, size: file.size,
+            origin: { kind: "step-created", turnId, ordinal: step.ordinal, stepLabel: label },
+          } : null
+          return <li key={id}>
+            {resource && onOpenArtifact
+              ? <Button type="button" size="sm" variant="outline" onClick={() => onOpenArtifact(resource, sessionId)}>{t("graphs.visitArtifactOpen", { name: resource.name })}</Button>
+              : resource ? <span>{resource.name}</span> : <code>{id}</code>}
+            {!resource && files && <small className="muted">{t("graphs.visitArtifactUnknown", { id })}</small>}
+          </li>
+        })}</ul> : <p className="muted">{t("graphs.visitNoArtifacts")}</p>}
+        {filesLoading && <p className="muted" role="status">{t("graphs.visitArtifactsLoading")}</p>}
+        {filesError && <p className="error" role="alert">{t("graphs.visitArtifactsUnavailable")} <Button type="button" size="sm" variant="ghost" onClick={retryFiles}>{t("graphs.retryArtifacts")}</Button></p>}
+        {step.wait && <WaitProgress wait={step.wait} />}
+      </details>
+      <details className="agent-graph-visit-technical" onKeyDown={closeDetailsOnEscape}>
+        <SectionSummary>{t("graphRun.visitTechnical")}</SectionSummary>
+        <dl>
+          <dt>{t("graphRun.nodeId")}</dt><dd><CopyValue value={step.node_id} label={t("graphRun.nodeId")} /></dd>
+          <dt>{t("graphs.visitDigest")}</dt><dd>{step.output_digest ? <CopyValue value={step.output_digest} label={t("graphs.visitDigest")} /> : t("workspace.notRecorded")}</dd>
+          <dt>{t("graphs.visitConversation")}</dt><dd>{step.conversation_ref ? <CopyValue value={step.conversation_ref} label={t("graphs.visitConversation")} /> : t("workspace.notRecorded")}</dd>
+          {step.effect_id && <><dt>{t("graphRun.effectId")}</dt><dd><CopyValue value={step.effect_id} label={t("graphRun.effectId")} /></dd></>}
+          <dt>{t("graphs.visitNext")}</dt><dd>{step.next_visit === null ? t("graphs.none") : formatNumber(step.next_visit)}</dd>
+          <dt>{t("graphs.visitAttempts")}</dt><dd>{formatNumber(step.inference_requests)}</dd>
+          <dt>{t("graphs.visitReservations")}</dt><dd>{t("graphs.model")}: {formatNumber(step.model_reservations)} · {t("graphs.toolCalls")}: {formatNumber(step.tool_reservations)}</dd>
+          <dt>{t("graphs.visitTokens")}</dt><dd>{tokenText(step.input_tokens)} / {tokenText(step.output_tokens)}</dd>
+          <dt>{t("graphs.visitCost")}</dt><dd>{step.cost_usd !== null && Number.isFinite(Number(step.cost_usd)) ? dollars(Number(step.cost_usd)) : t("graphs.usage.unknown")}</dd>
+        </dl>
+      </details>
+    </div>
   </>
 }
 
-export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAnswer = false, scope, models, publications = [], onOpenArtifact, onProgress, admin = false, show, onHideFocus }: {
+export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAnswer = false, scope, models, publications = [], onOpenArtifact, onProgress, admin = false, show, onHideFocus, openRequested, onOpenConsumed, collapseRevision }: {
   turnId?: string
   sessionId: string
   linkedVisit: number | null
@@ -476,6 +486,9 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
   admin?: boolean
   show: boolean
   onHideFocus: () => void
+  openRequested: boolean
+  onOpenConsumed: () => void
+  collapseRevision: number
 }) {
   const { t } = useI18n()
   const viewKey = JSON.stringify([scope, sessionId, turnId])
@@ -512,7 +525,8 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
       throw error
     }
   })
-  const [open, setOpen] = useState(linkedVisit !== null)
+  const [open, setOpen] = useState(linkedVisit !== null || openRequested)
+  const previousCollapseRevision = useRef(collapseRevision)
   const [viewMode, setViewMode] = useState<"steps" | "graph">("steps")
   const [chooserNodeId, setChooserNodeId] = useState<string | null>(null)
   const [focusTarget, setFocusTarget] = useState<"limits" | "diagnostics" | "result" | `visit-${number}` | null>(null)
@@ -546,24 +560,25 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
     return () => window.clearTimeout(timer)
   }, [active, resource.error, resource.loading, resource.refresh])
   useEffect(() => {
+    if (previousCollapseRevision.current === collapseRevision) return
+    previousCollapseRevision.current = collapseRevision
+    setOpen(false)
+    setChooserNodeId(null)
+  }, [collapseRevision])
+  useEffect(() => {
     if (!turnId || linkedVisit === null) return
     setOpen(true)
     writeVisitCursor(visitStorage(), turnId, linkedVisit)
   }, [turnId, linkedVisit])
   useEffect(() => {
-    if (!turnId) return
-    const onOpenRequested = (event: Event) => {
-      const detail = (event as CustomEvent<{ turnId?: string }>).detail
-      if (detail?.turnId !== turnId) return
-      setOpen(true)
-      requestAnimationFrame(() => {
-        traceElement.current?.scrollIntoView({ block: "nearest" })
-        inspectorRef.current?.focus({ preventScroll: true })
-      })
-    }
-    window.addEventListener(runInspectorOpenRequested, onOpenRequested)
-    return () => window.removeEventListener(runInspectorOpenRequested, onOpenRequested)
-  }, [turnId])
+    if (!openRequested) return
+    setOpen(true)
+    onOpenConsumed()
+    requestAnimationFrame(() => {
+      traceElement.current?.scrollIntoView({ block: "nearest" })
+      inspectorRef.current?.focus({ preventScroll: true })
+    })
+  }, [openRequested, onOpenConsumed])
   useEffect(() => {
     if (!open || focusTarget === null) return
     const container = inspectorRef.current
@@ -609,10 +624,9 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
     window.dispatchEvent(new Event(stepLinkChanged))
   }
   const loadFailure = resource.error && <p role="alert" className="error">{t("graphs.visitsError")} <Button variant="ghost" size="sm" onClick={() => { recovery.current = 0; resource.refresh() }}>{t("graphs.retryVisits")}</Button></p>
-  if (loadFailure && !data) return <div hidden={!show && !open}>{loadFailure}</div>
-  if (!data || !run) return !resource.loading ? <p hidden={!show && !open} className="agent-graph-trace">{t("graphs.traceUnknown")}</p> : null
+  if (loadFailure && !data) return <div hidden={!show}>{loadFailure}</div>
+  if (!data || !run) return !resource.loading ? <p hidden={!show} className="agent-graph-trace">{t("graphs.traceUnknown")}</p> : null
   const publication = publications.find(item => item.graph.id === run.graph.id && item.graph.revision === run.graph.revision)
-  const graphName = publication?.definition.name ?? t("graphs.traceTitle")
   const stepFormats = {
     step: (ordinal: number) => t("graphRun.fallbackStepName", { number: formatNumber(ordinal) }),
     delegated: (ordinal: number) => t("graphRun.fallbackDelegatedStepName", { number: formatNumber(ordinal) }),
@@ -682,7 +696,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
     }
     setChooserNodeId(previous => previous === nodeId ? null : nodeId)
   }
-  return <section ref={traceElement} hidden={!show && !open} className="agent-graph-trace" aria-label={t("graphs.traceTitle")}
+  return <section ref={traceElement} hidden={!show} className="agent-graph-trace" aria-label={t("graphs.traceTitle")}
     onKeyDown={event => {
       if (chooserNodeId) {
         closeLayerOnEscape(event, () => {
@@ -698,7 +712,6 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
     <div className="agent-graph-now" data-state={run.state}>
       <div className="agent-graph-now-copy">
         <div className="agent-graph-now-kicker">
-          <strong>{graphName}</strong><span>r{run.graph.revision}</span>
           <span className="agent-graph-now-state">{t(`graphs.state.${run.state}`)}</span>
         </div>
         <div className="agent-graph-now-step" aria-label={run.state === "active" && activeStep
@@ -715,17 +728,22 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
           {timing.startedAt && <time dateTime={timing.startedAt}>{formatDate(timing.startedAt, { dateStyle: "short", timeStyle: "short" })}</time>}
           {timing.durationMs !== null && <span>{formatDuration(timing.durationMs)}</span>}
           {runModel && <span>{runModel}</span>}
+          {runUsage.knownUsd !== null
+            ? <span title={runUsage.pending > 0 || runUsage.unpriced > 0 ? t("graphRun.costPartialHint") : undefined}>
+                {dollars(Number(runUsage.knownUsd))}{runUsage.pending > 0 || runUsage.unpriced > 0 ? "+" : ""}
+              </span>
+            : runUsage.attempts > 0 && <span>{t("graphRun.attemptsShort", { count: formatNumber(runUsage.attempts) })}</span>}
         </div>
       </div>
       <div className="agent-graph-now-actions">
         {action && actionLabel && <Button type="button" size="sm" onClick={runAction}>{actionLabel}</Button>}
         <Button ref={toggleRef} type="button" size="sm" variant="outline" aria-expanded={open}
           onClick={() => open ? closeInspector() : setOpen(true)}>
-          {t("graphRun.openDetails")} <span className="agent-graph-details-hint">{formatNumber(steps.length)}</span>
+          {t(open ? "graphRun.closeDetails" : "graphRun.openDetails")} <span className="agent-graph-details-hint">{formatNumber(steps.length)}</span>
         </Button>
       </div>
     </div>
-    {open && <section ref={inspectorRef} tabIndex={-1} className="agent-graph-inspector" aria-label={t("graphs.visitInspector")}>
+    {open && <section ref={inspectorRef} tabIndex={-1} className="agent-graph-inspector agent-graph-run" aria-label={t("graphs.visitInspector")}>
       {publication && <div className="agent-graph-view-tabs" role="tablist" aria-label={t("graphRun.viewMode")}>
         <Button type="button" role="tab" size="sm" variant={activeView === "steps" ? "secondary" : "ghost"}
           aria-selected={activeView === "steps"} onClick={() => { setViewMode("steps"); setChooserNodeId(null) }}>
@@ -793,7 +811,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
         })() : <p className="muted">{t("graphs.visitNoSteps")}</p>}
       </div>
        <details className="agent-graph-service" onKeyDown={closeDetailsOnEscape}>
-        <summary>{t("graphRun.service")}</summary>
+        <SectionSummary>{t("graphRun.service")}</SectionSummary>
         <div className="agent-graph-service-body">
           <dl className="agent-graph-run-facts">
             <dt>{t("graphs.nodeVisit")}</dt><dd>{formatNumber(run.visit)}</dd>
@@ -806,7 +824,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
             <dt>{t("graphs.callableTools")}</dt><dd>{run.tools.length ? run.tools.map(tool => tool.kind === "builtin" ? tool.name : tool.operation).join(", ") : t("graphs.none")}</dd>
           </dl>
           <details className="agent-graph-run-diagnostics" onKeyDown={closeDetailsOnEscape}>
-            <summary data-run-focus="diagnostics">{t("graphRun.diagnostics")}</summary>
+            <SectionSummary focusKey="diagnostics">{t("graphRun.diagnostics")}</SectionSummary>
             <dl>
               <dt>{t("graphRun.runId")}</dt><dd><CopyValue value={run.run_id} label={t("graphRun.runId")} /></dd>
               {turnId && <><dt>{t("graphRun.turnId")}</dt><dd><CopyValue value={turnId} label={t("graphRun.turnId")} /></dd></>}

@@ -457,7 +457,7 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
         with self.assertRaises(PermissionError):
             await send(child_scope, "operation", {"model": route.model, "input": "changed"})
-        # TSK-711: an identical retry of the same logical request reuses its
+        # an identical retry of the same logical request reuses its
         # reservation and dispatches again; only a changed fingerprint conflicts.
         self.assertIn(b"synthetic", await send(child_scope, "operation", {"model": route.model}))
         with self.assertRaises(httpx2.ReadTimeout):

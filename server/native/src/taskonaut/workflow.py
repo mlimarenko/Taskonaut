@@ -642,7 +642,7 @@ class TurnWorkflow(PydanticAIWorkflow):
 
 
             output_spec: OutputSpec[str | NodeResult | DeferredToolRequests] = (
-                [graph_result_output(prepared.graph_node, prepared.contract_outcomes), DeferredToolRequests]
+                [graph_result_output(prepared.graph_node, prepared.contract_outcomes, prepared.artifact_outputs), DeferredToolRequests]
                 if prepared.scope.graph else [str, DeferredToolRequests]
             )
             node_prompt = None if resumed else prompt_content(prepared.prompt, prepared.images)
@@ -962,7 +962,7 @@ class TurnWorkflow(PydanticAIWorkflow):
         """Ready visits run as children; durable receipts, not local timing, settle."""
         dispatched: set[int] = set()
         active: dict[int, Any] = {}
-        failures: dict[int, str] = {}
+        failures: dict[int, tuple[str, dict | None]] = {}
         while True:
             if frontier.status == "completed":
                 if active:
@@ -984,7 +984,10 @@ class TurnWorkflow(PydanticAIWorkflow):
                 )
             if (failed := next((ordinal for ordinal in frontier.ready_visits if ordinal in failures), None)) is not None:
                 await self.cancel_root_visits(active)
-                return await self.fail_root_run(turn_id, failures[failed], status="failed")
+                message, diagnostics = failures[failed]
+                return await self.fail_root_run(
+                    turn_id, message, status="failed", diagnostics=diagnostics,
+                )
             ready = [ordinal for ordinal in frontier.ready_visits if ordinal not in dispatched]
             if ready or active:
                 if not active and dispatched.isdisjoint(frontier.ready_visits):
@@ -1029,7 +1032,7 @@ class TurnWorkflow(PydanticAIWorkflow):
             frontier = await self.active_frontier(turn_id)
 
     async def drain_root_visits(
-        self, turn_id: str, active: dict[int, Any], failures: dict[int, str],
+        self, turn_id: str, active: dict[int, Any], failures: dict[int, tuple[str, dict | None]],
     ) -> None:
         """Wait for every expected handle before any terminal decision."""
         if not active:
@@ -1040,23 +1043,26 @@ class TurnWorkflow(PydanticAIWorkflow):
 
     @staticmethod
     async def record_root_visit(
-        turn_id: str, ordinal: int, handle: Any, failures: dict[int, str],
+        turn_id: str, ordinal: int, handle: Any, failures: dict[int, tuple[str, dict | None]],
     ) -> None:
+        from .failure_diagnostics import capture_failure
+
         try:
             result = await handle
         except (ChildWorkflowError, asyncio.CancelledError) as error:
-            failures[ordinal] = (
+            message = (
                 missing_output_notice(error) or public_preparation_message(error)
                 or public_inference_message(error)
                 or "A root visit ended before its durable result."
             )
+            failures[ordinal] = (message, capture_failure(error))
             return
         outcome = TurnWorkflow.root_visit_outcome(result)
         graph = outcome.get("scope", {}).get("graph") if outcome is not None else None
         if outcome is None or outcome.get("ordinal") != ordinal or (
             not isinstance(graph, dict) or graph.get("run_id") != turn_id
         ):
-            failures[ordinal] = "A root visit child returned another receipt."
+            failures[ordinal] = ("A root visit child returned another receipt.", None)
 
     @staticmethod
     async def cancel_root_visits(active: dict[int, Any]) -> None:
@@ -1199,12 +1205,14 @@ class TurnWorkflow(PydanticAIWorkflow):
             conversation_id=prepared.scope.conversation_id,
         )).decode()
 
-    async def fail_root_run(self, turn_id: str, message: str, *, status: str) -> dict:
+    async def fail_root_run(
+        self, turn_id: str, message: str, *, status: str, diagnostics: dict | None = None,
+    ) -> dict:
         """The coordinator's single terminal failure settlement."""
         self.finished = True
         await self.settle_event_handlers()
         await workflow.execute_activity(
-            "taskonaut_fail_turn_v1", args=[turn_id, message, None], **CONTROL,
+            "taskonaut_fail_turn_v1", args=[turn_id, message, diagnostics], **CONTROL,
         )
         return {"turn_id": turn_id, "status": status}
 

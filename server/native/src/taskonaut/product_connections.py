@@ -222,6 +222,7 @@ class ProductConnections:
         self, actor_id: str, *, shared_session: bool, surface: str,
         source_store: Any = None, source_connectors: Any = None, selected_ids: Sequence[str] = (),
         sign_in_policy: Callable[[], Any] | None = None,
+        read_only_catalog: bool = False,
     ) -> list[tuple[str, Grant]]:
         """One same-snapshot pass over actual named instances.
 
@@ -266,7 +267,7 @@ class ProductConnections:
                  project_config: Any = None, library_config: Any = None,
                  error_project_config: Any = None,
                  infrastructure: Any = None, target_fingerprints: dict[int | str, str] | None = None,
-                 app_version: str | None = None) -> None:
+                  app_version: str | None = None, projection: bool = False) -> None:
             fingerprints = target_fingerprints or {}
             for scope_id in scopes:
                 reference: dict[str, Any] = {
@@ -298,8 +299,13 @@ class ProductConnections:
                 if infrastructure is not None:
                     reference[str(infrastructure.reference_key)] = scope_id
                     reference["target_sha256"] = fingerprints[str(scope_id)]
+                if projection:
+                    reference["projection"] = "gitlab-organization-read-only"
+                    reference["read_only"] = True
                 digest = hashlib.sha256(json.dumps(reference, sort_keys=True).encode()).hexdigest()
                 identity = str(uuid5(NAMESPACE_URL, "taskonaut/canonical-connection/" + digest))
+                if projection and not read_only_catalog and identity not in selected_ids:
+                    continue
                 if instance_id:
                     previous = identities.setdefault(identity, instance_id)
                     if previous != instance_id:
@@ -426,6 +432,10 @@ class ProductConnections:
                      error_project_config=error_project_config,
                      infrastructure=infrastructure, target_fingerprints=target_fingerprints,
                      app_version=app_version)
+                if provider == "gitlab" and not policy["read_only"]:
+                    emit(instance_id, provider, row, credentials, None, "organization", policy,
+                         revisions.get(instance_id), scopes, account_config=account_config,
+                         projection=True)
                 continue
             bot = credentials.get("bot") if isinstance(credentials.get("bot"), dict) else {}
             installed = bool(bot.get("access_token"))
@@ -873,6 +883,7 @@ class ProductConnections:
 
     async def catalog(
         self, actor_id: str, *, shared_session: bool = False, surface: str = "web",
+        read_only: bool = False,
     ) -> list[dict[str, Any]]:
         metadata = {row["id"]: row for row in await self.accounts()}
         personal_rows: dict[str, dict[str, Any]] = {}
@@ -886,9 +897,12 @@ class ProductConnections:
                 }
         pairs = await source_database(
             self._grant_pairs, actor_id, shared_session=shared_session, surface=surface,
+            read_only_catalog=read_only and surface == "web",
         )
         result = []
         for instance_id, grant in pairs:
+            if read_only and not grant.read_only:
+                continue
             ref = grant.policy["product"]
             accounts = personal_rows if ref["personal_owner"] else metadata
             account = accounts.get(instance_id)

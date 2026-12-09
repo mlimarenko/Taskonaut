@@ -32,7 +32,11 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                           Event.__table__, Effect.__table__, ComputerOperation.__table__):
                 await conn.run_sync(lambda sync, table=table: table.create(sync))
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
-        database = SimpleNamespace(sessions=self.sessions, security=Security(Fernet.generate_key()))
+        database = SimpleNamespace(
+            sessions=self.sessions, security=Security(Fernet.generate_key()),
+            settings=SimpleNamespace(product_mode="existing", installation_root=Path("/fixture")),
+        )
+        self.enterContext(patch("taskonaut.financial_carry.read_state", return_value={"activation_pending": False}))
         self.recovery = ProductInferenceRecovery(SimpleNamespace(
             database=database, settings=SimpleNamespace(litellm_spend_recovery_enabled=True),
             scope=lambda: ("scope", "key")))
@@ -62,6 +66,31 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.engine.dispose()
+
+    async def test_a_stale_dispatch_is_finalized_after_the_bounded_timeout(self):
+        async with self.sessions.begin() as db:
+            db.add(ProductInferenceRequest(
+                id="stale", request_key="stale-usage", logical_key="stale-logical",
+                session_id="session", turn_id="turn", actor_id="actor", authority_version="a",
+                model="test", gateway_scope="scope", key_hash="key", status="dispatching",
+                owner_pid=1, owner_started="2026-10-30T12:00:00+00:00",
+                created_at="2026-10-30T12:00:00+00:00",
+            ))
+            db.add(InferenceUsage(
+                id="stale-usage", request_key="stale-usage", session_id="session", turn_id="turn",
+                actor_id="actor", model="test", provider="litellm", provider_scope="scope",
+                created_at="2026-10-30T12:00:00+00:00", status="pending",
+            ))
+        finalized = await self.recovery.finalize_stale_dispatch()
+        self.assertEqual(finalized, 1)
+        async with self.sessions() as db:
+            row = await db.get(ProductInferenceRequest, "stale")
+            usage = await db.get(InferenceUsage, "stale-usage")
+            self.assertEqual(row.status, "unknown")
+            self.assertEqual(row.recovery_error, "dispatch_timeout")
+            self.assertIsNotNone(row.finished_at)
+            self.assertEqual(usage.status, "interrupted")
+            self.assertEqual(usage.coverage_error, "dispatch_timeout")
 
     async def state(self):
         async with self.sessions() as db:

@@ -1,17 +1,48 @@
-import type { GraphConfigurationInput, GraphConfigurationOutput, GraphPublication, GraphReference, ModelDescriptor, ModelSelectionInput } from "./generated/api"
+import type { GraphConfigurationInput, GraphConfigurationOutput, GraphPinnedRevision, GraphPublication, GraphReference, ModelDescriptor, ModelSelectionInput } from "./generated/api"
 
 export function visibleGraphReference(instance: boolean, selected: GraphReference | null | undefined,
   chosen: GraphReference | null | undefined, initial: GraphReference | null | undefined): GraphReference | null {
   return instance ? selected ?? null : chosen ?? initial ?? selected ?? null
 }
 
-/** Model selection belongs to agent entries, never to model-free execution. */
-export function selectGraphEntry(publication: GraphPublication | undefined, models: readonly ModelDescriptor[], requested: ModelSelectionInput | null) {
-  const entry = publication?.definition.nodes.find(node => node.id === publication.definition.entry_node_id)
-  const canOverride = entry?.kind === "agent" && Boolean(publication?.definition.allow_entry_override)
+type GraphEntryKind = GraphPublication["definition"]["nodes"][number]["kind"]
+
+/** The catalog publication and a stored pin describe the same entry shape. */
+type GraphEntryView = {
+  graph: GraphReference
+  name: string
+  entry: { id: string; label: string; kind: GraphEntryKind; selection: ModelSelectionInput | null } | null
+  allowEntryOverride: boolean
+}
+
+function publicationView(publication: GraphPublication | undefined): GraphEntryView | null {
+  if (!publication) return null
+  const { definition } = publication
+  const node = definition.nodes.find(item => item.id === definition.entry_node_id)
+  return {
+    graph: publication.graph,
+    name: definition.name,
+    entry: node ? {
+      id: node.id, label: node.label, kind: node.kind,
+      selection: node.kind === "agent" || node.kind === "decision" ? node.selection : null,
+    } : null,
+    allowEntryOverride: definition.allow_entry_override,
+  }
+}
+
+function pinView(pin: GraphPinnedRevision | null | undefined): GraphEntryView | null {
+  if (!pin) return null
+  return { graph: pin.graph, name: pin.name, entry: pin.entry, allowEntryOverride: pin.allow_entry_override }
+}
+
+function selectEntry(view: GraphEntryView | null, models: readonly ModelDescriptor[], requested: ModelSelectionInput | null, requestedFromDraft = false) {
+  const entry = view?.entry ?? undefined
+  const canOverride = entry?.kind === "agent" && Boolean(view?.allowEntryOverride)
   const override = canOverride ? requested : null
   const effective = entry?.kind === "agent" ? override ?? entry.selection : null
-  const descriptor = models.find(model => model.alias === (entry?.kind === "decision" ? entry.selection.model : effective?.model))
+  // Readiness uses the whole catalog, including routes hidden from new choices:
+  // a saved pin or fixed graph selection must still launch.
+  const descriptor = models.find(model => model.alias === (entry?.kind === "decision" ? entry.selection?.model : effective?.model))
   const supportedEffort = effective?.effort == null || descriptor?.supported_efforts.includes(effective.effort)
   const supportedEntry = entry?.kind === "agent" || entry?.kind === "deterministic"
     || entry?.kind === "condition" || entry?.kind === "workspace" || entry?.kind === "wait" || entry?.kind === "decision"
@@ -19,12 +50,35 @@ export function selectGraphEntry(publication: GraphPublication | undefined, mode
   const modelAvailable = entry?.kind === "agent" ? Boolean(descriptor && descriptor.protocol !== "decisions")
     : entry?.kind === "decision" ? Boolean(descriptor?.protocol === "decisions" && descriptor.decision_bound_configured)
     : true
-  const ready = Boolean(publication && supportedEntry && modelAvailable && supportedEffort)
-  const configuration: GraphConfigurationOutput | null = ready && publication ? {
-    graph: publication.graph,
+  // A browser draft has no server-retained pin, so the backend admits its
+  // explicit model only while that route is offered for new selections. The
+  // published fixed model and a server-retained override stay ready as-is.
+  const overrideSelectable = !requestedFromDraft || override === null || descriptor?.selectable === true
+  const ready = Boolean(view && supportedEntry && modelAvailable && supportedEffort && overrideSelectable)
+  const configuration: GraphConfigurationOutput | null = ready && view ? {
+    graph: view.graph,
     selection: override ? { model: override.model, effort: override.effort ?? null } : null,
   } : null
-  return { entry, canOverride, override, effective, supportedEntry, modelAvailable, effortSupported: supportedEffort, configuration }
+  return { entry, canOverride, override, effective, supportedEntry, modelAvailable, effortSupported: supportedEffort, overrideSelectable, configuration }
+}
+
+/** Entry readiness from a catalog publication. */
+export function selectGraphEntry(publication: GraphPublication | undefined, models: readonly ModelDescriptor[], requested: ModelSelectionInput | null, requestedFromDraft = false) {
+  return selectEntry(publicationView(publication), models, requested, requestedFromDraft)
+}
+
+/**
+ * Entry readiness from the exact stored pin's authorized projection. A graph
+ * the account hid from the catalog still resolves here without becoming a new
+ * discovery row or a second catalog.
+ */
+export function selectPinnedEntry(pin: GraphPinnedRevision | null | undefined, models: readonly ModelDescriptor[], requested: ModelSelectionInput | null, requestedFromDraft = false) {
+  return selectEntry(pinView(pin), models, requested, requestedFromDraft)
+}
+
+/** Two references name the same exact published revision. */
+export function sameGraph(left: GraphReference | null | undefined, right: GraphReference | null | undefined): boolean {
+  return Boolean(left && right && left.id === right.id && left.revision === right.revision)
 }
 
 /**
@@ -42,11 +96,6 @@ export function graphSubmission(
     graph: configuration.graph,
     selection: canOverride && authored ? { model: authored.model, effort: authored.effort ?? null } : null,
   }
-}
-
-/** Two references name the same exact published revision. */
-function sameGraph(left: GraphReference | null | undefined, right: GraphReference | null | undefined): boolean {
-  return Boolean(left && right && left.id === right.id && left.revision === right.revision)
 }
 
 /**
@@ -105,9 +154,11 @@ export type GraphChoice = {
 }
 
 /**
- * The published catalog holds every revision, so the chooser keeps every exact
- * row that matters: the workspace default, the stored session/automation pin
- * and the transient selection, plus one newest row per other graph. The valid
+ * The published catalog holds every current listed revision, so the chooser
+ * keeps every exact row that matters: the workspace default, the stored
+ * session/automation pin and the transient selection, plus one newest row per
+ * other graph. An authorized pin projection supplies the name and availability
+ * of a graph the catalog hides, without adding a discovery row. The valid
  * default leads; an older pin of the same graph stays a distinct row. A missing
  * explicit reference is added as an unavailable row and is never replaced by
  * another revision or dropped in favour of the default.
@@ -118,6 +169,7 @@ export function graphChoices(
   pinned: GraphReference | null,
   workspaceDefault: GraphReference | null,
   retainedGraphs: readonly GraphReference[] = [],
+  pins: readonly GraphPinnedRevision[] = [],
 ): GraphChoice[] {
   const groups = new Map<string, { latest: number; newest: GraphPublication | null }>()
   for (const publication of publications) {
@@ -127,6 +179,7 @@ export function graphChoices(
     if (!group.newest || group.newest.graph.revision < revision) group.newest = publication
     groups.set(id, group)
   }
+  const pinnedByName = new Map(pins.map(pin => [`${pin.graph.id}:${pin.graph.revision}`, pin]))
   const choices: GraphChoice[] = []
   const byKey = new Map<string, GraphChoice>()
   const add = (reference: GraphReference | null, defaultRow = false, retained = false) => {
@@ -140,9 +193,17 @@ export function graphChoices(
     }
     const publication = publications.find(item =>
       item.graph.id === reference.id && item.graph.revision === reference.revision)
+    const pin = pinnedByName.get(key)
     const choice: GraphChoice = publication ? {
       graph: publication.graph,
       name: publication.definition.name,
+      latestRevision: groups.get(reference.id)?.latest ?? reference.revision,
+      workspaceDefault: defaultRow,
+      retained: defaultRow || retained,
+      available: true,
+    } : pin ? {
+      graph: reference,
+      name: pin.name,
       latestRevision: groups.get(reference.id)?.latest ?? reference.revision,
       workspaceDefault: defaultRow,
       retained: defaultRow || retained,
@@ -211,10 +272,10 @@ export function graphLibraryOrder<T extends { id: string }>(
  */
 export function graphRecoveryNeeded(
   reference: GraphReference | null,
-  publication: GraphPublication | undefined,
+  resolved: GraphPublication | GraphPinnedRevision | undefined,
   choices: readonly GraphChoice[],
 ): boolean {
-  return Boolean(reference && !publication && !choices.some(choice => choice.available))
+  return Boolean(reference && !resolved && !choices.some(choice => choice.available))
 }
 
 /**

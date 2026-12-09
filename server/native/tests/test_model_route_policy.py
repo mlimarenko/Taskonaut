@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from taskonaut.inference_routes import InferenceRoute
+from taskonaut.model_catalog import ModelSelection, ReasoningEffort, describe_model, validate_selection
 from taskonaut.settings import Settings
 
 
@@ -83,6 +84,25 @@ class ModelRoutePolicyTests(unittest.TestCase):
         self.assertEqual(settings.authorize_model("primary", "admin").roles, ("admin",))
         with self.assertRaises(PermissionError):
             settings.authorize_model("primary", "member")
+
+    def test_only_the_known_flash_responses_route_can_opt_out_of_thinking(self):
+        def route(model, *, protocol="responses"):
+            return InferenceRoute(alias="flash", model=model, transport="litellm", protocol=protocol)
+
+        off = ModelSelection(model="flash", effort=ReasoningEffort.NONE)
+        for model in ("deepseek-flash", "deepseek/deepseek-flash"):
+            with self.subTest(model=model):
+                flash = route(model)
+                self.assertEqual(describe_model(flash).supported_efforts, (ReasoningEffort.NONE,))
+                self.assertIsNone(describe_model(flash).default_effort)
+                validate_selection(flash, ModelSelection(model="flash"))
+                validate_selection(flash, off)
+                with self.assertRaises(ValueError):
+                    validate_selection(flash, ModelSelection(model="flash", effort=ReasoningEffort.HIGH))
+        for other in (route("deepseek-v4-pro"), route("deepseek-flash", protocol="decisions")):
+            self.assertEqual(describe_model(other).supported_efforts, ())
+            with self.assertRaises(ValueError):
+                validate_selection(other, off)
 
     def test_policy_validation_is_offline_and_grants_no_inference(self):
         declared = InferenceRoute(alias="primary", model="gpt-a", transport="litellm")

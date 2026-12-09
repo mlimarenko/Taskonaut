@@ -18,6 +18,9 @@ from .acceptance_contracts import (
 
 AcceptancePhase = Literal["source", "runtime", "runnable", "operation", "research"]
 OPERATOR_VERIFICATION_PHASES = frozenset({"runtime", "runnable", "operation"})
+# One truthful plan can exceed a terse chat message; the delivery objective and
+# its source artifact share this single bound.
+MAX_GOAL_OBJECTIVE_CHARS = 8000
 GoalEffect = Literal["read", "write", "publish", "deploy", "delete"]
 Target = Annotated[str, Field(min_length=1, max_length=550, pattern=r"^(?:grant|workspace):[^\s]+$")]
 
@@ -179,5 +182,5 @@ class GoalContractSnapshot(BaseModel):
 
     generation: int = Field(ge=1)
     session_id: str = Field(min_length=1)
-    objective: str = Field(min_length=1, max_length=4000)
+    objective: str = Field(min_length=1, max_length=MAX_GOAL_OBJECTIVE_CHARS)
     terms: EngineeringGoalTerms

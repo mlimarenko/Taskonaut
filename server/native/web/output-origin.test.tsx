@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { OutputOriginBar } from "./output-origin"
 import { setLocale, t } from "./i18n"
 
-test("TSK-946: OutputOriginBar renders step-created origin and back-to-step action", () => {
+test("OutputOriginBar renders step-created origin and back-to-step action", () => {
   setLocale("ru")
   const html = renderToStaticMarkup(
     <OutputOriginBar
@@ -20,7 +20,7 @@ test("TSK-946: OutputOriginBar renders step-created origin and back-to-step acti
   assert.ok(html.includes(t("graphRun.openSpawningStep", { number: "2" })))
 })
 
-test("TSK-946: OutputOriginBar distinguishes step-opened, user attachment, and unknown origin", () => {
+test("OutputOriginBar distinguishes step-opened, user attachment, and unknown origin", () => {
   setLocale("en")
   const opened = renderToStaticMarkup(
     <OutputOriginBar

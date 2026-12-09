@@ -1,5 +1,5 @@
 import { FilePicker, type FilePickerHandle } from "./file-picker"
-import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import React, { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { Button, Checkbox, DataTable, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, ErrorState, Input, TextField, Textarea, type DataTableColumn, type DataTableLabels, type TableSort } from "@piping-space/ui"
 import { AlertTriangle, ArrowRight, Ban, CalendarClock, ChevronRight, Eye, Gauge, GitBranch, KeyRound, Link2, LockKeyhole, MessageSquare, Palette, Pencil, Plus, RefreshCw, Search, Shield, SlidersHorizontal, FileText, Trash2, Users, Wallet, X } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
@@ -8,8 +8,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ApiError, csrfToken } from "./api"
 import { createConnection, listConnections, listSessions, updateConnection, type ConnectionInputWritable, type ConnectionPolicy, type ConnectionView } from "./generated/api"
-import { AnalyticsPage } from "./analytics"
-import { ProductAutomationsPage } from "./product-automations"
 import { onceUtcInput, onceUtcInstant } from "./product-automation-data"
 import { listSettingsInputChannels, listSettingsUsers, updateProductUserRole, type ProductDirectoryUser, type SettingsAccount } from "./generated/api"
 import {
@@ -47,11 +45,14 @@ import {
   type KubernetesKind, type ScopedProvider,
 } from "./connection-enrollment"
 import { connectionProviderLabel } from "./connection-instances"
-import { AgentGraphsPage } from "./agent-graphs"
 import { AgentGraphSelectionControl, AgentGraphSelectionNotice, loadGraphChoices, useAgentGraphSelection } from "./agent-graph-selection"
 import type { GraphChoice } from "./agent-graph-selection-state"
 import { connectionViews, settingsNavigation, settingsPageTarget, type SettingsPageId, type SettingsSection } from "./settings-navigation"
 import { AppearancePage, BrandPreview } from "./brand-picker"
+
+const AnalyticsPage = lazy(() => import("./analytics").then(module => ({ default: module.AnalyticsPage })))
+const ProductAutomationsPage = lazy(() => import("./product-automations").then(module => ({ default: module.ProductAutomationsPage })))
+const AgentGraphsPage = lazy(() => import("./agent-graphs").then(module => ({ default: module.AgentGraphsPage })))
 
 type SettingsUser = { id: string; name: string; role: string; individual?: boolean }
 type SettingsPageProps = { user: SettingsUser; page: string; productMode?: "standalone" | "existing"; onNavigate: (page: string) => void; onStartChat: (privateChat: boolean) => void; onPreferences: (preferences: Partial<GeneralPreferences>) => void }
@@ -886,11 +887,13 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
   const [excluded, setExcluded] = useState<string[]>(() => connection.tools.filter(tool => tool.excluded).map(tool => tool.name))
   const [draftName, setDraftName] = useState(connection.name)
   const [disconnect, setDisconnect] = useState(false), [notice, setNotice] = useState<InstanceNotice | "">(initialNotice ?? "")
+  const [checkResult, setCheckResult] = useState<{ healthy: boolean; label: string; checkedAt: string } | null>(null)
   // A reload re-reads this row only; another instance's policy never touches these fields.
   useEffect(() => {
     setEnabled(connection.enabled); setReadOnly(connection.read_only); setDraftName(connection.name)
     setExcluded(connection.tools.filter(tool => tool.excluded).map(tool => tool.name))
   }, [connection.id, connection.name, connection.enabled, connection.read_only, connection.updated_at, connection.tools])
+  useEffect(() => { setCheckResult(null) }, [connection.id])
   useLayoutEffect(() => {
     const from = previousMode.current
     previousMode.current = mode
@@ -969,10 +972,41 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
         <div className="ns-row-actions">
           <Button ref={credentialsButton} variant="outline" disabled={busy || !canOpenCredentials} aria-describedby={canOpenCredentials ? undefined : `${ids}-unsupported`} onClick={() => onMode("connect")}>
             {t(credentialAction)}</Button>
-          {connection.connected && <Button variant="outline" disabled={busy} onClick={() => { setNotice(""); void policy.run(() => checkOrganizationConnection({ path: { instance_id: connection.id } }), () => { setNotice("connections.checked"); onUpdated() }) }}>{t("connections.checkConnection")}</Button>}
+          {connection.connected && <Button variant="outline" disabled={busy} onClick={() => {
+            setNotice("")
+            setCheckResult(null)
+            let verified: { healthy: boolean; label: string } | null = null
+            void policy.run(async () => {
+              verified = (await checkOrganizationConnection({ path: { instance_id: connection.id } })).data
+            }, () => {
+              if (verified) setCheckResult({ healthy: verified.healthy, label: verified.label, checkedAt: new Date().toISOString() })
+              setNotice("connections.checked")
+              onUpdated()
+            })
+          }}>{t("connections.checkConnection")}</Button>}
           {connection.provider === "github" && connection.connected && <Button ref={repositoriesButton} variant="outline" disabled={busy} onClick={() => onMode("repositories")}>{t("connections.chooseRepositories")}</Button>}
           {connection.connected && <Button variant="ghost" disabled={busy} onClick={() => setDisconnect(true)}>{t("connections.revokeCredentials")}</Button>}
         </div>
+        {checkResult && (() => {
+          const activeTools = connection.tools.filter(tool => !excluded.includes(tool.name))
+          const readCount = activeTools.filter(tool => !tool.write).length
+          const writeCount = activeTools.filter(tool => tool.write).length
+          const effectiveReadOnly = !piping && (connection.read_only_enforced || readOnly)
+          return <div className="ns-check-summary" role="status" data-healthy={checkResult.healthy ? "true" : "false"}>
+            <p className="ns-check-summary-title"><strong>{t(checkResult.healthy ? "connections.checkOk" : "connections.checkFailed")}</strong></p>
+            <dl className="ns-settings-summary">
+              {checkResult.label && <div><dt>{t("connections.checkAccount")}</dt><dd>{checkResult.label}</dd></div>}
+              <div><dt>{t("connections.checkAccess")}</dt><dd>{access}</dd></div>
+              {!piping && connection.tools.length > 0 && <div>
+                <dt>{t("connections.checkTools")}</dt>
+                <dd>{effectiveReadOnly
+                  ? t("connections.checkToolsReadOnly", { total: readCount, blocked: writeCount })
+                  : t("connections.checkToolsSummary", { total: readCount + writeCount, read: readCount, write: writeCount })}</dd>
+              </div>}
+              <div><dt>{t("connections.checkTime")}</dt><dd>{new Date(checkResult.checkedAt).toLocaleTimeString()}</dd></div>
+            </dl>
+          </div>
+        })()}
         {!canOpenCredentials && <p className="ns-field-hint" id={`${ids}-unsupported`}>{t(glitchtip ? "connections.glitchtipOAuthUnavailable" : "connections.providerUnsupported")}</p>}
       </section>}
       {admin && <form className="ns-fields" onSubmit={event => {
@@ -1889,6 +1923,7 @@ export function SettingsPage({ user, page, productMode = "standalone", onNavigat
             <SettingsLink page={item.path ? `connections/${item.path}` : "connections"} navigate={navigate} aria-current={view === item ? "page" : undefined}>{t(item.labelKey)}</SettingsLink>
           </Button>)}</nav>}
         <div key={`${user.id}:${productMode}:${page}`}>
+          <Suspense fallback={<p className="ns-muted" role="status">{t("nav.loading")}</p>}>
           {destination?.adminOnly && user.role !== "admin" ? <div className="ns-empty" role="alert"><Shield size={24} /><h2>{t("settings.adminRequired")}</h2><p>{t("settings.adminExplanation")}</p><Button variant="outline" onClick={() => navigate("overview")}>{t("settings.backOverview")}</Button></div>
             : current === "overview" ? <OverviewPage user={user} navigate={navigate} productMode={productMode} />
               : current === "general" ? <GeneralPage onPreferences={onPreferences} onOpenAppearance={() => navigate("appearance")} />
@@ -1903,6 +1938,7 @@ export function SettingsPage({ user, page, productMode = "standalone", onNavigat
                         : current === "users" ? <UsersPage user={user} />
                           : current === "performance" || current === "usage" ? <AnalyticsPage kind={current} productMode={productMode} headingRef={heading} />
                              : <div className="ns-empty"><p>{t("settings.pageMissing")}</p><Button variant="outline" onClick={() => navigate("overview")}>{t("settings.backOverview")}<ArrowRight /></Button></div>}
+          </Suspense>
         </div>
       </div>
   </div>

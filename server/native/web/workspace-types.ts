@@ -6,7 +6,7 @@ export type ActionSelection = {
   name: string
 }
 
-/** Recorded origin context for a file opened in OutputPanel (TSK-946). */
+/** Recorded origin context for a file opened in OutputPanel. */
 export type OutputOrigin =
   | { kind: "step-created"; turnId: string; ordinal: number; stepLabel: string }
   | { kind: "step-opened"; turnId: string; ordinal: number; stepLabel: string }

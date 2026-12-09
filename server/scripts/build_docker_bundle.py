@@ -24,7 +24,7 @@ NOTICES = (
 
 FILES = (
     ".env.example", ".gitignore", "README.md", "compose.common.yaml", "compose.yaml",
-    "compose.split.yaml", "compose.runner.yaml", "runner-storage.sh", "compose.temporal.yaml", "nginx.standalone.conf",
+    "compose.split.yaml", "compose.runner.yaml", "compose.bundled.yaml", "runner-storage.sh", "compose.temporal.yaml", "nginx.standalone.conf",
     "nginx.split.conf", "temporal-databases.sql", "temporal-dynamic.yaml", "temporal-schema.sh", "upgrade.sh", "taskonaut.sh",
 )
 

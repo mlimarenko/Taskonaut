@@ -15,6 +15,7 @@ from pathlib import Path
 
 from app.automation_definitions import Timing
 from app.automation_sources import EventTrigger
+from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import func, select
 
@@ -27,7 +28,7 @@ from taskonaut.agent_graph_contracts import (
 )
 from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
-    AgentGraphRevision,
+    AgentGraphPublication,
     AgentGraphRun,
     AgentGraphVisit,
 )
@@ -158,6 +159,14 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
                 definition.id, draft.version, actor, transaction=db,
             )
 
+    def hide_model(self, alias):
+        settings = self.runtime.settings
+        settings.model_routes = [
+            route.model_copy(update={"selectable": False}) if route.alias == alias else route
+            for route in settings.model_routes
+        ]
+        settings.provision_models((CHAT_MODEL, API_MODEL, CRON_MODEL, SUPPORT_MODEL))
+
     async def test_session_remains_readable_with_invalid_sealed_goal_fields(self):
         async with self.runtime.database.sessions.begin() as db:
             db.add(Goal(
@@ -196,6 +205,91 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(submission.status_code, 422, submission.text)
 
+    async def test_hidden_model_refuses_new_overrides_and_keeps_saved_one(self):
+        publication = await self.publish(same_node_graph())
+        reference = publication.graph.model_dump(mode="json")
+        selection = {"model": SUPPORT_MODEL, "effort": None}
+        override = {"graph": reference, "selection": selection}
+        saved = await self.client.put("/api/sessions/session/agent-graph", json=override)
+        self.assertEqual(saved.status_code, 200, saved.text)
+
+        self.hide_model(SUPPORT_MODEL)
+        database = self.runtime.database
+        async with database.sessions() as db:
+            actor = await db.get(User, "actor")
+            model_choice = ModelSelection.model_validate(selection)
+            with self.assertRaises(HTTPException) as copied:
+                await database.graphs.resolve(
+                    db, actor, "session", publication.graph, model_choice, selection_source="new",
+                )
+            self.assertEqual(copied.exception.status_code, 422)
+            _, manifest, entry = await database.graphs.resolve(
+                db, actor, None, publication.graph, model_choice, selection_source="retained",
+            )
+            self.assertEqual(manifest.node(entry).selection, model_choice)
+
+        refused = await self.client.post("/api/sessions", json={"model": SUPPORT_MODEL})
+        self.assertEqual(refused.status_code, 422, refused.text)
+        new = await self.client.post("/api/sessions", json={})
+        self.assertEqual(new.status_code, 200, new.text)
+        new_root = "/api/sessions/" + new.json()["id"]
+        response = await self.client.put(new_root + "/agent-graph", json=override)
+        self.assertEqual(response.status_code, 422, response.text)
+        response = await self.client.post(new_root + "/messages", json={
+            **override, "prompt": "Run with a new override", "request_key": "new-override",
+        })
+        self.assertEqual(response.status_code, 422, response.text)
+
+        current = await self.client.get("/api/sessions/session/agent-graph")
+        self.assertEqual(current.json()["selection"], selection)
+        response = await self.client.post("/api/sessions/session/messages", json={
+            **override, "prompt": "Use the saved override", "request_key": "saved-override",
+        })
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(response.json()["model"], SUPPORT_MODEL)
+
+        preview = await self.client.get(
+            "/api/agent-graphs/same-node/revisions/1/connections?session_id=session",
+        )
+        self.assertEqual(preview.status_code, 200, preview.text)
+        response = await self.client.post("/api/sessions/session/messages", json={
+            "prompt": "Continue the admitted chat", "request_key": "existing-instance",
+        })
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(response.json()["model"], SUPPORT_MODEL)
+
+    async def test_swarm_can_inherit_but_not_explicitly_choose_a_hidden_model(self):
+        process = AgentGraphDefinition(
+            id="swarm-entry", name="Swarm entry", entry_node_id="read",
+            nodes=(node("read", "Read", SUPPORT_MODEL),),
+            edges=(AgentEdge(id="end", source_node_id="read", on_outcome="done", target_node_id=None),),
+        )
+        reference = (await self.publish(process)).graph
+        self.hide_model(SUPPORT_MODEL)
+        launch = {"graph": reference.model_dump(mode="json"), "prompt": "Run with the published model", "workers": 2}
+        rejected = await self.client.post("/api/swarms", json={
+            **launch, "request_key": "new-worker-choice", "worker_models": [SUPPORT_MODEL],
+        })
+        self.assertEqual(rejected.status_code, 422, rejected.text)
+        accepted = await self.client.post("/api/swarms", json={**launch, "request_key": "inherit-worker"})
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual(list(await db.scalars(select(Turn.model))), [SUPPORT_MODEL] * 3)
+
+    async def test_new_api_run_cannot_reuse_a_hidden_chat_override(self):
+        publication = await self.publish(same_node_graph().model_copy(update={"entries": ()}))
+        choice = {"graph": publication.graph.model_dump(mode="json"), "selection": {"model": SUPPORT_MODEL}}
+        saved = await self.client.put("/api/sessions/session/agent-graph", json=choice)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.hide_model(SUPPORT_MODEL)
+
+        rejected = await self.client.post("/api/product/runs", json={
+            **choice, "session_id": "session", "request_key": "api-new-override", "prompt": "Run the API entry",
+        })
+        self.assertEqual(rejected.status_code, 422, rejected.text)
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), 0)
+
     async def first_visit(self, turn_id):
         async with self.runtime.database.sessions() as db:
             run = await db.get(AgentGraphRun, turn_id)
@@ -227,7 +321,7 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(binding.selection.model, API_MODEL)
         async with self.runtime.database.sessions() as db:
             receipt = await self.runtime.database.graphs.launch(db, api_turn)
-            revision = await db.get(AgentGraphRevision, ("ingress", 1))
+            revision = await db.get(AgentGraphPublication, "ingress")
         self.assertEqual(receipt.entry_node_id, "api_step")
         self.assertEqual(revision.definition, publication.definition.model_dump_json())
 
@@ -306,6 +400,11 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json(), {
             "graph": ref, "latest": False, "selection": None, "instance": True, "parameters": expected, "youtrack_issue": None,
+            "pinned_graph": {
+                "graph": ref, "name": "Same node", "allow_entry_override": True,
+                "entry": {"id": "first", "label": "01", "kind": "agent",
+                          "selection": {"model": CHAT_MODEL, "effort": None}},
+            },
         })
         changed = await self.client.put(config, json={"graph": other})
         self.assertEqual(changed.status_code, 409, changed.text)
@@ -332,6 +431,79 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await admitted_parameters(database, db, api_turn))["project"], "automation")
             self.assertFalse(await database.graphs.compatible_steering(db, first, api_turn))
         self.assertEqual((await self.client.get(config)).json()["parameters"], expected)
+
+    async def test_hidden_graph_cannot_be_chosen_for_a_new_chat_but_the_saved_pin_still_runs(self):
+        publication = await self.publish(same_node_graph())
+        chosen = publication.graph.model_dump(mode="json")
+        saved = "/api/sessions/session"
+        selected = await self.client.put(f"{saved}/agent-graph", json={"graph": chosen})
+        self.assertEqual(selected.status_code, 200, selected.text)
+        database = self.runtime.database
+        async with database.sessions.begin() as db:
+            db.add(Session(id="fresh", owner_id="actor", model=CHAT_MODEL, visibility="private", surface="web"))
+        catalog = await self.client.put(f"/api/settings/agent-graphs/{publication.graph.id}/catalog", json={
+            "revision": publication.graph.revision, "listed": False,
+        })
+        self.assertEqual(catalog.status_code, 204, catalog.text)
+        fresh = "/api/sessions/fresh"
+        refused = await self.client.put(f"{fresh}/agent-graph", json={"graph": chosen})
+        self.assertEqual(refused.status_code, 422, refused.text)
+        launch = {"graph": chosen, "prompt": "Describe the change", "request_key": "launch-hidden"}
+        refused = await self.client.post(f"{fresh}/messages", json=launch)
+        self.assertEqual(refused.status_code, 422, refused.text)
+        configuration = await self.client.get(f"{fresh}/agent-graph")
+        self.assertIsNone(configuration.json()["pinned_graph"])
+        accepted = await self.client.post(f"{saved}/messages", json=launch)
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        configuration = await self.client.get(f"{saved}/agent-graph")
+        self.assertEqual(configuration.json()["pinned_graph"]["graph"], chosen)
+        async with database.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), 1)
+
+    async def test_new_chat_cannot_choose_a_retained_old_revision_of_a_listed_process(self):
+        publication = await self.publish(same_node_graph())
+        chosen = publication.graph.model_dump(mode="json")
+        saved = "/api/sessions/session"
+        selected = await self.client.put(f"{saved}/agent-graph", json={"graph": chosen})
+        self.assertEqual(selected.status_code, 200, selected.text)
+        database = self.runtime.database
+        async with database.sessions.begin() as db:
+            db.add(Session(id="fresh", owner_id="actor", model=CHAT_MODEL, visibility="private", surface="web"))
+        path = f"/api/settings/agent-graphs/{publication.graph.id}"
+        draft = await self.client.get(path)
+        published = await self.client.post(f"{path}/publish", json={"expected_version": draft.json()["version"]})
+        self.assertEqual(published.status_code, 200, published.text)
+        latest = published.json()["graph"]
+        self.assertGreater(latest["revision"], chosen["revision"])
+        self.assertEqual([x["graph"] for x in (await self.client.get("/api/agent-graphs")).json()], [latest])
+        request = {"graph": chosen, "prompt": "Describe the change", "request_key": "launch"}
+        fresh = "/api/sessions/fresh"
+        refused = await self.client.post(f"{fresh}/messages", json=request)
+        self.assertEqual(refused.status_code, 422, refused.text)
+        configuration = await self.client.get(f"{fresh}/agent-graph")
+        self.assertIsNone(configuration.json()["pinned_graph"])
+        accepted = await self.client.post(f"{fresh}/messages", json={**request, "graph": latest})
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        accepted = await self.client.post(f"{saved}/messages", json=request)
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        configuration = await self.client.get(f"{saved}/agent-graph")
+        self.assertEqual(configuration.json()["pinned_graph"]["graph"], chosen)
+
+    async def test_first_chat_can_inherit_the_fixed_workspace_revision_after_republication(self):
+        publication = await self.publish(same_node_graph())
+        saved = publication.graph.model_dump(mode="json")
+        default = await self.client.put("/api/agent-graphs/default", json=saved)
+        self.assertEqual(default.status_code, 200, default.text)
+        path = f"/api/settings/agent-graphs/{publication.graph.id}"
+        draft = await self.client.get(path)
+        published = await self.client.post(f"{path}/publish", json={"expected_version": draft.json()["version"]})
+        self.assertEqual(published.status_code, 200, published.text)
+        self.assertNotEqual(published.json()["graph"], saved)
+        path = "/api/sessions/session"
+        accepted = await self.client.post(f"{path}/messages", json={"prompt": "Continue", "request_key": "fixed-default"})
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        configuration = await self.client.get(f"{path}/agent-graph")
+        self.assertEqual(configuration.json()["pinned_graph"]["graph"], saved)
 
     async def test_external_starts_ignore_chat_only_values_and_check_their_own_defaults(self):
         from fastapi import HTTPException
@@ -578,6 +750,11 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.status_code, 200, state.text)
             self.assertEqual(state.json(), {
                 "graph": ref.model_dump(mode="json"), "latest": False, "selection": None, "instance": True, "parameters": values, "youtrack_issue": None,
+                "pinned_graph": {
+                    "graph": ref.model_dump(mode="json"), "name": "Same node", "allow_entry_override": True,
+                    "entry": {"id": "first", "label": "01", "kind": "agent",
+                              "selection": {"model": CHAT_MODEL, "effort": None}},
+                },
             })
             self.assertEqual((await self.client.put(configuration, json={"graph": other})).status_code, 409)
         preview = f"/api/agent-graphs/{ref.id}/revisions/{ref.revision}/connections"

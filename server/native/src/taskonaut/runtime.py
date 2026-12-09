@@ -185,7 +185,11 @@ class Runtime:
                 await require_bootstrap_receipt(self.database.sessions)
             if self.product_inference is not None:
                 await self.product_inference.start(
-                    recovery=bool(self.product_config and self.product_config.role == "standalone"),
+                    # The service itself knows whether this process owns model
+                    # dispatch. Let the owning process run receipt and
+                    # stale-dispatch recovery; remote roles return before
+                    # starting the loop. Role labels are not a reliable gate.
+                    recovery=True,
                 )
             self._catalog_injected = models is not None
             self._catalog_unavailable = False

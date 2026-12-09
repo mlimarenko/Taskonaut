@@ -40,7 +40,7 @@ from taskonaut.agent_graph_models import (
 )
 from taskonaut.agent_graph_runtime import permits, permits_wire_tool
 from taskonaut.agent_graph_service import AgentGraphs, GraphBudgetExceeded
-from taskonaut.contracts import Grant, NativeToolInvocation, RunScope
+from taskonaut.contracts import MAX_OUTPUT_HOLD, Grant, NativeToolInvocation, RunScope
 from taskonaut.database import Database
 from taskonaut.inference_routes import InferenceRoute
 from taskonaut.models import Connection, Session, Turn, User
@@ -159,8 +159,10 @@ class NativeToolContractTests(unittest.TestCase):
         altered = NativeToolInvocation.request_fingerprint(operation="read_file", grant_id=None,
             definition_digest="b" * 64, arguments={"path": "b"}, input_id="input")
         self.assertNotEqual(original, altered)
+        self.assertEqual(NativeToolInvocation.model_validate({**value, "output_hold": MAX_OUTPUT_HOLD}).output_hold,
+                         MAX_OUTPUT_HOLD)
         with self.assertRaises(ValidationError):
-            NativeToolInvocation.model_validate({**value, "output_hold": 262145})
+            NativeToolInvocation.model_validate({**value, "output_hold": MAX_OUTPUT_HOLD + 1})
         with self.assertRaises(ValidationError):
             NativeToolInvocation.model_validate({**value, "untrusted": True})
         with self.assertRaises(ValidationError):
@@ -249,6 +251,25 @@ class GraphAuthorityTests(unittest.IsolatedAsyncioTestCase):
         async with self.database.sessions() as db:
             rows = (await db.scalars(select(AgentGraphReservation))).all()
             self.assertEqual(len(rows), 4)
+
+    async def test_reservation_refusal_names_its_finite_allowance(self):
+        graphs = self.database.graphs
+        async with self.database.sessions.begin() as db:
+            for index in range(self.policy.model_steps):
+                await graphs.reserve(
+                    db, self.root, "model", f"inference:step-{index}", fingerprint=f"step-{index}",
+                )
+            with self.assertRaises(GraphBudgetExceeded) as model:
+                await graphs.reserve(
+                    db, self.root, "model", "inference:step-over", fingerprint="step-over",
+                )
+        self.assertEqual(model.exception.resource, "model_steps")
+        async with self.database.sessions.begin() as db:
+            for index in range(self.policy.tool_calls):
+                await graphs.reserve(db, self.root, "tool", f"call-{index}", fingerprint=f"call-{index}")
+            with self.assertRaises(GraphBudgetExceeded) as tool:
+                await graphs.reserve(db, self.root, "tool", "call-over", fingerprint="call-over")
+        self.assertEqual(tool.exception.resource, "other")
 
     async def test_each_model_attempt_holds_its_own_output(self):
         graphs = self.database.graphs
