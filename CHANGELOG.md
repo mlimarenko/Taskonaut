@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.6
+
+- Install the latest release with
+  `curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/master/server/deploy/docker/install.sh | sh`.
+  Pin a version with the matching tag and `--version`.
+- Public Docker installs enable OTLP log and trace export and a project
+  GlitchTip DSN by default; the service-mesh path remains available.
+- Public source snapshots include the bilingual guides, and test fixtures no
+  longer use secret-shaped strings.
+
 ## 0.0.5
 
 - Public Docker installs enable OTLP log and trace export and a project

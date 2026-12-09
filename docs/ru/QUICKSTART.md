@@ -13,6 +13,22 @@
 Нужны Linux Docker, PostgreSQL, приватное object storage, Temporal и
 LiteLLM-совместимый inference endpoint.
 
+Установите последний релиз:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/master/server/deploy/docker/install.sh | sh
+```
+
+Скрипт по умолчанию ставит latest. Для конкретной версии используйте
+соответствующий tag и `--version`:
+
+```sh
+VERSION=0.0.6
+curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh -s -- --version "${VERSION}"
+```
+
+Или соберите из checkout:
+
 ```sh
 cd server/deploy/docker
 cp .env.example .env

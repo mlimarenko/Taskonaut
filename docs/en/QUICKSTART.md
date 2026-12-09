@@ -13,6 +13,22 @@ see [UI-TOUR.md](UI-TOUR.md).
 You need Linux Docker, PostgreSQL, private object storage, Temporal and a
 LiteLLM-compatible inference endpoint.
 
+Install the latest release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/master/server/deploy/docker/install.sh | sh
+```
+
+The script defaults to the latest release. To pin a version, use the matching
+tag and `--version`:
+
+```sh
+VERSION=0.0.6
+curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh -s -- --version "${VERSION}"
+```
+
+Or build from a checkout:
+
 ```sh
 cd server/deploy/docker
 cp .env.example .env

@@ -66,10 +66,18 @@ check; a post-release report.
 
 ## Quick start
 
-Install a published release:
+Install the latest release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/v0.0.4/server/deploy/docker/install.sh | sh -s -- --version 0.0.4
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/master/server/deploy/docker/install.sh | sh
+```
+
+The script defaults to the latest release. To pin a version, use the matching
+tag and `--version`:
+
+```sh
+VERSION=0.0.6
+curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh -s -- --version "${VERSION}"
 ```
 
 The installer asks for the model gateway URL, key, model and public origin,

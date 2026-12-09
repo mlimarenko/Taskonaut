@@ -21,11 +21,24 @@ budget period but no matching protected grant fails closed.
 
 ## First installation
 
-Build and start directly from a checkout using the instructions below, or obtain
-and verify a Taskonaut release bundle if one is available. Its `.env.example`
-selects the release image by tag. Verify the manifest digest and source revision
-separately. Export the settings below and run this command from the extracted
-`taskonaut-docker` directory:
+Install the latest release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/master/server/deploy/docker/install.sh | sh
+```
+
+The script defaults to the latest release and starts bundled PostgreSQL, S3 and
+Temporal. To pin a version, use the matching tag and `--version`:
+
+```sh
+VERSION=0.0.6
+curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh -s -- --version "${VERSION}"
+```
+
+To use existing services, build from a checkout using the instructions below, or
+extract a release bundle. Its `.env.example` selects the release image by tag.
+Verify the manifest digest and source revision separately. Export the settings
+below and run this command from the extracted `taskonaut-docker` directory:
 
 ```sh
 sh taskonaut.sh up
