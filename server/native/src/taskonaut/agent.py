@@ -76,6 +76,7 @@ from .inference_wire import wire_user_id
 from .input_attachments import attachment_capability
 from .input_identity import DELEGATED_INPUT, input_identity
 from .live_events import root_event_stream
+from .model_catalog import is_deepseek_flash_responses
 from .request_limits import UnlimitedModelRequests
 from .settings import Settings
 from .settings_runtime import settings_capability
@@ -259,8 +260,9 @@ class DurableQuestions(AskUser[RunScope]):
         # Retain the SDK's validation, events and result shape. Optional intent
         # belongs to the persisted deferred call, never a browser-only timer.
         return FunctionToolset(
-            tools=[ask_user_question], id="taskonaut_questions"
-        ).with_metadata(temporal=False)
+            tools=[Tool(ask_user_question, metadata={"temporal": False})],
+            id="taskonaut_questions",
+        )
 
     def get_toolset(self) -> AbstractToolset[RunScope]:
         return self.registered_toolset
@@ -809,7 +811,13 @@ def inference_models(settings: Settings) -> dict[str, Model]:
         profile = OpenAIModelProfile(
             json_schema_transformer=GatewayJsonSchemaTransformer,
         )
-        models[name] = OpenAIResponsesModel(route.model, provider=provider, profile=profile)
+        model_settings = None
+        if is_deepseek_flash_responses(route):
+            profile["thinking_enabled_by_default"] = True
+            profile["supports_forced_tool_choice_with_thinking"] = False
+            # LiteLLM needs typed reasoning separate from assistant text to resume a tool call.
+            model_settings = OpenAIResponsesModelSettings(openai_send_reasoning_ids=True)
+        models[name] = OpenAIResponsesModel(route.model, provider=provider, profile=profile, settings=model_settings)
     return models
 
 

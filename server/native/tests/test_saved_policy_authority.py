@@ -1,5 +1,7 @@
+import asyncio
 import sqlite3
 import tempfile
+import threading
 import unittest
 from contextlib import asynccontextmanager, closing, contextmanager
 from io import StringIO
@@ -205,6 +207,57 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
         app = FastAPI()
         app.include_router(signin.routes())
         return app, signin
+
+    async def test_oidc_login_does_not_block_the_request_loop(self):
+        app, signin = self.oidc_app()
+        identity = {'issuer': self.settings.oidc_issuer, 'sub': 'subject',
+                    'email': 'admin@example.test', 'domain': 'example.test'}
+        signin.exchange = AsyncMock(return_value=identity)
+
+        @app.get('/health')
+        async def health():
+            return {'ok': True}
+
+        connect = self.store.connect
+        loop = asyncio.get_running_loop()
+        request_thread = threading.get_ident()
+        waiting, release = asyncio.Event(), threading.Event()
+        checkouts = 0
+
+        @contextmanager
+        def delayed_connect():
+            nonlocal checkouts
+            self.assertNotEqual(threading.get_ident(), request_thread)
+            checkouts += 1
+            if checkouts == 2:
+                loop.call_soon_threadsafe(waiting.set)
+                self.assertTrue(release.wait(5), 'Sign-in state write was not released.')
+            with connect() as conn:
+                yield conn
+
+        async with (
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost') as client,
+            asyncio.TaskGroup() as group,
+        ):
+            with (
+                patch.object(self.store, 'connect', delayed_connect),
+                patch.object(self.store, 'external_actor_in', create=True, return_value=None),
+                patch.object(self.store, 'identity_in', return_value='oidc:user'),
+            ):
+                pending = group.create_task(client.post('/api/auth/oidc/start', headers={'origin': 'http://localhost'}, json={}))
+                try:
+                    await asyncio.wait_for(waiting.wait(), timeout=3)
+                    self.assertEqual((await client.get('/health')).json(), {'ok': True})
+                    self.assertFalse(pending.done())
+                finally:
+                    release.set()
+                start = await pending
+                self.assertEqual(start.status_code, 200)
+                state = parse_qs(urlsplit(start.json()['url']).query)['state'][0]
+                callback = await client.get('/auth/oidc/callback', params={'state': state, 'code': 'code'})
+                self.assertEqual((callback.status_code, callback.headers['location']), (303, '/'))
+                self.assertIn('workspace_session', callback.cookies)
+        self.assertEqual(checkouts, 4)
 
     async def test_oidc_callback_is_fenced_after_state_consumption(self):
         app, signin = self.oidc_app()

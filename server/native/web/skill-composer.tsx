@@ -86,7 +86,7 @@ function InlineComposer({ value, onChange, onSend, onGoalSelect, onPaste, placeh
   const [focused, setFocused] = useState(false), [dismissed, setDismissed] = useState(false)
   const [query, setQuery] = useState<Query | null>(null), [version, setVersion] = useState(0), [active, setActive] = useState(0)
   const [empty, setEmpty] = useState(!value)
-  const emitted = useRef(value), loadedCatalog = useRef(""), appliedFocus = useRef(focusRequest)
+  const emitted = useRef(value), appliedFocus = useRef(focusRequest)
   const [state, setState] = useState<{ scope: string; rows: ComposerSkill[]; loading: boolean; error: { reason: unknown } | null }>({ scope: "", rows: [], loading: false, error: null })
   const wantsPicker = focused && query !== null && !disabled
 
@@ -117,9 +117,11 @@ function InlineComposer({ value, onChange, onSend, onGoalSelect, onPaste, placeh
   }, [editor, value, focusRequest])
   useEffect(() => { editor.setEditable(!disabled) }, [editor, disabled])
   useEffect(() => {
-    if (!wantsPicker) return
-    const cacheKey = `${scope}:${version}`
-    if (loadedCatalog.current === cacheKey) return
+    // The catalog can change in Settings or another chat while the composer stays mounted.
+    if (!wantsPicker) {
+      setState({ scope: "", rows: [], loading: false, error: null })
+      return
+    }
     const controller = new AbortController()
     setState({ scope, rows: [], loading: true, error: null })
     void (async () => {
@@ -134,7 +136,6 @@ function InlineComposer({ value, onChange, onSend, onGoalSelect, onPaste, placeh
         if (!Number.isSafeInteger(page.next_offset) || page.next_offset === null || page.next_offset <= offset || page.next_offset > 10000) throw new InterfaceError('chat.skillListInvalidPagination')
         offset = page.next_offset
       } while (true)
-      loadedCatalog.current = cacheKey
       setState({ scope, rows: [...rows.values()], loading: false, error: null })
     })().catch(reason => { if (!controller.signal.aborted && csrfToken() === auth) setState({ scope, rows: [], loading: false, error: { reason } }) })
     return () => controller.abort()

@@ -892,6 +892,20 @@
               }
             ]
           },
+          "fallback_model": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[!-~]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback Model"
+          },
           "id": {
             "pattern": "^[a-z][a-z0-9_-]{0,63}$",
             "title": "Id",
@@ -1020,6 +1034,20 @@
                 "type": "null"
               }
             ]
+          },
+          "fallback_model": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[!-~]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback Model"
           },
           "id": {
             "pattern": "^[a-z][a-z0-9_-]{0,63}$",
@@ -4059,6 +4087,40 @@
             "title": "Overlap",
             "type": "string"
           },
+          "parameters": {
+            "anyOf": [
+              {
+                "maxProperties": 32,
+                "patternProperties": {
+                  "^[a-z][a-z0-9_]{0,63}$": {
+                    "anyOf": [
+                      {
+                        "maxLength": 65536,
+                        "type": "string"
+                      },
+                      {
+                        "maximum": 9007199254740991.0,
+                        "minimum": -9007199254740991.0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "boolean"
+                      }
+                    ]
+                  }
+                },
+                "propertyNames": {
+                  "maxLength": 64,
+                  "minLength": 1
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameters"
+          },
           "prompt": {
             "maxLength": 500000,
             "minLength": 3,
@@ -4204,6 +4266,88 @@
           "interval_minutes"
         ],
         "title": "AutomationInput",
+        "type": "object"
+      },
+      "AutomationLaunchFields": {
+        "properties": {
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/GraphParameter-Output"
+            },
+            "title": "Fields",
+            "type": "array"
+          },
+          "incompatible": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Incompatible",
+            "type": "array"
+          }
+        },
+        "required": [
+          "fields",
+          "incompatible"
+        ],
+        "title": "AutomationLaunchFields",
+        "type": "object"
+      },
+      "AutomationLaunchFieldsQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "graph": {
+            "$ref": "#/components/schemas/GraphReference"
+          },
+          "identity": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Identity"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelSelection-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "maxLength": 36,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "triggers": {
+            "items": {
+              "$ref": "#/components/schemas/Trigger-Input"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "title": "Triggers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "graph",
+          "triggers"
+        ],
+        "title": "AutomationLaunchFieldsQuery",
         "type": "object"
       },
       "BillingCapabilities": {
@@ -10346,6 +10490,20 @@
             "title": "Project Id",
             "type": "string"
           },
+          "sonar_project": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "pattern": "^\\S(?:.*\\S)?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sonar Project"
+          },
           "stand": {
             "anyOf": [
               {
@@ -10442,6 +10600,20 @@
             "pattern": "^\\S(?:.*\\S)?$",
             "title": "Project Id",
             "type": "string"
+          },
+          "sonar_project": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "pattern": "^\\S(?:.*\\S)?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sonar Project"
           },
           "stand": {
             "anyOf": [
@@ -15271,6 +15443,13 @@
             "title": "Model Steps",
             "type": "integer"
           },
+          "output_bytes": {
+            "description": "Retained output budget in bytes. If omitted, a root gets 100 MiB and a child inherits its parent limit.",
+            "maximum": 268435456.0,
+            "minimum": 1.0,
+            "title": "Output Bytes",
+            "type": "integer"
+          },
           "tool_calls": {
             "default": 256,
             "maximum": 4096.0,
@@ -15318,6 +15497,13 @@
             "maximum": 1024.0,
             "minimum": 1.0,
             "title": "Model Steps",
+            "type": "integer"
+          },
+          "output_bytes": {
+            "description": "Retained output budget in bytes. If omitted, a root gets 100 MiB and a child inherits its parent limit.",
+            "maximum": 268435456.0,
+            "minimum": 1.0,
+            "title": "Output Bytes",
             "type": "integer"
           },
           "tool_calls": {
@@ -19026,6 +19212,11 @@
       "Jobs": {
         "additionalProperties": false,
         "properties": {
+          "include_retried": {
+            "description": "Include prior attempts. Omit to read only the current jobs.",
+            "title": "Include Retried",
+            "type": "boolean"
+          },
           "page": {
             "default": 1,
             "maximum": 100000.0,
@@ -22455,6 +22646,40 @@
             "title": "Overlap",
             "type": "string"
           },
+          "parameters": {
+            "anyOf": [
+              {
+                "maxProperties": 32,
+                "patternProperties": {
+                  "^[a-z][a-z0-9_]{0,63}$": {
+                    "anyOf": [
+                      {
+                        "maxLength": 65536,
+                        "type": "string"
+                      },
+                      {
+                        "maximum": 9007199254740991.0,
+                        "minimum": -9007199254740991.0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "boolean"
+                      }
+                    ]
+                  }
+                },
+                "propertyNames": {
+                  "maxLength": 64,
+                  "minLength": 1
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameters"
+          },
           "prompt": {
             "minLength": 3,
             "title": "Prompt",
@@ -25058,6 +25283,26 @@
         "title": "ProductSessionPage",
         "type": "object"
       },
+      "ProductSkillArchive": {
+        "additionalProperties": false,
+        "properties": {
+          "archived": {
+            "title": "Archived",
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "archived",
+          "expected_revision"
+        ],
+        "title": "ProductSkillArchive",
+        "type": "object"
+      },
       "ProductSkillCapabilities": {
         "properties": {
           "create": {
@@ -25089,6 +25334,51 @@
           "load"
         ],
         "title": "ProductSkillCapabilities",
+        "type": "object"
+      },
+      "ProductSkillCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "maxLength": 65536,
+            "minLength": 1,
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 64,
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "title": "Name",
+            "type": "string"
+          },
+          "request_key": {
+            "format": "uuid",
+            "title": "Request Key",
+            "type": "string"
+          },
+          "scope": {
+            "enum": [
+              "personal",
+              "organization"
+            ],
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "description",
+          "instructions",
+          "name",
+          "scope",
+          "request_key"
+        ],
+        "title": "ProductSkillCreate",
         "type": "object"
       },
       "ProductSkillDetail": {
@@ -25212,6 +25502,10 @@
       },
       "ProductSkillLibrary": {
         "properties": {
+          "can_create_personal": {
+            "title": "Can Create Personal",
+            "type": "boolean"
+          },
           "can_publish": {
             "title": "Can Publish",
             "type": "boolean"
@@ -25254,6 +25548,7 @@
         "required": [
           "skills",
           "can_publish",
+          "can_create_personal",
           "capabilities",
           "source",
           "note",
@@ -25261,6 +25556,35 @@
           "next_offset"
         ],
         "title": "ProductSkillLibrary",
+        "type": "object"
+      },
+      "ProductSkillMutation": {
+        "properties": {
+          "archived": {
+            "title": "Archived",
+            "type": "boolean"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "source": {
+            "const": "canonical",
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "archived",
+          "source"
+        ],
+        "title": "ProductSkillMutation",
         "type": "object"
       },
       "ProductSkillSummary": {
@@ -25330,6 +25654,35 @@
           "source"
         ],
         "title": "ProductSkillSummary",
+        "type": "object"
+      },
+      "ProductSkillUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "instructions": {
+            "maxLength": 65536,
+            "minLength": 1,
+            "title": "Instructions",
+            "type": "string"
+          }
+        },
+        "required": [
+          "description",
+          "instructions",
+          "expected_revision"
+        ],
+        "title": "ProductSkillUpdate",
         "type": "object"
       },
       "ProductUpdateSecret": {
@@ -33268,6 +33621,20 @@
             "title": "Project Id",
             "type": "string"
           },
+          "sonar_project": {
+            "anyOf": [
+              {
+                "maxLength": 400,
+                "minLength": 1,
+                "pattern": "^\\S(?:.*\\S)?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sonar Project"
+          },
           "target_ref": {
             "maxLength": 255,
             "minLength": 1,
@@ -33332,6 +33699,20 @@
             "pattern": "^[1-9][0-9]*$",
             "title": "Project Id",
             "type": "string"
+          },
+          "sonar_project": {
+            "anyOf": [
+              {
+                "maxLength": 400,
+                "minLength": 1,
+                "pattern": "^\\S(?:.*\\S)?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sonar Project"
           },
           "target_ref": {
             "maxLength": 255,
@@ -38655,6 +39036,44 @@
         "summary": "Create"
       }
     },
+    "/api/product/automations/launch-fields": {
+      "post": {
+        "operationId": "previewProductAutomationLaunchFields",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutomationLaunchFieldsQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutomationLaunchFields"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Launch Fields"
+      }
+    },
     "/api/product/automations/{identity}": {
       "put": {
         "operationId": "updateProductAutomation",
@@ -41107,6 +41526,42 @@
           }
         },
         "summary": "Listing"
+      },
+      "post": {
+        "operationId": "createProductSkill",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProductSkillCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductSkillMutation"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Skill"
       }
     },
     "/api/product/skills/{skill_id}": {
@@ -41163,6 +41618,102 @@
           }
         },
         "summary": "Detail"
+      },
+      "patch": {
+        "operationId": "updateProductSkill",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "skill_id",
+            "required": true,
+            "schema": {
+              "title": "Skill Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProductSkillUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductSkillMutation"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Skill"
+      }
+    },
+    "/api/product/skills/{skill_id}/archive": {
+      "patch": {
+        "operationId": "setProductSkillArchive",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "skill_id",
+            "required": true,
+            "schema": {
+              "title": "Skill Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProductSkillArchive"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductSkillMutation"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Archive Skill"
       }
     },
     "/api/product/skills/{skill_id}/files/{path}": {

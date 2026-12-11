@@ -6,17 +6,22 @@ import binascii
 import hashlib
 import json
 import re
+import unicodedata
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
 from pydantic import (
+    MISSING,
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     ValidationError,
     field_validator,
     model_validator,
@@ -136,6 +141,13 @@ class MergeRequest(Args):
     iid: int = Field(gt=0, strict=True)
 
 
+class MergeRequestCI(MergeRequest):
+    mr_id: int = Field(gt=0, strict=True)
+    sha: str = Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
+    source_branch: str = Field(min_length=1, max_length=1024, strict=True)
+    target_branch: str = Field(min_length=1, max_length=1024, strict=True)
+
+
 class Diffs(MergeRequest, Page):
     pass
 
@@ -171,7 +183,10 @@ class Branch(Args):
 
 
 class Jobs(Pipeline, Page):
-    pass
+    include_retried: StrictBool | MISSING = Field(
+        default=MISSING, exclude_if=lambda value: value is MISSING,
+        description='Include prior attempts. Omit to read only the current jobs.',
+    )
 
 
 class Job(Args):
@@ -245,17 +260,20 @@ class TrivyCurrentDefaultIntake(TrivyIntake):
         return value
 
 
+MR_DESCRIPTION_CHARS = 100000
+
+
 class Create(Args):
     source_branch: str = Field(min_length=1, max_length=1024)
     target_branch: str = Field(min_length=1, max_length=1024)
     title: str = Field(min_length=1, max_length=255, pattern=r'\S')
-    description: str = Field(default='', max_length=100000)
+    description: str = Field(default='', max_length=MR_DESCRIPTION_CHARS)
 
 
 class Update(MergeRequest):
     before_image: str = Field(pattern=r'^[a-f0-9]{64}$', strict=True)
     title: str | None = Field(default=None, min_length=1, max_length=255, pattern=r'\S')
-    description: str | None = Field(default=None, max_length=100000)
+    description: str | None = Field(default=None, max_length=MR_DESCRIPTION_CHARS)
 
     @model_validator(mode='after')
     def supplied_changes(self):
@@ -270,11 +288,27 @@ class Comment(MergeRequest):
     body: str = Field(min_length=1, max_length=100000, pattern=r'\S')
 
 
+COMMIT_FILE_CHARS = 200000
+COMMIT_CONTENT_BYTES = 500000
+
+
+class ExactReplacement(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    anchor: str = Field(min_length=1, max_length=65536, strict=True)
+    replacement: str = Field(max_length=COMMIT_FILE_CHARS, strict=True)
+
+    @model_validator(mode='after')
+    def changes_text(self):
+        if self.anchor == self.replacement or '\x00' in self.anchor or '\x00' in self.replacement:
+            raise ValueError('An exact replacement must change UTF-8 text.')
+        return self
+
+
 class CommitAction(BaseModel):
     model_config = ConfigDict(extra='forbid')
     action: Literal['create', 'update', 'delete']
     file_path: str = Field(min_length=1, max_length=4096, strict=True)
-    content: str | None = Field(default=None, max_length=200000, strict=True)
+    content: str | None = Field(default=None, max_length=COMMIT_FILE_CHARS, strict=True)
     # A terminal delivery may materialize the file from the session workspace
     # instead of asking the model to repeat its full body in one response.
     # The host resolves this path to content before the connector dispatch.
@@ -296,12 +330,37 @@ class CommitAction(BaseModel):
             raise ValueError('New files cannot have a previous commit.')
         if self.action != 'create' and self.last_commit_id is None:
             raise ValueError('Read the file at start_sha and supply its last_commit_id.')
-        if self.action == 'delete':
-            if self.content is not None or self.workspace_path is not None:
-                raise ValueError('Delete must omit both content and workspace_path.')
-        elif (self.content is None) == (self.workspace_path is None):
-            raise ValueError('Create/update require exactly one of content or workspace_path.')
+        sources = sum(value is not None for value in self.content_sources())
+        if self.action == 'delete' and sources:
+            raise ValueError('Delete must omit content.')
+        if self.action != 'delete' and sources != 1:
+            raise ValueError('Create/update require exactly one content source.')
         return self
+
+    def content_sources(self):
+        return (self.content, self.workspace_path)
+
+    def input_texts(self):
+        return (self.content or '',)
+
+
+class ExactCommitAction(CommitAction):
+    replace_exact: ExactReplacement | None = Field(
+        default=None, description='Ordinary updates only; terminal delivery uses explicit content.',
+    )
+
+    @model_validator(mode='after')
+    def only_updates(self):
+        if self.replace_exact is not None and self.action != 'update':
+            raise ValueError('Only an update may replace exact text.')
+        return self
+
+    def content_sources(self):
+        return (*super().content_sources(), self.replace_exact)
+
+    def input_texts(self):
+        edit = self.replace_exact
+        return super().input_texts() if edit is None else (edit.anchor, edit.replacement)
 
 
 class FilePatch(Args):
@@ -340,13 +399,14 @@ class CommitPatch(BaseModel):
     def bounded_changes(self):
         if len({action.file_path for action in self.actions}) != len(self.actions):
             raise ValueError('Change each file at most once per commit.')
-        if sum(len((action.content or '').encode('utf-8')) for action in self.actions) > 500000:
+        if sum(len(text.encode('utf-8')) for action in self.actions for text in action.input_texts()) > COMMIT_CONTENT_BYTES:
             raise ValueError('A commit is limited to 500000 UTF-8 content bytes.')
         return self
 
 
 class CreateCommit(Args, CommitPatch):
     start_sha: str = Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
+    actions: list[ExactCommitAction] = Field(min_length=1, max_length=20)
     # One delivery may repair its own isolated branch after a failed CI run.
     # A first commit omits the branch and receives a fresh ``taskonaut/`` one.
     branch: str | None = Field(default=None, min_length=1, max_length=1024, strict=True)
@@ -374,7 +434,7 @@ class RemediationMergeRequest(BaseModel):
 
     model_config = ConfigDict(extra='forbid')
     title: str = Field(min_length=1, max_length=255, pattern=r'\S', strict=True)
-    description: str = Field(default='', max_length=100000, strict=True)
+    description: str = Field(default='', max_length=MR_DESCRIPTION_CHARS, strict=True)
 
 
 class Merge(AcceptanceScope, MergeRequest, Pipeline):
@@ -430,10 +490,11 @@ TOOLS = {
     'gitlab_repository_file': CapabilityDescriptor('gitlab', False, File, 'Read one repository file at an explicit ref as UTF-8 text; optionally pass an inclusive start_line/end_line for a large file and follow next_arguments. The observed commit, blob, size and content digest identify the whole file; a non-text body is reported unavailable.', operation='gitlab_repository_file', remote_inference=False),
     'gitlab_merge_requests': CapabilityDescriptor('gitlab', False, MergeRequests, 'List project merge requests; follow next_arguments.', operation='gitlab_merge_requests', remote_inference=False),
     'gitlab_merge_request': CapabilityDescriptor('gitlab', False, MergeRequest, 'Read current merge request state and head SHA.', operation='gitlab_merge_request', remote_inference=False),
+    'gitlab_merge_request_ci': CapabilityDescriptor('gitlab', False, MergeRequestCI, 'Read complete required and advisory CI for an exact open merge request head. Pending, failed, ready, manual and blocked are separate outcomes. No job is played or retried.', operation='gitlab_merge_request_ci', remote_inference=False),
     'gitlab_merge_request_diffs': CapabilityDescriptor('gitlab', False, Diffs, 'Read merge request diffs; follow next_arguments. Provider diff limits apply.', operation='gitlab_merge_request_diffs', remote_inference=False),
     'gitlab_pipelines': CapabilityDescriptor('gitlab', False, Pipelines, 'List pipelines for an exact commit SHA; follow next_arguments.', operation='gitlab_pipelines', remote_inference=False),
     'gitlab_pipeline': CapabilityDescriptor('gitlab', False, Pipeline, 'Read a project pipeline.', operation='gitlab_pipeline', remote_inference=False),
-    'gitlab_pipeline_jobs': CapabilityDescriptor('gitlab', False, Jobs, 'List pipeline jobs; follow next_arguments.', operation='gitlab_pipeline_jobs', remote_inference=False),
+    'gitlab_pipeline_jobs': CapabilityDescriptor('gitlab', False, Jobs, 'List current pipeline jobs, or request prior attempts with include_retried=true. Follow next_arguments.', operation='gitlab_pipeline_jobs', remote_inference=False),
     'gitlab_job': CapabilityDescriptor('gitlab', False, Job, 'Read exactly one CI job by project ID and job ID: name, pipeline ID, ref, status, commit SHA and web link. Reads metadata only, never the trace.', operation='gitlab_job', remote_inference=False),
     'gitlab_review_environment': CapabilityDescriptor('gitlab', False, ReviewEnvironment, 'Observe the selected review environment for the exact successful job and deployment. The HTTPS URL is observed data only, not authority to fetch it.', operation='gitlab_review_environment', remote_inference=False),
     REVIEW_JOB_OPERATION: CapabilityDescriptor('gitlab', True, ReviewJobRequest, 'Host-only play of the exact admitted manual review job.', operation=REVIEW_JOB_OPERATION, effect='deploy', remote_inference=False),
@@ -443,7 +504,7 @@ TOOLS = {
     COMMIT_OPERATION: CapabilityDescriptor('gitlab', True, RemediationCommit, 'Host-only remediation commit on the one branch derived from the admitted finding: the saved current-default report supplies the project, base SHA and branch, and the exact approved patch proposal supplies the bounded text changes. Model calls, predicate waits, a second commit and a changed default head are refused; never repeat an uncertain mutation.', operation=COMMIT_OPERATION, remote_inference=False),
     MERGE_REQUEST_OPERATION: CapabilityDescriptor('gitlab', True, RemediationMergeRequest, 'Host-only remediation merge request for human review: the saved confirmed commit on the admitted finding branch and the exact current default head are re-read before dispatch. Model calls, predicate waits, a foreign branch or project and an existing merge request send no mutation; never merge or deploy.', operation=MERGE_REQUEST_OPERATION, remote_inference=False),
     'gitlab_trivy_current_default_intake': CapabilityDescriptor('gitlab', False, TrivyCurrentDefaultIntake, 'Read the same bounded Trivy image report only when it belongs to the current default head: the numeric project, default branch name and head SHA are confirmed before and after the artifact, the exact job must carry expected_job_name and show the branch ref, a non-tag job and the head commit, and only a terminal success or failed job qualifies. After the download the full latest job list must still select exactly that job id under the same name. The report is normalized by the same reader; use it for a remediation candidate, not for historical analysis. Advisory evidence only; required and advisory CI policy is unchanged.', operation='gitlab_trivy_current_default_intake', remote_inference=False),
-    'gitlab_create_commit': CapabilityDescriptor('gitlab', True, CreateCommit, 'Create bounded text-file changes on a new isolated branch from an exact start_sha. Read update/delete files at that SHA and supply last_commit_id. Returns branch and commit for an MR; never repeat an uncertain mutation.', operation='gitlab_create_commit', remote_inference=False),
+    'gitlab_create_commit': CapabilityDescriptor('gitlab', True, CreateCommit, 'Create bounded text-file changes on an isolated branch from an exact start_sha. Supply last_commit_id for update/delete. For an ordinary small update use replace_exact with anchor and replacement; the host checks the full pinned file and requires exactly one match. Terminal delivery uses explicit content instead. All actions commit together. Returns branch and commit for an MR; never repeat an uncertain mutation.', operation='gitlab_create_commit', remote_inference=False),
     'gitlab_repository_file_patch': CapabilityDescriptor('gitlab', True, FilePatch, 'Replace an inclusive line range in one UTF-8 repository file at an exact start_sha and create the isolated commit. Use this for large files instead of repeating the whole body; returns the branch and commit for an MR. Never repeat an uncertain mutation.', operation='gitlab_repository_file_patch', remote_inference=False),
     'gitlab_create_merge_request': CapabilityDescriptor('gitlab', True, Create, 'Create an MR from an existing source branch. A taskonaut/remediation branch requires the exact current default head and its confirmed commit. Never retry an uncertain creation.', operation='gitlab_create_merge_request', remote_inference=False),
     'gitlab_update_merge_request': CapabilityDescriptor('gitlab', True, Update, 'Update supplied title/description after checking before_image from merge_request. Not atomic CAS. Never repeat an uncertain update.', operation='gitlab_update_merge_request', remote_inference=False),
@@ -802,6 +863,9 @@ def acceptance_check(value, scope, pipeline_id):
     result = {key: value[key] for key in ('id', 'name', 'stage', 'status', 'allow_failure',
                                          'started_at', 'finished_at')}
     result['pipeline'] = {key: owner[key] for key in ('id', 'project_id', 'sha', 'ref')}
+    reason = value.get('failure_reason')
+    if value['status'] == 'failed' and isinstance(reason, str) and re.fullmatch(r'[a-z_]{1,64}', reason):
+        result['failure_reason'] = reason
     if 'downstream_pipeline' in value:
         downstream = value['downstream_pipeline']
         if downstream is not None:
@@ -882,6 +946,18 @@ def mr_image(value, project, iid=None):
         raise ConnectorError('GitLab did not return a complete editable merge request identity.', dispatched=True)
     ci_timestamp(value['updated_at'])
     return {key: value[key] for key in ('id', 'iid', 'project_id', 'title', 'description', 'updated_at')}
+
+
+def opened_mr_source(value, project):
+    sha = value.get('sha')
+    if (value.get('state') != 'opened'
+            or any(type(value.get(key)) is not int or value[key] != project
+                   for key in ('source_project_id', 'target_project_id'))
+            or any(not isinstance(value.get(key), str) or not value[key]
+                   for key in ('source_branch', 'target_branch'))
+            or not isinstance(sha, str) or re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', sha) is None):
+        raise ConnectorError('GitLab did not return an open merge request with its full source identity.', dispatched=True)
+    return {'source_branch': value['source_branch'], 'target_branch': value['target_branch'], 'source_sha': sha}
 
 
 def installation_job_link(value, job_id, base_url):
@@ -1039,8 +1115,37 @@ def context_job_associated(value, project, pipeline_id, sha):
     return association
 
 
+@dataclass(frozen=True)
+class GitLabRunProvenance:
+    """Publication metadata supplied by the admitted Taskonaut host, never by tool arguments."""
+
+    turn_id: str
+    session_url: str
+    effect_id: str
+
+
+_COMMIT_SUBJECT = re.compile(r"[a-z][a-z-]*(?:\(([^()]+)\))?!?:\s*(.*)", re.IGNORECASE)
+_TASK_KEY = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*", re.IGNORECASE | re.ASCII)
+
+
+def _branch_slug(text: str) -> str:
+    ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "-", ascii_text.lower()).strip("-")[:48].rstrip("-")
+
+
+def _new_task_branch(message: str, file_path: str, identity: str) -> str:
+    subject = next((line.strip() for line in message.splitlines() if line.strip()), "")
+    conventional = _COMMIT_SUBJECT.fullmatch(subject)
+    summary = conventional[2] if conventional else subject
+    issue = conventional[1] if conventional else None
+    prefix = issue.upper() if issue and len(issue) <= 64 and _TASK_KEY.fullmatch(issue) else "change"
+    purpose = _branch_slug(summary) or _branch_slug(PurePosixPath(file_path).stem) or "patch"
+    return f"taskonaut/{prefix}-{purpose}-{identity[:16]}"
+
+
 class GitLab:
     lifecycle: ConnectorLifecycle | None = None
+    run_provenance: GitLabRunProvenance | None = None
 
     def __init__(self, connectors):
         self.connectors = connectors
@@ -1513,6 +1618,8 @@ class GitLab:
         for kind in ('jobs', 'trigger_jobs'):
             rows = await self.acceptance_pages(path + '/' + kind, credentials=config,
                                               params={'include_retried': 'false'} if kind == 'jobs' else {})
+            if kind == 'trigger_jobs' and any('downstream_pipeline' not in row for row in rows):
+                raise ConnectorError('GitLab did not return complete trigger job evidence.', dispatched=True)
             result[kind] = [acceptance_check(row, scope, identity) for row in rows]
         checks = result['jobs'] + result['trigger_jobs']
         if (len({row['id'] for row in checks}) != len(checks)
@@ -1562,20 +1669,9 @@ class GitLab:
             raise ConnectorError('GitLab delivery CI requires an exact merge request iid.', dispatched=False)
         if type(pipeline_id) is not int or pipeline_id <= 0:
             raise ConnectorError('GitLab delivery CI requires an exact pipeline id.', dispatched=False)
-        root = '/projects/' + project_id
-        merge_request, _ = await self.request(
-            'GET', root + '/merge_requests/' + str(merge_request_iid), credentials=credentials)
-        if (not isinstance(merge_request, dict)
-                or type(merge_request.get('id')) is not int or merge_request['id'] <= 0
-                or type(merge_request.get('iid')) is not int or merge_request['iid'] != merge_request_iid
-                or str(merge_request.get('project_id')) != project_id
-                or str(merge_request.get('source_project_id')) != project_id
-                or str(merge_request.get('target_project_id')) != project_id
-                or merge_request.get('state') != 'opened'
-                or merge_request.get('sha') != sha
-                or merge_request.get('source_branch') != source_branch
-                or merge_request.get('target_branch') != target_branch):
-            raise ConnectorError('GitLab did not confirm the exact delivery merge request.', dispatched=False)
+        merge_request = await self.open_merge_request_head(
+            project_id, merge_request_iid, sha, source_branch, target_branch, credentials,
+        )
         head = delivery_head_pipeline(merge_request, project_id, merge_request_iid, sha, pipeline_source,
                                       expected_id=pipeline_id)
         observation = await self.observe_acceptance(
@@ -1590,6 +1686,80 @@ class GitLab:
         comparison = await self.delivery_ci_comparison(
             project_id, sha, target_branch, base_sha, observation, credentials=credentials)
         return {**observation, 'comparison': comparison}
+
+    async def open_merge_request_head(self, project_id, iid, sha, source_branch, target_branch, config, *, mr_id=None):
+        merge_request, _ = await self.request(
+            'GET', f'/projects/{project_id}/merge_requests/{iid}', credentials=config)
+        if (not isinstance(merge_request, dict)
+                or type(merge_request.get('id')) is not int or merge_request['id'] <= 0
+                or (mr_id is not None and merge_request['id'] != mr_id)
+                or type(merge_request.get('iid')) is not int or merge_request['iid'] != iid
+                or str(merge_request.get('project_id')) != project_id
+                or str(merge_request.get('source_project_id')) != project_id
+                or str(merge_request.get('target_project_id')) != project_id
+                or merge_request.get('state') != 'opened'
+                or merge_request.get('sha') != sha
+                or merge_request.get('source_branch') != source_branch
+                or merge_request.get('target_branch') != target_branch):
+            raise ConnectorError('GitLab did not confirm the exact delivery merge request.', dispatched=False)
+        return merge_request
+
+    async def merge_request_ci(self, args, config):
+        project, iid, sha = (args[key] for key in ('project_id', 'iid', 'sha'))
+        source, target, mr_id = (args[key] for key in ('source_branch', 'target_branch', 'mr_id'))
+        identity = {key: args[key] for key in ('project_id', 'iid', 'mr_id', 'sha', 'source_branch', 'target_branch')}
+        mr = await self.open_merge_request_head(project, iid, sha, source, target, config, mr_id=mr_id)
+        head = mr.get('head_pipeline')
+        pending = {**identity, 'state': 'pending', 'pipeline': None, 'required': [], 'advisory': [], 'job_states': {},
+                   'complete': False}
+        # A newly opened or repaired MR can name the preceding pipeline while GitLab schedules CI.
+        if head is None or isinstance(head, dict) and head.get('sha') not in (None, sha):
+            return pending
+        head = delivery_head_pipeline(mr, project, iid, sha, MR_PIPELINE_SOURCE)
+        try:
+            observation = await self.observe_acceptance(
+                project, sha, source, MR_PIPELINE_SOURCE, credentials=config, merge_request_iid=iid,
+            )
+        except ConnectorError as error:
+            if error.retryable:
+                return pending
+            raise
+        current = await self.open_merge_request_head(project, iid, sha, source, target, config, mr_id=mr_id)
+        pipeline = observation['pipeline']
+        latest = current.get('head_pipeline')
+        if (pipeline is None or pipeline['id'] != head['id'] or latest is None
+                or isinstance(latest, dict) and latest.get('sha') not in (None, sha)):
+            return pending
+        latest = delivery_head_pipeline(current, project, iid, sha, MR_PIPELINE_SOURCE)
+        if any(latest.get(key) != pipeline[key] for key in ('id', 'status', 'updated_at')):
+            return pending
+        checks = [
+            {**row, 'kind': kind} for key, kind in (('jobs', 'job'), ('trigger_jobs', 'bridge'))
+            for row in observation[key]
+        ]
+        required = [row for row in checks if not row['allow_failure']]
+        statuses = {row['status'] for row in required}
+        if statuses & DELIVERY_CI_PENDING or (not checks and pipeline['status'] in DELIVERY_CI_PENDING):
+            state = 'pending'
+        elif 'canceled' in statuses:
+            state = 'blocked'
+        elif 'failed' in statuses:
+            state = 'failed'
+        elif 'manual' in statuses:
+            state = 'manual'
+        elif statuses == {'success'}:
+            state = 'ready'
+        elif not required and checks:
+            state = 'advisory_only'
+        else:
+            state = 'blocked'
+        # A caller's named job criterion uses this exact inventory, not the
+        # pipeline's policy, a trigger status or a second inspection.
+        job_states = {row['name']: {'id': row['id'], 'status': row['status']} for row in observation['jobs']}
+        return {
+            **identity, 'state': state, 'pipeline': pipeline, 'required': required,
+            'advisory': [row for row in checks if row['allow_failure']], 'job_states': job_states, 'complete': True,
+        }
 
     async def delivery_ci_comparison(self, project_id, sha, target_branch, base_sha, observation, *,
                                      credentials):
@@ -2109,6 +2279,8 @@ class GitLab:
         if re.fullmatch(r'[1-9][0-9]*', project) is None:
             raise ConnectorError('Resolve the exact project name before dispatch.', dispatched=False)
         root = '/projects/' + project
+        if name == 'gitlab_merge_request_ci':
+            return await self.merge_request_ci(args, config)
         if name == 'gitlab_review_environment':
             return await self.review_environment(args, root, config)
         if name == 'gitlab_trivy_intake':
@@ -2160,6 +2332,7 @@ class GitLab:
             path += '/pipelines/' + str(args['pipeline_id'])
             if name == 'gitlab_pipeline_jobs':
                 path += '/jobs'
+                params['include_retried'] = 'true' if args.get('include_retried', False) else 'false'
         elif name == 'gitlab_job':
             path += '/jobs/' + str(args['job_id'])
         elif name == 'gitlab_job_logs':
@@ -2211,9 +2384,11 @@ class GitLab:
         if next_page:
             continuation = {**args, 'page': pagination(next_page, args['page'])}
         has_more = bool(next_page) if next_page is not None else None
-        return {'items': list(value), 'next_arguments': continuation,
-                'coverage': {'has_more': has_more, 'scope': name,
-                             'warning': 'Provider pagination coverage is unknown.' if has_more is None else ''}}
+        coverage = {'has_more': has_more, 'scope': name,
+                    'warning': 'Provider pagination coverage is unknown.' if has_more is None else ''}
+        if name == 'gitlab_pipeline_jobs':
+            coverage['include_retried'] = args.get('include_retried', False)
+        return {'items': list(value), 'next_arguments': continuation, 'coverage': coverage}
 
     async def review_environment(self, args, root, config):
         """Observe one exact current deployment without accessing its external URL."""
@@ -2503,7 +2678,8 @@ class GitLab:
                 raise ConnectorError('GitLab returned an incomplete merge request identity.', dispatched=False)
         return value
 
-    async def admit_merge_request(self, args, config, *, delivery_base: str | None = None):
+    async def admit_merge_request(self, args, config, *, delivery_base: str | None = None,
+                                  require_current_base: bool = True):
         """Confirm the exact default, its confirmed branch commit, and no existing MR."""
         root = '/projects/' + args['project_id']
         project, _ = await self.request('GET', root, credentials=config)
@@ -2533,7 +2709,7 @@ class GitLab:
                 or source['commit']['id'] == default_sha
                 or (delivery_base is None and 'source_sha' in args
                     and source['commit']['id'] != args['source_sha'])):
-            raise ConnectorError('Merge request source branch was not confirmed as an isolated remediation commit.',
+            raise ConnectorError('Merge request source branch did not match the confirmed isolated commit.',
                                  dispatched=False)
         head = source['commit']['id']
         if delivery_base is not None:
@@ -2562,7 +2738,7 @@ class GitLab:
                     'Merge request source is not the delivery branch descendant.',
                     code='stale_before_image', dispatched=False,
                 )
-        else:
+        elif require_current_base:
             commit, _ = await self.request(
                 'GET', root + '/repository/commits/' + head, credentials=config)
             if (not isinstance(commit, dict) or commit.get('id') != head
@@ -2570,9 +2746,9 @@ class GitLab:
                 raise ConnectorError('Merge request source commit is not based on the exact current default head.',
                                      code='stale_before_image', dispatched=False)
         if await self.merge_requests_for_source(root, args['source_branch'], config):
-            raise ConnectorError('A merge request already exists for this remediation branch; none was created.',
+            raise ConnectorError('A merge request already exists for this source branch; none was created.',
                                  code='duplicate_merge_request', dispatched=False)
-        return head if delivery_base is not None else None
+        return head
 
     async def patch_file(self, args, config):
         """Read the exact file server-side, replace one range, then commit once."""
@@ -2611,16 +2787,42 @@ class GitLab:
             'replacement_sha256': hashlib.sha256(args['replacement'].encode()).hexdigest(),
         }
 
+    @staticmethod
+    def replace_exact_text(action, file, start_sha, token):
+        receipt = repository_file(file, {'file_path': action['file_path'], 'ref': start_sha}, token)
+        text = receipt['content']
+        if (not isinstance(text, str) or receipt.get('content_truncated')
+                or getattr(file, 'redacted', False)
+                or hashlib.sha256(text.encode('utf-8')).hexdigest() != receipt['content_sha256']):
+            raise ConnectorError('The exact file text is unavailable or redacted; no commit was sent.', dispatched=False)
+        edit = action['replace_exact']
+        anchor = edit['anchor']
+        offset = text.find(anchor)
+        if offset < 0 or text.find(anchor, offset + 1) >= 0:
+            raise ConnectorError('The exact replacement anchor did not occur once; no commit was sent.',
+                                 code='stale_before_image', dispatched=False)
+        return text[:offset] + edit['replacement'] + text[offset + len(anchor):]
+
     async def create_commit(self, args, config, *, finding_key: str | None = None):
         root = '/projects/' + args['project_id']
         delivery = getattr(self.lifecycle, 'delivery_constraint', None)
-        # A regular call gets a fresh branch; a retained finding owns its branch.
         remediation = finding_key is not None
         requested_branch = args.get('branch')
-        branch = (remediation_branch(finding_key) if finding_key is not None
-                  else requested_branch or 'taskonaut/' + uuid4().hex)
+        message = args['commit_message']
+        if (config.token in message or (requested_branch is not None and config.token in requested_branch)
+                or any(config.token in action['file_path'] for action in args['actions'])):
+            raise ConnectorError('Do not write connection credential material.', dispatched=False)
+        provenance = self.run_provenance
+        # A readable stem is not a reservation: two publishers can both read a 404.
+        branch = remediation_branch(finding_key) if finding_key is not None else requested_branch or _new_task_branch(
+            message, args['actions'][0]['file_path'], provenance.effect_id if provenance else uuid4().hex,
+        )
         changes = []
+        provider_actions = []
+        uses_exact = any(action.get('replace_exact') is not None for action in args['actions'])
         try:
+            if delivery is not None and uses_exact:
+                raise ConnectorError('Terminal delivery requires materialized commit actions.', dispatched=False)
             project, _ = await self.request('GET', root, credentials=config)
             if (not isinstance(project, dict) or type(project.get('id')) is not int
                     or str(project['id']) != args['project_id'] or not isinstance(project.get('default_branch'), str)
@@ -2676,8 +2878,6 @@ class GitLab:
                     raise ConnectorError('The isolated branch already exists; no commit was sent.', dispatched=False)
             for action in args['actions']:
                 content = action.get('content')
-                if config.token in args['commit_message'] or content is not None and config.token in content:
-                    raise ConnectorError('Do not write connection credential material.', dispatched=False)
                 path = root + '/repository/files/' + quote(action['file_path'], safe='')
                 try:
                     file, _ = await self.request('GET', path, credentials=config, params={'ref': args['start_sha']})
@@ -2690,13 +2890,26 @@ class GitLab:
                             or file.get('last_commit_id') != action['last_commit_id']):
                         raise ConnectorError('The file before-image is stale; no commit was sent.',
                                              code='stale_before_image', dispatched=False)
+                    if action.get('replace_exact') is not None:
+                        content = self.replace_exact_text(action, file, args['start_sha'], config.token)
+                        if len(content) > COMMIT_FILE_CHARS:
+                            raise ConnectorError('The materialized file exceeds the commit content limit.', dispatched=False)
+                if content is not None and config.token in content:
+                    raise ConnectorError('Do not write connection credential material.', dispatched=False)
+                provider_actions.append({
+                    **{key: action[key] for key in ('action', 'file_path', 'last_commit_id')
+                       if action.get(key) is not None},
+                    **({'content': content} if content is not None else {}),
+                })
                 changes.append({'action': action['action'], 'file_path': action['file_path'],
-                                'content_sha256': hashlib.sha256(content.encode()).hexdigest() if content is not None else None})
+                                 'content_sha256': hashlib.sha256(content.encode()).hexdigest() if content is not None else None})
+            if uses_exact and sum(len(action.get('content', '').encode('utf-8')) for action in provider_actions) > COMMIT_CONTENT_BYTES:
+                raise ConnectorError('The materialized commit exceeds the content limit.', dispatched=False)
         except ConnectorError as error:
             # These are preflight reads, never an uncertain mutation.
             raise ConnectorError(str(error), code=error.code, status_code=error.status_code, dispatched=False) from None
-        body = {'branch': branch, 'commit_message': args['commit_message'],
-                'actions': [{key: value for key, value in action.items() if value is not None} for action in args['actions']],
+        body = {'branch': branch, 'commit_message': message,
+                'actions': provider_actions,
                 'force': False}
         # start_sha creates a branch; an existing isolated repair branch is
         # already pinned by the head check above and GitLab rejects a second
@@ -2704,7 +2917,7 @@ class GitLab:
         if requested_branch is None:
             body['start_sha'] = args['start_sha']
         desired = {'project_id': args['project_id'], 'branch': branch, 'start_sha': args['start_sha'],
-                    'commit_message': args['commit_message'], 'changes': changes}
+                     'commit_message': message, 'changes': changes}
         if remediation:
             desired['target_branch'] = args['target_branch']
         elif delivery is not None:
@@ -2807,6 +3020,17 @@ class GitLab:
         if name in {'gitlab_merge_merge_request', 'gitlab_create_release'}:
             return await self.publish(name, args, method, path, body, config)
         creating_mr = name in {'gitlab_create_merge_request', MERGE_REQUEST_OPERATION}
+        remediation_mr = creating_mr and (
+            name == MERGE_REQUEST_OPERATION or args['source_branch'].startswith('taskonaut/remediation-')
+        )
+        provenance = self.run_provenance
+        if creating_mr and not remediation_mr and provenance is not None and provenance.session_url:
+            reference = f"Taskonaut: [session](<{provenance.session_url}>) · turn `{provenance.turn_id}`"
+            original = body.get('description', '')
+            description = f"{reference}\n\n{original}" if original else reference
+            if len(description) > MR_DESCRIPTION_CHARS:
+                raise ConnectorError('The description including the Taskonaut link is too long.', dispatched=False)
+            body = {**body, 'description': description}
         before = None
         desired = dict(body)
         if not creating_mr:
@@ -2820,6 +3044,7 @@ class GitLab:
         if any(config.token in value for value in body.values() if isinstance(value, str)):
             raise ConnectorError('Do not write connection credential material.', dispatched=False)
         delivery = getattr(self.lifecycle, 'delivery_constraint', None)
+        publication_sha = getattr(self.lifecycle, 'publication_source_sha', None)
         if delivery is not None and name == 'gitlab_create_merge_request':
             commit = delivery.get('commit')
             if (not isinstance(commit, dict) or delivery.get('project_id') != args['project_id']
@@ -2837,8 +3062,15 @@ class GitLab:
                 raise ConnectorError(str(error), code=error.code, status_code=error.status_code,
                                      dispatched=False) from None
             desired['source_sha'] = source_sha
-        if name == MERGE_REQUEST_OPERATION or (
-                creating_mr and args['source_branch'].startswith('taskonaut/remediation-')):
+        elif name == 'gitlab_create_merge_request' and publication_sha is not None:
+            try:
+                desired['source_sha'] = await self.admit_merge_request(
+                    {**args, 'source_sha': publication_sha}, config, require_current_base=False,
+                )
+            except ConnectorError as error:
+                raise ConnectorError(str(error), code=error.code, status_code=error.status_code,
+                                     dispatched=False) from None
+        if remediation_mr:
             try:
                 await self.admit_merge_request(args, config)
             except ConnectorError as error:
@@ -2854,9 +3086,12 @@ class GitLab:
             if name == 'gitlab_comment_merge_request':
                 acknowledgement = note_image(value, args['iid'])
             else:
-                acknowledgement = mr_image(value, args['project_id'], args.get('iid'))
-                if before is not None and acknowledgement['id'] != before['id']:
+                image = mr_image(value, args['project_id'], args.get('iid'))
+                if creating_mr and 'source_sha' in desired:
+                    image.update(opened_mr_source(value, image['project_id']))
+                if before is not None and image['id'] != before['id']:
                     raise ConnectorError('GitLab acknowledged another permanent MR identity.', dispatched=True)
+                acknowledgement = image
             if self.lifecycle is not None:
                 await self.lifecycle.acknowledge(acknowledgement)
         except ConnectorError:
@@ -2911,6 +3146,13 @@ class GitLab:
             )
         if name != 'gitlab_update_merge_request' and acknowledgement is None:
             return 'unknown', 'insufficient_evidence', None
+        exact_creation = name == 'gitlab_create_merge_request' and 'source_sha' in desired
+        if exact_creation:
+            keys = ('source_branch', 'target_branch', 'source_sha')
+            if any(key not in acknowledgement for key in keys):
+                return 'unknown', 'insufficient_evidence', None
+            if any(acknowledgement[key] != desired[key] for key in keys):
+                return 'conflict', 'acknowledged_identity', None
         try:
             if name == 'gitlab_create_merge_request':
                 path += '/' + str(acknowledgement['iid'])
@@ -2926,17 +3168,13 @@ class GitLab:
                 after = mr_image(value, str(selected['project_id']), selected['iid'])
                 if after['id'] != selected['id']:
                     return 'unknown', 'insufficient_evidence', None
-                if name == 'gitlab_create_merge_request':
+                if exact_creation:
+                    after.update(opened_mr_source(value, after['project_id']))
+                elif name == 'gitlab_create_merge_request':
                     for key in ('source_branch', 'target_branch'):
                         if not isinstance(value.get(key), str):
                             return 'unknown', 'insufficient_evidence', None
                         after[key] = value[key]
-                    if remediation_mr or 'source_sha' in desired:
-                        if (value.get('source_project_id') != after['project_id']
-                                or value.get('target_project_id') != after['project_id']
-                                or value.get('state') != 'opened'):
-                            return 'conflict', 'current_state', None
-                        after['source_sha'] = value.get('sha')
             # GitLab normalizes authored prose (for example it drops a
             # trailing newline from an MR description). The permanent identity
             # of a newly created MR is its project, branches and source head;

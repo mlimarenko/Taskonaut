@@ -450,7 +450,7 @@ export function AnalyticsPage({ kind, productMode, headingRef }: { kind: ReportK
       <h1 ref={headingRef} tabIndex={-1}>{t(kind === "performance" ? "usage.performance" : "usage.spendUsage")}</h1>
       <ActionGroup className="analytics-actions" align="end">
         <AnalyticsDatePicker value={range} onChange={updateRange} />
-        <Button className="analytics-refresh" variant="outline" disabled={resource.loading} onClick={refresh} aria-label={t("usage.refresh")} title={t("usage.refresh")}><RefreshCw size={16} /><span>{t("usage.refresh")}</span></Button>
+        <Button className="analytics-refresh" variant="ghost" disabled={resource.loading} onClick={refresh} aria-label={t("usage.refresh")} title={t("usage.refresh")}><RefreshCw size={16} /><span>{t("usage.refresh")}</span></Button>
         {resource.data && !resource.loading && !resource.error
           ? <Button asChild><a href={exportUrl(exportKind)} download><Download size={16} />{exportLabel}</a></Button>
           : <Button disabled><Download size={16} />{exportLabel}</Button>}

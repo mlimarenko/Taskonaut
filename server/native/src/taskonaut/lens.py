@@ -17,6 +17,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 
 from .settings import Settings
 from .settings_views import LensOutcome, LensReason, LensState, SettingsLensStatus
+from .structured_logging import resource_attributes
 from .telemetry import SafeTracer, tracer
 
 QUEUE_SIZE = 256
@@ -137,7 +138,7 @@ class Lens:
                 session=self._session, max_request_size=REQUEST_BYTES, meter_provider=metrics,
             )
             self._provider = TracerProvider(
-                sampler=ALWAYS_ON, resource=Resource({"service.name": "taskonaut"}), shutdown_on_exit=False,
+                sampler=ALWAYS_ON, resource=Resource(resource_attributes()), shutdown_on_exit=False,
                 span_limits=SpanLimits(
                     max_attributes=32, max_span_attributes=32, max_events=0, max_links=16,
                     max_attribute_length=2000, max_span_attribute_length=2000,

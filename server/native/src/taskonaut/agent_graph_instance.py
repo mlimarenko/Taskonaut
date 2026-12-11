@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .agent_graph_contracts import GraphReference, LaunchParameters, YouTrackIssueScope
+from .agent_graph_contracts import INTERACTIVE_PARAMETER, GraphReference, LaunchParameters, YouTrackIssueScope
 from .agent_graph_models import AgentGraphAdmission, AgentGraphDefault
 from .model_catalog import ModelSelection
 from .models import Event, Turn
@@ -90,3 +90,8 @@ async def admitted_parameters(database: "Database", db: AsyncSession, run_id: st
     if admission is not None and json.loads(admission.manifest).get("parameters"):
         raise HTTPException(409, "The admitted process parameter snapshot is unavailable.")
     return {}
+
+
+async def questions_allowed(database: "Database", db: AsyncSession, run_id: str) -> bool:
+    """A pinned false disables ordinary questions, not approval gates."""
+    return (await admitted_parameters(database, db, run_id)).get(INTERACTIVE_PARAMETER) is not False

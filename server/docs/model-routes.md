@@ -330,13 +330,17 @@ publications affect subsequent admissions, not running tasks. The composer can
 override the entry model/effort only when the publication explicitly permits it.
 Questions, steering and history rollover retain the admitted pins and budgets.
 
-The model catalog lists configured, authorized routes that the gateway's model
-list still offers. On LiteLLM Responses routes for `deepseek-flash` or
-`deepseek/deepseek-flash`, select `none` to turn thinking off when the gateway
-cannot pass DeepSeek's reasoning history back between tool calls. Other gateway
-routes do not expose an explicit effort choice. Leaving effort unset uses the
-provider default, which may reason. Capability metadata does not prove account
-entitlement or upstream availability.
+The model catalog lists configured, authorized routes that the gateway still
+offers. The LiteLLM Responses routes `deepseek-flash` and
+`deepseek/deepseek-flash` accept `none`, `high`, and `max`. When thinking is on,
+the request keeps the reasoning item separate from assistant text so LiteLLM
+can return it to DeepSeek with the tool result. DeepSeek thinking mode does
+not allow forced tool choice; the graph still validates the structured node
+result. An evidence decider must record its decision first, so a Flash decider
+must explicitly select `none`. The exact `openai/gpt-6.2-sol` LiteLLM Responses
+route exposes only `max`. Leaving effort unset still uses
+the provider default. Capability metadata does not prove account entitlement
+or upstream availability.
 
 An empty node tool list means no callable task tools. Tool lists narrow existing
 actor/connection grants; they do not create grants or place credentials in agent
@@ -424,6 +428,13 @@ carries the resulting `traceparent` header, and the browser transport sends a
 fresh one with each request, so a failed action and its server span share a
 trace id. Paths, queries, headers, bodies and client addresses are never
 recorded.
+
+Every request has one `http.request` completion log. A client disconnect or
+cancellation propagates without an incident and has the fixed `outcome`
+`disconnected` or `cancelled` in the log and `taskonaut.http.outcome` on the
+span. Its log contains a status only if the response started. A started 5xx
+response retains error span status; otherwise the interruption does not mark
+the span as an internal error.
 
 Host correlation distinguishes:
 

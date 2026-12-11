@@ -205,6 +205,26 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(submission.status_code, 422, submission.text)
 
+    async def test_entry_override_to_reserve_removes_only_the_redundant_attempt(self):
+        definition = same_node_graph()
+        entry, successor = definition.nodes
+        definition = definition.model_copy(update={
+            "nodes": (entry.model_copy(update={"fallback_model": SUPPORT_MODEL}), successor),
+        })
+        publication = await self.publish(definition)
+        database = self.runtime.database
+        async with database.sessions() as db:
+            actor = await db.get(User, "actor")
+            for primary, reserve in ((SUPPORT_MODEL, None), (API_MODEL, SUPPORT_MODEL)):
+                with self.subTest(primary=primary):
+                    _, manifest, target = await database.graphs.resolve(
+                        db, actor, None, publication.graph, ModelSelection(model=primary),
+                    )
+                    self.assertEqual(manifest.node(target).selection.model, primary)
+                    self.assertEqual(manifest.node(target).fallback_model, reserve)
+                    self.assertEqual(manifest.node(successor.id).selection.model, CHAT_MODEL)
+        self.assertEqual(publication.definition.node(entry.id).fallback_model, SUPPORT_MODEL)
+
     async def test_hidden_model_refuses_new_overrides_and_keeps_saved_one(self):
         publication = await self.publish(same_node_graph())
         reference = publication.graph.model_dump(mode="json")
@@ -338,6 +358,66 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
         async with self.runtime.database.sessions() as db:
             self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), before + 2)
 
+    async def test_cancel_before_claim_settles_only_its_own_graph(self):
+        publication = await self.publish(graph(entries()))
+        graph_ref = publication.graph.model_dump(mode="json")
+        first = await self.client.post("/api/sessions/session/messages", json={
+            "prompt": "Synthetic timer", "request_key": "timer", "graph": graph_ref,
+        })
+        self.assertEqual(first.status_code, 202, first.text)
+        first_id = first.json()["id"]
+        # The first synthetic timer is executing; the next input must queue.
+        async with self.runtime.database.sessions.begin() as db:
+            (await db.get(Turn, first_id)).status = "running"
+            session = await db.get(Session, "session")
+            session.active_turn, session.status = first_id, "running"
+
+        queued_body = {"prompt": "Queued follow-up", "request_key": "queued", "graph": graph_ref}
+        second = await self.client.post("/api/sessions/session/messages", json=queued_body)
+        self.assertEqual(second.status_code, 202, second.text)
+        second_id = second.json()["id"]
+        self.assertEqual(second.json()["status"], "queued")
+
+        replay = await self.client.post("/api/sessions/session/messages", json=queued_body)
+        self.assertEqual(replay.status_code, 202, replay.text)
+        self.assertEqual(replay.json()["id"], second_id)
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual((await db.get(Turn, second_id)).status, "queued")
+            self.assertEqual((await db.get(AgentGraphRun, second_id)).state, "active")
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), 2)
+
+        cancelled = await self.client.delete(f"/api/turns/{second_id}")
+        self.assertEqual(cancelled.status_code, 200, cancelled.text)
+        self.assertTrue(cancelled.json()["cancelled"])
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual((await db.get(Turn, second_id)).status, "stopped")
+            self.assertEqual((await db.get(AgentGraphRun, second_id)).state, "stopped")
+            self.assertIsNotNone(await db.get(AgentGraphAdmission, second_id))
+            self.assertEqual((await db.get(AgentGraphRun, first_id)).state, "active")
+            self.assertEqual((await db.get(Turn, first_id)).status, "running")
+
+        # A repeated request key still returns the cancelled message; it never
+        # re-admits or resurrects the graph run.
+        replay = await self.client.post("/api/sessions/session/messages", json=queued_body)
+        self.assertEqual(replay.status_code, 202, replay.text)
+        self.assertEqual(replay.json()["id"], second_id)
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual((await db.get(AgentGraphRun, second_id)).state, "stopped")
+
+        # Acknowledging the first Stop and archiving then allows retirement.
+        async with self.runtime.database.sessions() as db:
+            actor = await db.get(User, "actor")
+        await self.runtime.database.stop(actor, "session")
+        await self.runtime.database.stopped(first_id)
+        archived = await self.client.patch("/api/sessions/session", json={"archived": True})
+        self.assertEqual(archived.status_code, 200, archived.text)
+        retired = await self.client.post(
+            f"/api/settings/agent-graphs/{publication.graph.id}/retire",
+        )
+        self.assertEqual(retired.status_code, 204, retired.text)
+        async with self.runtime.database.sessions() as db:
+            self.assertEqual((await db.get(AgentGraphRun, first_id)).state, "stopped")
+
     async def test_only_the_admitting_entry_can_return_a_previous_turn(self):
         publication = await self.publish(graph(entries()))
         graph_ref = publication.graph.model_dump(mode="json")
@@ -363,6 +443,38 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([v.node_id for v in visits], ["first" if first == "chat" else "api_step"])
         async with self.runtime.database.sessions() as db:
             self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), 2)
+
+    async def test_interactive_parameter_narrows_retained_question_authority(self):
+        from taskonaut.agent import DurableQuestions
+        from taskonaut.agent_graph_contracts import BuiltinToolRef, GraphAuthorityPolicy, GraphParameter
+        from taskonaut.agent_graph_instance import admitted_parameters
+        from taskonaut.agent_graph_models import AgentGraphAuthority
+
+        base = same_node_graph()
+        entry = base.nodes[0].model_copy(update={"tools": (BuiltinToolRef(name="ask_user_question"),)})
+        process = base.model_copy(update={
+            "nodes": (entry, base.nodes[1]),
+            "parameters": (GraphParameter(key="interactive", label="Ask questions", type="boolean", default=True),),
+        })
+        database = self.runtime.database
+        database.graphs.native_toolsets = (DurableQuestions(answerer=None, id="ask_user").get_toolset(),)
+        ref = (await self.publish(process)).graph.model_dump(mode="json")
+        requests = (
+            ("/api/sessions/session/messages", {"prompt": "Describe the change"}, True, "id"),
+            ("/api/product/runs", {
+                "session_id": "session", "prompt": "Describe the change", "parameters": {"interactive": False},
+            }, False, "turn_id"),
+        )
+        for path, body, interactive, response_id in requests:
+            response = await self.client.post(path, json={**body, "graph": ref, "request_key": f"ask-mode-{interactive}"})
+            self.assertEqual(response.status_code, 202, response.text)
+            turn_id = response.json()[response_id]
+            async with database.sessions() as db:
+                root = await db.get(AgentGraphAuthority, database.graphs.root_authority_identity(turn_id))
+                policy = GraphAuthorityPolicy.model_validate_json(root.policy)
+                self.assertEqual(await admitted_parameters(database, db, turn_id), {"interactive": interactive})
+                self.assertEqual("ask_user_question" in policy.tools, interactive)
+                self.assertEqual(policy.models, (CHAT_MODEL,))
 
     async def test_first_successful_chat_admission_owns_revision_and_parameters(self):
         from taskonaut.agent_graph_contracts import GraphParameter, InputBinding
@@ -899,6 +1011,51 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refused.status_code, 422, refused.text)
         async with self.runtime.database.sessions() as db:
             self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), before)
+
+    async def test_api_checks_the_deterministic_entry_connection_before_enqueuing(self):
+        from taskonaut.agent_graph_contracts import DeterministicNode, LiteralBinding
+        from taskonaut.models import Connection
+
+        process = graph(entries())
+        process = process.model_copy(update={"nodes": tuple(
+            DeterministicNode(
+                id=n.id, label="Read project", operation="gitlab_project", grant_id="api-read",
+                inputs={"project_id": LiteralBinding(value=7)}, outcomes=("done",), success_outcome="done",
+            ) if n.id == "api_step" else n
+            for n in process.nodes
+        )})
+        ref = (await self.publish(process)).graph
+        database = self.runtime.database
+        async with database.sessions.begin() as db:
+            for grant_id in ("api-read", "other-read"):
+                db.add(Connection(
+                    id=grant_id, owner_id="actor", kind="gitlab", name=grant_id,
+                    shared=False, enabled=True, read_only=True, credential=self.runtime.security.seal("fixture"),
+                ))
+        request = {
+            "session_id": "session", "request_key": "api-project", "prompt": "Read the project",
+            "graph": ref.model_dump(mode="json"),
+        }
+        for selected in ([], ["other-read"]):
+            with self.subTest(selected=selected):
+                candidate = {**request, "connections": selected}
+                if selected:
+                    candidate["request_key"] = "api-project-other"
+                refused = await self.client.post("/api/product/runs", json=candidate)
+                self.assertEqual(refused.status_code, 409, refused.text)
+                detail = refused.json()["detail"]
+                self.assertEqual(
+                    (detail["kind"], detail["reason"], detail["node_id"], detail["operation"]),
+                    ("capability_admission_refused", "missing_grant", "api_step", "gitlab_project"),
+                )
+                async with database.sessions() as db:
+                    for table in (Turn, AgentGraphAdmission, AgentGraphRun, AgentGraphVisit):
+                        self.assertEqual(await db.scalar(select(func.count()).select_from(table)), 0)
+        accepted = await self.client.post("/api/product/runs", json={**request, "connections": ["api-read"]})
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        run, visits, _, turn, _ = await self.first_visit(accepted.json()["turn_id"])
+        self.assertEqual((run.node_id, [visit.node_id for visit in visits]), ("api_step", ["api_step"]))
+        self.assertEqual(json.loads(turn.connections), ["api-read"])
 
     async def test_an_undeclared_api_source_is_refused_without_a_run(self):
         publication = await self.publish(graph(entries(api=False), with_api_node=False))

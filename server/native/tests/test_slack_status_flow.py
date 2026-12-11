@@ -25,6 +25,7 @@ from taskonaut.agent_graph_contracts import (
 from taskonaut.agent_graph_models import AgentGraphDraft, AgentGraphRevision
 from taskonaut.database import Database
 from taskonaut.inference_routes import InferenceRoute
+from taskonaut.links import session_url
 from taskonaut.models import Delivery, Session, SlackThread, Turn, User
 from taskonaut.product_slack import ProductSlack
 from taskonaut.product_slack_conversations import SlackConversation
@@ -32,7 +33,6 @@ from taskonaut.product_slack_events import SlackEvents, SlackMessage
 from taskonaut.product_slack_models import ProductSlackBinding
 from taskonaut.security import Security
 from taskonaut.settings import Settings
-from taskonaut.slack_messages import session_url
 
 TEAM, CHANNEL, BOT = "T00000001", "C00000001", "U00000001"
 ALICE, BOB = "U00000002", "U00000003"

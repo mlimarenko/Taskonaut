@@ -1,7 +1,8 @@
 import { FilePicker, type FilePickerHandle } from "./file-picker"
-import React, { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import React, { Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import { deferredView } from "./deferred-view"
 import { Button, Checkbox, DataTable, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, ErrorState, Input, TextField, Textarea, type DataTableColumn, type DataTableLabels, type TableSort } from "@piping-space/ui"
-import { AlertTriangle, ArrowRight, Ban, CalendarClock, ChevronRight, Eye, Gauge, GitBranch, KeyRound, Link2, LockKeyhole, MessageSquare, Palette, Pencil, Plus, RefreshCw, Search, Shield, SlidersHorizontal, FileText, Trash2, Users, Wallet, X } from "lucide-react"
+import { AlertTriangle, ArrowRight, Ban, CalendarClock, ChevronRight, Eye, FileText, KeyRound, MessageSquare, Pencil, Plus, RefreshCw, Search, Shield, SlidersHorizontal, Trash2, X } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -23,15 +24,15 @@ import type { GeneralPreferences } from "./general-preferences"
 import { rumConsent, setRumConsent } from "./rum"
 import { notificationSupportState, setNotificationsEnabled, type NotificationSupportState } from "./browser-notifications"
 import {
-  checkOrganizationConnection, connectOrganizationConnection, createConnectionInstance, createCredential,
+  checkOrganizationConnection, connectOrganizationConnection, createConnectionInstance, createCredential, createProductSkill,
   disconnectOrganizationConnection, getProductSkill, listConnectionTypes, listCredentials, listOrganizationConnections,
   listProductSkills, renameConnectionInstance, revokeCredential, startOrganizationConnectionOAuth, updateCredential, updateOrganizationConnectionPolicy,
-  updateOrganizationConnectionSettings,
+  setProductSkillArchive, updateOrganizationConnectionSettings, updateProductSkill,
   type CredentialInventory, type CredentialProvider, type CredentialSecretMetadata,
   type ConnectionSettings, type OrganizationConnection, type ConnectionType, type ProductSaveSecretWritable,
   type ProductSkillDetail, type ProductSkillLibrary, type ProductSkillSummary, type ProductUpdateSecretWritable,
   createSettingsAutomation, createSettingsSecret, createSettingsSkill, createSettingsUser, deleteSettingsAutomation,
-  deleteSettingsSecret, deleteSettingsSkill, deleteSettingsUser, getSettingsAuthentication, getSettingsGeneral, getSettingsOverview, listSettingsAutomationLogs,
+  deleteSettingsSecret, deleteSettingsSkill, deleteSettingsUser, getSettingsAuthentication, getSettingsGeneral, listSettingsAutomationLogs,
   listSettingsAutomations, listSettingsSecrets, listSettingsSkills, updateSettingsAuthentication, updateSettingsAutomation, updateSettingsGeneral,
   updateSettingsSecret, updateSettingsSkill, updateSettingsUser, getSettingsLensStatus,
   type AuthenticationPolicyApplied, type SecretEditWritable, type SettingsAuthentication, type SettingsAutomation, type SettingsSecret, type SettingsSkill, type UserEditWritable,
@@ -45,14 +46,15 @@ import {
   type KubernetesKind, type ScopedProvider,
 } from "./connection-enrollment"
 import { connectionProviderLabel } from "./connection-instances"
+import { ConnectorPicker } from "./connector-picker"
 import { AgentGraphSelectionControl, AgentGraphSelectionNotice, loadGraphChoices, useAgentGraphSelection } from "./agent-graph-selection"
 import type { GraphChoice } from "./agent-graph-selection-state"
-import { connectionViews, settingsNavigation, settingsPageTarget, type SettingsPageId, type SettingsSection } from "./settings-navigation"
+import { connectionViews, settingsNavigation, settingsPageTarget } from "./settings-navigation"
 import { AppearancePage, BrandPreview } from "./brand-picker"
 
-const AnalyticsPage = lazy(() => import("./analytics").then(module => ({ default: module.AnalyticsPage })))
-const ProductAutomationsPage = lazy(() => import("./product-automations").then(module => ({ default: module.ProductAutomationsPage })))
-const AgentGraphsPage = lazy(() => import("./agent-graphs").then(module => ({ default: module.AgentGraphsPage })))
+const AnalyticsPage = deferredView(() => import("./analytics"), module => module.AnalyticsPage)
+const ProductAutomationsPage = deferredView(() => import("./product-automations"), module => module.ProductAutomationsPage)
+const AgentGraphsPage = deferredView(() => import("./agent-graphs"), module => module.AgentGraphsPage)
 
 type SettingsUser = { id: string; name: string; role: string; individual?: boolean }
 type SettingsPageProps = { user: SettingsUser; page: string; productMode?: "standalone" | "existing"; onNavigate: (page: string) => void; onStartChat: (privateChat: boolean) => void; onPreferences: (preferences: Partial<GeneralPreferences>) => void }
@@ -85,17 +87,11 @@ function connectionInput(values: FormValues, policy: ConnectionPolicy): Connecti
 }
 type Option = { value: string; label: string }
 type FormValues = Record<string, string | number | boolean>
-type Field = { name: string; label: string; type?: "text" | "password" | "textarea" | "select" | "checkbox" | "number" | "url"; required?: boolean; hint?: string; options?: Option[]; disabled?: boolean; min?: number; max?: number; minLength?: number; maxLength?: number; pattern?: string }
+type Field = { name: string; label: string; required?: boolean; hint?: string; options?: Option[]; disabled?: boolean; min?: number; max?: number; minLength?: number; maxLength?: number; pattern?: string } & (
+  { type: "connector"; providers: readonly ConnectionType["provider"][] }
+  | { type?: "text" | "password" | "textarea" | "select" | "checkbox" | "number" | "url" }
+)
 
-const sectionIcons: Record<SettingsPageId, LucideIcon> = {
-  general: SlidersHorizontal, appearance: Palette, authentication: LockKeyhole, "agent-graphs": GitBranch, skills: FileText,
-  automations: CalendarClock, connections: Link2,
-  secrets: KeyRound, users: Users, performance: Gauge, usage: Wallet,
-}
-const sectionIcon = (id: SettingsPageId, size: number) => {
-  const Icon = sectionIcons[id]
-  return <Icon size={size} aria-hidden="true" />
-}
 const scopeOptions = () => [{ value: "all", label: t("settings.allScopes") }, { value: "personal", label: t("settings.personal") }, { value: "shared", label: t("settings.shared") }, { value: "bundled", label: t("settings.bundled") }]
 const scopes = (user: SettingsUser, capabilities?: Capabilities) => scopeOptions().filter(option => option.value === "personal" || (user.role === "admin" && capabilities?.shared === true && option.value === "shared"))
 const scopeLabel = (scope: string) => scopeOptions().find(option => option.value === scope)?.label ?? scope
@@ -143,18 +139,20 @@ function LoadState<T>({ resource, children, errorTitle, showErrorDetails = true 
   </div>
 }
 
-function Toolbar({ search, setSearch, count: total, resource, filter, action, searchLabel, searchPlaceholder }: {
+function Toolbar({ search, setSearch, count: total, resource, filter, action, searchLabel, searchPlaceholder, searchRef }: {
   search: string; setSearch: (value: string) => void; count?: number; resource: { loading: boolean; refresh: () => void }
   filter?: React.ReactNode; action?: React.ReactNode; searchLabel?: string; searchPlaceholder?: string
+  searchRef?: React.RefObject<HTMLInputElement | null>
 }) {
   const { t } = useI18n()
-  const input = useRef<HTMLInputElement>(null)
+  const localInput = useRef<HTMLInputElement>(null)
+  const input = searchRef ?? localInput
   const label = searchLabel ?? t("settings.searchList"), placeholder = searchPlaceholder ?? t("settings.searchPlaceholder")
   return <div className="ns-toolbar">
     <div className="ns-search ns-search-clearable"><Search size={16} aria-hidden="true" /><TextField ref={input} label={label} type="search" aria-label={label} placeholder={placeholder} value={search} onChange={event => setSearch(event.target.value)} />
       {search && <Button type="button" variant="ghost" size="icon-sm" aria-label={t("settings.clearSearch")} onClick={() => { setSearch(""); input.current?.focus() }}><X /></Button>}</div>
     {filter}{total !== undefined && <ProductListCount shown={total} />}
-    <Button type="button" variant="outline" disabled={resource.loading} onClick={resource.refresh} aria-label={t("settings.refreshSettings")}><RefreshCw size={16} /><span>{t("automation.refresh")}</span></Button>
+    <Button type="button" variant="ghost" disabled={resource.loading} onClick={resource.refresh} aria-label={t("settings.refreshSettings")}><RefreshCw size={16} /><span>{t("automation.refresh")}</span></Button>
     {action}
   </div>
 }
@@ -203,12 +201,12 @@ function useTableLabels(): DataTableLabels {
 /** One action markup for every settings table: the label stays whole on wide
  *  tables, collapses to a 44px named icon on a constrained table area, and the
  *  accessible name remains the trigger for the tooltip and screen readers. */
-function RowAction({ name, label, icon: Icon, onClick, variant = "outline" }: {
-  name: string; label?: string; icon: LucideIcon; onClick: () => void; variant?: "outline" | "ghost"
+function RowAction({ name, label, icon: Icon, onClick }: {
+  name: string; label?: string; icon: LucideIcon; onClick: () => void
 }) {
   return <Tooltip>
     <TooltipTrigger asChild>
-      <Button size={label ? "sm" : "icon-sm"} variant={variant} className="ns-row-action" aria-label={name} onClick={onClick}>
+      <Button size={label ? "sm" : "icon-sm"} variant="ghost" className="ns-row-action" aria-label={name} onClick={onClick}>
         <Icon aria-hidden="true" />{label && <span className="ns-row-action-label">{label}</span>}
       </Button>
     </TooltipTrigger>
@@ -220,6 +218,27 @@ function RowActions({ children }: { children: React.ReactNode }) {
   return <div className="ns-row-actions">{children}</div>
 }
 
+function EditorFields({ fields, values, setValues, busy }: {
+  fields: Field[]; values: FormValues; setValues: React.Dispatch<React.SetStateAction<FormValues>>; busy: boolean
+}) {
+  const id = useId()
+  return <div className="ns-fields">{fields.map((field, index) => {
+    const fieldId = `${id}-${field.name}`, hintId = `${fieldId}-hint`
+    const change = (value: string | number | boolean) => setValues(previous => ({ ...previous, [field.name]: value }))
+    const disabled = busy || field.disabled
+    if (field.type === "connector") return <ConnectorPicker key={field.name} label={field.label} providers={field.providers}
+      value={String(values[field.name] ?? "")} disabled={disabled} onChange={change} />
+    return <div className={`ns-field ${field.type === "checkbox" ? "ns-check" : ""}`} key={field.name}>
+      {field.type === "checkbox" ? <><Checkbox id={fieldId} checked={values[field.name] === true} disabled={disabled} onChange={event => change(event.target.checked)} /><label htmlFor={fieldId}>{field.label}</label></>
+        : <><label htmlFor={fieldId}>{field.label}</label>
+          {field.type === "textarea" ? <Textarea id={fieldId} rows={8} value={String(values[field.name] ?? "")} required={field.required} maxLength={field.maxLength} disabled={disabled} aria-describedby={field.hint ? hintId : undefined} onChange={event => change(event.target.value)} />
+            : field.type === "select" ? <Choice id={fieldId} label={field.label} value={String(values[field.name] ?? "")} options={field.options ?? []} disabled={disabled} onChange={change} />
+              : <Input id={fieldId} autoFocus={index === 0} type={field.type ?? "text"} value={String(values[field.name] ?? "")} required={field.required} min={field.min} max={field.max} minLength={field.minLength} maxLength={field.maxLength} pattern={field.pattern} disabled={disabled} autoComplete={field.type === "password" ? "new-password" : "off"} aria-describedby={field.hint ? hintId : undefined} onChange={event => change(field.type === "number" && event.target.value !== "" ? Number(event.target.value) : event.target.value)} />}</>}
+      {field.hint && <p id={hintId} className="ns-field-hint">{field.hint}</p>}
+    </div>
+  })}</div>
+}
+
 function Editor({ title, description, fields, initial, onSave, onClose, submitLabel, canSave = true, children, confirmSave }: {
   title: string; description: string; fields: Field[] | ((values: FormValues) => Field[]); initial: FormValues
   onSave: (values: FormValues) => Promise<unknown>; onClose: () => void; submitLabel?: string; canSave?: boolean; children?: (busy: boolean) => React.ReactNode
@@ -229,24 +248,12 @@ function Editor({ title, description, fields, initial, onSave, onClose, submitLa
   const [values, setValues] = useState(initial)
   const mutation = useMutation()
   const [confirming, setConfirming] = useState(false)
-  const id = useId()
   const returnFocus = useRef<HTMLElement | null>(document.activeElement instanceof HTMLElement ? document.activeElement : null)
   return <Dialog open onOpenChange={open => { if (!open && !mutation.busy) onClose() }}>
     <DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="native-settings-dialog" onCloseAutoFocus={event => { event.preventDefault(); returnFocus.current?.focus() }}>
       <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
       <form onSubmit={event => { event.preventDefault(); if (canSave) { if (confirmSave?.when(values)) setConfirming(true); else void mutation.run(() => onSave(values), onClose) } }}>
-        <div className="ns-fields">{(typeof fields === "function" ? fields(values) : fields).map((field, index) => {
-          const fieldId = `${id}-${field.name}`, hintId = `${fieldId}-hint`
-          const change = (value: string | number | boolean) => setValues(previous => ({ ...previous, [field.name]: value }))
-          return <div className={`ns-field ${field.type === "checkbox" ? "ns-check" : ""}`} key={field.name}>
-            {field.type === "checkbox" ? <><Checkbox id={fieldId} checked={values[field.name] === true} disabled={mutation.busy || field.disabled} onChange={event => change(event.target.checked)} /><label htmlFor={fieldId}>{field.label}</label></>
-              : <><label htmlFor={fieldId}>{field.label}</label>
-                {field.type === "textarea" ? <Textarea id={fieldId} rows={8} value={String(values[field.name] ?? "")} required={field.required} maxLength={field.maxLength} disabled={mutation.busy || field.disabled} aria-describedby={field.hint ? hintId : undefined} onChange={event => change(event.target.value)} />
-                  : field.type === "select" ? <Choice id={fieldId} label={field.label} value={String(values[field.name] ?? "")} options={field.options ?? []} disabled={mutation.busy || field.disabled} onChange={change} />
-                    : <Input id={fieldId} autoFocus={index === 0} type={field.type ?? "text"} value={String(values[field.name] ?? "")} required={field.required} min={field.min} max={field.max} minLength={field.minLength} maxLength={field.maxLength} pattern={field.pattern} disabled={mutation.busy || field.disabled} autoComplete={field.type === "password" ? "new-password" : "off"} aria-describedby={field.hint ? hintId : undefined} onChange={event => change(field.type === "number" && event.target.value !== "" ? Number(event.target.value) : event.target.value)} />}</>}
-            {field.hint && <p id={hintId} className="ns-field-hint">{field.hint}</p>}
-          </div>
-        })}</div>
+        <EditorFields fields={typeof fields === "function" ? fields(values) : fields} values={values} setValues={setValues} busy={mutation.busy} />
         {children?.(mutation.busy)}
         {mutation.error && <p className="ns-error" role="alert">{mutation.error}</p>}
         <div className="ns-dialog-actions"><Button type="button" variant="outline" disabled={mutation.busy} onClick={onClose}>{t("settings.cancel")}</Button><Button type="submit" disabled={mutation.busy || !canSave}>{mutation.busy ? t("settings.saving") : submitLabel ?? t("settings.save")}</Button></div>
@@ -284,7 +291,7 @@ function SkillsPage({ user }: { user: SettingsUser }) {
     ]
     if (hasActions) columns.push({ id: "actions", header: t("settings.actions"), align: "end", cell: row => <RowActions>
       {row.editable && data.capabilities?.update && <RowAction name={t("settings.editNamed", { name: row.name })} label={t("settings.edit")} icon={Pencil} onClick={() => setEditor(row)} />}
-      {row.editable && data.capabilities?.delete && <RowAction name={t("settings.deleteNamed", { name: row.name })} icon={Trash2} variant="ghost" onClick={() => setRemove(row)} />}
+      {row.editable && data.capabilities?.delete && <RowAction name={t("settings.deleteNamed", { name: row.name })} icon={Trash2} onClick={() => setRemove(row)} />}
     </RowActions> })
     return <><CapabilityNote {...data} />
       <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource} searchLabel={t("settings.searchSkills")} searchPlaceholder={t("settings.searchSkillsPlaceholder")} filter={<Choice label={t("settings.skillScope")} value={scope} onChange={setScope} options={scopeOptions()} />}
@@ -332,7 +339,7 @@ function SecretsPage({ user }: { user: SettingsUser }) {
           { id: "updated", header: t("settings.updated"), cell: row => dateTime(row.updated_at) },
           { id: "actions", header: t("settings.actions"), align: "end", cell: row => <RowActions>
             {editable(row) && data.capabilities?.update && <RowAction name={t("settings.editNamed", { name: row.name })} label={t("settings.edit")} icon={Pencil} onClick={() => setEditor(row)} />}
-            {editable(row) && data.capabilities?.delete && <RowAction name={t("settings.deleteNamed", { name: row.name })} icon={Trash2} variant="ghost" onClick={() => setRemove(row)} />}
+            {editable(row) && data.capabilities?.delete && <RowAction name={t("settings.deleteNamed", { name: row.name })} icon={Trash2} onClick={() => setRemove(row)} />}
           </RowActions> },
         ]} empty={null} />
         : <Empty filtered={Boolean(search) || scope !== "all"} noun="secrets" onClear={() => { setSearch(""); setScope("all") }} description={t("settings.secretsEmptyHelp")} action={data.capabilities?.create ? <Button onClick={() => setEditor("new")}><Plus />{t("settings.addSecret")}</Button> : undefined} />}
@@ -375,7 +382,7 @@ export function ProductSecretRows({ secrets, providers, capabilities, onEdit, on
   if (secrets.some(secret => canEdit(secret) || canRevoke(secret))) columns.push(
     { id: "actions", header: t("settings.actions"), align: "end", cell: secret => <RowActions>
       {canEdit(secret) && <RowAction name={t("settings.editNamed", { name: secret.label })} label={t("settings.edit")} icon={Pencil} onClick={() => onEdit?.(secret)} />}
-      {canRevoke(secret) && <RowAction name={t("settings.revokeNamed", { name: secret.label })} label={t("settings.revokeAccess")} icon={Trash2} variant="ghost" onClick={() => onRevoke?.(secret)} />}
+      {canRevoke(secret) && <RowAction name={t("settings.revokeNamed", { name: secret.label })} label={t("settings.revokeAccess")} icon={Trash2} onClick={() => onRevoke?.(secret)} />}
     </RowActions> },
   )
   return <DataTable<CredentialSecretMetadata> className="ns-registry-table ns-credentials-table" label={t("settings.savedCredentials")} labels={labels} rows={secrets} rowKey={secret => secret.id} empty={null} columns={columns} />
@@ -560,30 +567,155 @@ export function ProductSkillRows({ skills, onView }: { skills: ProductSkillSumma
     { id: "actions", header: t("settings.actions"), align: "end", cell: skill => <RowActions><RowAction name={t("settings.viewSkillNamed", { name: skill.name })} label={t("settings.viewInstructions")} icon={FileText} onClick={() => onView(skill)} /></RowActions> },
   ]} />
 }
-function ProductSkillDialog({ skill, onClose }: { skill: ProductSkillSummary; onClose: () => void }) {
+function ProductSkillFiles({ detail }: { detail: ProductSkillDetail }) {
   const { t } = useI18n()
-  const resource = useResource<ProductSkillDetail>(`/product/skills/${encodeURIComponent(skill.id)}`, signal => getProductSkill({ path: { skill_id: skill.id }, signal }).then(({ data }) => data))
-  const opener = useRef<HTMLElement | null>(document.activeElement instanceof HTMLElement ? document.activeElement : null)
-  return <Dialog open onOpenChange={open => { if (!open) onClose() }}><DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="native-settings-dialog" onCloseAutoFocus={event => { event.preventDefault(); if (opener.current?.isConnected) opener.current.focus() }}>
-    <DialogHeader><DialogTitle>{skill.name}</DialogTitle><DialogDescription>{t("settings.skillChatHelp")}</DialogDescription></DialogHeader>
-    <LoadState resource={resource}>{detail => <><div className="ns-field"><label>{t("settings.savedInstructions")}<Textarea readOnly aria-label={t("settings.savedSkillInstructions")} value={detail.instructions} rows={12} /></label></div>{detail.files.length > 0 && <section><h3>{t("settings.supportingFiles")}</h3><ul className="ns-supporting-files">{detail.files.map(file => {
+  if (!detail.files.length) return null
+  return <section><h3>{t("settings.supportingFiles")}</h3><ul className="ns-supporting-files">{detail.files.map(file => {
       const href = productSkillFileUrl(detail.id, file.path, detail.revision)
       return <li key={file.path}>{href ? <a className="ns-link" href={href} download>{file.path}</a> : <span>{file.path} · {t("settings.downloadUnavailable")}</span>}<small> · {t("settings.bytes", { count: file.size, formattedCount: formatNumber(file.size) })}</small></li>
-    })}</ul></section>}</>}</LoadState>
-    <Button variant="outline" onClick={onClose}>{t("settings.close")}</Button>
+    })}</ul></section>
+}
+
+type ProductSkillScope = "personal" | "organization"
+type ProductSkillCreated = { name: string; scope: ProductSkillScope }
+
+function ProductSkillForm({ detail, scopes, busy, blocked, onCancel, onSave }: {
+  detail?: ProductSkillDetail; scopes: { value: ProductSkillScope; label: string }[]
+  busy: boolean; blocked: boolean; onCancel: () => void; onSave: (values: FormValues) => void
+}) {
+  const { t } = useI18n()
+  const [values, setValues] = useState<FormValues>({
+    name: "", scope: scopes[0]?.value ?? "", description: detail?.description ?? "", instructions: detail?.instructions ?? "",
+  })
+  const fields: Field[] = [
+    ...(detail ? [] : [
+      { name: "name", label: t("settings.name"), required: true, maxLength: 64, pattern: "[a-z0-9]+(?:-[a-z0-9]+)*", hint: t("settings.skillNameHint") },
+      ...(scopes.length === 2 ? [{ name: "scope", label: t("settings.scope"), type: "select" as const, options: scopes }] : []),
+    ]),
+    { name: "description", label: t("settings.description"), required: true, maxLength: 1024 },
+    { name: "instructions", label: t("settings.instructions"), type: "textarea", required: true, maxLength: 65_536 },
+  ]
+  const canSave = !blocked && Boolean(detail || scopes.length) && String(values.description).trim() !== "" && String(values.instructions).trim() !== ""
+  return <form onSubmit={event => { event.preventDefault(); if (canSave && !busy) onSave(values) }}>
+    {!detail && scopes.length === 1 && <p className="ns-help">{t("settings.scope")}: {scopes[0].label}</p>}
+    <EditorFields fields={fields} values={values} setValues={setValues} busy={busy} />
+    <div className="ns-dialog-actions">
+      <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>{t("settings.cancel")}</Button>
+      <Button type="submit" disabled={busy || !canSave}>{t(busy ? "settings.saving" : detail ? "settings.save" : "settings.createSkill")}</Button>
+    </div>
+  </form>
+}
+
+function ProductSkillDialog({ selected, canPersonal, canPublish, onClose, onSaved, returnFocus }: {
+  selected: ProductSkillSummary | "new"; canPersonal: boolean; canPublish: boolean
+  onClose: () => void; onSaved: (created?: ProductSkillCreated, archiveChanged?: boolean) => void; returnFocus: () => void
+}) {
+  const { t } = useI18n()
+  const skill = selected === "new" ? null : selected
+  const path = skill ? `/product/skills/${encodeURIComponent(skill.id)}` : null
+  const resource = useResource<ProductSkillDetail>(path, signal => getProductSkill({ path: { skill_id: skill!.id }, signal }).then(({ data }) => data))
+  const [mode, setMode] = useState<"view" | "edit" | "archive">(skill ? "view" : "edit")
+  const [requestKey] = useState(() => crypto.randomUUID())
+  const mutation = useMutation()
+  const heading = useRef<HTMLHeadingElement>(null)
+  const detail = resource.data
+  const scopes: { value: ProductSkillScope; label: string }[] = []
+  if (canPersonal) scopes.push({ value: "personal", label: t("settings.personal") })
+  if (canPublish) scopes.push({ value: "organization", label: t("settings.organization") })
+  const createHelp = canPersonal && canPublish ? "settings.createSkillHelp"
+    : canPersonal ? "settings.createPersonalSkillHelp" : "settings.createOrganizationSkillHelp"
+  const conflict = Boolean(skill && mutation.reason instanceof ApiError && mutation.reason.status === 409)
+  const createConflict = !skill && mutation.reason instanceof ApiError && mutation.reason.status === 409
+  const goTo = (next: typeof mode) => { mutation.reset(); setMode(next) }
+  useLayoutEffect(() => { if (mode !== "edit") heading.current?.focus() }, [mode])
+
+  function save(values: FormValues) {
+    const body = { description: String(values.description).trim(), instructions: String(values.instructions) }
+    if (skill) {
+      if (!detail?.can_manage || conflict) return
+      void mutation.run(() => updateProductSkill({
+        path: { skill_id: skill.id }, body: { ...body, expected_revision: detail.revision },
+      }), () => onSaved())
+    } else {
+      const scope = scopes.find(option => option.value === values.scope)?.value
+      if (!scope) return
+      const name = String(values.name)
+      void mutation.run(() => createProductSkill({ body: { ...body, name, scope, request_key: requestKey } }),
+        () => onSaved({ name, scope }))
+    }
+  }
+  const error = Boolean(mutation.reason) && <div className="ns-error" role="alert">
+    <p>{t(conflict ? mode === "edit" ? "settings.skillEditConflict" : "settings.skillArchiveConflict"
+      : createConflict ? "settings.skillCreateConflict" : mode === "archive" ? "settings.skillArchiveFailed" : "settings.skillSaveFailed")}</p>
+    {conflict && <Button variant="ghost" onClick={() => { goTo("view"); resource.refresh() }}>{t("settings.reloadSkill")}</Button>}
+  </div>
+  return <Dialog open onOpenChange={open => { if (!open && !mutation.busy) onClose() }}>
+    <DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="native-settings-dialog"
+      onEscapeKeyDown={event => { if (mutation.busy) event.preventDefault() }}
+      onCloseAutoFocus={event => { event.preventDefault(); returnFocus() }}>
+      <DialogHeader>
+        <DialogTitle ref={heading} tabIndex={-1}>{skill ? detail?.name ?? skill.name : t("settings.newSkill")}</DialogTitle>
+        <DialogDescription>{t(!skill ? createHelp : mode === "edit" ? "settings.editProductSkillHelp" : "settings.skillChatHelp")}</DialogDescription>
+      </DialogHeader>
+      {error}
+      {!skill ? <ProductSkillForm scopes={scopes} busy={mutation.busy} blocked={false} onCancel={onClose} onSave={save} />
+        : <LoadState resource={resource.loading ? { ...resource, data: undefined } : resource} showErrorDetails={false}>{record => <>
+          <p className="ns-help">{t("settings.skillReference", { reference: record.reference, date: dateTime(record.updated_at) })}
+            {" · "}{t(record.scope === "organization" ? "settings.organization" : "settings.personal")}
+            {record.archived && <> · {t("settings.archived")}</>}</p>
+          {mode === "edit" && record.can_manage ? <>
+            <ProductSkillForm detail={record} scopes={scopes} busy={mutation.busy} blocked={conflict} onCancel={() => goTo("view")} onSave={save} />
+            <ProductSkillFiles detail={record} />
+          </> : mode === "archive" && record.can_manage ? <>
+            <p>{t(record.archived ? "settings.restoreSkillHelp" : "settings.archiveSkillHelp")}</p>
+            <div className="ns-dialog-actions">
+              <Button variant="ghost" disabled={mutation.busy} onClick={() => goTo("view")}>{t("settings.cancel")}</Button>
+              <Button disabled={mutation.busy || conflict} onClick={() => void mutation.run(() => setProductSkillArchive({
+                path: { skill_id: skill.id }, body: { archived: !record.archived, expected_revision: record.revision },
+              }), () => onSaved(undefined, true))}>{t(mutation.busy ? "settings.saving" : record.archived ? "settings.restoreSkill" : "settings.archiveSkill")}</Button>
+            </div>
+          </> : <>
+            <p>{record.description}</p>
+            <div className="ns-field"><label>{t("settings.savedInstructions")}<Textarea readOnly aria-label={t("settings.savedSkillInstructions")} value={record.instructions} rows={12} /></label></div>
+            <ProductSkillFiles detail={record} />
+            <div className="ns-dialog-actions">
+              <Button variant="ghost" onClick={onClose}>{t("settings.close")}</Button>
+              {record.capabilities.delete && <Button variant="ghost" disabled={resource.loading} onClick={() => goTo("archive")}>
+                {t(record.archived ? "settings.restoreSkill" : "settings.archiveSkill")}</Button>}
+              {record.capabilities.update && <Button disabled={resource.loading} onClick={() => goTo("edit")}>{t("settings.edit")}</Button>}
+            </div>
+          </>}
+        </>}</LoadState>}
   </DialogContent></Dialog>
 }
 function ProductSkillsPage() {
   const { t } = useI18n()
+  const searchInput = useRef<HTMLInputElement>(null)
   const [archived, setArchived] = useState(false), [search, setSearch] = useState(""), [debouncedSearch, setDebouncedSearch] = useState("")
   const [scope, setScope] = useState<"all" | "personal" | "organization">("all")
   const [revision, setRevision] = useState(0)
   const [state, setState] = useState<{
     queryKey: string; data?: ProductSkillLibrary; loading: boolean; loadingMore: boolean; error: unknown; loadMoreError: unknown
   }>({ queryKey: "", loading: true, loadingMore: false, error: null, loadMoreError: null })
-  const [selected, setSelected] = useState<ProductSkillSummary | null>(null)
+  const [selected, setSelected] = useState<ProductSkillSummary | "new" | null>(null)
+  const opener = useRef<HTMLElement | null>(null)
   const generation = useRef(0)
   const loadMoreController = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const onAccessChange = () => {
+      loadMoreController.current?.abort()
+      ++generation.current
+      setSelected(null)
+      setState({ queryKey: "", loading: true, loadingMore: false, error: null, loadMoreError: null })
+      setRevision(value => value + 1)
+    }
+    window.addEventListener("taskonaut:access-changed", onAccessChange)
+    window.addEventListener("taskonaut:signed-out", onAccessChange)
+    return () => {
+      window.removeEventListener("taskonaut:access-changed", onAccessChange)
+      window.removeEventListener("taskonaut:signed-out", onAccessChange)
+    }
+  }, [])
   useEffect(() => {
     const trimmed = search.trim()
     if (!trimmed) { setDebouncedSearch(""); return }
@@ -674,19 +806,31 @@ function ProductSkillsPage() {
   const resource: Resource<ProductSkillLibrary> = { data: activeData, loading, error: loadError, refresh }
   const rows = activeData?.skills ?? []
   const filtered = Boolean(debouncedSearch) || scope !== "all"
+  const open = (value: ProductSkillSummary | "new") => {
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setSelected(value)
+  }
   if (activeData && activeData.capabilities?.read !== true) {
     return <ProductListEmpty kind="unavailable" title={t("settings.skillsUnavailable")} description={activeData.note || t("settings.skillsLoadFailed")}
       action={<Button variant="outline" onClick={refresh}>{t("settings.tryAgain")}</Button>} />
   }
-  return <><p className="ns-help">{t("settings.skillChatHelp")}</p>
-    <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource} searchLabel={t("settings.searchSkills")} searchPlaceholder={t("settings.searchSkillsPlaceholder")}
-      filter={<Choice label={t("settings.skillScope")} value={scope} onChange={value => { if (value === "all" || value === "personal" || value === "organization") { setScope(value); setSelected(null) } }} options={[{ value: "all", label: t("settings.allScopes") }, { value: "personal", label: t("settings.personal") }, { value: "organization", label: t("settings.organization") }]} />} />
-    <label className="check-label"><Checkbox checked={archived} onChange={event => { setArchived(event.target.checked); setSelected(null) }} />{t("settings.includeArchivedSkills")}</label>
+  return <>
+    <Toolbar search={search} setSearch={setSearch} count={rows.length} resource={resource} searchLabel={t("settings.searchSkills")} searchPlaceholder={t("settings.searchSkillsPlaceholder")} searchRef={searchInput}
+      filter={<>
+        <Choice label={t("settings.skillScope")} value={scope} onChange={value => { if (value === "all" || value === "personal" || value === "organization") { setScope(value); setSelected(null) } }} options={[{ value: "all", label: t("settings.allScopes") }, { value: "personal", label: t("settings.personal") }, { value: "organization", label: t("settings.organization") }]} />
+        <label className="check-label ns-skill-archive"><Checkbox checked={archived} onChange={event => { setArchived(event.target.checked); setSelected(null) }} />{t("settings.includeArchivedSkills")}</label>
+      </>} action={activeData?.capabilities.create && <Button onClick={() => open("new")}><Plus aria-hidden="true" />{t("settings.newSkill")}</Button>} />
     {loading && <p className="ns-muted" role="status">{debouncedSearch ? t("settings.searchingSkills") : t("settings.loading")}</p>}
     {loadError ? <ProductListEmpty kind="unavailable" title={t("settings.skillsUnavailable")} description={loadError} action={<Button variant="outline" onClick={refresh}>{t("settings.tryAgain")}</Button>} />
       : activeData && <>
-        {rows.length ? <ProductSkillRows skills={rows} onView={setSelected} />
-          : !loading && <Empty filtered={filtered} noun="skills" onClear={() => { setSearch(""); setDebouncedSearch(""); setScope("all") }} />}
+        {rows.length ? <ProductSkillRows skills={rows} onView={open} />
+          : !loading && <ProductListEmpty kind={filtered ? "filter" : "records"}
+            title={t(filtered ? "settings.skillsNoMatches" : "settings.skillsEmpty")}
+            description={filtered ? t("automation.tryAnotherSearch") : activeData.capabilities.create
+              ? t("settings.skillsCreateHelp") : !archived ? t("settings.skillsArchiveHelp") : undefined}
+            action={filtered ? <Button variant="ghost" onClick={() => {
+              setSearch(""); setDebouncedSearch(""); setScope("all"); setArchived(false); searchInput.current?.focus()
+            }}>{t("automation.clearFilters")}</Button> : undefined} />}
         {activeData.has_more && <>
           <p className="ns-muted" role="status">{t("settings.moreSkills")}</p>
           {Boolean(state.loadMoreError) && <p className="ns-error" role="alert">{t("settings.loadMoreSkillsFailed")}</p>}
@@ -695,7 +839,17 @@ function ProductSkillsPage() {
           </Button>
         </>}
       </>}
-    {selected && <ProductSkillDialog skill={selected} onClose={() => setSelected(null)} />}
+    {selected && <ProductSkillDialog key={selected === "new" ? "new" : selected.id} selected={selected}
+      canPersonal={activeData?.can_create_personal === true} canPublish={activeData?.can_publish === true}
+      onClose={() => setSelected(null)} returnFocus={() => {
+        const element = opener.current?.isConnected ? opener.current : searchInput.current
+        element?.focus({ preventScroll: true })
+      }} onSaved={(created, archiveChanged) => {
+        if (created || archiveChanged) opener.current = searchInput.current
+        if (created) { setScope(created.scope); setSearch(created.name); setDebouncedSearch(created.name); setArchived(false) }
+        setSelected(null)
+        refresh()
+      }} />}
   </>
 }
 
@@ -796,8 +950,8 @@ function ProductConnectionsPage({ user }: { user: SettingsUser }) {
           action={admin && <Button onClick={openAdd}><Plus />{t("connections.addNamed")}</Button>} />
         {rows.length ? <ProductConnectionRows connections={rows} admin={admin} onManage={open} />
           : filtered ? <Empty filtered noun="organization connections" onClear={() => { setSearch(""); setFilter("all") }} />
-            : <div className="ns-empty"><h2>{t("connections.noNamed")}</h2><p>{t("connections.noNamedHelp")}</p>
-              {admin && <Button onClick={openAdd}><Plus />{t("connections.addFirstNamed")}</Button>}</div>}
+            : <ProductListEmpty kind="records" title={t("connections.noNamed")} description={t("connections.noNamedHelp")}
+              action={admin && <Button onClick={openAdd}><Plus />{t("connections.addFirstNamed")}</Button>} />}
         {adding && admin && <AddNamedConnectionDialog opener={opener} onClose={() => setAdding(false)}
           onCreated={connection => { resource.refresh(); setAdding(false); setSelected({ id: connection.id, mode: "connect", notice: "connections.addedNamed", created: connection }) }} />}
         {selected && <ProductConnectionDialog connection={instance} mode={selected.mode} admin={admin} notice={selected.notice} opener={opener}
@@ -817,7 +971,7 @@ function AddNamedConnectionDialog({ opener, onClose, onCreated }: {
       {types.error ? <div className="ns-empty" role="alert"><h2>{t("connections.typesLoadFailed")}</h2><p>{types.error}</p>
         <div className="ns-dialog-actions"><Button variant="outline" onClick={types.refresh}><RefreshCw />{t("settings.tryAgain")}</Button><Button variant="ghost" onClick={onClose}>{t("connections.cancelAdd")}</Button></div></div>
         : !types.data ? <p className="ns-muted" role="status">{t("settings.loading")}</p>
-          : types.data.length === 0 ? <div className="ns-empty" role="status"><h2>{t("connections.typesUnavailable")}</h2><p>{t("connections.connectionTypeHelp")}</p>
+          : types.data.length === 0 ? <div className="ns-empty" role="status"><h2>{t("connections.typesUnavailable")}</h2><p>{t("connections.typesUnavailableHelp")}</p>
             <div className="ns-dialog-actions"><Button variant="outline" onClick={types.refresh}><RefreshCw />{t("settings.tryAgain")}</Button><Button variant="ghost" onClick={onClose}>{t("connections.cancelAdd")}</Button></div></div>
             : <CreateNamedConnectionForm types={types.data} onClose={onClose} onCreated={onCreated} />}
     </DialogContent>
@@ -830,7 +984,7 @@ function CreateNamedConnectionForm({ types, onClose, onCreated }: {
 }) {
   const { t } = useI18n()
   const mutation = useMutation(), id = useId()
-  const [provider, setProvider] = useState<string>(() => types[0].provider)
+  const [provider, setProvider] = useState(() => types[0].provider)
   const [name, setName] = useState("")
   const chosen = types.find(row => row.provider === provider) ?? types[0]
   return <form className="ns-fields ns-connection-setup" onSubmit={event => {
@@ -843,10 +997,7 @@ function CreateNamedConnectionForm({ types, onClose, onCreated }: {
       created = (await createConnectionInstance({ body: { provider: chosen.provider, name: trimmed } })).data
     }, () => onCreated(created))
   }}>
-    <div className="ns-field"><label htmlFor={`${id}-type`}>{t("connections.connectionType")}</label>
-      <Choice id={`${id}-type`} label={t("connections.connectionType")} value={chosen.provider} onChange={setProvider} disabled={mutation.busy}
-        options={types.map(row => ({ value: row.provider, label: connectionProviderLabel(row.provider) }))} />
-      <p className="ns-field-hint">{t("connections.connectionTypeHelp")}</p></div>
+    <ConnectorPicker label={t("connections.service")} providers={types.map(row => row.provider)} value={chosen.provider} onChange={setProvider} disabled={mutation.busy} />
     <div className="ns-field"><label htmlFor={`${id}-name`}>{t("connections.instanceName")}</label>
       <Input id={`${id}-name`} required maxLength={instanceNameMax} autoComplete="off" disabled={mutation.busy} value={name} onChange={event => setName(event.target.value)} aria-describedby={`${id}-name-help`} />
       <p className="ns-field-hint" id={`${id}-name-help`}>{t("connections.instanceNameHelp")}</p></div>
@@ -1531,7 +1682,9 @@ function ConnectionsPage({ user }: { user: SettingsUser }) {
       ]} empty={null} />
         : <Empty filtered={Boolean(search) || filter !== "all"} noun="connections" onClear={() => { setSearch(""); setFilter("all") }} />}
       {editor && <Editor title={editor === "new" ? t("connections.add") : t("connections.edit")} description={t("connections.editorHelp")} initial={editor === "new" ? { name: "", kind: "github", credential: "", shared: false, read_only: true, enabled: true } : { name: editor.name, kind: editor.kind, credential: "", shared: editor.shared, read_only: editor.read_only, enabled: editor.enabled }} fields={values => [
-        { name: "name", label: t("connections.accountName"), required: true, maxLength: 150 }, { name: "kind", label: t("connections.service"), type: "select", options: supportedServices, disabled: editor !== "new" },
+        { name: "name", label: t("connections.accountName"), required: true, maxLength: 150 },
+        editor === "new" ? { name: "kind", label: t("connections.service"), type: "connector", providers: connectionKinds }
+          : { name: "kind", label: t("connections.service"), type: "select", options: supportedServices, disabled: true },
         { name: "credential", label: editor === "new" ? t("connections.accessToken") : t("connections.replacementToken"), type: "password", required: editor === "new", hint: values.kind === "slack" ? t("connections.slackTokenHelp") : values.kind === "notion" ? t("connections.notionTokenHelp") : editor === "new" ? t("connections.tokenPermissionsHelp") : t("connections.keepTokenHelp") },
         { name: "read_only", label: t("settings.readOnly"), type: "checkbox" }, { name: "enabled", label: t("connections.enable"), type: "checkbox" },
         ...(user.role === "admin" ? [{ name: "shared", label: t("connections.shareWorkspace"), type: "checkbox" as const }] : []),
@@ -1614,7 +1767,7 @@ function UsersPage({ user }: { user: SettingsUser }) {
               : mayEditLocalAccount
                 ? <RowAction name={t("settings.editNamed", { name: row.username })} label={t("settings.edit")} icon={Pencil} onClick={() => setEditor(row)} />
                 : mayDisable
-                  ? <RowAction name={t("connections.disableNamed", { name: row.username })} icon={Ban} variant="ghost" onClick={() => setRemove(row)} />
+                  ? <RowAction name={t("connections.disableNamed", { name: row.username })} icon={Ban} onClick={() => setRemove(row)} />
                   : <div className="ns-muted"><CapabilityReason reason={data.capabilities?.reason} fallback={product && data.capabilities?.roles ? t("settings.roleEditDetailsMissing") : t("settings.editingUnavailable")} /></div>}
           </RowActions>
         },
@@ -1727,12 +1880,12 @@ function AutomationsPage({ user }: { user: SettingsUser }) {
       {rows.length ? <ProductList label={t("settings.navAutomations")}>{rows.map(row => <ProductListRow key={row.id} icon={CalendarClock} title={row.name}
         status={row.paused ? automationStatusValue("disabled", t("automation.paused")) : automationStatusValue(settingsAutomationCondition(row.state), automationStateLabel(row.state))}
         meta={<>{t("automation.everyMinutes", { count: row.interval_minutes, formattedCount: count(row.interval_minutes) })} · {row.graph_configuration ? `${row.graph_configuration.graph.id} · r${row.graph_configuration.graph.revision}` : t("automation.graphRequired")} · <a className="ns-link" href={`#${row.session_id}`}>{t("automation.openSession")}</a></>}
-        actions={<><Button variant="outline" size="sm" aria-label={t("automation.historyNamed", { name: row.name })} onClick={() => setLogs(row)}>{t("automation.runHistory")}</Button>
-          {data.capabilities?.update && <><Button variant="outline" size="sm" aria-label={t("automation.configureNamed", { name: row.name })} disabled={mutation.busy} onClick={() => setConfigure(row)}>{t("automation.configureGraph")}</Button>
-            <Button variant="outline" size="sm" aria-label={row.paused ? t("automation.resumeNamed", { name: row.name }) : t("automation.pauseNamed", { name: row.name })} disabled={mutation.busy || row.paused && !row.graph_configuration} onClick={() => void mutation.run(() => updateSettingsAutomation({ path: { identity: row.id }, body: { expected_revision: row.revision, paused: !row.paused } }), resource.refresh)}>{row.paused ? t("automation.resume") : t("automation.pause")}</Button></>}
+         actions={<><Button variant="ghost" size="sm" aria-label={t("automation.historyNamed", { name: row.name })} onClick={() => setLogs(row)}>{t("automation.runHistory")}</Button>
+           {data.capabilities?.update && <><Button variant="ghost" size="sm" aria-label={t("automation.configureNamed", { name: row.name })} disabled={mutation.busy} onClick={() => setConfigure(row)}>{t("automation.configureGraph")}</Button>
+             <Button variant="ghost" size="sm" aria-label={row.paused ? t("automation.resumeNamed", { name: row.name }) : t("automation.pauseNamed", { name: row.name })} disabled={mutation.busy || row.paused && !row.graph_configuration} onClick={() => void mutation.run(() => updateSettingsAutomation({ path: { identity: row.id }, body: { expected_revision: row.revision, paused: !row.paused } }), resource.refresh)}>{row.paused ? t("automation.resume") : t("automation.pause")}</Button></>}
           {data.capabilities?.delete && <Button variant="ghost" size="icon-sm" aria-label={t("settings.deleteNamed", { name: row.name })} disabled={mutation.busy} onClick={() => setRemove(row)}><Trash2 /></Button>}</>}>
         <details><summary>{t("settings.viewInstructions")}</summary><pre>{row.prompt}</pre></details>
-      </ProductListRow>)}</ProductList> : <Empty filtered={Boolean(search) || filter !== "all"} noun="automations" onClear={() => { setSearch(""); setFilter("all") }} description={t(data.capabilities?.create ? "automation.createHelp" : "automation.createUnavailableHelp")} action={data.capabilities?.create ? <Button onClick={() => setCreate(true)}><Plus />{t("automation.new")}</Button> : undefined} />}
+       </ProductListRow>)}</ProductList> : <Empty filtered={Boolean(search) || filter !== "all"} noun="automations" onClear={() => { setSearch(""); setFilter("all") }} description={t(data.capabilities?.create ? "automation.createHelp" : "automation.createUnavailableHelp")} />}
       {create && <AutomationEditor user={user} refresh={resource.refresh} onClose={() => setCreate(false)} />}
       {configure && <AutomationGraphEditor automation={configure} user={user} refresh={resource.refresh} onClose={() => setConfigure(null)} />}
       {logs && <AutomationLogs automation={logs} onClose={() => setLogs(null)} />}
@@ -1758,7 +1911,6 @@ function LensStatus() {
     catch (error) {
       if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
         setAllowed(false)
-        window.dispatchEvent(new Event("taskonaut:access-changed"))
       }
       // Status errors must never render backend or transport diagnostics.
       throw new InterfaceError("settings.lensLoadFailed")
@@ -1775,7 +1927,7 @@ function LensStatus() {
     unavailable: t("settings.lensUnavailable"), failed: t("settings.lensFailed"),
   }[status.last_export]
   return <section className="ns-lens-status" aria-label={t("settings.lensExport")} aria-busy={resource.loading}>
-    <div className="ns-section-heading"><h2>{t("settings.lensExport")}</h2><Button type="button" variant="outline" aria-label={t("settings.lensRefresh")} aria-disabled={resource.loading} onClick={() => { if (!resource.loading) resource.refresh() }}><RefreshCw size={16} aria-hidden="true" />{t("automation.refresh")}</Button></div>
+    <div className="ns-section-heading"><h2>{t("settings.lensExport")}</h2><Button type="button" variant="ghost" aria-label={t("settings.lensRefresh")} aria-disabled={resource.loading} onClick={() => { if (!resource.loading) resource.refresh() }}><RefreshCw size={16} aria-hidden="true" />{t("automation.refresh")}</Button></div>
     <p className="ns-muted">{t("settings.lensHelp")}</p>
     <p role={resource.error ? "alert" : "status"}>{resource.error || (status ? `${status.state === "unavailable" ? `${t("billing.unavailable")}: ` : ""}${reason}. ${outcome}.` : t("settings.lensLoading"))}</p>
   </section>
@@ -1784,11 +1936,7 @@ function LensStatus() {
 function AuthenticationPage({ userId }: { userId: string }) {
   const { t } = useI18n()
   const resource = useResource(`/settings/authentication:${userId}`, async signal => {
-    try { return (await getSettingsAuthentication({ signal })).data }
-    catch (error) {
-      if (!signal.aborted && error instanceof ApiError && error.status === 403) window.dispatchEvent(new Event("taskonaut:access-changed"))
-      throw error
-    }
+    return (await getSettingsAuthentication({ signal })).data
   })
   return <LoadState resource={resource.loading ? { ...resource, data: undefined } : resource}
     errorTitle={t("settings.authLoadFailed")} showErrorDetails={false}>
@@ -1851,28 +1999,27 @@ function AuthenticationEditor({ initial, onReload }: { initial: SettingsAuthenti
   </section>
 }
 
-function OverviewPage({ user, navigate, productMode }: { user: SettingsUser; navigate: (page: string) => void; productMode: "standalone" | "existing" }) {
+function OverviewPage({ user, navigate }: { user: SettingsUser; navigate: (page: string) => void }) {
   const { t } = useI18n()
-  // Native-store totals do not describe canonical product data. Navigation
-  // remains available without publishing false zero counts during cutover.
-  const resource = useResource(productMode === "existing" ? null : "/settings/overview", signal => getSettingsOverview({ signal }).then(({ data }) => data))
-  const navigation = settingsNavigation(user.role)
-  // Preparing a task starts with its graph and the accounts it may use, so those
-  // two entries lead the landing screen instead of sitting inside their groups.
-  const primary = navigation.flatMap(group => group.sections).filter(section => section.primary)
-  const overviewLink = (section: SettingsSection) => <SettingsLink key={section.id} page={section.id} navigate={navigate} className="ns-overview-link">{sectionIcon(section.id, 20)}<span><strong>{t(section.labelKey)}</strong><span>{t(section.descriptionKey)}</span></span>
-    {resource.data?.counts[section.id] !== undefined && <small>{count(resource.data.counts[section.id])}</small>}<ChevronRight size={18} aria-hidden="true" /></SettingsLink>
   return <>
-    {!!primary.length && <div className="ns-overview-primary">{primary.map(overviewLink)}</div>}
-    {resource.error && <p className="ns-notice" role="alert">{t("settings.overviewLoadFailed")} {resource.error} <Button variant="ghost" onClick={resource.refresh}>{t("settings.tryAgain")}</Button></p>}
-    {resource.loading && <p className="ns-muted" role="status">{t("settings.loadingOverview")}</p>}
-    <div className="ns-overview-grid">{navigation.map(({ group, sections }) => {
-      const entries = sections.filter(section => !section.primary)
-      if (!entries.length) return null
-      return <section key={group.id} className="ns-overview-group"><div className="ns-section-heading"><h2>{t(group.labelKey)}</h2>{sections.every(section => section.adminOnly) && <span className="ns-badge">{t("settings.admin")}</span>}</div>
-        <div>{entries.map(overviewLink)}</div>
-      </section>
-    })}</div>
+    <nav className="ns-overview" aria-label={t("settings.sections")}>
+      {settingsNavigation(user.role).map(({ group, sections }) => <section key={group.id}
+        className="ns-overview-group" aria-labelledby={`settings-group-${group.id}`}>
+        <h2 id={`settings-group-${group.id}`}>{t(group.labelKey)}</h2>
+        <ul className="ns-overview-list" role="list">
+          {sections.map(section => <li key={section.id}>
+            <SettingsLink page={section.id} navigate={navigate} className="ns-overview-link"
+              aria-labelledby={`settings-link-${section.id}`} aria-describedby={`settings-description-${section.id}`}>
+              <span className="ns-overview-copy">
+                <strong id={`settings-link-${section.id}`}>{t(section.labelKey)}</strong>
+                <span id={`settings-description-${section.id}`}>{t(section.descriptionKey)}</span>
+              </span>
+              <ChevronRight size={16} aria-hidden="true" />
+            </SettingsLink>
+          </li>)}
+        </ul>
+      </section>)}
+    </nav>
     {user.role === "admin" && <LensStatus key={user.id} />}
   </>
 }
@@ -1925,7 +2072,7 @@ export function SettingsPage({ user, page, productMode = "standalone", onNavigat
         <div key={`${user.id}:${productMode}:${page}`}>
           <Suspense fallback={<p className="ns-muted" role="status">{t("nav.loading")}</p>}>
           {destination?.adminOnly && user.role !== "admin" ? <div className="ns-empty" role="alert"><Shield size={24} /><h2>{t("settings.adminRequired")}</h2><p>{t("settings.adminExplanation")}</p><Button variant="outline" onClick={() => navigate("overview")}>{t("settings.backOverview")}</Button></div>
-            : current === "overview" ? <OverviewPage user={user} navigate={navigate} productMode={productMode} />
+            : current === "overview" ? <OverviewPage user={user} navigate={navigate} />
               : current === "general" ? <GeneralPage onPreferences={onPreferences} onOpenAppearance={() => navigate("appearance")} />
               : current === "appearance" ? <AppearancePage canEdit={user.role === "admin"} />
               : current === "authentication" ? <AuthenticationPage key={user.id} userId={user.id} />

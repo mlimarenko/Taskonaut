@@ -133,6 +133,11 @@ instructions, **Run in** (new chat or existing shared chat), pinned process,
 repository, execution environment, triggers (schedule or provider event), exact
 connections and tools, metadata and limits.
 
+Choose the process revision and configure its triggers before filling in
+**Launch parameters**. One set of values is saved for the automation. If a
+trigger needs a value that the other triggers cannot accept, change the trigger
+set or choose a different revision.
+
 Saving creates a **paused** automation. Review the trigger and revision, then resume
 it from the list. **Run history** shows past runs; pause and delete stop new
 admissions.
@@ -141,8 +146,14 @@ Demo: open the form, show the trigger and pinned process, close without saving.
 
 ## Skills and Secrets
 
-**Settings → Skills** manages reusable instructions. Type `/` in a composer to
-choose one. Skills have a scope and can be archived.
+In **Settings → Skills**, choose **New skill** and enter a name, description
+and instructions. Personal skills require an individual sign-in and appear
+in the owner's private chats. Workspace administrators can create and edit
+organization skills. Type `/` in chat to select a skill.
+
+Open a saved skill to edit its description and instructions. Its slash
+reference and supporting files stay in place. To hide it from the picker,
+archive it. To bring it back, enable **Include archived skills** and restore it.
 
 **Settings → Secrets** stores encrypted personal and shared credentials. The list
 shows metadata only; values never reach the browser or a computer. **Add credential**

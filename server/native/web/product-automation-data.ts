@@ -1,10 +1,11 @@
 import type {
-  ConnectionView, EventTriggerInput, ProductAutomationDefinition, ProductAutomationHistoryEntry, ProductAutomationPreview,
-  WebhookMappingOutput,
+  ConnectionView, EventTriggerInput, GraphConfigurationInput, GraphParameterOutput, ProductAutomationDefinition, ProductAutomationHistoryEntry, ProductAutomationPreview,
+  WebhookMappingOutput, TriggerInput,
   ProductAutomationSummary, TimingOutput, ProductAutomationTrigger,
 } from "./generated/api"
 import { InterfaceError, t } from "./i18n"
 import { ApiError } from "./api"
+import { parseLaunchParameters } from "./process-launch-state"
 import { automationStatusValue, type ProductStatusValue } from "./product-list-status"
 
 export type {
@@ -24,6 +25,66 @@ export type AutomationSchedule = NonNullable<ProductAutomationPreview["schedule"
 export type AutomationHistory = ProductAutomationHistoryEntry
 export type { ProductEnvironment as AutomationEnvironment } from "./generated/api"
 export type AutomationConnection = Pick<ConnectionView, "id" | "name" | "kind" | "enabled" | "shared" | "read_only">
+
+export function automationGraphSeed(
+  definition: Pick<AutomationDefinition, "graph" | "selection"> | undefined, useGraphModel: boolean,
+): GraphConfigurationInput | null {
+  if (!definition?.graph) return null
+  return { graph: definition.graph, selection: useGraphModel ? null : definition.selection }
+}
+
+/** The launch-fields preview accepts only complete trigger structure, not draft prompt or parameters. */
+export function automationLaunchTriggers(triggers: readonly AutomationTrigger[]): TriggerInput[] | null {
+  if (!triggers.length) return null
+  const inputs: TriggerInput[] = []
+  for (const trigger of triggers) {
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(trigger.id) || Boolean(trigger.schedule) === Boolean(trigger.event)) return null
+    inputs.push({ id: trigger.id, schedule: trigger.schedule ?? null, event: trigger.event ?? null })
+  }
+  return inputs
+}
+
+/** Saved scalars keep false, zero and whitespace; never turn them into blanks. */
+export function automationLaunchSeed(parameters: AutomationDefinition["parameters"]): Record<string, string> {
+  return Object.fromEntries(Object.entries(parameters ?? {}).map(([key, value]) => [key, String(value)]))
+}
+
+export type AutomationLaunchDraft = { graphKey: string; values: Record<string, string> }
+
+export function initialAutomationLaunchDraft(graphKey = ""): AutomationLaunchDraft {
+  return { graphKey, values: {} }
+}
+
+/** A different revision starts from its saved values, never from another revision's draft. */
+export function beginAutomationLaunchGraph(
+  draft: AutomationLaunchDraft, graphKey: string, saved?: AutomationDefinition["parameters"],
+): AutomationLaunchDraft {
+  return draft.graphKey === graphKey ? draft : { graphKey, values: automationLaunchSeed(saved) }
+}
+
+export function setAutomationLaunchValue(draft: AutomationLaunchDraft, graphKey: string, key: string, value: string | undefined): AutomationLaunchDraft {
+  const base = draft.graphKey === graphKey ? draft : initialAutomationLaunchDraft(graphKey)
+  const values = { ...base.values }
+  if (value === undefined) delete values[key]
+  else values[key] = value
+  return { graphKey, values }
+}
+
+/**
+ * Send only fields the current preview returned. Zero supplied keys keep a
+ * missing map omitted even when optional/defaulted fields are visible; an
+ * explicitly saved empty map stays `{}` and stale keys are never resent.
+ */
+export function automationLaunchParameters(
+  definition: AutomationDefinition, fields: readonly GraphParameterOutput[], raw: Record<string, string>,
+): { parameters: AutomationDefinition["parameters"] | undefined; valid: boolean } {
+  const parsed = parseLaunchParameters(fields, raw)
+  if (!parsed.valid) return { parameters: undefined, valid: false }
+  if (Object.keys(parsed.values).length > 0) return { parameters: parsed.values, valid: true }
+  const saved = definition.parameters
+  const explicitEmpty = Object.hasOwn(definition, "parameters") && saved != null && Object.keys(saved).length === 0
+  return { parameters: explicitEmpty ? {} : undefined, valid: true }
+}
 
 /** A refreshed preview never silently changes the revision underlying an edit. */
 export function automationEditRevision(basis: number | null, conflict: boolean): number | null {
@@ -131,6 +192,7 @@ const blockerMessages = (): Record<string, string> => ({
   repository_identity_requires_verified_metadata: t("automation.blockerRepositoryIdentity"), environment_adapter_required_choose_none_explicitly: t("automation.blockerEnvironment"),
   automated_self_management_grants_not_supported: t("automation.blockerSelfManagement"), delivery_adapter_required: t("automation.blockerDelivery"),
   prompt_exceeds_native_limit: t("automation.blockerPromptLength"), model_not_enabled_in_native_core: t("automation.blockerNativeModel"),
+  published_graph_requires_explicit_owner_configuration: t("automation.blockerPublishedGraph"),
   model_not_enabled: t("automation.blockerModel"), legacy_occurrences_must_finish: t("automation.blockerEarlierRuns"),
   owner_action_required: t("automation.blockerOwner"), slack_event_source_requires_installation_scopes_and_shared_authority: t("automation.blockerSlack"),
   specific_legacy_session_requires_continuation_mapping: t("automation.blockerSessionMapping"), selected_connections_require_onboarding_or_authorization: t("automation.blockerConnectionAuthorization"),

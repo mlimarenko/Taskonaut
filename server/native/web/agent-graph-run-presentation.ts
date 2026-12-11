@@ -1,4 +1,6 @@
 import type { GraphPublication, GraphRunStatus, GraphStep } from "./generated/api"
+import { formatNumber } from "./i18n"
+import { isPendingWait } from "./agent-graph-step-state"
 
 /** The one available follow-up from the run summary, never a new execution. */
 export type RunNextAction =
@@ -8,52 +10,31 @@ export type RunNextAction =
   | { kind: "limits" }
   | { kind: "diagnostics" }
 
-export type RunTiming = {
-  startedAt: string | null
-  finishedAt: string | null
-  durationMs: number | null
-}
-
 export function currentRunStep(run: GraphRunStatus, steps: readonly GraphStep[]): GraphStep | undefined {
   return steps.find(step => step.ordinal === run.visit && step.node_id === run.node_id)
 }
 
-function timestamp(value: string | null | undefined): number | null {
-  if (!value) return null
-  const parsed = Date.parse(value)
-  return Number.isFinite(parsed) ? parsed : null
-}
-
-/** Recorded wall-clock bounds only; an active run has no finish yet. */
-export function runTiming(run: GraphRunStatus, steps: readonly GraphStep[]): RunTiming {
-  let started: { at: string; ms: number } | null = null
-  let updated: { at: string; ms: number } | null = null
-  for (const step of steps) {
-    const start = timestamp(step.started_at)
-    if (start !== null && (!started || start < started.ms)) started = { at: step.started_at, ms: start }
-    for (const at of [step.updated_at, step.started_at]) {
-      const ms = timestamp(at)
-      if (ms !== null && (!updated || ms > updated.ms)) updated = { at: at as string, ms }
-    }
-  }
-  const evaluated = timestamp(run.result?.evaluated_at)
-  if (evaluated !== null && run.result && (!updated || evaluated > updated.ms)) {
-    updated = { at: run.result.evaluated_at, ms: evaluated }
-  }
-  const finished = run.state === "active" ? null : updated
-  return {
-    startedAt: started?.at ?? null,
-    finishedAt: finished?.at ?? null,
-    durationMs: started && finished && finished.ms >= started.ms ? finished.ms - started.ms : null,
-  }
+/** One compact localized duration; native subsecond measurements stay visible. */
+export function formatDuration(milliseconds: number): string {
+  if (!Number.isFinite(milliseconds)) return ""
+  const seconds = Math.max(0, milliseconds) / 1000
+  const unit = (value: number, name: "minute" | "second", digits?: number) =>
+    formatNumber(value, {
+      style: "unit", unit: name, unitDisplay: "narrow",
+      ...(digits === undefined ? {} : { maximumFractionDigits: digits }),
+    })
+  if (seconds < 60) return unit(seconds, "second", 3)
+  const whole = Math.floor(seconds)
+  return `${unit(Math.floor(whole / 60), "minute")} ${unit(whole % 60, "second")}`
 }
 
 /** The one honest next action for a recorded step, never a new execution. */
 export type StepAction = "answer" | "stop" | "none"
 
 export function stepAction(step: Pick<GraphStep, "wait">, pending: boolean): StepAction {
-  if (step.wait && (step.wait.mode === "question" || step.wait.mode === "approval")) return "answer"
-  return pending ? "stop" : "none"
+  if (!pending) return "none"
+  if (isPendingWait(step.wait) && (step.wait?.mode === "question" || step.wait?.mode === "approval")) return "answer"
+  return "stop"
 }
 
 /** Prefer a recorded result, then the current or last recorded step. */

@@ -7,8 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 from cryptography.fernet import Fernet
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from sqlalchemy import func, select
 
 from taskonaut.agent_graph_contracts import (
     AgentEdge,
@@ -25,12 +27,14 @@ from taskonaut.inference_routes import InferenceRoute
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.models import Base, Connection, Event, Session, Turn, User
 from taskonaut.product_automation_models import ProductAutomationOccurrence
+from taskonaut.product_lifecycle import ProductRoleMiddleware
 from taskonaut.runner_capacity import _resources
 from taskonaut.runner_contracts import (
     PreparedRunnerSlot,
     RunnerBinding,
     RunnerScope,
 )
+from taskonaut.runner_probe import RUNNER_PROBE_PATH, RemoteRunnerProbe, remote_probe_for_role, runner_probe_routes
 from taskonaut.security import Security
 from taskonaut.settings import Settings
 
@@ -45,6 +49,17 @@ def slot() -> PreparedRunnerSlot:
         helpers_sha256=HELPERS, shell_url="http://runner.internal",
         projects_id="projects", downloads_id="downloads", home_id="home", journal_id="journal",
     )
+
+
+def runner_control_fixture(directory: Path) -> Path:
+    token = directory / "runner-token"
+    token.write_text("test-runner-token\n")
+    return token
+
+
+def configure_shell_admission(settings: Settings) -> None:
+    settings.runner_identity_token_file = runner_control_fixture(settings.data_dir)
+    settings.runner_capacity = [slot()]
 
 
 def binding(scope: RunnerScope) -> RunnerBinding:
@@ -82,8 +97,7 @@ class CapabilityAdmissionTests(unittest.IsolatedAsyncioTestCase):
         assert ProductAutomationOccurrence.__table__ is not None
         self.directory = tempfile.TemporaryDirectory(prefix="graph-capability-")
         self.addCleanup(self.directory.cleanup)
-        self.token = Path(self.directory.name) / "runner-token"
-        self.token.write_text("test-runner-token\n")
+        self.token = runner_control_fixture(Path(self.directory.name))
         self.security = Security(Fernet.generate_key())
         self.grant = Grant(id="grant", kind="gitlab", revision=1, credential="sealed")
         self.workspace_key = RunScope(
@@ -293,6 +307,59 @@ class CapabilityAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((report.runner.identity.image, report.runner.identity.storage_id), (IMAGE, "store"))
         self.assertTrue(report.capabilities[0].admissible)
 
+    async def test_split_role_seals_worker_runner_capability_without_a_visible_turn(self):
+        worker = Database(self.settings(capacity=(slot(),)), self.security)
+        self.addAsyncCleanup(worker.engine.dispose)
+        async with worker.engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        secret = Fernet.generate_key().decode()
+        app = FastAPI()
+        app.include_router(runner_probe_routes(worker, "installation", secret))
+        wire = httpx.ASGITransport(app=app)
+        self.assertNotIn(RUNNER_PROBE_PATH, app.openapi()["paths"])
+        async with httpx.AsyncClient(transport=wire, base_url="http://worker") as client:
+            self.assertEqual((await client.post(RUNNER_PROBE_PATH)).status_code, 403)
+        edge = ProductRoleMiddleware(app, SimpleNamespace(role="api", healthy=True, headers=dict))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=edge), base_url="http://api") as client:
+            self.assertEqual((await client.post(RUNNER_PROBE_PATH)).status_code, 404)
+        for role in ("api", "coordinator"):
+            caller = await self.database()
+            caller.settings.runner_identity_token_file = None
+            caller.graphs.remote_runner_probe = remote_probe_for_role(role, "installation", secret, transport=wire)
+            with patch.object(
+                caller.graphs, "builtin_snapshot",
+                return_value=(SimpleNamespace(name="shell"), "owner", "e" * 64),
+            ):
+                report = await self.admit(caller, tool_graph((BuiltinToolRef(name="shell", required=True),)))
+            self.assertTrue(report.capabilities[0].admissible)
+            assert report.runner is not None
+            self.assertEqual(report.runner.identity, slot().identity_for(self.scope).identity)
+            self.assertEqual(report.runner.modes, ("shell",))
+            async with caller.sessions() as db:
+                self.assertEqual(await caller.graphs.capability_report(db, "turn"), report)
+        async with worker.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), 0)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Event)), 0)
+        wrong = RemoteRunnerProbe("other-installation", secret, transport=wire)
+        refused = await wrong.capability(
+            "session", self.scope, modes=("shell",), required=False, workspace=None, workspace_scope=None,
+        )
+        self.assertFalse(refused.admissible)
+        self.assertEqual(refused.reason, "runner_unavailable")
+        self.assertIsNone(refused.identity)
+
+    async def test_worker_probe_rejects_a_response_for_another_request(self):
+        transport = httpx.MockTransport(lambda _request: httpx.Response(200, json={
+            "proof_sha256": "0" * 64,
+            "admission": {"required": False, "admissible": False, "modes": ["shell"], "reason": "runner_unavailable"},
+        }))
+        probe = RemoteRunnerProbe("installation", Fernet.generate_key().decode(), transport=transport)
+        with self.assertRaises(HTTPException) as caught:
+            await probe.capability(
+                "session", self.scope, modes=("shell",), required=False, workspace=None, workspace_scope=None,
+            )
+        self.assertEqual(caught.exception.status_code, 503)
+
     async def test_optional_unavailable_runner_stays_optional(self):
         database = await self.database()
         with patch.object(
@@ -306,7 +373,10 @@ class CapabilityAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(report.runner.required)
         self.assertFalse(report.runner.admissible)
         self.assertEqual(report.capabilities[0].reason, "runner_unavailable")
-        self.assertEqual(report.blocked_operations, ())
+        self.assertEqual(report.blocked_operations, ("shell",))
+        async with database.sessions() as db:
+            retained = await database.graphs.capability_report(db, "turn")
+        self.assertEqual(retained, report)
 
     async def test_required_desktop_mode_is_refused_when_unsupported(self):
         database = await self.database(capacity=(slot(),))

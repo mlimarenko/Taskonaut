@@ -27,7 +27,7 @@ from taskonaut.product_automations import Mutation, ProductAutomationService
 from taskonaut.product_identity import ProductGrant
 from taskonaut.runner_contracts import RunnerIdentity, RunnerScope
 from taskonaut.settings_api import routes
-from taskonaut.settings_models import SettingAutomation
+from taskonaut.settings_models import SettingAutomation, SettingAutomationRun
 
 
 def graph(node):
@@ -214,6 +214,49 @@ class AutomationRootTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(row.model, expected_model)
                         self.assertTrue(row.paused)
                     self.assertEqual(edited.json()["graph_configuration"], configuration)
+
+    async def test_settings_enable_refuses_existing_mode_without_changing_saved_intent(self):
+        resolved = graph(roots()[0])
+        self.resolve.return_value = (None, resolved, resolved.entry_node_id)
+        temporal = SimpleNamespace(create_schedule=AsyncMock(), get_schedule_handle=lambda _: None)
+        self.runtime.connect = AsyncMock(return_value=temporal)
+        configuration = '{"graph":{"id":"schedule","revision":1},"selection":null}'
+        async with self.sessions.begin() as db:
+            db.add(SettingAutomation(
+                id="saved-schedule", owner_id=self.actor.id, owner_auth_version=self.actor.auth_version,
+                session_id=self.session.id, name="Synthetic schedule", prompt="Synthetic instructions",
+                model="selected", interval_minutes=5, paused=True, state="ready", revision=3,
+                graph_configuration=configuration,
+            ))
+            await db.flush()
+            db.add(SettingAutomationRun(
+                id="saved-occurrence", automation_id="saved-schedule", request="Synthetic receipt", status="denied",
+            ))
+
+        async def saved_rows():
+            async with self.sessions() as db:
+                return [
+                    (await db.execute(select(model.__table__))).mappings().one()
+                    for model in (SettingAutomation, SettingAutomationRun)
+                ]
+
+        before = await saved_rows()
+        path = "/api/settings/automations/saved-schedule"
+        body = {"paused": False, "expected_revision": 3}
+        with patch.object(self.runtime, "product_identity", object()):
+            denied = await self.client.patch(path, json=body)
+        self.assertEqual(denied.status_code, 409, denied.text)
+        self.runtime.connect.assert_not_awaited()
+        self.assertEqual(await saved_rows(), before)
+        self.resolve.assert_not_awaited()
+
+        enabled = await self.client.patch(path, json=body)
+        self.assertEqual(enabled.status_code, 200, enabled.text)
+        self.assertEqual((enabled.json()["paused"], enabled.json()["revision"], enabled.json()["state"]),
+                         (False, 4, "ready"))
+        temporal.create_schedule.assert_awaited_once()
+        self.assertFalse(temporal.create_schedule.await_args.args[1].state.paused)
+        self.assertEqual((await saved_rows())[1], before[1])
 
     def test_saved_selection_source_requires_the_exact_saved_edit(self):
         def saved(model, revision=1):

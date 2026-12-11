@@ -3,7 +3,7 @@ import test from "node:test"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import type { Turn } from "./conversation-state"
-import { setLocale, t, inferenceOverloadMessage, inferenceRateLimitMessage } from "./i18n.ts"
+import { setLocale, t, inferenceNonTextInputMessage, inferenceOverloadMessage, inferenceRateLimitMessage } from "./i18n.ts"
 import { failedTurnsByRoot, newestFailedTurn, SaveWarningNotice, TurnFailure } from "./turn-failure"
 
 const preservation = "Work stopped before its conversation state could be saved. Saved downloads remain available."
@@ -83,6 +83,17 @@ test("known gateway notices keep their own safe next step without capacity claim
     assert.doesNotMatch(visible, /one slot|concurrency|at capacity/iu)
     assert.doesNotMatch(visible, /produced no model response|no automatic retry|are retained|wait before/iu)
     assert.doesNotMatch(visible, /<button/iu)
+  }
+})
+
+test("non-text refusal is visible in both languages without opening details", () => {
+  for (const locale of ["en", "ru"] as const) {
+    setLocale(locale)
+    const markup = renderToStaticMarkup(<TurnFailure sessionId="session-1"
+      turn={failedTurn({ error: inferenceNonTextInputMessage })} canInspect={false} onDenied={() => {}} />)
+    assert.ok(visibleText(markup).includes(t("workspace.turnFailureNonTextInput")))
+    assert.ok(visibleText(markup).includes(t("workspace.turnFailureNonTextInputGuidance")))
+    assert.equal(visibleText(markup).includes(t("workspace.turnFailureGuidance")), false)
   }
 })
 

@@ -19,12 +19,11 @@ LiteLLM-совместимый inference endpoint.
 curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/master/server/deploy/docker/install.sh | sh
 ```
 
-Скрипт по умолчанию ставит latest. Для конкретной версии используйте
-соответствующий tag и `--version`:
+Начиная с этого выпуска, тег в URL выбирает версию для установки:
 
 ```sh
-VERSION=0.0.6
-curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh -s -- --version "${VERSION}"
+VERSION=0.0.7
+curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh
 ```
 
 Или соберите из checkout:

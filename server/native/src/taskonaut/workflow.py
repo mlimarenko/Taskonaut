@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -139,6 +139,7 @@ FRONTIER = {
 MAX_CONCURRENT_ROOT_VISITS = 16
 ROOT_VISIT_PATCH = "taskonaut-root-visits-v1"
 SUBWORKFLOW_CHILD_FAILURE_PATCH = "taskonaut-subworkflow-child-failure-v1"
+PUBLIC_STREAM_LIFETIME_PATCH = "taskonaut-turn-public-stream-lifetime-v1"
 
 
 def _decode_history_handoff(value: HistoryHandoff | None) -> HistoryHandoff | None:
@@ -221,6 +222,8 @@ class TurnWorkflow(PydanticAIWorkflow):
             prior_state=handoff.stream_state if handoff else None,
             drain_timeout=timedelta(seconds=1),
         )
+        self.stream_lives_with_execution = False
+        self.event_handlers_settled = False
         self.agent_run: AgentRun[RunScope, str | NodeResult | DeferredToolRequests] | None = None
         self.scope: RunScope | None = None
         self.pending_agent_mail: list[int] = list(handoff.pending_agent_mail) if handoff else []
@@ -229,6 +232,7 @@ class TurnWorkflow(PydanticAIWorkflow):
         self.mail_closing = False
         self.finished = False
         self.steered: set[str] = set(handoff.steered) if handoff else set()
+        self.steering_handlers: set[str] = set()
         self.pending_steering: list[str] = list(handoff.pending_steering) if handoff else []
         self.handing_off = False
         self.maintenance_notice = 0
@@ -424,15 +428,23 @@ class TurnWorkflow(PydanticAIWorkflow):
                 )
 
     @asynccontextmanager
-    async def agent_mail_lifetime(self) -> AsyncIterator[None]:
-        try:
-            yield
-        finally:
-            # AgentEventStream.close waits for every signal handler, including
-            # mail. Close delivery before that outer context exits, even when
-            # agent startup or cancellation raises before self.finished is set.
-            # Legacy histories ignore this state through DELIVERY_VERSION.
-            self.mail_closing = True
+    async def agent_visit_lifetime(self) -> AsyncIterator[None]:
+        # Replay older histories with the original SDK close at each visit.
+        async with (nullcontext() if self.stream_lives_with_execution else self.events):
+            try:
+                yield
+            except BaseException:
+                if self.stream_lives_with_execution:
+                    self.finished = True
+                raise
+            finally:
+                self.mail_closing = True
+                if self.stream_lives_with_execution:
+                    # Settle inputs before the next agent takes over, without
+                    # detaching the readers of the current Temporal execution.
+                    await workflow.wait_condition(
+                        lambda: not self.mail_handlers and not self.steering_handlers,
+                    )
 
     async def settle_event_handlers(self) -> None:
         """Release read-only stream polls before waiting for every handler.
@@ -444,6 +456,7 @@ class TurnWorkflow(PydanticAIWorkflow):
         """
         self.events.stream.detach_pollers()
         await workflow.wait_condition(workflow.all_handlers_finished)
+        self.event_handlers_settled = True
 
     @workflow.signal
     async def steer(self, turn_id: str) -> None:
@@ -454,6 +467,13 @@ class TurnWorkflow(PydanticAIWorkflow):
         if self.handing_off:
             return
         self.steered.add(turn_id)
+        self.steering_handlers.add(turn_id)
+        try:
+            await self.settle_steering_input(turn_id)
+        finally:
+            self.steering_handlers.discard(turn_id)
+
+    async def settle_steering_input(self, turn_id: str) -> None:
         try:
             value = await workflow.execute_activity(
                 "taskonaut_prepare_steering_v1",
@@ -494,6 +514,20 @@ class TurnWorkflow(PydanticAIWorkflow):
     async def run(
         self, turn_id: str, handoff: HistoryHandoff | None = None,
         invocation: str | None = None, root_visit: int | None = None,
+    ) -> dict:
+        self.stream_lives_with_execution = workflow.patched(PUBLIC_STREAM_LIFETIME_PATCH)
+        try:
+            return await self._run_turn(turn_id, handoff, invocation, root_visit)
+        finally:
+            # Normal settlement and continue-as-new already drain their
+            # readers before saving the answer or taking the handoff snapshot.
+            if self.stream_lives_with_execution and not self.event_handlers_settled:
+                self.finished = True
+                await self.settle_event_handlers()
+
+    async def _run_turn(
+        self, turn_id: str, handoff: HistoryHandoff | None,
+        invocation: str | None, root_visit: int | None,
     ) -> dict:
         handoff = _decode_history_handoff(handoff)
         if root_visit is None:
@@ -649,8 +683,7 @@ class TurnWorkflow(PydanticAIWorkflow):
             if node_prompt is not None and prepared.guidance_input_id:
                 node_prompt = identified_prompt(node_prompt, prepared.guidance_input_id, turn_id)
             async with (
-                self.events,
-                self.agent_mail_lifetime(),
+                self.agent_visit_lifetime(),
                 public_event_sink(self.events.stream),
                 (runtime.acceptance_agent if prepared.scope.acceptance_review_id else runtime.agent).iter(
                     node_prompt,

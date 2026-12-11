@@ -8,44 +8,43 @@ fail() { printf '%s\n' "$1" >&2; exit 1; }
 usage() {
     printf '%s\n' \
         'Usage: sh install.sh [options]' \
-        '  --version VERSION        Release version without the v prefix (default: latest)' \
         '  --gateway-url URL        Model gateway URL including /v1' \
         '  --gateway-key KEY        Model gateway API key' \
         '  --model ALIAS            Default model alias' \
         '  --public-url URL         Public origin (default: http://127.0.0.1:8787)' \
         '  --directory PATH         Bundle directory (default: taskonaut-docker)' \
-        '  --bundle-url URL         Bundle download URL' \
         '  --bundle-sha256 SHA      Expected bundle SHA-256' \
         '' \
-        'Environment: TASKONAUT_RELEASE_BASE_URL, TASKONAUT_BUNDLE_URL,' \
+        'Use the installer from the release tag you want to install.' \
+        'Environment: TASKONAUT_RELEASE_BASE_URL,' \
         'TASKONAUT_BUNDLE_SHA256. Credentials are never written to the terminal.'
 }
 
-version=latest
+# The public snapshot inserts its version before publishing the branch and tag.
+version='0.0.7'
 gateway_url=
 gateway_key=
 model=
 public_url=http://127.0.0.1:8787
 directory=taskonaut-docker
-bundle_url=${TASKONAUT_BUNDLE_URL:-}
 bundle_sha256=${TASKONAUT_BUNDLE_SHA256:-}
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --version) version=${2:-}; shift 2 ;;
         --gateway-url) gateway_url=${2:-}; shift 2 ;;
         --gateway-key) gateway_key=${2:-}; shift 2 ;;
         --model) model=${2:-}; shift 2 ;;
         --public-url) public_url=${2:-}; shift 2 ;;
         --directory) directory=${2:-}; shift 2 ;;
-        --bundle-url) bundle_url=${2:-}; shift 2 ;;
         --bundle-sha256) bundle_sha256=${2:-}; shift 2 ;;
         --help|-h) usage; exit 0 ;;
         *) usage; exit 1 ;;
     esac
 done
+case "$version" in
+    ''|*[!0-9.]*) fail 'Download install.sh from a published Taskonaut release.' ;;
+esac
 command -v curl >/dev/null 2>&1 || fail 'Install curl to download the release bundle.'
 command -v tar >/dev/null 2>&1 || fail 'Install tar to extract the release bundle.'
-[ -n "$version" ] || fail 'Select a release version.'
 [ -e "$directory" ] && fail "Refusing to overwrite $directory. Remove it or choose --directory."
 
 ask() {
@@ -76,13 +75,7 @@ ask_secret() {
 [ -n "$model" ] || fail 'The default model alias is required.'
 
 base=${TASKONAUT_RELEASE_BASE_URL:-https://github.com/mlimarenko/taskonaut/releases}
-if [ -z "$bundle_url" ]; then
-    if [ "$version" = latest ]; then
-        bundle_url=$base/latest/download/taskonaut-docker.tar.gz
-    else
-        bundle_url=$base/download/v$version/taskonaut-docker.tar.gz
-    fi
-fi
+bundle_url=$base/download/v$version/taskonaut-docker.tar.gz
 work=$(mktemp -d "${TMPDIR:-/tmp}/taskonaut-install.XXXXXX") || fail 'Could not create a temporary directory.'
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 curl -fsSL "$bundle_url" -o "$work/taskonaut-docker.tar.gz" || fail 'The release bundle could not be downloaded.'
@@ -99,7 +92,7 @@ actual=$(sha256sum "$work/taskonaut-docker.tar.gz" | awk '{print $1}')
 tar xzf "$work/taskonaut-docker.tar.gz" -C "$work" taskonaut-docker || fail 'The release bundle could not be extracted.'
 mv "$work/taskonaut-docker" "$directory" || fail 'The release bundle could not be placed in the selected directory.'
 
-printf '%s\n' "Starting Taskonaut from $directory. The model gateway remains external."
+printf '%s\n' "Starting Taskonaut $version from $directory. The model gateway remains external."
 TASKONAUT_BUNDLED_SERVICES=true \
 TASKONAUT_TEMPORAL_MODE=bundled \
 TASKONAUT_PUBLIC_URL="$public_url" \

@@ -27,13 +27,9 @@ Install the latest release:
 curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/master/server/deploy/docker/install.sh | sh
 ```
 
-The script defaults to the latest release and starts bundled PostgreSQL, S3 and
-Temporal. To pin a version, use the matching tag and `--version`:
-
-```sh
-VERSION=0.0.6
-curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh -s -- --version "${VERSION}"
-```
+The installer starts Taskonaut with PostgreSQL, S3-compatible storage and
+Temporal. To select a version, use its tag in the installer URL as shown in the
+[Quick Start](https://github.com/mlimarenko/taskonaut/blob/master/docs/en/QUICKSTART.md#docker).
 
 To use existing services, build from a checkout using the instructions below, or
 extract a release bundle. Its `.env.example` selects the release image by tag.

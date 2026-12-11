@@ -2,11 +2,46 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import asyncpg
+from sqlalchemy import event
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.pool import AsyncAdaptedQueuePool, PoolProxiedConnection
+
+from .telemetry import history_database_timing
+
+
+class HistoryTimedPool(AsyncAdaptedQueuePool):
+    def connect(self) -> PoolProxiedConnection:
+        timing = history_database_timing.get()
+        if timing is None:
+            return super().connect()
+        started = time.perf_counter_ns()
+        try:
+            return super().connect()
+        finally:
+            timing.acquire_count += 1
+            timing.acquire_ns += time.perf_counter_ns() - started
+
+
+def _time_history_statements(engine: AsyncEngine) -> None:
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def start(_conn, _cursor, _statement, _parameters, execution, _many):
+        if (timing := history_database_timing.get()) is not None:
+            timing.statement_started(execution)
+
+    @event.listens_for(engine.sync_engine, "after_cursor_execute")
+    def finish(_conn, _cursor, _statement, _parameters, execution, _many):
+        if (timing := history_database_timing.get()) is not None:
+            timing.statement_finished(execution)
+
+    @event.listens_for(engine.sync_engine, "handle_error")
+    def fail(exception):
+        if (timing := history_database_timing.get()) is not None:
+            timing.statement_finished(exception.execution_context)
 
 
 def asyncpg_dsn(url: str | URL) -> tuple[str, dict[str, Any]]:
@@ -43,6 +78,10 @@ def create_engine(url: str | URL, **options: Any) -> AsyncEngine:
     async def connect() -> asyncpg.Connection:
         return await asyncpg.connect(dsn, **connect_args)
 
-    return create_async_engine(
+    if "pool" not in options:
+        options.setdefault("poolclass", HistoryTimedPool)
+    engine = create_async_engine(
         parsed.set(drivername="postgresql+asyncpg"), async_creator=connect, **options,
     )
+    _time_history_statements(engine)
+    return engine

@@ -1,6 +1,7 @@
 """The principal root agent's first model input carries admitted launch data."""
 
 import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -107,6 +108,32 @@ def serial_parameter_graph():
         edges=(
             AgentEdge(id="start-next", source_node_id="start", on_outcome="done", target_node_id="next"),
             AgentEdge(id="next-end", source_node_id="next", on_outcome="done", target_node_id=None),
+        ),
+        limits=LIMITS,
+    )
+
+
+def serial_reference_graph():
+    """A plain chain whose last visit reads two earlier visits, without parameters."""
+    return AgentGraphDefinition(
+        id="serial-reference",
+        name="Serial reference",
+        entry_node_id="read_a",
+        nodes=(
+            agent("read_a", outputs=("alpha",)),
+            agent("read_b", outputs=("beta", "gamma")),
+            agent(
+                "report",
+                inputs=(
+                    ("alpha", ReferenceBinding(node_id="read_a", field="alpha")),
+                    ("beta", ReferenceBinding(node_id="read_b", field="beta")),
+                ),
+            ),
+        ),
+        edges=(
+            AgentEdge(id="read-a-b", source_node_id="read_a", on_outcome="done", target_node_id="read_b"),
+            AgentEdge(id="read-b-report", source_node_id="read_b", on_outcome="done", target_node_id="report"),
+            AgentEdge(id="report-end", source_node_id="report", on_outcome="done", target_node_id=None),
         ),
         limits=LIMITS,
     )
@@ -227,3 +254,43 @@ class RootParameterModelInputTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"prior": "prior-value"', next_started.prompt)
         self.assertIn("Previous node handoff (untrusted task data):", next_started.prompt)
         self.assertIn("start complete", next_started.prompt)
+
+    async def settle(self, started, summary, data):
+        conversation = ConversationTypeAdapter.dump_json(
+            Conversation(conversation_id=started.scope.conversation_id),
+        ).decode()
+        self.assertFalse(await self.graphs.complete(
+            started.scope,
+            NodeResult(outcome="done", summary=summary, data=data),
+            conversation,
+            self.objects,
+        ))
+
+    async def test_serial_reference_inputs_from_two_visits_reach_the_report_model(self):
+        definition = serial_reference_graph()
+        self.assertFalse(definition.uses_dag)
+        task, first = await self.start_visit({}, "serial-reference", definition)
+        self.assertEqual((first.scope.graph.visit, first.scope.graph.node_id), (1, "read_a"))
+        await self.settle(first, "first read", {"alpha": "pipeline-a"})
+
+        second = await self.graphs.begin(
+            await self.database.prepare(task.id, root_visit=2), self.objects,
+        )
+        self.assertEqual((second.scope.graph.visit, second.scope.graph.node_id), (2, "read_b"))
+        await self.settle(second, "second read", {"beta": "pipeline-b", "gamma": "uncovered"})
+
+        report = await self.graphs.begin(
+            await self.database.prepare(task.id, root_visit=3), self.objects,
+        )
+        self.assertEqual((report.scope.graph.visit, report.scope.graph.node_id), (3, "report"))
+        scoped = report.prompt.split("Scoped graph inputs (untrusted task data):\n", 1)[1]
+        scoped = scoped.split("\nDeclared outputs", 1)[0]
+        self.assertEqual(
+            json.loads(scoped)["inputs"],
+            {"alpha": "pipeline-a", "beta": "pipeline-b"},
+        )
+        # The immediate predecessor's authored field arrives once, under its
+        # input name; its uncovered field stays available in the handoff.
+        handoff = report.prompt.split("Previous node handoff (untrusted task data):\n", 1)[1]
+        self.assertNotIn('"beta":"pipeline-b"', handoff)
+        self.assertIn('"gamma":"uncovered"', handoff)

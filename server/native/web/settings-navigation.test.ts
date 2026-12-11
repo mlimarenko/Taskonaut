@@ -25,19 +25,20 @@ test("a page value keeps its section, alias and trailing graph id", () => {
 test("visibility follows role without hiding direct links", () => {
   const ids = (role: string) => visibleSettingsSections(role).map(section => section.id)
   assert.deepEqual(ids("admin"), SETTINGS_SECTIONS.map(section => section.id))
-  assert.deepEqual(ids("member"), ["general", "appearance", "connections", "secrets", "skills", "automations"])
-  assert.deepEqual(settingsNavigation("member").map(group => group.group.id), ["Workspace", "Knowledge"])
+  assert.deepEqual(ids("member"), ["connections", "general", "appearance", "secrets", "skills", "automations"])
+  assert.deepEqual(settingsNavigation("member").map(group => group.group.id), ["Workspace", "Agent"])
   assert.deepEqual(settingsNavigation("admin").map(group => group.group.id), SETTINGS_GROUPS.map(group => group.id))
   assert.deepEqual(settingsNavigation("admin").map(group => [group.group.id, group.sections.map(section => section.id)]), [
-    ["Workspace", ["general", "appearance", "connections", "secrets"]],
+    ["Workspace", ["connections", "general", "appearance", "secrets"]],
+    ["Agent", ["skills", "automations"]],
     ["Access", ["users", "authentication"]],
-    ["Knowledge", ["skills", "automations"]],
     ["Reports", ["performance", "usage"]],
   ])
-  assert.deepEqual(visibleSettingsSections("admin").filter(section => section.primary).map(section => section.id), ["connections"])
   // The graph editor is the Processes main section, not a duplicate Settings entry.
   assert.equal(settingsNavigation("admin").flatMap(group => group.sections).some(section => section.id === "agent-graphs"), false)
   assert.equal(settingsPageTarget("agent-graphs").section?.id, "agent-graphs")
+  assert.equal(settingsSectionRoute("skills"), "settings/skills")
+  assert.equal(settingsSectionRoute("automations"), "settings/automations")
 })
 
 test("connection views keep only shared accounts and input channels", () => {

@@ -116,8 +116,10 @@ sure the dump still mounts it, or its types silently disappear.
 
 `native/web/api-client.ts` points the generated client at `sendJson()` in
 `native/web/api.ts`, the same transport as legacy `api<T>`: CSRF headers, a
-single attempt (never replay a write), `ApiError` with friendly messages, and
-the `taskonaut:signed-out` event on 401. Change transport behavior there, once.
+single attempt (never replay a write), `ApiError` with friendly messages, and a
+same-origin `/api/me` authority check on 401/403 before the canonical
+`taskonaut:signed-out` or `taskonaut:access-changed` signal. Change transport
+behavior there, once.
 
 Generated SDK functions **throw `ApiError`** and resolve to `{ data, request,
 response }`:

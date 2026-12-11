@@ -375,8 +375,11 @@ class ProtocolTest(unittest.TestCase):
         os.chown(workspace, 10000, 10000)
         self.runtime = Runtime(identity(), "shell", Path(self.tmp.name), workspace)
         pidfile = workspace / "pids"
-        script = ("import os,subprocess,time; child=subprocess.Popen(['/bin/sleep','30']); "
-                  f"open({str(pidfile)!r},'w').write(f'{{os.getpid()}} {{child.pid}}'); time.sleep(30)")
+        script = ("import os,subprocess,time; from pathlib import Path; "
+                  "child=subprocess.Popen(['/bin/sleep','30']); "
+                  f"pending=Path({str(pidfile.with_suffix('.tmp'))!r}); "
+                  "pending.write_text(f'{os.getpid()} {child.pid}'); "
+                  f"pending.replace({str(pidfile)!r}); time.sleep(30)")
         request = {"id": "e" * 32, "identity": identity().model_dump(), "mode": "shell"}
         self.runtime.dispatch("/command", {**request, "command": ["/usr/bin/python3", "-c", script], "timeout": 60})
         deadline = time.monotonic() + 5

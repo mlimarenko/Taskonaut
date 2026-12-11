@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 
 from taskonaut.database import Database
 from taskonaut.delegation_models import DelegatedSession
+from taskonaut.links import session_url
 from taskonaut.models import (
     STANDALONE_SLACK_INSTANCE,
     Delivery,
@@ -29,7 +30,6 @@ from taskonaut.settings import Settings
 from taskonaut.slack import admit_one, stage_deliveries
 from taskonaut.slack_commands import SlackCommand
 from taskonaut.slack_control import control_turn
-from taskonaut.slack_messages import session_url
 from taskonaut.swarm_models import SwarmMember
 from taskonaut.task_state import read, text
 

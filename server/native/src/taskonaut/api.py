@@ -102,6 +102,7 @@ from .product_identity import ProductAuthorityBusy
 from .product_requester import answer_actor, can_answer
 from .pull_requests import routes as pull_request_routes
 from .release_monitor import ReleaseMonitor
+from .runner_probe import RUNNER_PROBE_PATH, runner_probe_routes
 from .runtime import Runtime
 from .security import check_password
 from .settings import Settings
@@ -110,7 +111,7 @@ from .sidebar import folders_for, lock_sidebar
 from .sidebar import routes as sidebar_routes
 from .slack import dispatcher as slack_dispatcher
 from .slack import routes as slack_routes
-from .telemetry import RequestTracing, runtime_role
+from .telemetry import RequestTracing, history_phase, runtime_role
 from .worker import dispatcher, reconcile_workflows
 from .workflow_stop import cancel_stopped
 from .workspace import routes as workspace_routes
@@ -254,6 +255,10 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         )
 
     async def actor(request: Request) -> User:
+        with history_phase(request.scope, "actor", owned_tracer=runtime.database.tracer):
+            return await authenticated_actor(request)
+
+    async def authenticated_actor(request: Request) -> User:
         if runtime.product_identity is not None:
             principal = await runtime.product_identity.authenticate(
                 request, mutation=request.method not in {"GET", "HEAD", "OPTIONS"},
@@ -312,6 +317,10 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     if runtime.product is not None:
         from .product_auth import routes as product_auth_routes
         app.include_router(product_auth_routes(runtime, actor))
+        if runtime.product_config is not None and runtime.product_config.role == "worker":
+            app.include_router(runner_probe_routes(
+                runtime.database, runtime.settings.installation_id, runtime.product.settings.session_secret,
+            ))
     if runtime.product_connections is not None:
         from .product_connections import routes as product_connection_routes
         app.include_router(product_connection_routes(runtime.product_connections))
@@ -325,7 +334,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         app.include_router(product_inference_routes(runtime.product_inference))
     if runtime.product_skill_catalog is not None:
         from .product_skill_catalog import routes as product_skill_routes
-        app.include_router(product_skill_routes(runtime.product_skill_catalog))
+        app.include_router(product_skill_routes(runtime.product_skill_catalog, runtime.database))
     if runtime.product_billing is not None:
         from .product_billing_routes import routes as product_billing_routes
         app.include_router(product_billing_routes(runtime.product_billing, runtime=runtime))
@@ -373,7 +382,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             if origin and origin.rstrip("/") != expected:
                 return Response("Origin is not allowed.", status_code=403)
         if runtime.product is not None and (
-            request.url.path not in {"/health", "/healthz"}
+            request.url.path not in {"/health", "/healthz", RUNNER_PROBE_PATH}
             and not request.url.path.startswith(("/hooks/", "/broker/native/"))
         ):
             from .product_access import access_session
@@ -1010,6 +1019,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             ).values(status="stopped", finished_at=now()).returning(Turn.id))
             if changed is None:
                 raise HTTPException(409, "The message was already admitted. Stop the active turn instead.")
+            await runtime.database.graphs.settle_cancelled_queued(db, [changed])
         return QueuedTurnCancelResult(cancelled=True)
 
     @app.post("/api/sessions/{session_id}/stop", status_code=202, operation_id="stopSession")

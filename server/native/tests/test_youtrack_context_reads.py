@@ -9,6 +9,8 @@ from app.connector_errors import ConnectorError
 from app.context_contracts import ContextRequirements
 from app.youtrack_tools import YouTrack, source_capture
 
+from taskonaut.agent_graph_predicates import validate_json_value
+
 INSTANCE = "11111111-1111-1111-1111-111111111111"
 
 
@@ -64,6 +66,7 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
     async def test_requested_fields_and_links_are_bounded_and_redacted(self):
         result = await adapter_call(self.adapter, 'youtrack_issue_read', {'issue_id': 'ABC-2', 'custom_fields': ['Owner'],
                                                                 'link_depth': 1, 'page_size': 5})
+        validate_json_value(result)
         self.assertTrue(result['complete'])
         self.assertEqual(result['issue']['customFields'][0]['name'], 'Owner')
         self.assertEqual(result['links'][0]['issue']['id'], '1-3')

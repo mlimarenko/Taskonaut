@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from cryptography.fernet import Fernet
+from fastapi import HTTPException
 from pydantic_ai import Conversation, ConversationTypeAdapter, ToolDefinition
 from pydantic_ai.models.test import TestModel
 from sqlalchemy import select
@@ -43,7 +44,12 @@ from taskonaut.agent_graph_contracts import (
 )
 from taskonaut.agent_graph_evidence_tools import EVIDENCE_TOOL, EvidenceGateCapability
 from taskonaut.agent_graph_instance import LaunchInputs, admitted_parameters, record_inputs
-from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphRun, AgentGraphVisit
+from taskonaut.agent_graph_models import (
+    AgentGraphAdmission,
+    AgentGraphDefault,
+    AgentGraphRun,
+    AgentGraphVisit,
+)
 from taskonaut.agent_graph_runtime import permits
 from taskonaut.contracts import RunScope
 from taskonaut.database import Database
@@ -219,6 +225,12 @@ def parallel_rework_graph(*, overlap=False):
 
 class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
     async def test_return_from_rejected_delivery_starts_one_private_api_entry(self):
+        await self.check_delivery_return(deterministic_entry=False)
+
+    async def test_delivery_return_does_not_apply_the_product_run_connection_check(self):
+        await self.check_delivery_return(deterministic_entry=True)
+
+    async def check_delivery_return(self, *, deterministic_entry: bool):
         from fastapi import HTTPException
 
         from taskonaut.acceptance_service import AcceptanceSummary
@@ -239,9 +251,22 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
         route = next(node for node in returning["nodes"] if node["id"] == "route")
         route["predicate"] = "step == 'author'"
         route["inputs"] = {"step": {"kind": "input", "key": "return_to"}}
+        api_entry = "route"
+        if deterministic_entry:
+            api_entry = "return_project"
+            returning["nodes"].append({
+                "id": api_entry, "label": "Read project", "kind": "deterministic",
+                "operation": "gitlab_project", "grant_id": "gitlab-grant",
+                "inputs": {"project_id": {"kind": "literal", "value": 123}},
+                "outcomes": ["success"],
+            })
+            returning["edges"].append({
+                "id": "return-project-route", "source_node_id": api_entry,
+                "on_outcome": "success", "target_node_id": "route",
+            })
         returning.update(
             id="delivery-return", internal=True, entry_node_id="feature_plan",
-            entries=[{"id": "return-review", "kind": "api", "target_node_id": "route"}],
+            entries=[{"id": "return-review", "kind": "api", "target_node_id": api_entry}],
             parameters=[{"key": "return_to", "label": "Return step", "type": "string",
                          "required": True, "choices": ["author"]}],
         )
@@ -373,9 +398,11 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Verify the edge case.", body)
             self.assertNotIn("Rejected delivery's original plan", body)
             first = await db.get(AgentGraphVisit, (turn.id, 1))
-            self.assertEqual(first.node_id, "route")
+            self.assertEqual(first.node_id, api_entry)
             params = await admitted_parameters(self.database, db, turn.id)
             self.assertEqual(params, {"return_to": "author"})
+        if deterministic_entry:
+            return
         claimed = await self.database.claim_next()
         self.assertEqual(claimed.id, result.turn_id)
         await self.database.prepare(claimed.id)
@@ -945,6 +972,44 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
         review_b = await self.prepare(3)
         return visit, review_a, review_b
 
+    async def evidence_stop_order(self, *, child_first):
+        await self.admitted()
+        _, child, _ = await self.reviews_ready(None)
+        async with self.database.sessions.begin() as db:
+            await db.delete(await db.get(AgentGraphDefault, "session:session"))
+            actor = await db.get(User, ACTOR)
+            # Ensure the actual isolated child sorts after the root.
+            (await db.get(Turn, "run")).created_at = "2026-01-01T00:00:00+00:00"
+            (await db.get(Turn, child.scope.turn_id)).created_at = "2099-01-02T00:00:00+00:00"
+        if child_first:
+            await self.database.stopped(child.scope.turn_id)
+            async with self.database.sessions() as db:
+                self.assertEqual((await db.get(AgentGraphRun, "run")).state, "active")
+                self.assertEqual((await db.get(Session, "session")).active_turn, "run")
+                self.assertEqual((await self.graphs.status(db, "run")).state, "active")
+                self.assertEqual((await self.graphs.status(db, child.scope.turn_id)).state, "stopped")
+            with self.assertRaises(HTTPException) as active:
+                await self.graphs.retire("decision-graph")
+            self.assertEqual(active.exception.status_code, 409)
+        await self.database.stop(actor, "session")
+        async with self.database.sessions() as db:
+            self.assertEqual((await self.graphs.status(db, "run")).state, "stopped")
+            self.assertEqual((await db.get(AgentGraphRun, "run")).state, "active")
+        await self.database.stopped("run")
+        if not child_first:
+            await self.database.stopped(child.scope.turn_id)
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(AgentGraphRun, "run")).state, "stopped")
+            self.assertIsNone((await db.get(Session, "session")).active_turn)
+            self.assertIsNotNone(await db.get(AgentGraphAdmission, child.scope.turn_id))
+        await self.graphs.retire("decision-graph")
+
+    async def test_evidence_child_acknowledged_before_root(self):
+        await self.evidence_stop_order(child_first=True)
+
+    async def test_evidence_child_acknowledged_after_root(self):
+        await self.evidence_stop_order(child_first=False)
+
     async def route_task(self, kind, expected_outcome, *, rework=None):
         await self.admitted(routed_evidence_graph(rework=rework), parameters={"task_kind": kind})
         route = await self.prepare(1)
@@ -1461,8 +1526,6 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((turn.parent_turn, turn.session_id), ("run", apply.scope.session_id))
         self.assertEqual(receipt.gate_versions, {"gate": result.data["version"]})
         self.assertIsNone(await self.database.claim_next())
-        from fastapi import HTTPException
-
         with self.assertRaises(HTTPException) as rejection:
             await self.database.submit(actor, child.id, NewMessage(prompt="another task", request_key="extra"))
         self.assertEqual(rejection.exception.status_code, 403)
@@ -1661,6 +1724,40 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
             self.graphs.validate(evidence_graph(distinct_model=True), actor)
         self.assertEqual(rejection.exception.status_code, 422)
         self.assertIn("different upstream model", rejection.exception.detail)
+
+    async def test_flash_thinking_is_allowed_for_agents_but_not_for_forced_evidence_deciders(self):
+        self.settings.model_routes = [
+            *self.settings.model_routes,
+            InferenceRoute(alias="flash", model="deepseek-flash", transport="litellm"),
+        ]
+        self.settings.provision_models((MODEL, ALTERNATE, "deepseek-flash"))
+        async with self.database.sessions() as db:
+            actor = await db.get(User, ACTOR)
+
+        graph = evidence_graph()
+        author = graph.node("author").model_copy(update={"selection": ModelSelection(model="flash", effort="high")})
+        review = graph.node("review_a")
+
+        def with_reviewer(reviewer):
+            return graph.model_copy(update={"nodes": tuple(
+                author if node.id == author.id else reviewer if node.id == review.id else node
+                for node in graph.nodes
+            )})
+
+        for effort in (None, "high", "max"):
+            with self.subTest(effort=effort):
+                reviewer = review.model_copy(update={"selection": ModelSelection(model="flash", effort=effort)})
+                with self.assertRaises(HTTPException) as rejection:
+                    self.graphs.validate(with_reviewer(reviewer), actor, authoring=True)
+                self.assertEqual(rejection.exception.status_code, 422)
+                self.assertIn("forced tool choice", rejection.exception.detail)
+
+        with self.assertRaises(HTTPException) as rejection:
+            self.graphs.validate(with_reviewer(review.model_copy(update={"fallback_model": "flash"})), actor)
+        self.assertIn("forced tool choice", rejection.exception.detail)
+
+        reviewer = review.model_copy(update={"selection": ModelSelection(model="flash", effort="none")})
+        self.graphs.validate(with_reviewer(reviewer), actor, authoring=True)
 
 
 class EvidenceToolChoiceTests(unittest.IsolatedAsyncioTestCase):

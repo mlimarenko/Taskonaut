@@ -10,18 +10,18 @@ import base64
 import hashlib
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypedDict, cast
 from uuid import uuid4
 
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy, SearchAttributeKey
 
 with workflow.unsafe.imports_passed_through():
-    from app.automation_definitions import Trigger
+    from app.automation_definitions import EventTrigger, Timing, Trigger
     from app.connector_errors import ConnectorError
     from cryptography.fernet import InvalidToken
     from fastapi import APIRouter, HTTPException, Query, Request
@@ -42,8 +42,15 @@ with workflow.unsafe.imports_passed_through():
     from temporalio.exceptions import ApplicationError, WorkflowAlreadyStartedError
     from temporalio.service import RPCError, RPCStatusCode
 
-    from .agent_graph_contracts import GraphPinnedRevision
+    from .agent_graph_contracts import (
+        AgentGraphDefinition,
+        GraphParameter,
+        GraphPinnedRevision,
+        GraphReference,
+        parameters_for_entry,
+    )
     from .contracts import RunScope
+    from .model_catalog import ModelSelection
     from .models import Effect, Message, Session, Turn, User, now
     from .product_automation_context_models import ProductAutomationExecutionContext as ExecutionContext
     from .product_automation_definition import Definition
@@ -115,9 +122,31 @@ class Migration(Mutation):
     activate: bool = False
 
 
+class AutomationLaunchFieldsQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    graph: GraphReference
+    selection: ModelSelection | None = None
+    identity: str | None = Field(default=None, pattern=AUTOMATION_ID)
+    session_id: str | None = Field(default=None, min_length=1, max_length=36)
+    triggers: list[Trigger] = Field(min_length=1, max_length=MAX_TRIGGERS)
+
+
+class _AutomationEntryContext(TypedDict, total=False):
+    entry_source: Literal["chat", "schedule", "event"]
+    entry_schedule: Timing
+    entry_event: EventTrigger
+    entry_connections: tuple[str, ...]
+
+
 # Response models. The generated frontend client is built from these; every
 # key a handler returns must be declared here or FastAPI drops it.
 _OUTPUT = ConfigDict(json_schema_serialization_defaults_required=True)
+
+
+class AutomationLaunchFields(BaseModel):
+    model_config = _OUTPUT
+    fields: tuple[GraphParameter, ...]
+    incompatible: tuple[str, ...]
 
 
 class ProductAutomationTrigger(Trigger):
@@ -532,11 +561,11 @@ class ProductAutomationService:
 
     @staticmethod
     def _selection_source(
-        action: Action, definition: Definition, previous: Definition,
+        action: Action, definition: Definition | AutomationLaunchFieldsQuery, previous: Definition | None,
     ) -> Literal["new", "retained"]:
         """Retain only an edit that keeps this automation's exact graph and choice."""
         if (
-            action == "update" and definition.graph == previous.graph
+            action == "update" and previous is not None and definition.graph == previous.graph
             and definition.selection == previous.selection
         ):
             return "retained"
@@ -567,30 +596,34 @@ class ProductAutomationService:
         owner = await db.get(User, owner_id, populate_existing=True)
         if owner is None or not owner.enabled:
             raise HTTPException(403, "The schedule owner is unavailable.")
-        from .agent_graph_contracts import AgentGraphDefinition
-
-        revision = await self.database.graphs.executable(db, definition.graph)
-        manifest = AgentGraphDefinition.model_validate_json(revision.definition)
-        if not manifest.entries:
-            if any(trigger.event and trigger.event.webhook_mapping is not None for trigger in definition.triggers):
-                raise HTTPException(409, "A mapped webhook requires an explicit graph entry.")
-            # Historical/manual entry: one dialog-shaped check keeps its
-            # recorded session behavior.
+        for context in await self._graph_sources(db, definition.graph, definition.triggers):
             await self.database.graphs.resolve(
                 db, owner, definition.session_id or "", definition.graph, definition.selection,
-                selection_source=selection_source, verify_trigger_inputs=True,
+                verify_trigger_inputs=True, parameters=definition.parameters,
+                selection_source=selection_source, **context,
             )
+
+    async def _graph_sources(
+        self, db: AsyncSession, graph: GraphReference, triggers: list[Trigger],
+    ) -> Iterator[_AutomationEntryContext]:
+        revision = await self.database.graphs.executable(db, graph)
+        manifest = AgentGraphDefinition.model_validate_json(revision.definition)
+        return self._entry_contexts(manifest, triggers)
+
+    @staticmethod
+    def _entry_contexts(
+        manifest: AgentGraphDefinition, triggers: list[Trigger],
+    ) -> Iterator[_AutomationEntryContext]:
+        if not manifest.entries:
+            if any(trigger.event and trigger.event.webhook_mapping is not None for trigger in triggers):
+                raise HTTPException(409, "A mapped webhook requires an explicit graph entry.")
+            yield {}
             return
-        for trigger in definition.triggers:
-            # The exact source resolver admission uses; the dialog session
-            # model is never consulted for a declared external start.
+        for trigger in triggers:
             if trigger.schedule is not None:
-                await self.database.graphs.resolve(
-                    db, owner, definition.session_id or "", definition.graph, definition.selection,
-                    entry_source="schedule", entry_schedule=trigger.schedule, verify_trigger_inputs=True,
-                    selection_source=selection_source,
-                )
+                yield {"entry_source": "schedule", "entry_schedule": trigger.schedule}
                 continue
+            assert trigger.event is not None
             declared = [
                 entry for entry in manifest.entries
                 if entry.enabled and entry.kind == "event" and entry.event == trigger.event
@@ -600,12 +633,50 @@ class ProductAutomationService:
                     409, "The published graph declares no entry for this trigger's source.",
                 )
             for entry in declared:
-                await self.database.graphs.resolve(
-                    db, owner, definition.session_id or "", definition.graph, definition.selection,
-                    entry_source="event", entry_connections=(entry.connection_id,) if entry.connection_id else (),
-                    entry_event=trigger.event, verify_trigger_inputs=True,
-                    selection_source=selection_source,
+                yield {
+                    "entry_source": "event", "entry_event": trigger.event,
+                    "entry_connections": (entry.connection_id,) if entry.connection_id else (),
+                }
+
+    async def launch_fields(self, grant: ProductGrant, body: AutomationLaunchFieldsQuery) -> AutomationLaunchFields:
+        """Discover the inputs that one automation definition can supply to all of its triggers."""
+        principal = await self.identity.require_current(grant)
+        graphs = self.database.graphs
+        async with self.database.sessions() as db:
+            previous = None
+            if body.identity is not None:
+                row = await self._row(db, body.identity)
+                self._owner(row, principal)
+                previous = _definition(row)
+            actor = await self.identity.read_native_user(db, principal)
+            if actor is None:
+                raise HTTPException(403, "A current workspace account is required.")
+            if body.session_id is not None:
+                await self.database.automation_session(db, principal.id, body.session_id)
+            await graphs.require_catalog_choice(db, body.graph, saved=previous.graph if previous else None)
+            selection_source = self._selection_source("update" if previous is not None else "create", body, previous)
+            common: set[str] | None = None
+            parameters: dict[str, GraphParameter] = {}
+            for context in await self._graph_sources(db, body.graph, body.triggers):
+                # Resolve the same entry as save, without checking parameter values
+                # or reading the live inference catalog while the owner types.
+                _, definition, _, target = await graphs.effective_entry(
+                    db, actor, body.session_id or "", body.graph, body.selection,
+                    for_admission=True, selection_source=selection_source, **context,
                 )
+                fields = parameters_for_entry(definition, target).parameters
+                keys = {field.key for field in fields}
+                common = keys if common is None else common & keys
+                parameters.update((field.key, field) for field in fields)
+        await self.identity.require_current(grant)
+        applicable = common or set()
+        return AutomationLaunchFields(
+            fields=tuple(field for field in parameters.values() if field.key in applicable),
+            incompatible=tuple(
+                field.label for field in parameters.values()
+                if field.key not in applicable and field.required and field.default is None
+            ),
+        )
 
     @staticmethod
     def _context_fingerprint(
@@ -1737,6 +1808,7 @@ class ProductAutomationService:
                 entry_source="schedule", entry_schedule=trigger.schedule,
                 request_key="automation-" + hashlib.sha256(key.encode()).hexdigest(),
                 connections=connections, session_id=definition.session_id,
+                parameters=definition.parameters,
             )
             if self.workspace is not None:
                 await self.workspace.bind_automation_turn(db, session, turn, workspace)
@@ -1790,7 +1862,7 @@ class ProductAutomationService:
                 # or API declaration.
                 entry_source="chat",
                 request_key="automation-" + hashlib.sha256(key.encode()).hexdigest(), connections=connections,
-                session_id=definition.session_id,
+                session_id=definition.session_id, parameters=definition.parameters,
             )
             if self.workspace is not None:
                 await self.workspace.bind_automation_turn(db, session, turn, workspace)
@@ -2003,6 +2075,10 @@ def routes(service: ProductAutomationService | None) -> APIRouter:
         return ProductAutomationMutationResult.model_validate(
             await service.mutate((await principal(request, mutation=True)).grant, "create", None, body),
         )
+
+    @router.post("/launch-fields", operation_id="previewProductAutomationLaunchFields")
+    async def launch_fields(body: AutomationLaunchFieldsQuery, request: Request) -> AutomationLaunchFields:
+        return await service.launch_fields((await principal(request, mutation=True)).grant, body)
 
     @router.put("/{identity}", operation_id="updateProductAutomation")
     async def edit(identity: str, body: Save, request: Request) -> ProductAutomationMutationResult:

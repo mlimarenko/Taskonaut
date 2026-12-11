@@ -423,5 +423,7 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         ])
         calls = [name for name in activities if name.endswith("__call_tool")]
         self.assertEqual(len(calls), 2)
+        self.assertTrue(any(name.endswith("node_policy__permitted_tools") for name in activities))
+        self.assertTrue(any(name.endswith("node_policy__permitted_tool") for name in activities))
         self.assertTrue(any(name.endswith("node_policy__context_effect") for name in activities))
         self.assertEqual(set(database.graphs.calls), {(MCP_OPERATION, admitted)})

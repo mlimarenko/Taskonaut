@@ -3,7 +3,7 @@ import type { catalogs } from "./i18n"
 /**
  * Settings sections: one owner of route ids, label keys, group order and entry
  * visibility. The workspace rail, command palette and Settings overview read
- * this catalog. Icons and markup stay with the surfaces that render them.
+ * this catalog. Markup stays with the surfaces that render it.
  *
  * Visibility is not authorization: a hidden entry only keeps a link out of the
  * navigation. The page itself still decides what a viewer may read or change.
@@ -24,7 +24,7 @@ export type SettingsPageId =
   | "usage"
 
 /** Heading a section is listed under. */
-export type SettingsGroupId = "Workspace" | "Access" | "Knowledge" | "Reports"
+export type SettingsGroupId = "Workspace" | "Access" | "Agent" | "Reports"
 
 /** Catalog key of a label or description, resolved while rendering. */
 type TranslationKey = keyof typeof catalogs.en
@@ -39,8 +39,6 @@ export interface SettingsSection {
   layout: "form" | "list"
   /** Listed for administrators only; the page keeps its own access check. */
   adminOnly?: boolean
-  /** Leads the overview landing screen. */
-  primary?: boolean
   /**
    * Reached from a main section instead of the Settings list. The route still
    * resolves and the page still mounts; only the Settings navigation omits it.
@@ -53,14 +51,14 @@ export interface SettingsSection {
  * them with {@link SETTINGS_GROUPS}; `#settings/<id>` addresses one directly.
  */
 export const SETTINGS_SECTIONS = [
+  { id: "connections", labelKey: "settings.connections", descriptionKey: "settings.navConnectionsDescription", group: "Workspace", layout: "list" },
   { id: "general", labelKey: "settings.navGeneral", descriptionKey: "settings.navGeneralDescription", group: "Workspace", layout: "form" },
   { id: "appearance", labelKey: "settings.appearance", descriptionKey: "settings.navAppearanceDescription", group: "Workspace", layout: "list" },
-  { id: "connections", labelKey: "settings.connections", descriptionKey: "settings.navConnectionsDescription", group: "Workspace", layout: "list", primary: true },
   { id: "secrets", labelKey: "settings.navSecrets", descriptionKey: "settings.navSecretsDescription", group: "Workspace", layout: "list" },
   { id: "users", labelKey: "settings.navUsers", descriptionKey: "settings.navUsersDescription", group: "Access", layout: "list", adminOnly: true },
   { id: "authentication", labelKey: "settings.navAuthentication", descriptionKey: "settings.navAuthenticationDescription", group: "Access", layout: "form", adminOnly: true },
-  { id: "skills", labelKey: "settings.navSkills", descriptionKey: "settings.navSkillsDescription", group: "Knowledge", layout: "list" },
-  { id: "automations", labelKey: "settings.navAutomations", descriptionKey: "settings.navAutomationsDescription", group: "Knowledge", layout: "list" },
+  { id: "skills", labelKey: "settings.navSkills", descriptionKey: "settings.navSkillsDescription", group: "Agent", layout: "list" },
+  { id: "automations", labelKey: "settings.navAutomations", descriptionKey: "settings.navAutomationsDescription", group: "Agent", layout: "list" },
   { id: "performance", labelKey: "settings.navPerformance", descriptionKey: "settings.navPerformanceDescription", group: "Reports", layout: "list", adminOnly: true },
   { id: "usage", labelKey: "settings.navUsage", descriptionKey: "settings.navUsageDescription", group: "Reports", layout: "list", adminOnly: true },
   { id: "agent-graphs", labelKey: "shell.processes", descriptionKey: "settings.navGraphsDescription", group: "Workspace", layout: "list", adminOnly: true, entry: "processes" },
@@ -74,8 +72,8 @@ export interface SettingsGroup {
 /** Groups in render order; a section is listed under the group it names. */
 export const SETTINGS_GROUPS = [
   { id: "Workspace", labelKey: "settings.groupWorkspace" },
+  { id: "Agent", labelKey: "settings.groupAgent" },
   { id: "Access", labelKey: "settings.groupAccess" },
-  { id: "Knowledge", labelKey: "settings.groupKnowledge" },
   { id: "Reports", labelKey: "settings.groupReports" },
 ] as const satisfies readonly SettingsGroup[]
 

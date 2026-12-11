@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { GraphPublication } from "./generated/api"
-import { compoundLiteralError, createGraphNode, deliveryDraftValue, eligibleDeliveryRevision, parseGraphNumber, renameGraphInput, supportedGraphNodeKinds, updatePendingFields } from "./agent-graph-fields-model.ts"
+import { compoundLiteralError, createGraphNode, deliveryDraftValue, eligibleDeliveryRevision, parseGraphNumber, renameGraphInput, setAgentPrimarySelection, supportedGraphNodeKinds, updatePendingFields } from "./agent-graph-fields-model.ts"
 
 test("new nodes retain their discriminant and independent state after serialization", () => {
   for (const kind of supportedGraphNodeKinds) {
@@ -14,6 +14,28 @@ test("new nodes retain their discriminant and independent state after serializat
     assert.deepEqual(createGraphNode(kind, "other", "model").outputs, [])
     if (copy.kind === "workspace") assert.equal(copy.remote_inference, false)
   }
+})
+
+test("a primary change retains a different reserve and visibly clears a duplicate instead of substituting one", () => {
+  const node = createGraphNode("agent", "agent", "primary")
+  if (node.kind !== "agent") throw new Error("expected agent")
+  node.fallback_model = "reserve"
+  const retained = setAgentPrimarySelection(node, { model: "other", effort: "high" })
+  assert.equal(retained.clearedFallback, null)
+  assert.equal(retained.node.selection.model, "other")
+  assert.equal(retained.node.selection.effort, "high")
+  assert.equal(retained.node.fallback_model, "reserve")
+  assert.equal(JSON.parse(JSON.stringify(retained.node)).fallback_model, "reserve")
+  const cleared = setAgentPrimarySelection(node, { model: "reserve", effort: null })
+  assert.equal(cleared.clearedFallback, "reserve")
+  assert.equal(cleared.node.selection.model, "reserve")
+  assert.equal(cleared.node.fallback_model, null)
+  assert.equal(JSON.parse(JSON.stringify(cleared.node)).fallback_model, null)
+  const withoutReserve = createGraphNode("agent", "plain", "primary")
+  if (withoutReserve.kind !== "agent") throw new Error("expected agent")
+  const unchanged = setAgentPrimarySelection(withoutReserve, { model: "other", effort: null })
+  assert.equal(unchanged.clearedFallback, null)
+  assert.equal(Object.hasOwn(unchanged.node, "fallback_model"), false)
 })
 
 test("compound literal validation rejects primitive, excessive and non-finite values", () => {

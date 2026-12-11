@@ -30,6 +30,7 @@ import threading
 import time
 import traceback
 from collections.abc import Mapping
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,33 @@ _RECENT: dict[str, list[Any]] = {}
 _RECENT_LOCK = threading.Lock()
 _CONFIGURED = False
 _CONFIG_LOCK = threading.Lock()
+request_id: ContextVar[str] = ContextVar("taskonaut_request_id", default="")
+
+
+def resource_attributes(environment: Mapping[str, str] | None = None) -> dict[str, str]:
+    values = os.environ if environment is None else environment
+    def safe(value: str, fallback: str = "") -> str:
+        return value if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", value) else fallback
+
+    attributes = {
+        "service.name": safe(deployment_service(values), "taskonaut"),
+        "service.version": safe(deployment_release(values), "dev"),
+    }
+    allowed = {"deployment.environment.name", "host.name", "service.instance.id"}
+    for entry in values.get("OTEL_RESOURCE_ATTRIBUTES", "").split(","):
+        key, separator, value = entry.partition("=")
+        key, value = key.strip(), value.strip()
+        if separator and key in allowed and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", value):
+            attributes[key] = value
+    role = values.get("TASKONAUT_RUNTIME_ROLE", "standalone")
+    if role in {"standalone", "api", "coordinator", "worker", "broker"}:
+        attributes["taskonaut.role"] = role
+    for key, env in (("taskonaut.installation.id", "TASKONAUT_INSTALLATION_ID"),
+                     ("deployment.environment.name", "TRACE_ENVIRONMENT")):
+        value = safe(values.get(env, ""))
+        if value:
+            attributes[key] = value
+    return attributes
 
 
 def utc_timestamp() -> str:
@@ -174,23 +202,29 @@ class JsonFormatter(logging.Formatter):
                 fields.setdefault("handled", False)
         message = redact_text(record.getMessage())
         trace_id, span_id = _span_ids()
+        identity = resource_attributes()
         payload = {
             "timestamp": utc_timestamp(),
             "level": LEVEL_NAMES.get(record.levelno, "info"),
-            "service.name": deployment_service(),
-            "release": deployment_release(),
+            "service.name": identity["service.name"],
+            "release": identity["service.version"],
             "event": _bound(event),
             "message": message[:MAX_FIELD_CHARS],
             "trace_id": trace_id,
             "span_id": span_id,
         }
-        payload.update({str(key): _bound(value) for key, value in fields.items()})
+        payload.update({key: value for key, value in identity.items()
+                        if key not in {"service.name", "service.version"}})
+        if request_id.get():
+            payload["request_id"] = request_id.get()
+        payload.update({str(key): _bound(value) for key, value in fields.items()
+                        if str(key) not in payload and str(key) != "request_id"})
         try:
             return json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
         except Exception:  # noqa: BLE001 - a log record must still produce one line
             return json.dumps({
-                "timestamp": utc_timestamp(), "level": "error", "service.name": deployment_service(),
-                "release": deployment_release(), "event": "log", "message": "log serialization failed",
+                "timestamp": utc_timestamp(), "level": "error", "service.name": identity["service.name"],
+                "release": identity["service.version"], "event": "log", "message": "log serialization failed",
                 "trace_id": "", "span_id": "",
             }, separators=(",", ":"))
 

@@ -1,7 +1,7 @@
 /* Authored process inputs: one compact row per source, one inline editor. */
 .gi-panel { display: grid; gap: 10px; min-width: 0; }
 .gi-panel .ns-muted { margin: 0; }
-.gi-empty { margin: 0; padding: 12px 14px; border: 1px dashed var(--ui-border); border-radius: var(--ui-radius-surface); color: var(--ui-muted); font-size: 13px; }
+.gi-empty { margin: 0; padding: 12px 14px; color: var(--ui-muted); font-size: 13px; }
 .gi-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .gi-row { display: grid; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-row); background: var(--ui-background); }
 .gi-row[data-open] { border-color: var(--ui-primary); }

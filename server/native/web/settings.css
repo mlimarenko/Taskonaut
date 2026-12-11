@@ -103,7 +103,6 @@
 .native-settings :is(.ns-users-table, .ns-registry-table) .ns-row-action-label { white-space: nowrap; }
 .native-settings details > summary, .native-settings-dialog details > summary { cursor: pointer; min-height: 36px; padding-block: 8px; color: var(--ui-primary); font-size: var(--ui-text-control); }
 .native-settings details pre { max-height: 360px; overflow: auto; padding: 16px; border-radius: var(--ui-radius-surface); border: 1px solid var(--ui-border); background: var(--ui-subtle); white-space: pre-wrap; overflow-wrap: anywhere; }
-.native-settings .ns-table, .native-settings-dialog .ns-table { max-width: 100%; overflow: auto; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); }
 .native-settings .ns-table > [data-slot="table-container"], .native-settings-dialog .ns-table > [data-slot="table-container"] { overflow: visible; }
 .native-settings .ns-table table, .native-settings-dialog .ns-table table { width: 100%; border-collapse: collapse; font-size: var(--ui-text-control); }
 .native-settings .ns-table :is(th, td), .native-settings-dialog .ns-table :is(th, td) { padding: 12px 16px; vertical-align: top; white-space: normal; text-align: start; border-bottom: 1px solid var(--ui-border); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
@@ -144,31 +143,26 @@
   .native-settings :is(.ns-users-table, .ns-registry-table) td :is(.ns-user-inline-meta, .ns-connection-inline-status) { display: block; }
 }
 .native-settings .ns-skills-table pre { max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.native-settings .ns-skill-archive { min-block-size: 44px; cursor: pointer; }
+.native-settings .ns-skill-archive > input { flex: none; }
 .native-settings .ns-scope-picker { display: grid; gap: 8px; max-width: 460px; margin-block: 20px; }
 .native-settings .ns-scope-picker [data-slot="select-trigger"] { width: 100%; }
-.native-settings .ns-overview-grid { display: grid; grid-template-columns: minmax(0, 1fr); container: settings-overview / inline-size; }
-/* The two starting points are one quiet pair of surfaces, without outlines. */
-.native-settings .ns-overview-primary { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; margin-bottom: 8px; }
-.native-settings .ns-overview-primary .ns-overview-link { min-height: 88px; margin-inline: 0; padding: 16px 20px; border: 0; border-bottom: 0; border-radius: var(--ui-radius-surface); background: var(--ui-subtle); }
-.native-settings .ns-overview-primary .ns-overview-link:hover { background: var(--ui-selection); }
-/* A group is a label plus a divided list, so neither an outer card nor an
-   inner border is needed around its rows. */
-.native-settings .ns-overview-group { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 32px; padding-block: 24px; border-top: 1px solid var(--ui-border); }
-.native-settings .ns-overview-group:last-child { border-bottom: 1px solid var(--ui-border); }
-.native-settings .ns-overview-group > .ns-section-heading { flex-direction: column; align-items: flex-start; justify-content: flex-start; align-self: start; gap: 8px; margin: 12px 0 0; }
-.native-settings .ns-overview-group > .ns-section-heading h2 { color: var(--ui-foreground); font-size: var(--ui-text-section); font-weight: 550; letter-spacing: normal; text-transform: none; }
-.native-settings .ns-overview-group > div:last-child { min-width: 0; }
-.native-settings .ns-section-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
-.native-settings .ns-overview-link { display: flex; align-items: center; gap: 14px; min-height: 72px; margin-inline: -12px; padding: 14px 12px; border-bottom: 1px solid var(--ui-border); border-radius: var(--ui-radius-row); }
-.native-settings .ns-overview-link:last-child { border-bottom: 0; }
+.native-settings .ns-overview { display: grid; gap: 24px; max-inline-size: 64rem; container: settings-overview / inline-size; }
+.native-settings .ns-overview-group { min-inline-size: 0; }
+.native-settings .ns-overview-group > h2 { margin: 0 0 6px; font-weight: 550; }
+.native-settings .ns-overview-list { display: grid; gap: 4px 24px; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; }
+.native-settings .ns-overview-list > li { display: grid; min-inline-size: 0; }
+.native-settings .ns-overview-link { display: flex; align-items: flex-start; gap: 12px; min-block-size: 48px; padding: 8px 10px; border-radius: var(--ui-radius-row); cursor: pointer; }
 .native-settings .ns-overview-link:hover { background: var(--ui-secondary); }
-.native-settings .ns-overview-link > svg { flex: none; color: var(--ui-muted); }
-.native-settings .ns-overview-link > svg:last-child { color: var(--ui-muted); opacity: .7; }
-.native-settings .ns-overview-link:is(:hover, :focus-visible) > svg { color: var(--ui-foreground); opacity: 1; }
-.native-settings .ns-overview-link > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.native-settings .ns-overview-link > small { color: var(--ui-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.native-settings .ns-overview-link strong { display: block; margin-bottom: 3px; font-size: 15px; font-weight: 550; }
-.native-settings .ns-overview-link span > span { display: block; color: var(--ui-muted); font-size: 13px; line-height: 1.5; }
+.native-settings .ns-overview-link:active { background: var(--ui-selection); }
+.native-settings .ns-overview-link:focus-visible { outline: 2px solid var(--pui-focus); outline-offset: 2px; }
+.native-settings .ns-overview-copy { flex: 1; min-inline-size: 0; overflow-wrap: anywhere; }
+.native-settings .ns-overview-copy > strong { display: block; font-size: var(--ui-text-control); font-weight: 550; }
+.native-settings .ns-overview-copy > span { display: block; color: var(--ui-muted); font-size: 13px; line-height: 1.45; }
+.native-settings .ns-overview-link > svg { flex: none; align-self: center; color: var(--ui-muted); }
+.native-settings .ns-overview-link:is(:hover, :focus-visible) strong { text-decoration: underline; text-underline-offset: .2em; }
+.native-settings .ns-overview-link:is(:hover, :focus-visible) > svg { color: var(--ui-primary); }
+.native-settings .ns-section-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
 .native-settings .ns-section-description { margin-bottom: 20px; max-width: 75ch; }
 .native-settings-dialog[data-slot="dialog-content"] { width: min(680px, calc(100vw - 32px)); max-width: min(680px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow-y: auto; padding: 24px; color: var(--ui-foreground); }
 .native-settings-dialog .pui-dialog-header { text-align: start; padding-inline-end: 20px; }
@@ -183,6 +177,29 @@
 .native-settings-select [data-slot="select-item"] { white-space: normal; overflow-wrap: anywhere; }
 .native-settings-dialog .ns-field textarea { min-height: 160px; max-height: 360px; resize: vertical; }
 .native-settings-dialog .ns-connection-setup .ns-connection-scope { min-height: 88px; font-family: var(--font-mono, monospace); }
+.ns-connector-picker { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.ns-connector-picker legend { padding: 0; margin-block-end: 8px; font-size: var(--ui-text-control); font-weight: 500; }
+.ns-connector-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 7rem), 1fr)); gap: 8px; }
+.ns-connector-card {
+  position: relative; display: grid; align-content: space-between; justify-items: start; gap: 8px;
+  min-inline-size: 0; min-block-size: 74px; padding: 10px 12px; border-radius: var(--ui-radius-row);
+  color: var(--pui-fg); background: var(--pui-soft); cursor: pointer;
+  font-size: var(--ui-text-control); font-weight: 500; line-height: 1.3; overflow-wrap: anywhere;
+}
+.ns-connector-card:hover:where(:not(:has(:checked, :disabled))) { background: color-mix(in srgb, var(--pui-fg) 8%, var(--pui-soft)); }
+.ns-connector-card:has(:checked) { background: var(--pui-highlight); }
+.ns-connector-card:active:where(:not(:has(:disabled))) { background: color-mix(in srgb, var(--pui-accent) 15%, var(--pui-soft)); }
+.ns-connector-card:has(:focus-visible) { outline: 2px solid var(--pui-focus); outline-offset: -2px; }
+.ns-connector-card:has(:disabled) { color: var(--pui-muted); cursor: not-allowed; }
+.ns-connector-mark { display: block; inline-size: 24px; block-size: 24px; object-fit: contain; }
+.ns-connector-mark-mask { background: currentColor; mask-position: center; mask-repeat: no-repeat; mask-size: contain; }
+.ns-connector-indicator {
+  position: absolute; inset-block-start: 10px; inset-inline-end: 12px; display: grid; place-items: center;
+  inline-size: 16px; block-size: 16px; color: var(--pui-muted); border: 1px solid currentColor; border-radius: 50%;
+}
+.ns-connector-indicator svg { visibility: hidden; }
+.ns-connector-card:has(:checked) .ns-connector-indicator { color: var(--pui-accent); border-color: transparent; }
+.ns-connector-card:has(:checked) .ns-connector-indicator svg { visibility: visible; }
 .native-settings-dialog.ns-enrollment-dialog[data-slot="dialog-content"] { display: flex; flex-direction: column; overflow: hidden; }
 .ns-enrollment-dialog .pui-dialog-header { padding-inline-end: 40px; }
 .ns-enrollment-dialog .pui-dialog-close { display: grid; place-items: center; width: 44px; height: 44px; top: 12px; right: 12px; }
@@ -206,10 +223,9 @@
 .native-settings-dialog .ns-check .ns-field-hint { grid-column: 2; }
 .native-settings .ns-field-hint, .native-settings-dialog .ns-field-hint { color: var(--ui-muted); font-size: 12px; line-height: 1.6; }
 .native-settings-dialog .ns-dialog-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
-@container settings-overview (max-width: 520px) {
-  .native-settings .ns-overview-group { grid-template-columns: minmax(0, 1fr); gap: 16px; }
-  .native-settings .ns-overview-group > .ns-section-heading { flex-direction: row; align-items: center; margin: 0; }
-  .native-settings .ns-overview-link { gap: 12px; }
+.native-settings-dialog .ns-fields:has(> .ns-connector-picker) > .ns-dialog-actions { margin-top: 0; }
+@container settings-overview (min-width: 46rem) {
+  .native-settings .ns-overview-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 850px) {
   .native-settings .ns-breadcrumb { min-height: 48px; padding: 10px 20px; }
@@ -217,6 +233,7 @@
 }
 @media (max-width: 600px), (pointer: coarse) {
   .native-settings .ns-search-clearable > .pui-button { min-inline-size: 44px; min-block-size: 44px; }
+  .native-settings .ns-record .ns-row-actions > .pui-button { min-inline-size: 44px; min-block-size: 44px; }
   .ns-breadcrumb-path { gap: 4px; }
   .ns-breadcrumb-path a { min-inline-size: 44px; min-block-size: 44px; padding-inline: 6px; justify-content: center; }
 }

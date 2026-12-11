@@ -1471,6 +1471,7 @@ class ProductAutomationEvents:
                     entry_event=trigger.event,
                     request_key="automation-" + hashlib.sha256(occurrence.encode()).hexdigest(),
                     connections=connections, session_id=definition.session_id,
+                    parameters=definition.parameters,
                 )
             except HTTPException as error:
                 return await settled("blocked", str(error.detail))

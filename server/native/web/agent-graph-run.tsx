@@ -6,6 +6,7 @@ import {
   getAgentGraphRun, getAgentGraphSteps, listSessionFiles,
   type ContextRevision, type GraphPublication, type GraphRunStatus, type GraphStep,
   type GraphUsageAttribution, type GraphWaitProgress, type ModelDescriptor, type SessionFile,
+  type TurnWorkProgress,
 } from "./generated/api"
 import { ApiError } from "./api"
 import { useResource } from "./settings-state"
@@ -19,11 +20,15 @@ import { acceptedSelection, planMissing, recordedModels, recordedReworkStops, re
 import { attemptCost, attemptRows, costView, limitRows, runUsageView } from "./agent-graph-usage"
 import { AgentGraphTopology } from "./agent-graph-topology"
 import {
-  mergeVisits, needsFinalRefresh, parseStepSelection, readVisitCursor, resolveVisitSelection, visitRecoveryDelay,
+  isPendingWait, isUnsettledVisit, mergeVisits, needsFinalRefresh, parseStepSelection, readVisitCursor, resolveVisitSelection, visitRecoveryDelay,
   visitState, withStepSelection, writeVisitCursor,
   type GraphStepSelection,
 } from "./agent-graph-step-state"
-import { currentRunStep, nextRunAction, nodeVisitSelection, readableStepLabel, runTiming, stepAction } from "./agent-graph-run-presentation"
+import {
+  currentRunStep, formatDuration, nextRunAction, nodeVisitSelection, readableStepLabel, stepAction,
+} from "./agent-graph-run-presentation"
+import { runWindowTiming, type ProductRunWindow } from "./agent-graph-timeline-model"
+import { AgentGraphTimeline } from "./agent-graph-timeline"
 import { closeLayerOnEscape } from "./disclosure"
 import type { OutputResource } from "./workspace-types"
 import "./agent-graph-run.css"
@@ -106,13 +111,6 @@ async function readVisitHistory(turnId: string, runId: string, after: number, si
 
 function visitStorage(): Storage | null {
   try { return window.localStorage } catch { return null }
-}
-
-function formatDuration(milliseconds: number): string {
-  const seconds = Math.max(0, Math.floor(milliseconds / 1000))
-  const unit = (value: number, name: "minute" | "second") =>
-    formatNumber(value, { style: "unit", unit: name, unitDisplay: "narrow" })
-  return seconds < 60 ? unit(seconds, "second") : `${unit(Math.floor(seconds / 60), "minute")} ${unit(seconds % 60, "second")}`
 }
 
 /** Copy one opaque value without changing what the report records. */
@@ -244,18 +242,18 @@ function ExternalWaitProgress({ wait }: { wait: GraphWaitProgress }) {
   </section>
 }
 
-function WaitProgress({ wait }: { wait: GraphWaitProgress }) {
+function WaitProgress({ wait, historical }: { wait: GraphWaitProgress; historical: boolean }) {
   const { t } = useI18n()
   return <section className="agent-graph-wait" aria-label={t("graphs.waitProgress")}>
     <h4>{t("graphs.visitWait")} · {t(waitModes[wait.mode])}</h4>
     <p>{wait.reason}</p>
-    <dl><dt>{t("graphs.waitState")}</dt><dd>{t(waitStates[wait.state])}</dd>
+    <dl><dt>{t(historical ? "graphs.waitRecordedState" : "graphs.waitState")}</dt><dd>{t(waitStates[wait.state])}</dd>
       <dt>{t("graphs.waitDeadline")}</dt><dd>{formatDate(wait.deadline, { dateStyle: "medium", timeStyle: "medium" })}</dd>
       {wait.ready_at && <><dt>{t("graphs.waitReadyAt")}</dt><dd>{formatDate(wait.ready_at, { dateStyle: "medium", timeStyle: "medium" })}</dd></>}
-      {wait.next_check_at && <><dt>{t("graphs.waitNextCheck")}</dt><dd>{formatDate(wait.next_check_at, { dateStyle: "medium", timeStyle: "medium" })}</dd></>}
+      {!historical && wait.next_check_at && <><dt>{t("graphs.waitNextCheck")}</dt><dd>{formatDate(wait.next_check_at, { dateStyle: "medium", timeStyle: "medium" })}</dd></>}
       {wait.mode === "read_predicate" && <><dt>{t("graphs.waitAttemptsLabel")}</dt><dd>{formatNumber(wait.attempts)}{wait.max_attempts != null ? ` / ${formatNumber(wait.max_attempts)}` : ""}</dd></>}
     </dl>
-    {wait.mode === "approval" && <p className="muted">{t("graphs.waitApprovalNotice")}</p>}
+    {!historical && wait.mode === "approval" && <p className="muted">{t("graphs.waitApprovalNotice")}</p>}
     {wait.mode === "external_event" && <ExternalWaitProgress wait={wait} />}
   </section>
 }
@@ -321,11 +319,20 @@ function contextRevisionText(item: ContextRevision) {
   return item.values.length ? `${item.facet}: ${item.values.join(", ")}` : item.facet
 }
 
-function VisitDetail({ step, turnId, label, isFallbackLabel, pending, files, filesLoading, filesError, retryFiles, sessionId, models, onOpenArtifact }: {
+const visitStateLabels = {
+  error: "graphs.traceVisit.error",
+  waiting: "graphs.traceVisit.waiting",
+  unfinished: "graphs.traceVisit.unfinished",
+  finished: "workspace.statusCompleted",
+  stopped: "workspace.statusStopped",
+} as const satisfies Record<ReturnType<typeof visitState>, string>
+
+function VisitDetail({ step, turnId, label, isFallbackLabel, state, pending, files, filesLoading, filesError, retryFiles, sessionId, models, onOpenArtifact }: {
   step: GraphStep
   turnId: string
   label: string
   isFallbackLabel: boolean
+  state: ReturnType<typeof visitState>
   pending: boolean
   models: readonly ModelDescriptor[]
   files: readonly SessionFile[] | undefined
@@ -354,27 +361,21 @@ function VisitDetail({ step, turnId, label, isFallbackLabel, pending, files, fil
   const requested = recordedModels(step).filter(model => model !== step.selection?.model)
   const answered = responseModels(step).filter(model => model !== step.selection?.model)
   const reworkStops = recordedReworkStops(step)
-  const state = visitState(step)
-  const stateLabel = state === "finished" ? t("workspace.statusCompleted") : t(`graphs.traceVisit.${state}`)
-  const action = {
-    answer: t("graphRun.actionAnswer"),
-    stop: t("graphRun.actionStop"),
-    none: t("graphRun.actionNone"),
-  }[stepAction(step, pending)]
+  const action = stepAction(step, pending)
   return <>
     <header className="agent-graph-visit-heading">
       <div>
         <h3>{isFallbackLabel ? label : `${formatNumber(step.ordinal)} · ${label}`}</h3>
         <p className="muted">{t("graphs.startedAt")}: <time dateTime={step.started_at}>{formatDate(step.started_at, { dateStyle: "medium", timeStyle: "medium" })}</time></p>
       </div>
-      <Badge variant={state === "error" ? "destructive" : state === "finished" ? "secondary" : "outline"}>{stateLabel}</Badge>
+      <Badge variant={state === "error" ? "destructive" : state === "finished" ? "secondary" : "outline"}>{t(visitStateLabels[state])}</Badge>
     </header>
     {(step.summary || step.outcome || pending) && <section className="agent-graph-step-summary" aria-label={t("graphs.visitSummary")}>
       {step.outcome && <Badge variant="outline">{step.outcome}</Badge>}
       {step.summary ? <p className="agent-graph-summary">{step.summary}</p>
         : <p className="muted">{pending ? t("graphs.visitUnsettled") : t("graphs.visitNoOutput")}</p>}
     </section>}
-    <p className="agent-graph-step-actions"><strong>{t("graphRun.stepActions")}:</strong> <span>{action}</span></p>
+    {action !== "none" && <p className="agent-graph-step-actions"><strong>{t("graphRun.stepActions")}:</strong> <span>{t(action === "answer" ? "graphRun.actionAnswer" : "graphRun.actionStop")}</span></p>}
     {step.error && <section aria-label={t("graphs.visitError")}><h4>{t("graphs.visitError")}</h4><p className="error">{step.error}</p></section>}
     {reworkStops.length > 0 && <section aria-label={t("graphs.rework.stopTitle")}>
       <h4>{t("graphs.rework.stopTitle")}</h4>
@@ -452,7 +453,7 @@ function VisitDetail({ step, turnId, label, isFallbackLabel, pending, files, fil
         })}</ul> : <p className="muted">{t("graphs.visitNoArtifacts")}</p>}
         {filesLoading && <p className="muted" role="status">{t("graphs.visitArtifactsLoading")}</p>}
         {filesError && <p className="error" role="alert">{t("graphs.visitArtifactsUnavailable")} <Button type="button" size="sm" variant="ghost" onClick={retryFiles}>{t("graphs.retryArtifacts")}</Button></p>}
-        {step.wait && <WaitProgress wait={step.wait} />}
+        {step.wait && <WaitProgress wait={step.wait} historical={!pending && isPendingWait(step.wait)} />}
       </details>
       <details className="agent-graph-visit-technical" onKeyDown={closeDetailsOnEscape}>
         <SectionSummary>{t("graphRun.visitTechnical")}</SectionSummary>
@@ -472,7 +473,7 @@ function VisitDetail({ step, turnId, label, isFallbackLabel, pending, files, fil
   </>
 }
 
-export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAnswer = false, scope, models, publications = [], onOpenArtifact, onProgress, admin = false, show, onHideFocus, openRequested, onOpenConsumed, collapseRevision }: {
+export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAnswer = false, scope, models, publications = [], onOpenArtifact, onProgress, admin = false, show, onHideFocus, openRequested, onOpenConsumed, collapseRevision, runWindow, work }: {
   turnId?: string
   sessionId: string
   linkedVisit: number | null
@@ -489,6 +490,10 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
   openRequested: boolean
   onOpenConsumed: () => void
   collapseRevision: number
+  /** Admitted and backend-finished turn bounds, the same fields ProductRunStatus projects. */
+  runWindow: ProductRunWindow
+  /** Saved activity projection for unlinked operations and linked subagents. */
+  work?: TurnWorkProgress
 }) {
   const { t } = useI18n()
   const viewKey = JSON.stringify([scope, sessionId, turnId])
@@ -502,10 +507,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
       if (run.turn_id !== turnId) throw new Error("Graph run turn mismatch")
       const key = JSON.stringify([scope, sessionId, turnId, run.run_id])
       const previous = snapshot.current?.key === key ? snapshot.current.data : null
-      const firstPending = previous?.steps.find(step => {
-        const state = visitState(step)
-        return state === "unfinished" || state === "waiting"
-      })
+      const firstPending = previous?.steps.find(isUnsettledVisit)
       // Parallel branches can settle out of order. Reread their suffix in pages, not once per visit.
       const after = firstPending ? firstPending.ordinal - 1 : previous?.steps.at(-1)?.ordinal ?? 0
       const page = await readVisitHistory(turnId, run.run_id, after, signal)
@@ -639,7 +641,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
     ? publication?.definition.nodes.find(node => node.id === chooserNodeId)?.label?.trim() || chooserNodeId
     : ""
   const cursor = steps.find(step => step.ordinal === run.visit)
-  const working = (step: GraphStep) => run.state === "active" && (visitState(step) === "waiting" || visitState(step) === "unfinished")
+  const working = (step: GraphStep) => active && run.state === "active" && isUnsettledVisit(step)
   const coverageLabels: Record<string, string> = {
     agent_graph_visits: t("graphs.coverage.agent_graph_visits"),
     agent_graph_reservations: t("graphs.coverage.agent_graph_reservations"),
@@ -659,7 +661,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
   const nodeModelLabel = (node: GraphPublication["definition"]["nodes"][number]) => node.kind === "decision" ? node.selection.model : "selection" in node && node.selection
     ? (models.find(model => model.alias === node.selection?.model)?.label ?? node.selection.model)
     : t(nodeKindLabelKeys[node.kind])
-  const timing = runTiming(run, steps)
+  const timing = runWindowTiming(runWindow, run.state === "active")
   const action = nextRunAction(run, steps)
   const activeStep = currentRunStep(run, steps)
   const actionLabel = !action ? null : action.kind === "current" ? t("graphRun.openCurrent")
@@ -754,10 +756,13 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
           {t("graphRun.viewGraph")}
         </Button>
       </div>}
+      <AgentGraphTimeline steps={steps} work={work} turnId={turnId ?? run.turn_id} runWindow={runWindow}
+        open={run.state === "active"} selectedOrdinal={selectedOrdinal} labelFor={visitLabel}
+        onSelect={ordinal => { selectVisit(ordinal); setFocusTarget(`visit-${ordinal}`) }} />
       {activeView === "steps" && steps.length > 0 && <nav className="agent-graph-stepper" aria-label={t("graphRun.steps")}>
         <ol>{steps.map(item => {
           const chosen = item.ordinal === selectedOrdinal
-          const state = visitState(item)
+           const state = visitState(item, run.state)
           return <li key={item.ordinal}><Button type="button" variant={chosen ? "secondary" : "ghost"}
             className="agent-graph-step" aria-current={chosen ? "step" : undefined}
             data-run-focus={`visit-${item.ordinal}`}
@@ -765,7 +770,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
             onClick={() => selectVisit(item.ordinal)}>
             <span className="agent-graph-step-ordinal">{formatNumber(item.ordinal)}</span>
             <span className="agent-graph-step-label">{visitLabel(item)}</span>
-            <span className="agent-graph-step-state">{t(state === "finished" ? "workspace.statusCompleted" : `graphs.traceVisit.${state}`)}</span>
+             <span className="agent-graph-step-state">{t(visitStateLabels[state])}</span>
           </Button></li>
         })}</ol>
       </nav>}
@@ -786,12 +791,12 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
           </div>
           <ol className="agent-graph-visit-chooser-list">{chooserVisits.visits.map(item => {
             const isCurrent = item.ordinal === selectedOrdinal
-            const state = visitState(item)
+            const state = visitState(item, run.state)
             return <li key={item.ordinal}><Button type="button" size="sm"
               variant={isCurrent ? "secondary" : "outline"} aria-current={isCurrent ? "step" : undefined}
               onClick={() => { selectVisit(item.ordinal); setChooserNodeId(null) }}>
               <span>#{formatNumber(item.ordinal)}</span>
-              <span>{t(state === "finished" ? "workspace.statusCompleted" : `graphs.traceVisit.${state}`)}</span>
+              <span>{t(visitStateLabels[state])}</span>
               <time dateTime={item.started_at}>{formatDate(item.started_at, { timeStyle: "short" })}</time>
               {isCurrent && <Badge variant="default">{t("graphRun.visitChooserCurrent")}</Badge>}
             </Button></li>
@@ -805,7 +810,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, active, savedAns
         {selectedStep ? (() => {
           const info = visitInfo(selectedStep)
           return <VisitDetail turnId={turnId ?? run.turn_id} label={info.label} isFallbackLabel={info.isFallback}
-            step={selectedStep} pending={working(selectedStep)}
+             step={selectedStep} state={visitState(selectedStep, run.state)} pending={working(selectedStep)}
             files={files.data} filesLoading={files.loading} filesError={files.error} retryFiles={files.refresh}
             sessionId={sessionId} models={models} onOpenArtifact={onOpenArtifact} />
         })() : <p className="muted">{t("graphs.visitNoSteps")}</p>}

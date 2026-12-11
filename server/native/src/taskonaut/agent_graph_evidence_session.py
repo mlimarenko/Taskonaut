@@ -218,7 +218,7 @@ async def isolated_preparation(
     if parent_policy.youtrack_issue is not None:
         raise PermissionError("An issue-scoped request cannot open an evidence session.")
     policy = parent_policy.model_copy(update={
-        "models": (node.selection.model,),
+        "models": tuple(selection.model for selection in node.model_selections()),
         "tools": tuple(tool for tool in parent_policy.tools if tool in operations),
         "capability_pins": tuple(pin for pin in parent_policy.capability_pins if pin.operation in operations),
         "grants": tuple(item.id for item in grants),

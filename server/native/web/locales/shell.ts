@@ -58,7 +58,7 @@ export const en = {
   'shell.brandClose': 'Close appearance settings',
   'settings.groupWorkspace': 'Workspace',
   'settings.groupAccess': 'Access',
-  'settings.groupKnowledge': 'Agent knowledge',
+  'settings.groupAgent': 'Agent',
   'settings.groupReports': 'Reports',
 }
 
@@ -122,6 +122,6 @@ export const ru = {
   'shell.brandClose': 'Закрыть настройки оформления',
   'settings.groupWorkspace': 'Рабочее пространство',
   'settings.groupAccess': 'Доступ',
-  'settings.groupKnowledge': 'Знания агента',
+  'settings.groupAgent': 'Агент',
   'settings.groupReports': 'Отчеты',
 }

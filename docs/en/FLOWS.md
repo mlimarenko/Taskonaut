@@ -9,6 +9,12 @@ stop the run until its evidence exists.
 A published revision is immutable. A chat pins the revision it started with;
 editing a draft never changes an active run.
 
+Declare a boolean `interactive` parameter with `default: true` to allow
+questions by default. To run the same process on a schedule, set
+`parameters: {"interactive": false}` in the automation definition. The model
+does not get the question tool, and a question wait takes its `unavailable`
+edge. Required approvals, permissions, and limits stay in force.
+
 ## Blocks
 
 | Block | What it does | Main settings |

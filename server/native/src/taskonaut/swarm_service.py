@@ -19,15 +19,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .agent_graph_instance import ChatInstance, LaunchInputs
 from .contracts import NewMessage, NewSession, RunScope
 from .dispatch_wakeups import notify_dispatch
-from .models import Session, Turn, Upload, User, new_id, now
+from .models import STOPPABLE_TURN_STATES, Session, Turn, Upload, User, new_id, now
 from .swarm_contracts import NewSwarm, SwarmControl
 from .swarm_models import SwarmMember, SwarmMission, SwarmPost, SwarmTurn
 
 if TYPE_CHECKING:
     from .database import Database
 
-ACTIVE_TURNS = ("queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted")
-BUSY_TURNS = (*ACTIVE_TURNS, "saving")
+BUSY_TURNS = (*STOPPABLE_TURN_STATES, "saving")
 
 
 def deadline(seconds: int) -> str | None:
@@ -355,9 +354,7 @@ class SwarmService:
             await db.execute(update(Session).where(
                 Session.id == session_id, Session.status.not_in(["saving", "waiting"]),
             ).values(status="stopped", revision=Session.revision + 1))
-        await db.execute(update(Turn).where(
-            Turn.session_id.in_(members), Turn.status.in_(ACTIVE_TURNS), Turn.status != "waiting",
-        ).values(status="stopped", finished_at=now()))
+        await self.database.stop_turns(db, Turn.session_id.in_(members), Turn.status != "waiting")
         await notify_dispatch(db, self.database.settings)
 
     async def control(self, actor: User, mission_id: str, request: SwarmControl) -> None:

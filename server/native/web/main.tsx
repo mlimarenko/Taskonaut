@@ -7,6 +7,7 @@ import { AppFooter } from "./app-footer"
 import { notifyRunState } from "./browser-notifications"
 import { SkillComposer } from "./skill-composer"
 import { Composer, ComposerSubmit } from "./composer"
+import { ConversationReadState, definitiveReadDenial } from "./conversation-read-state"
 import { ConversationLifecycle, GoalChip, GoalEditor, GoalMessageLabel, GoalPanel, StopControl, goalCommandAction, type Goal } from "./goal"
 import { SkillMessage } from "./skill-content"
 import { SkillMarkdown, SkillMarkdownProvider } from "./skill-markdown"
@@ -19,14 +20,15 @@ import "./turn-failure.css"
 import "./question-choices.css"
 import "./model-selection.css"
 import "./process-launch.css"
-import { ApiError, csrfToken, setCsrf, SendFailure } from "./api"
+import { ApiError, csrfToken, resetAuthority, setAuthority, SendFailure } from "./api"
 import { getMe, listPullRequestStatuses, startOidcSignIn, listSessionFolders, markSessionRead, type Me, type PullRequestStatus } from "./generated/api"
 import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, getSessionActivity, getSessionPlan, listSessionMessages, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type PendingRequests as Pending, type PlanStep, type SessionDetail, type TerminalDeliveryResult } from "./generated/api"
 import { LaunchBlockerNotice, ProcessLaunchControl, useLaunchBlocker, useLaunchParameters, type LaunchFocusTarget } from "./process-launch"
-import { launchBlockerError, messageLaunchFields } from "./process-launch-state"
+import { canSubmitConversationInput, launchBlockerError, messageLaunchFields } from "./process-launch-state"
 import { useTaskConnections } from "./task-connections"
 import { listHistorySessions, searchHistory, type HistorySessionList, type SourcedHistorySession } from "./generated/api"
 import { downloadDebugTrace } from "./debug-trace"
+import { deferredView } from "./deferred-view"
 import { failedTurnsByRoot, newestFailedTurn, SaveWarningNotice, TurnFailure } from "./turn-failure"
 import { AuxiliaryPanelNotice, auxiliaryPanelMode, initialAuxiliaryReadState, type AuxiliaryReadState } from "./auxiliary-panel-state"
 import { AttachButton, AttachmentPreviews, useAttachments, useFileDrop, FileDropOverlay } from "./attachments"
@@ -38,7 +40,7 @@ import { initializeAppearance } from "./appearance"
 import { AppearanceToggle } from "./appearance-toggle"
 import { initializeRum } from "./rum"
 import { SpaceBackdrop } from "./space-backdrop"
-import { activeSession, pollVisible } from "./polling"
+import { activeSession, pollPullRequestStatuses, pollVisible } from "./polling"
 import { SessionSidebar, SessionFolder, SidebarSession, SessionListView } from "./sidebar"
 import { SessionActionsProvider, SessionMenu, sessionIsReadOnly, sessionKey, useSessionActions } from "./session-actions"
 import { SessionTitle } from "./session-title"
@@ -70,7 +72,7 @@ import { classifyActionFailure, type FailureReason } from "./work-status-model"
 import { ProductCredentialRequest } from "./product-credentials"
 import { QuestionChoices, pendingQuestionVisibility } from "./question-choices"
 import { BrowserLoginCard, type BrowserLoginMetadata, type LoginOutcome } from "./browser-login"
-import { useI18n, t as translate, formatDate, formatNumber, localizedError } from "./i18n"
+import { useI18n, t as translate, formatDate, formatNumber, InterfaceError, localizedError } from "./i18n"
 import { LanguageProvider, LanguageSelector, useAccountLocale } from "./language-selector"
 import { SidebarAccount } from "./sidebar-account"
 import { UtilityAction } from "./utility-action"
@@ -86,14 +88,14 @@ class UiIssue extends Error {
 }
 const issueText = localizedError
 
-const ComputerPanel = React.lazy(() => import("./computer").then(module => ({ default: module.ComputerPanel })))
+const ComputerPanel = deferredView(() => import("./computer"), module => module.ComputerPanel)
 import { AgentGraphSelectionNotice, resetHomeGraphDraft, useAgentGraphSelection } from "./agent-graph-selection"
 import { AgentGraphRun, navigateToGraphStep, requestOpenRunInspector, useLinkedGraphStep } from "./agent-graph-run"
 import { parentVisitHref } from "./agent-graph-run-presentation"
 
-const SettingsPage = React.lazy(() => import("./settings").then(module => ({ default: module.SettingsPage })))
-const ProductHistory = React.lazy(() => import("./product-history").then(module => ({ default: module.ProductHistory })))
-const ProductHistoryPrefix = React.lazy(() => import("./product-history").then(module => ({ default: module.ProductHistoryPrefix })))
+const SettingsPage = deferredView(() => import("./settings"), module => module.SettingsPage)
+const ProductHistory = deferredView(() => import("./product-history"), module => module.ProductHistory)
+const ProductHistoryPrefix = deferredView(() => import("./product-history"), module => module.ProductHistoryPrefix)
 
 type WorkspaceRequest = { sessionId: string; sequence: number; tab: "computer" | "pull-request" | "side-chat"; url?: string; child?: { id: string; title: string } }
 
@@ -367,7 +369,7 @@ function App() {
   }, [listView, sessionPageCount, sessionUpdates])
 
   useEffect(() => {
-    getMe().then(({ data: value }) => { setCsrf(value.csrf); setMe(value) }).catch(() => {}).finally(() => setReady(true))
+    getMe().then(({ data: value }) => { setAuthority(value); setMe(value) }).catch(() => {}).finally(() => setReady(true))
     const signedOut = (event: Event) => {
       const signedOutUserId = activeUserIdRef.current
       if (signedOutUserId) {
@@ -378,7 +380,7 @@ function App() {
       paletteReturnStore.clear()
       setRestoredPalette(null)
       setAuthenticationApplied(event instanceof CustomEvent && event.detail === "authentication-policy-applied")
-      ++refreshVersion.current; setCsrf(""); setMe(null); setSessions([]); setHistoryError(""); setSessionPageCount(1); setInventoryState({ hasMore: false, loading: false, loaded: false, notice: "" }); setFolders([]); setWorkspaceRequest(null); setPrStates({}); setCurrentSession(null); setInitialConversation(null); setPaletteOpen(false); setContinued(null); setNativeRoute(null); setRouteRevision(value => value + 1)
+      ++refreshVersion.current; resetAuthority(); setMe(null); setSessions([]); setHistoryError(""); setSessionPageCount(1); setInventoryState({ hasMore: false, loading: false, loaded: false, notice: "" }); setFolders([]); setWorkspaceRequest(null); setPrStates({}); setCurrentSession(null); setInitialConversation(null); setPaletteOpen(false); setContinued(null); setNativeRoute(null); setRouteRevision(value => value + 1)
     }
     const accessChanged = () => {
       paletteReturnStore.clear()
@@ -389,7 +391,7 @@ function App() {
       setSessionPageCount(1); setInventoryState({ hasMore: false, loading: false, loaded: false, notice: "" })
       setContinued(null); setNativeRoute(null); setRouteRevision(value => value + 1)
       const readRevision = localeRevision.current
-      void getMe().then(({ data: value }) => { if (csrfToken() === requestCsrf) { setCsrf(value.csrf); setMe(current => reconcileAccountPreferences(current, value, readRevision, localeRevision.current)) } }, () => {})
+      void getMe().then(({ data: value }) => { if (csrfToken() === requestCsrf) { setAuthority(value); setMe(current => reconcileAccountPreferences(current, value, readRevision, localeRevision.current)) } }, () => {})
     }
     const navigate = () => {
       const parsed = currentRouteHash()
@@ -461,18 +463,18 @@ function App() {
   useEffect(() => {
     setPrStates({})
     if (!me || !prSessionIds) return
-    return pollVisible(async signal => {
+    return pollPullRequestStatuses(async signal => {
         const ids = prSessionIds.split(",")
         const batches = await Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) =>
           listPullRequestStatuses({ body: { session_ids: ids.slice(index * 100, (index + 1) * 100) }, signal }).then(({ data }) => data),
         ))
         const states: Record<string, PullRequestStatus[]> = Object.assign({}, ...batches)
         if (!signal.aborted) setPrStates(states)
-    }, () => 20000, () => setPrStates({}))
-  }, [me?.user.id, prSessionIds, connectionVersion, prRefresh])
+    }, () => setPrStates({}))
+  }, [me?.user.id, me?.user.role, me?.user.individual, me?.csrf, prSessionIds, connectionVersion, prRefresh])
 
   if (!ready) return <div className="center muted" role="status">{t('nav.openingWorkspace')}</div>
-  if (!me) return <Login policyApplied={authenticationApplied} onLogin={value => { setCsrf(value.csrf); setMe(value); setAuthenticationApplied(false); setError(""); setRefreshError("") }} />
+  if (!me) return <Login policyApplied={authenticationApplied} onLogin={value => { setAuthority(value); setMe(value); setAuthenticationApplied(false); setError(""); setRefreshError("") }} />
   const closeNavigation = () => setMobileNav(false)
   const navigateSettings = (page: string) => { location.hash = `settings/${page}`; closeNavigation() }
   const processesVisible = settingsSectionVisible(settingsSection("agent-graphs"), me.user.role)
@@ -614,11 +616,10 @@ function Login({ onLogin, policyApplied }: { onLogin: (me: Me) => void; policyAp
       event.preventDefault(); if (busy) return; setBusy("password"); setError(null); setFailedMethod(null); setCallbackFailed(false)
       const form = new FormData(event.currentTarget)
       try {
-        const { data: result } = await loginWithPassword({ body: {
+        await loginWithPassword({ body: {
           ...(form.has("username") ? { username: String(form.get("username")) } : {}),
           password: String(form.get("password") ?? ""),
         } })
-        if (result.csrf) setCsrf(result.csrf)
         onLogin((await getMe()).data)
       } catch (reason) { setError(reason); setFailedMethod("password") } finally { setBusy(null) }
     }}>
@@ -650,19 +651,6 @@ function Login({ onLogin, policyApplied }: { onLogin: (me: Me) => void; policyAp
     {error != null && failedMethod !== "password" && <p className="error" role="alert">{t(failedMethod === "oidc" ? 'chat.ssoSignInFailed' : 'chat.signInOptionsFailed')}</p>}
     {!config && error != null && <Button className="login-action" variant="outline" onClick={() => setRetry(value => value + 1)}>{t('chat.retrySignIn')}</Button>}
   </section></main>
-}
-
-function ConversationReadState({ error, sideMode, onRetry }: { error: unknown; sideMode?: boolean; onRetry: () => void }) {
-  const { t } = useI18n()
-  const unavailable = error instanceof ApiError && [401, 403, 404].includes(error.status)
-  const Heading = sideMode ? "h2" : "h1"
-  return <section className="conversation-read-state">
-    <Heading>{t(error ? "chat.conversationUnavailable" : "nav.openingConversation")}</Heading>
-    {error ? <p role="alert">{issueText(error)}</p> : <span className="visually-hidden" role="status">{t("nav.openingConversation")}</span>}
-    {Boolean(error) && (unavailable
-      ? !sideMode && <Button variant="outline" asChild><a href="#">{t("chat.returnToHome")}</a></Button>
-      : <Button type="button" variant="outline" onClick={onRetry}>{t("chat.retry")}</Button>)}
-  </section>
 }
 
 function SlackDeliveryNotice({ delivery, onRetry }: { delivery: NonNullable<SessionDetail["slack_delivery"]>; onRetry?: () => void }) {
@@ -742,10 +730,16 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   const stepLink = useLinkedGraphStep()
   const graph = useAgentGraphSelection(graphScope, id, Boolean(view))
   const parameters = useLaunchParameters(graph, `${graphScope}:${id}`)
-  const taskConnections = useTaskConnections(graphScope, graph.reference, view?.session.visibility === "private" ? "private" : "shared", id)
+  const pinUnavailable = graph.processState === "unavailable-pin"
+  const taskConnections = useTaskConnections(graphScope, pinUnavailable ? null : graph.reference, view?.session.visibility === "private" ? "private" : "shared", id)
   const mode = me.preferences?.delivery_mode ?? "when_idle"
   const [error, setError] = useState<unknown>(null)
   const [loadError, setLoadError] = useState<unknown>(null)
+  // Every conversation read clears the protected view through `clearSensitive`,
+  // which records its reason here. A definitive denial is therefore the single
+  // terminal signal that stops the conversation poll, whichever read hit it.
+  const readDenied = definitiveReadDenial(loadError)
+  const [readRetry, setReadRetry] = useState(0)
   const pictures = useAttachments(setError)
   const attachFocus = useRef<HTMLButtonElement>(null)
   const [busy, setBusy] = useState(false)
@@ -893,7 +887,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
         setHistoryState({ complete: true, loading: false, error: "" })
       } catch (reason) {
         if (!current()) return
-        if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) clearSensitiveNow.current(reason)
+        if (definitiveReadDenial(reason)) clearSensitiveNow.current(reason)
         else setHistoryState(previous => ({ ...previous, loading: false, error: reason }))
       } finally {
         if (historyRequest.current === request) historyRequest.current = null
@@ -929,7 +923,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       setLoadError("")
     } catch (reason) {
       if (!current()) return
-      if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) {
+      if (definitiveReadDenial(reason)) {
         clearSensitiveNow.current(reason)
       }
       throw reason
@@ -944,19 +938,20 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     try { await load() }
     catch (reason) {
       if (version !== sensitiveVersion.current || auth !== csrfToken()) return
-      const denied = reason instanceof ApiError && [401, 403, 404].includes(reason.status)
+      const denied = definitiveReadDenial(reason)
       setLoadError(denied ? reason : message ?? reason)
     }
   }
   useEffect(() => {
     const accessChanged = () => {
+      // A new authority scope may make a denied read valid again. The cleared
+      // terminal reason releases the poll gate; one restart issues its read.
       clearSensitiveNow.current()
-      const version = sensitiveVersion.current
-      void load().catch(reason => { if (version === sensitiveVersion.current) setLoadError(reason) })
+      setReadRetry(value => value + 1)
     }
     window.addEventListener("taskonaut:access-changed", accessChanged)
     return () => window.removeEventListener("taskonaut:access-changed", accessChanged)
-  }, [load])
+  }, [])
   async function runConversationAction(action: () => Promise<unknown>, onAccepted?: () => void) {
     const version = sensitiveVersion.current
     try {
@@ -970,11 +965,17 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   }
   useEffect(() => {
     if (sideMode && !visible) return
+    if (readDenied) return
     return pollVisible(signal => load(signal, true), () => {
       const current = viewNow.current
       return !current || activeSession(current.session.status) || current.turns.some(turn => activeSession(turn.status)) ? 1500 : 10000
-    }, reason => setLoadError(reason))
-  }, [load, sideMode, visible])
+    }, reason => {
+      setLoadError(reason)
+      // Pause an already-owned poll as well: the render that observes the
+      // terminal reason tears this effect down, but no timer may be scheduled.
+      return definitiveReadDenial(reason) ? false : undefined
+    })
+  }, [load, sideMode, visible, readRetry, readDenied])
   const auxiliaryPanel = panelState.visible && visible
     ? panelState.tabs.find(tab => tab.id === panelState.activeId)?.kind : undefined
   useEffect(() => {
@@ -989,7 +990,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       setPlanRead({ loaded: true, loading: false, error: null })
     }, () => activeSession(viewNow.current?.session.status) ? 1500 : 10000, reason => {
       if (version !== sensitiveVersion.current) return
-      if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) clearSensitiveNow.current(reason)
+      if (definitiveReadDenial(reason)) clearSensitiveNow.current(reason)
       else setPlanRead(previous => ({ ...previous, loading: false, error: reason }))
     })
   }, [id, auxiliaryPanel === "plan", Boolean(view?.goal), planRetry])
@@ -1004,7 +1005,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       setActivityRead({ loaded: true, loading: false, error: null })
     }, () => activeSession(viewNow.current?.session.status) ? 1500 : 10000, reason => {
       if (version !== sensitiveVersion.current) return
-      if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) clearSensitiveNow.current(reason)
+      if (definitiveReadDenial(reason)) clearSensitiveNow.current(reason)
       else setActivityRead(previous => ({ ...previous, loading: false, error: reason }))
     })
   }, [id, auxiliaryPanel === "activity", Boolean(view), activityRetry])
@@ -1110,6 +1111,8 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   }, [id, active?.id, browserLoginIds, canResolveInput, visible, requestAnswered, sideMode])
   const answeringQuestion = Boolean(view?.session.status === "waiting" && view.can_reply_with_text && active && !requestAnswered && pictures.files.length === 0)
   const pinned = graph.catalog.data?.instance ?? false
+  const submitMode = editing ? "save" : answeringQuestion ? "reply" : "send"
+  const canSubmit = canSubmitConversationInput(graph.processState, submitMode)
   const launchBlock = useLaunchBlocker(parameters, taskConnections)
   const accountBlocked = !answeringQuestion && !pinned && launchBlock !== null
   const activeId = visible && active && ["running", "saving"].includes(active.status) ? active.id : null
@@ -1163,9 +1166,14 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     followWork()
   }, [liveText, followWork])
 
+  function refreshProcessAfterConflict(reason: unknown) {
+    if (reason instanceof ApiError && reason.isProcessInstanceConflict()) graph.catalog.refresh()
+  }
+
   async function applyGoal(command: string, onSaved?: (goal: Goal) => void, expected = viewNow.current?.goal, terms?: import("./generated/api").EngineeringGoalTermsInput | null): Promise<void> {
     if (goalSending.current || submitting.current || busy) throw new UiIssue('chat.submissionBusy')
     const startingGoal = goalCommandAction(command) === "set"
+    if (startingGoal && pinUnavailable) throw new InterfaceError("graphs.pinnedUnavailable")
     if (startingGoal && (pictures.uploading || pictures.hasErrors)) {
       throw new UiIssue('chat.goalUploadPending')
     }
@@ -1209,6 +1217,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       if (current()) await refreshList().catch(reason => { if (current()) setLoadError(new UiIssue('chat.goalListRefreshFailed', reason)) })
     } catch (reason) {
       if (!current()) return
+      refreshProcessAfterConflict(reason)
       if (reason instanceof ApiError && reason.status === 409) {
         lastGoalRequest.current = null
         await load().catch(() => { if (current()) setLoadError(new UiIssue('chat.goalChangedRefreshFailed')) })
@@ -1242,7 +1251,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     const goalAction = editing || answeringQuestion ? null : goalCommandAction(prompt)
     if (goalAction) {
       // A goal start is graph-admitted like a message; the shared readiness notice owns the reason.
-      if (goalAction === "set" && !pinned && !graph.ready) return
+      if (goalAction === "set" && graph.processState !== "ready") return
       try { await applyGoal(prompt); if (version === sensitiveVersion.current) setDraft("") }
       catch (reason) { if (version === sensitiveVersion.current) setError(reason) }
       return
@@ -1263,7 +1272,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     }
     if (accountBlocked && launchBlock) { setError(launchBlockerError(launchBlock)); return }
     if ((!prompt.trim() && !pictures.files.length) || busy || pictures.uploading || pictures.hasErrors) return
-    if (!answeringQuestion && (!graph.catalog.data || (!pinned && !graph.ready))) return
+    if (!canSubmit) return
     submitting.current = true
     setBusy(true); setSending(true); setError("")
     const attachments = pictures.readyFiles
@@ -1300,7 +1309,9 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       // App.refresh reports inventory failures in its independent global notice.
       void refreshList()
     } catch (e) {
-      if (current()) setError(e instanceof UiIssue ? e : new SendFailure(e))
+      if (!current()) return
+      refreshProcessAfterConflict(e)
+      setError(e instanceof UiIssue ? e : new SendFailure(e))
     } finally {
       if (current()) { submitting.current = false; setBusy(false); setSending(false) }
     }
@@ -1334,7 +1345,8 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     })
   }
   if (!view) return <ConversationReadState error={loadError || error} sideMode={sideMode} onRetry={() => {
-    setLoadError(""); setError(""); void reloadAfterAction()
+    setLoadError(""); setError("")
+    setReadRetry(value => value + 1)
   }} />
   const session = sessionUpdates.apply(originalSessionId ? { ...view.session, url: `/#run=${originalSessionId}` } : view.session)
   const displayedActivity = activityItems(mergeActivity(activity, liveText.activity))
@@ -1358,7 +1370,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   const runDetail = active && reconnecting ? t('chat.reconnecting') : currentTool ? toolLabel(currentTool.name) : undefined
   // Only a graph-admitted request needs a ready graph; goal view/edit/pause/resume/clear do not.
   const draftGoal = editing ? null : goalCommandAction(draft)
-  const graphAdmittedInput = !editing && !answeringQuestion
+  const graphAdmittedInput = submitMode === "send"
     && (goalMode && Boolean(draft.trim()) ? true : draftGoal ? draftGoal === "set" : true)
   function openTab(tab: WorkspaceTab) {
     if (!panelState.visible && document.activeElement instanceof HTMLElement) {
@@ -1425,7 +1437,9 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
        turnId={turnId} sessionId={id} linkedVisit={linkedVisit} active={turnId === activeRootId} savedAnswer={segment.hasFinalAnswer} scope={graphScope}
       models={graph.catalog.data?.models ?? []} publications={graph.catalog.data?.publications ?? []}
        openRequested={openRequested} onOpenConsumed={onOpenConsumed} collapseRevision={collapseRevision} onProgress={turnId === activeRootId ? followWork : undefined}
-      onOpenArtifact={sideMode ? onOpenFile : openOutput} admin={me.user.role === "admin"} show={show} onHideFocus={onHideFocus} /> : undefined
+      onOpenArtifact={sideMode ? onOpenFile : openOutput} admin={me.user.role === "admin"} show={show} onHideFocus={onHideFocus}
+      runWindow={{ created_at: segment.turn.created_at, finished_at: segment.turn.finished_at }}
+      work={work.entries[turnId]?.data} /> : undefined
     return <TurnProgress key={`${authorityKey}:${connectionVersion}:${segment.id}`}
          segment={segment} runNumber={runNumbers.get(turnId)!} visible={visible && !space} trace={trace}
         currentTrace={turnId === latestRunId} linkedVisit={linkedVisit}
@@ -1586,12 +1600,12 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
             attachments={<AttachmentPreviews files={editing ? editing.attachments ?? [] : pictures.files} remove={editing || busy ? undefined : pictures.remove} retry={editing || busy ? undefined : pictures.retry} draft fallbackFocus={attachFocus} />}
             editor={<SkillComposer ref={composerInput} focusRequest={composerFocus} onGoalSelect={editing ? undefined : () => { setGoalMode(true); setDraft("") }} value={editing ? editText : draft} onChange={editing ? setEditText : setDraft} onSend={prompt => void send(prompt)} shared={session.visibility !== "private"} sessionId={id} disabled={busy} placeholder={goalMode && !editing ? view.goal ? t('chat.replaceGoalPlaceholder') : t('chat.goalPlaceholder') : answeringQuestion ? t('chat.answerPlaceholder') : t('chat.workPlaceholder')} onPaste={editing ? undefined : pictures.paste} />}
              attach={<AttachButton add={pictures.add} disabled={Boolean(editing) || busy} compact focusRef={attachFocus} />}
-            send={<ComposerSubmit mode={editing ? "save" : answeringQuestion ? "reply" : "send"}
-              disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || (!editing && (pictures.uploading || pictures.hasErrors || accountBlocked)) || (graphAdmittedInput && (!graph.catalog.data || (!pinned && !graph.ready)))} />}
-             process={graphAdmittedInput ? <ProcessLaunchControl graph={graph} parameters={parameters} connections={taskConnections} disabled={busy} hiddenGraphIds={me.preferences.hidden_graph_ids}
+              send={<ComposerSubmit mode={submitMode}
+               disabled={(editing ? !editText.trim() : !draft.trim() && (goalMode || !pictures.files.length)) || busy || (!editing && (pictures.uploading || pictures.hasErrors || accountBlocked)) || !canSubmit} />}
+              process={graphAdmittedInput && !pinUnavailable ? <ProcessLaunchControl graph={graph} parameters={parameters} connections={taskConnections} disabled={busy} hiddenGraphIds={me.preferences.hidden_graph_ids}
                open={launchSettingsOpen} onOpenChange={setLaunchSettingsOpen} focusTarget={launchFocus} /> : undefined}
               mode={graphAdmittedInput && goalMode ? <GoalChip disabled={busy} replacing={Boolean(goal)} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} /> : undefined}
-            notice={!editing && !answeringQuestion ? <>{!pinned && <AgentGraphSelectionNotice state={graph} admin={me.user.role === "admin"} hiddenGraphIds={me.preferences.hidden_graph_ids} />}{!pinned && <LaunchBlockerNotice blocker={launchBlock} connections={taskConnections} onOpenSettings={openLaunchSettings} />}</> : undefined}
+             notice={graphAdmittedInput ? <>{(!pinned || pinUnavailable) && <AgentGraphSelectionNotice state={graph} admin={me.user.role === "admin"} hiddenGraphIds={me.preferences.hidden_graph_ids} />}{!pinned && <LaunchBlockerNotice blocker={launchBlock} connections={taskConnections} onOpenSettings={openLaunchSettings} />}</> : undefined}
           />
            {session.surface === "slack" && view.slack_delivery && <SlackDeliveryNotice delivery={view.slack_delivery}
              onRetry={session.can_manage ? async () => {

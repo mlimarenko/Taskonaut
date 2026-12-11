@@ -22,7 +22,7 @@ from pydantic_settings import BaseSettings, EnvSettingsSource, InitSettingsSourc
 
 from .error_reporting import ApiErrorReporting
 from .identity_config_guard import LegacyConfigurationError, reject_legacy_configuration
-from .structured_logging import deployment_release, deployment_service
+from .structured_logging import resource_attributes
 
 if TYPE_CHECKING:
     from app.config import Settings as SourceSettings
@@ -340,11 +340,12 @@ def load_product_config(environment: Mapping[str, str] | None = None) -> Product
         raise ProductConfigurationError("Native and product object prefixes must be separate.")
     reporter_origin = env.get("TASKONAUT_ERROR_REPORTING_ORIGIN")
     reporter_file = env.get("TASKONAUT_ERROR_REPORTING_DSN_FILE")
+    identity = resource_attributes({**env, "TRACE_ENVIRONMENT": source.trace_environment})
     reporter = (
         ApiErrorReporting(
             reporter_origin, Path(reporter_file),
-            release=deployment_release(env), environment=source.trace_environment,
-            service=deployment_service(env),
+            release=identity["service.version"], environment=identity.get("deployment.environment.name", ""),
+            service=identity["service.name"],
         )
         if role == "api" and reporter_origin and reporter_file else None
     )

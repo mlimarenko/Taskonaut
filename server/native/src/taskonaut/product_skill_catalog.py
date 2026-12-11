@@ -1,22 +1,25 @@
-"""Read and invoke the canonical skill library without changing its source records."""
+"""Read, invoke and edit the canonical skill library."""
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 from typing import Any, Literal
+from uuid import UUID, uuid4
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import bindparam, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from .models import now
 from .product_identity import ProductGrant, ProductIdentityAdapter, ProductPrincipal
 
 NOTE = "Select a skill with / in chat. The original library, revisions and supporting files are retained."
-CAPABILITIES = {"read": True, "create": False, "update": False, "delete": False, "load": True}
 METADATA = ("id", "name", "description", "scope", "icon", "revision", "archived", "created_at", "updated_at")
 
 
@@ -50,6 +53,7 @@ class ProductSkillSummary(ProductSkillResponse):
 class ProductSkillLibrary(ProductSkillResponse):
     skills: list[ProductSkillSummary]
     can_publish: bool
+    can_create_personal: bool
     capabilities: ProductSkillCapabilities
     source: Literal["canonical"]
     note: str
@@ -71,8 +75,43 @@ class ProductSkillDetail(ProductSkillSummary):
     note: str
 
 
+class ProductSkillContent(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    description: str = Field(min_length=1, max_length=1024)
+    instructions: str = Field(min_length=1, max_length=65_536)
+
+    @model_validator(mode="after")
+    def valid_content(self):
+        if any(not value.strip() or "\x00" in value for value in (self.description, self.instructions)):
+            raise ValueError("Description and instructions must be nonblank text without null bytes.")
+        return self
+
+
+class ProductSkillCreate(ProductSkillContent):
+    name: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", max_length=64)
+    scope: Literal["personal", "organization"]
+    request_key: UUID
+
+
+class ProductSkillUpdate(ProductSkillContent):
+    expected_revision: int = Field(strict=True, ge=1)
+
+
+class ProductSkillArchive(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    archived: bool = Field(strict=True)
+    expected_revision: int = Field(strict=True, ge=1)
+
+
+class ProductSkillMutation(ProductSkillResponse):
+    id: str
+    revision: int
+    archived: bool
+    source: Literal["canonical"]
+
+
 class ProductSkillCatalog:
-    """SELECT-only reads with live product authority and a fresh release-boundary check."""
+    """Canonical product skills and revision-checked writes shared by Settings and chat tools."""
 
     def __init__(self, identity: ProductIdentityAdapter):
         self.identity = identity
@@ -81,18 +120,108 @@ class ProductSkillCatalog:
         return self.identity._table(name)
 
     @staticmethod
+    def can_create(scope: str, principal: ProductPrincipal) -> bool:
+        return not principal.machine and (
+            (scope == "organization" and principal.role == "admin") or (scope == "personal" and principal.individual)
+        )
+
+    @classmethod
+    def can_manage(cls, row: dict[str, Any], principal: ProductPrincipal) -> bool:
+        return cls.can_create(row["scope"], principal) and (
+            row["scope"] == "organization" or row["owner_id"] == principal.id
+        )
+
+    @classmethod
+    def _capabilities(cls, principal: ProductPrincipal, *, can_manage: bool | None = None) -> dict[str, bool]:
+        writable = cls.can_create("organization", principal) or cls.can_create("personal", principal)
+        editable = writable if can_manage is None else can_manage
+        return {"read": True, "create": writable, "update": editable, "delete": editable, "load": True}
+
+    async def write(
+        self, db: AsyncSession, principal: ProductPrincipal, *,
+        action: Literal["skill_create", "skill_update", "skill_delete", "skill_archive", "skill_restore"],
+        skill_id: str | None = None, revision: int | None = None,
+        name: str | None = None, description: str | None = None,
+        instructions: str | None = None, scope: str | None = None,
+        archived: bool | None = None, client_id: str | None = None,
+        files: dict[str, str] | None = None, audit_action: str | None = None,
+        chat_visibility: str | None = None,
+    ) -> dict[str, Any]:
+        def permits_context(value: str) -> bool:
+            return chat_visibility is None or chat_visibility == ("shared" if value == "organization" else "private")
+
+        stamp = now()
+        if action == "skill_create":
+            if scope is None or not self.can_create(scope, principal) or not permits_context(scope):
+                raise HTTPException(403, "You cannot create skills in this scope.")
+            skill_id = uuid4().hex
+            revision = 1
+            archived = False
+            await db.execute(text(
+                f"INSERT INTO {self._table('skills')} "
+                "(id,name,description,encrypted,scope,owner_id,namespace,revision,archived,"
+                "created_at,updated_at,client_id,icon) "
+                "VALUES (:id,:name,:description,:encrypted,:scope,:owner,:namespace,1,0,:stamp,:stamp,:client,'auto')"
+            ), {"id": skill_id, "name": name, "description": description,
+                "encrypted": self.identity.legacy_security.encrypt(instructions),
+                "scope": scope, "owner": principal.id,
+                "namespace": "organization" if scope == "organization" else principal.id,
+                "stamp": stamp, "client": client_id})
+        else:
+            row = (await db.execute(text(
+                f"SELECT * FROM {self._table('skills')} WHERE id=:id FOR UPDATE"
+            ), {"id": skill_id})).mappings().first()
+            if (row is None or not self._visible(dict(row), principal)
+                    or (row["scope"] == "personal" and not permits_context("personal"))):
+                raise HTTPException(404, "Skill not found.")
+            if not self.can_manage(dict(row), principal) or not permits_context(row["scope"]):
+                raise HTTPException(403, "You cannot manage this skill.")
+            if row["revision"] != revision:
+                raise HTTPException(409, "The skill changed. Read its current revision before editing.")
+            revision += 1
+            if archived is None:
+                archived = bool(row["archived"])
+            content = ""
+            values = {"id": skill_id, "revision": revision, "archived": int(archived), "stamp": stamp}
+            if instructions is not None:
+                content = ",description=:description,encrypted=:encrypted"
+                values.update(description=description, encrypted=self.identity.legacy_security.encrypt(instructions))
+                if name is not None:
+                    content += ",name=:name"
+                    values["name"] = name
+            await db.execute(text(
+                f"UPDATE {self._table('skills')} SET revision=:revision,archived=:archived,updated_at=:stamp"
+                f"{content} WHERE id=:id"
+            ), values)
+        if files is not None:
+            manifest = [{"path": path, "size": len(value.encode()), "characters": len(value),
+                         "sha256": hashlib.sha256(value.encode()).hexdigest()}
+                        for path, value in sorted(files.items())]
+            await db.execute(text(
+                f"INSERT INTO {self._table('skill_bundles')} (skill_id,revision,encrypted,manifest) "
+                "VALUES (:id,:revision,:encrypted,:manifest)"
+            ), {"id": skill_id, "revision": revision,
+                "encrypted": self.identity.legacy_security.encrypt(json.dumps(files, ensure_ascii=False)),
+                "manifest": json.dumps(manifest)})
+        await db.execute(text(
+            f"INSERT INTO {self._table('skill_audit')} (skill_id,actor_id,action,created_at) "
+            "VALUES (:id,:actor,:action,:stamp)"
+        ), {"id": skill_id, "actor": principal.id, "action": audit_action or action, "stamp": stamp})
+        return {"id": skill_id, "revision": revision, "archived": archived, "source": "canonical"}
+
+    @staticmethod
     def _visible(row: dict[str, Any], principal: ProductPrincipal) -> bool:
         return row["scope"] == "organization" or (
             row["scope"] == "personal" and row["owner_id"] == principal.id
         )
 
     @staticmethod
-    def _metadata(row: dict[str, Any]) -> dict[str, Any]:
+    def _metadata(row: dict[str, Any], principal: ProductPrincipal | None = None) -> dict[str, Any]:
         return {
             **{key: row[key] for key in METADATA},
             "archived": bool(row["archived"]),
             "reference": ("org:" if row["scope"] == "organization" else "personal:") + row["name"],
-            "can_manage": False,
+            "can_manage": bool(principal and ProductSkillCatalog.can_manage(row, principal)),
             "source": "canonical",
         }
 
@@ -167,7 +296,7 @@ class ProductSkillCatalog:
                     )).mappings()
                 } if rows else {}
             selected = [
-                self._metadata(row) for row in rows[:limit]
+                self._metadata(row, principal) for row in rows[:limit]
                 if row["id"] in fresh and fresh[row["id"]] == row
                 and self._visible(row, principal) and (archived or not row["archived"])
                 and (effective_scope == "all" or row["scope"] == effective_scope)
@@ -176,7 +305,9 @@ class ProductSkillCatalog:
             raise HTTPException(503, "The canonical skill library is unavailable.") from None
         await self.identity.require_current(grant)
         return {
-            "skills": selected, "can_publish": False, "capabilities": CAPABILITIES,
+            "skills": selected, "can_publish": self.can_create("organization", principal),
+            "can_create_personal": self.can_create("personal", principal),
+            "capabilities": self._capabilities(principal),
             "source": "canonical", "note": NOTE, "has_more": len(rows) > limit,
             "next_offset": offset + limit if len(rows) > limit else None,
         }
@@ -248,15 +379,16 @@ class ProductSkillCatalog:
     async def detail(
         self, grant: ProductGrant, skill_id: str, *, revision: int | None = None,
     ) -> dict[str, Any]:
-        _, row = await self._row(grant, skill_id)
+        principal, row = await self._row(grant, skill_id)
         if revision is not None and revision != row["revision"]:
             raise HTTPException(409, "The skill revision changed.")
         instructions = self._decrypt(row["encrypted"])
         manifest, _ = await self._bundle(row)
         await self._release(grant, row)
         return {
-            **self._metadata(row), "instructions": instructions, "files": manifest,
-            "capabilities": CAPABILITIES, "note": NOTE,
+            **self._metadata(row, principal), "instructions": instructions, "files": manifest,
+            "capabilities": self._capabilities(principal, can_manage=self.can_manage(row, principal)),
+            "note": NOTE,
         }
 
     async def file(
@@ -273,8 +405,75 @@ class ProductSkillCatalog:
         return files[path]
 
 
-def routes(catalog: ProductSkillCatalog) -> APIRouter:
+def routes(catalog: ProductSkillCatalog, database: Any) -> APIRouter:
     router = APIRouter(prefix="/api/product/skills")
+
+    async def mutate(request: Request, body: ProductSkillCreate | ProductSkillUpdate | ProductSkillArchive,
+                     skill_id: str | None = None) -> ProductSkillMutation:
+        actor = await catalog.identity.authenticate(request, mutation=True)
+        if actor.machine:
+            raise HTTPException(403, "A user sign-in is required.")
+        try:
+            async with database.sessions.begin() as db:
+                await db.execute(text(
+                    "SELECT pg_advisory_xact_lock(726941, CAST(to_regnamespace(:schema) AS oid)::int)"
+                ), {"schema": catalog.identity.schema})
+                principal = await catalog.identity.authorize_admission(db, actor.grant)
+                await catalog.identity.project_native_user(db, principal)
+                if isinstance(body, ProductSkillCreate):
+                    if not catalog.can_create(body.scope, principal):
+                        raise HTTPException(403, "You cannot create skills in this scope.")
+                    client_id = f"settings:{body.request_key}"
+                    fingerprint = hmac.new(
+                        catalog.identity.legacy_security.secret.encode(),
+                        body.model_dump_json().encode(), hashlib.sha256,
+                    ).hexdigest()
+                    audit_action = f"settings_create:{fingerprint}"
+                    existing = (await db.execute(text(
+                        f"SELECT id FROM {catalog._table('skills')} WHERE owner_id=:owner AND client_id=:client"
+                    ), {"owner": principal.id, "client": client_id})).first()
+                    if existing:
+                        matched = await db.scalar(text(
+                            f"SELECT 1 FROM {catalog._table('skill_audit')} "
+                            "WHERE skill_id=:id AND actor_id=:owner AND action=:action"
+                        ), {"id": existing.id, "owner": principal.id, "action": audit_action})
+                        if not matched:
+                            raise HTTPException(409, "This request key was already used for different input.")
+                        return ProductSkillMutation(id=existing.id, revision=1, archived=False, source="canonical")
+                    result = await catalog.write(
+                        db, principal, action="skill_create", name=body.name, description=body.description,
+                        instructions=body.instructions, scope=body.scope, client_id=client_id,
+                        audit_action=audit_action,
+                    )
+                else:
+                    if not skill_id or not re.fullmatch(r"[0-9a-f]{32}", skill_id):
+                        raise HTTPException(404, "Skill not found.")
+                    result = await catalog.write(
+                        db, principal,
+                        action=("skill_archive" if body.archived else "skill_restore")
+                        if isinstance(body, ProductSkillArchive) else "skill_update",
+                        skill_id=skill_id, revision=body.expected_revision,
+                        archived=body.archived if isinstance(body, ProductSkillArchive) else None,
+                        description=body.description if isinstance(body, ProductSkillUpdate) else None,
+                        instructions=body.instructions if isinstance(body, ProductSkillUpdate) else None,
+                    )
+                return ProductSkillMutation.model_validate(result)
+        except IntegrityError:
+            raise HTTPException(409, "A skill with this name already exists in that scope.") from None
+        except SQLAlchemyError:
+            raise HTTPException(503, "The canonical skill library is unavailable.") from None
+
+    @router.post("", operation_id="createProductSkill", status_code=201)
+    async def create_skill(body: ProductSkillCreate, request: Request) -> ProductSkillMutation:
+        return await mutate(request, body)
+
+    @router.patch("/{skill_id}", operation_id="updateProductSkill")
+    async def update_skill(skill_id: str, body: ProductSkillUpdate, request: Request) -> ProductSkillMutation:
+        return await mutate(request, body, skill_id)
+
+    @router.patch("/{skill_id}/archive", operation_id="setProductSkillArchive")
+    async def archive_skill(skill_id: str, body: ProductSkillArchive, request: Request) -> ProductSkillMutation:
+        return await mutate(request, body, skill_id)
 
     @router.get("", operation_id="listProductSkills")
     async def listing(

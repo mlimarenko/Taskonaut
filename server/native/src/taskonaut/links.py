@@ -17,6 +17,13 @@ PR_PATH = re.compile(r"^/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)/
 PR_MENTION = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*(?![A-Za-z0-9])")
 
 
+def session_url(public_url: str, session_id: str, source_run_id: str = "") -> str:
+    if not public_url:
+        return ""
+    route = "run=" + source_run_id if re.fullmatch(r"[0-9a-f]{32}", source_run_id) else session_id
+    return public_url.rstrip("/") + "/#" + route
+
+
 class LinkInput(BaseModel):
     kind: Literal["pull_request", "output", "source"]
     url: str = Field(min_length=1, max_length=2048)

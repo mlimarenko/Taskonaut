@@ -26,10 +26,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
 from sqlalchemy.schema import CreateColumn
+from sqlalchemy.sql import ColumnElement
 
 from .answer_settlement import AnswerSettlement
 from .contracts import (
-    MAX_OUTPUT_HOLD,
     ExecutionContext,
     Grant,
     GuidanceChanged,
@@ -49,6 +49,7 @@ from .goals import Goals
 from .goals import dispatchable as goal_dispatchable
 from .model_catalog import ModelSelection
 from .models import (
+    STOPPABLE_TURN_STATES,
     Base,
     ComputerOperation,
     Connection,
@@ -76,6 +77,7 @@ from .swarm_service import SwarmService, dispatchable
 from .target_claims import TargetClaims
 
 if TYPE_CHECKING:
+    from .agent_graph_contracts import LaunchParameters
     from .artifact_materialization import ArtifactMaterialization
     from .product_connections import ProductConnections
     from .product_drain import ProductDrainService
@@ -635,6 +637,7 @@ class Database:
         chat_launch: bool = False,
         trusted_graph: bool = False,
         selection_is_retained: bool = False,
+        require_entry_connection: bool = False,
     ) -> Turn:
         admitted_at = now()
         body.validate_event(actor.id)
@@ -658,6 +661,7 @@ class Database:
                 chat_launch=chat_launch,
                 trusted_graph=trusted_graph,
                 selection_is_retained=selection_is_retained,
+                require_entry_connection=require_entry_connection,
             )
         if (swarm_generated or automation_generated or delegated_authority is not None
                 or acceptance_submission_id is not None or trusted_graph or selection_is_retained):
@@ -668,6 +672,7 @@ class Database:
                 entry_source=entry_source, entry_connections=entry_connections,
                 entry_schedule=entry_schedule, entry_event=entry_event,
                 chat_launch=chat_launch,
+                require_entry_connection=require_entry_connection,
             )
         except IntegrityError:
             # Two requests can race the first lookup. The database's unique identity decides.
@@ -697,6 +702,7 @@ class Database:
         chat_launch: bool = False,
         trusted_graph: bool = False,
         selection_is_retained: bool = False,
+        require_entry_connection: bool = False,
     ) -> Turn:
         if db is None and not swarm_generated and not automation_generated and delegated_authority is None:
             await self.prefetch_session_audiences(actor, [session_id])
@@ -957,6 +963,7 @@ class Database:
                     transaction, turn, revision, manifest, grants=grants, context=context,
                     entry_node_id=entry_node_id,
                     trusted=trusted_graph,
+                    require_entry_connection=require_entry_connection,
                     web_launch=(dialog and body.reply_to is None and (
                         getattr(actor, "product_principal", None) is None
                         or actor.product_principal.individual
@@ -1055,11 +1062,7 @@ class Database:
                     visits=manifest.limits.visits, transitions=manifest.limits.transitions,
                     model_steps=manifest.limits.model_steps, inference_requests=manifest.limits.inference_requests,
                     tool_calls=manifest.limits.tool_calls,
-                    # Every physical model request may consume one full native
-                    # output hold, and the manifest caps those requests at 1024;
-                    # the root bound therefore covers a normal multi-step turn
-                    # and never exceeds 256 MiB.
-                    output_bytes=min(MAX_OUTPUT_HOLD * manifest.limits.inference_requests, 268435456),
+                    output_bytes=manifest.limits.retained_output_bytes(),
                 )
                 await self.graphs.admit_root_authority(transaction, admission_row, root_scope, policy)
             for position, image_id in enumerate(body.attachments):
@@ -1093,7 +1096,7 @@ class Database:
         graph, selection: ModelSelection | None, request_key: str, connections: list[str] | None = None,
         session_id: str | None = None, entry_source: str = "chat",
         entry_connections: tuple[str, ...] = (), entry_schedule: Any = None,
-        entry_event: Any = None,
+        entry_event: Any = None, parameters: LaunchParameters | None = None,
     ) -> tuple[Session, Turn]:
         """Admit using the original owner grant in the caller's occurrence transaction.
 
@@ -1136,7 +1139,7 @@ class Database:
                 ), db=db)
                 session.surface = "automation"
             turn = await self.submit(actor, session.id, NewMessage(
-                prompt=prompt, graph=graph, selection=selection,
+                prompt=prompt, graph=graph, selection=selection, parameters=parameters,
                 request_key=request_key, connections=connections or [],
             ), db=db, automation_generated=True,
                 entry_source=entry_source, entry_connections=entry_connections,
@@ -1870,6 +1873,27 @@ class Database:
     ) -> None:
         await self.answers.fail(turn_id, message, only_unsettled=only_unsettled, diagnostics=diagnostics)
 
+    async def stop_turns(self, db: AsyncSession, *scope: ColumnElement[bool]) -> tuple[str, ...]:
+        if db.get_bind().dialect.name == "sqlite":
+            # The legacy SQLite driver does not begin a transaction for WITH … UPDATE.
+            connection = await db.connection()
+            raw = await connection.get_raw_connection()
+            if not raw.driver_connection.in_transaction:
+                await connection.exec_driver_sql("BEGIN IMMEDIATE")
+        # Capture each state under the same row lock as the status-only update
+        # (FOR NO KEY UPDATE on PostgreSQL), even if a correction requeues first.
+        candidates = select(Turn.id, Turn.status).where(
+            *scope, Turn.status.in_(STOPPABLE_TURN_STATES),
+        ).with_for_update(of=Turn, key_share=True).cte("stopping_turns").prefix_with("MATERIALIZED")
+        queued = select(candidates.c.id).where(candidates.c.status == "queued")
+        stopped = (await db.execute(update(Turn).where(
+            Turn.id.in_(select(candidates.c.id)),
+        ).values(status="stopped", finished_at=now()).returning(
+            Turn.id, Turn.id.in_(queued).label("was_queued"),
+        ))).all()
+        await self.graphs.settle_cancelled_queued(db, (turn_id for turn_id, was_queued in stopped if was_queued))
+        return tuple(turn_id for turn_id, _ in stopped)
+
     async def stop(self, actor: User, session_id: str) -> str | None:
         if await self.swarms.stop_session(actor, session_id):
             return None  # Durable native Stop dispatch reconciles every member.
@@ -1888,11 +1912,7 @@ class Database:
             goal = await db.get(Goal, session_id, populate_existing=True)
             if goal is not None and goal.status == "active":
                 self.goals.change(goal, "paused", "Paused by Stop.")
-            await db.execute(update(Turn).where(
-                Turn.session_id == session_id,
-                Turn.status.in_(["queued", "starting", "running", "waiting", "steering",
-                                 "signal_sent", "accepted"]),
-            ).values(status="stopped", finished_at=now()))
+            await self.stop_turns(db, Turn.session_id == session_id)
             await settle_failed_action_attempts(db, session_id)
             # Keep ownership until execution/cleanup acknowledges Stop; don't admit competing work.
             return workflow_id
@@ -1948,14 +1968,11 @@ class Database:
                 turn_ids |= set(await db.scalars(select(Turn.id).where(
                     Turn.session_id.in_(children),
                 )))
-            active = ("starting", "running", "waiting", "steering", "signal_sent", "accepted")
             workflows = tuple(dict.fromkeys(await db.scalars(select(Turn.workflow_id).where(
-                Turn.id.in_(turn_ids), Turn.status.in_(active), Turn.workflow_id.is_not(None),
+                Turn.id.in_(turn_ids), Turn.status.in_(STOPPABLE_TURN_STATES), Turn.status != "queued",
+                Turn.workflow_id.is_not(None),
             ))))
-            stopping = await db.execute(update(Turn).where(
-                Turn.id.in_(turn_ids), Turn.status.in_(("queued",) + active),
-            ).values(status="stopped", finished_at=now()).returning(Turn.id))
-            stopped = stopping.all()
+            stopped = await self.stop_turns(db, Turn.id.in_(turn_ids))
             child_sessions = sessions - {session.id}
             stopping_sessions = set(child_sessions)
             if session.active_turn in turn_ids:
@@ -1965,7 +1982,7 @@ class Database:
                     Session.id.in_(stopping_sessions),
                 ).values(status="stopped", updated_at=now()))
             return CancelledRun(
-                turn_ids=tuple(turn_id for (turn_id,) in stopped),
+                turn_ids=stopped,
                 workflow_ids=workflows,
             )
 
@@ -2022,10 +2039,7 @@ class Database:
                 child_goal = await db.get(Goal, child_id, populate_existing=True)
                 if child_goal is not None and child_goal.status == "active":
                     self.goals.change(child_goal, "paused", "The parent conversation was deleted.")
-            await db.execute(update(Turn).where(
-                Turn.session_id.in_(sorted(descendants)),
-                Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
-            ).values(status="stopped", finished_at=now()))
+            await self.stop_turns(db, Turn.session_id.in_(sorted(descendants)))
             for descendant_id in sorted(descendants):
                 await settle_failed_action_attempts(db, descendant_id)
 

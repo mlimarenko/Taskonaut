@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.0.7
+
+### Install
+
+- The installer at `v0.0.7` downloads that release's Docker bundle, even when
+  GitHub points to a different latest release. Installers through `v0.0.6`
+  still require `--version` to pin the release.
+- The Docker bundle includes the public error-reporting configuration used by
+  its Compose files.
+
+### Runs and delivery
+
+- Live updates stay connected between steps of the same run. If a browser
+  disconnects during a permissions check, the server finishes closing the check
+  and stream before it releases the request.
+- `Send now` no longer discards an already saved timer. A stopped step appears
+  as stopped, without a prompt to answer it.
+- The run timeline shows when steps, attempts and operations actually happened.
+  Graphs can declare a retained-output limit separately from the inference limit.
+- Reviewed GitLab delivery checks the exact merge request head and its required
+  CI results before merging. New task branches use readable names, and merge
+  requests link back to the Taskonaut run.
+
+### Processes and settings
+
+- Set launch parameters for the selected process revision when configuring an
+  automation. Incompatible values are explained before saving; values are not
+  carried to a different process revision.
+- Create or edit reusable skills in Settings, and choose connectors from a
+  catalog that shows what each connection is for.
+- A model step can specify a separate fallback. That route must be admitted and
+  accounted for on its own; switching does not restart the step or replay tools.
+
 ## 0.0.6
 
 - Install the latest release with

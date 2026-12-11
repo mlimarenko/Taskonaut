@@ -530,23 +530,99 @@ class TrackerChainTests(unittest.IsolatedAsyncioTestCase):
         effect_id, evidence = await self.retained_comment()
         self.assertIsNone(evidence.host_result)
 
-    async def test_recovered_result_is_refused_beyond_the_output_reservation(self):
-        from taskonaut.agent_graph_models import AgentGraphReservation
-        from taskonaut.agent_graph_service import GraphBudgetExceeded
+    async def retained_output_scope(self, units=1):
+        """One admitted, retained root authority with the comment visit's own reservation."""
+        from taskonaut.agent_graph_contracts import GraphAuthorityPolicy
+        from taskonaut.agent_graph_models import AgentGraphAuthority, AgentGraphReservation
 
-        comment_args, first = await self.confirmed_comment()
         run_id = self.scope.graph.run_id
-        identity = f"{run_id}:visit:2:output"
+        authority_id = self.database.graphs.root_authority_identity(run_id)
         async with self.database.sessions.begin() as db:
+            scope = replace(self.scope, authority_id=authority_id)
+            db.add(AgentGraphAuthority(
+                id=authority_id, root_turn_id=run_id, parent_id=None, child_key="root",
+                scope_digest=await self.database.graphs._authority_scope_digest(db, scope),
+                manifest_digest=scope.graph.manifest_digest,
+                policy=GraphAuthorityPolicy(
+                    models=(), tools=("youtrack_issue_comment",), grants=(self.grant.id,),
+                    capability_pins=self.database.graphs.capability_pins(("youtrack_issue_comment",)),
+                    deadline=datetime.now(UTC) + timedelta(minutes=5), visits=8, transitions=8,
+                    model_steps=0, inference_requests=0, tool_calls=8, output_bytes=262144,
+                ).model_dump_json(),
+            ))
+            identity = f"{run_id}:visit:2:output"
             db.add(AgentGraphReservation(
                 id="output-reservation", turn_id=run_id, visit=2, kind="output",
                 identity=hashlib.sha256(identity.encode()).hexdigest(),
-                authority_id="authority", reserved_units=1,
+                authority_id=authority_id, reserved_units=units,
             ))
-        scope = replace(self.scope, authority_id="authority")
+        return scope
+
+    async def restore_output_units(self, units):
+        from taskonaut.agent_graph_models import AgentGraphReservation
+
+        async with self.database.sessions.begin() as db:
+            row = await db.get(AgentGraphReservation, "output-reservation")
+            row.reserved_units = units
+
+    async def test_recovered_result_is_refused_beyond_the_output_reservation(self):
+        from taskonaut.agent_graph_service import GraphBudgetExceeded
+
+        comment_args, first = await self.confirmed_comment()
+        scope = await self.retained_output_scope(units=1)
         with self.assertRaises(GraphBudgetExceeded):
             await self.service.execution._check_reserved_output(
                 scope, self.host("youtrack_issue_comment", comment_args, 2), first,
+            )
+
+    async def test_two_non_current_root_ordinals_each_check_their_own_reservation(self):
+        from taskonaut.agent_graph_models import AgentGraphReservation
+
+        # Both concurrent visits run while the serial cursor sits at visit 3.
+        comment_args, first = await self.confirmed_comment()
+        scope = await self.retained_output_scope()
+        await self.advance(3, "fetch")
+        self.assertEqual(scope.graph.visit, 2)
+        async with self.database.sessions() as db:
+            cursor, _ = await self.database.graphs.binding(db, "turn")
+            _admission, definition, _routes = await self.database.graphs.definition_for(db, "turn")
+            held = len(self.database.graphs.deterministic_result(
+                definition.node("comment"), first,
+            ).model_dump_json().encode())
+        self.assertEqual(cursor.visit, 3)
+        await self.restore_output_units(held)
+        await self.service.execution._check_reserved_output(
+            scope, self.host("youtrack_issue_comment", comment_args, 2), first,
+        )
+
+        # The visit-1 binding checks its own ordinal, never the visit-2 reservation.
+        async with self.database.sessions() as db:
+            admission, definition, _ = await self.database.graphs.definition_for(db, "turn")
+            fetch_binding = self.database.graphs.pin(admission, definition.node("fetch"), 1)
+        fetch_scope = replace(scope, graph=fetch_binding)
+        fetch_args = {"query": "needle", "summary": "Needle"}
+        fetch_host = self.host("youtrack_issue_find_or_create", fetch_args, 1)
+        fetched = {"issue_id": "TEST-1"}
+        with self.assertRaisesRegex(PermissionError, "retained output reservation"):
+            await self.service.execution._check_reserved_output(fetch_scope, fetch_host, fetched)
+        async with self.database.sessions.begin() as db:
+            db.add(AgentGraphReservation(
+                id="fetch-output-reservation", turn_id="turn", visit=1, kind="output",
+                identity=hashlib.sha256(b"turn:visit:1:output").hexdigest(),
+                authority_id=scope.authority_id, reserved_units=1024,
+            ))
+        await self.service.execution._check_reserved_output(fetch_scope, fetch_host, fetched)
+        # A cross-visit binding never borrows the sibling visit's reservation.
+        cross_visit = replace(scope, graph=scope.graph.model_copy(update={"visit": 1}))
+        with self.assertRaisesRegex(PermissionError, "immutable graph visit"):
+            await self.service.execution._check_reserved_output(
+                cross_visit, self.host("youtrack_issue_comment", comment_args, 2), first,
+            )
+        # Another authority cannot read this visit's reservation.
+        with self.assertRaisesRegex(PermissionError, "retained output reservation"):
+            await self.service.execution._check_reserved_output(
+                replace(scope, authority_id="foreign-authority"),
+                self.host("youtrack_issue_comment", comment_args, 2), first,
             )
 
     async def test_recovery_drops_nested_author_values(self):

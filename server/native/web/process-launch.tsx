@@ -121,11 +121,8 @@ export function ProcessLaunchSettingsBody({ graph, parameters, connections, disa
       ? <ModelSelectionControl models={graph.catalog.data.models} value={graph.effective} onChange={graph.chooseModel} />
       : <FixedModelLabel models={graph.catalog.data.models} value={graph.effective} />)}
     {pinned && graph.catalog.data.youtrackIssue && <p>{t("connections.onlyIssue")}: {graph.catalog.data.youtrackIssue.issue_id}</p>}
-    {parameters.declarations.length > 0 && <fieldset className="process-launch-fields">
-      <legend>{t("parameters.title")}</legend>
-      {parameters.declarations.map(parameter => <ParameterField key={`${processKey}:${parameter.key}`} parameter={parameter}
-        value={parameterValue(values, parameter.key)} disabled={disabled || pinned} onChange={value => parameters.setValue(parameter.key, value)} />)}
-    </fieldset>}
+    <LaunchParameterFields declarations={parameters.declarations} values={values} disabled={disabled || pinned}
+      scope={processKey} legend={t("parameters.title")} onChange={parameters.setValue} />
     <TaskConnectionsSettings state={connections} pinned={pinned} pinnedIssue={graph.catalog.data.youtrackIssue}
       issueScoped={Boolean(graph.publication?.definition.require_youtrack_issue)} />
     {reference && <details className="process-launch-details">
@@ -196,6 +193,19 @@ export function ProcessLaunchControl({ graph, parameters, connections, disabled 
       </DialogContent>
     </Dialog>
   </div>
+}
+
+/** Typed launch fields shared by chat and canonical automation launches. */
+export function LaunchParameterFields({ declarations, values, disabled = false, scope = "", legend, onChange }: {
+  declarations: readonly GraphParameterOutput[]; values: Record<string, unknown>; disabled?: boolean
+  scope?: string; legend: string; onChange: (key: string, value: string | undefined) => void
+}) {
+  if (!declarations.length) return null
+  return <fieldset className="process-launch-fields">
+    <legend>{legend}</legend>
+    {declarations.map(parameter => <ParameterField key={`${scope}:${parameter.key}`} parameter={parameter}
+      value={parameterValue(values, parameter.key)} disabled={disabled} onChange={value => onChange(parameter.key, value)} />)}
+  </fieldset>
 }
 
 function ParameterField({ parameter, value, disabled, onChange }: {

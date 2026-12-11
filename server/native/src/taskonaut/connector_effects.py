@@ -191,6 +191,7 @@ class ConnectorEffect:
         self.claim_fence: tuple[str, str, str] | None = None
         self.once_fence: tuple[str, str, str, str] | None = None
         self.delivery_constraint: dict[str, Any] | None = None
+        self.publication_source_sha: str | None = None
         self.loop = asyncio.get_running_loop()
         self.before: dict[str, Any] | None = None
         self.desired: dict[str, Any] | None = None

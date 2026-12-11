@@ -20,7 +20,19 @@ class EditorValidationTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError("Validation must not open a database transaction")
 
         route = InferenceRoute(alias="test", model="test", transport="litellm")
-        settings = SimpleNamespace(model_request_limit=100, route_for=lambda alias: route)
+        choices = {
+            "test": route,
+            "reserve": InferenceRoute(alias="reserve", model="reserve", transport="litellm"),
+            "member-model": InferenceRoute(alias="member-model", model="member-model", transport="litellm", roles=("member",)),
+            "decision-model": InferenceRoute(alias="decision-model", model="decision-model", transport="litellm", protocol="decisions"),
+        }
+
+        def route_for(alias):
+            if alias not in choices:
+                raise ValueError("Choose an explicitly enabled model route.")
+            return choices[alias]
+
+        settings = SimpleNamespace(model_request_limit=100, route_for=route_for)
         database = SimpleNamespace(settings=settings, sessions=no_database_access)
         database.graphs = AgentGraphs(database)
         self.actor = User(id="editor", username="editor", display_name="Editor", password="unused", role="admin", enabled=True)
@@ -39,6 +51,17 @@ class EditorValidationTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/api/settings/agent-graphs/validate", json=BASE_GRAPH)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json(), {"valid": True, "installation_model_steps": 100})
+
+    async def test_preflight_checks_the_reserve_model_independently(self):
+        definition = copy.deepcopy(BASE_GRAPH)
+        for alias, status in (
+            ("reserve", 200), (None, 200), ("test", 422), ("unknown", 422),
+            ("decision-model", 422), ("member-model", 403),
+        ):
+            with self.subTest(alias=alias):
+                definition["nodes"][0]["fallback_model"] = alias
+                response = await self.client.post("/api/settings/agent-graphs/validate", json=definition)
+                self.assertEqual(response.status_code, status, response.text)
 
     async def test_preflight_preserves_field_location_and_refuses_unknown_fields(self):
         definition = copy.deepcopy(BASE_GRAPH)

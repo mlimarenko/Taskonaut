@@ -50,7 +50,7 @@ from .agent_graph_delivery_return import (
     start_return,
 )
 from .agent_graph_instance import chat_instance
-from .agent_graph_models import AgentGraphAdmission, AgentGraphDefault, AgentGraphDraft, AgentGraphPublication
+from .agent_graph_models import AgentGraphAdmission, AgentGraphDraft, AgentGraphPublication
 from .agent_graph_plan import build_plan
 from .agent_graph_predicates import validate_json_value
 from .contracts import ExecutionContext
@@ -318,8 +318,7 @@ def routes(runtime, actor) -> APIRouter:
     @router.get("/api/agent-graphs/default", operation_id="getDefaultAgentGraph")
     async def default(user: User = Depends(actor)) -> GraphDefault:
         async with database.sessions() as db:
-            stored = await db.get(AgentGraphDefault, "workspace")
-            return GraphDefault(graph=await service.selected(db), latest=stored is not None and stored.revision == 0)
+            return await service.workspace_default(db)
 
     @router.get("/api/agent-graphs/{graph_id}/revisions/{revision}/connections", operation_id="getAgentGraphConnections")
     async def process_connections(

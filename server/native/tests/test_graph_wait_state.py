@@ -27,6 +27,7 @@ from taskonaut.agent_graph_contracts import (
     TimerWait,
     WaitNode,
 )
+from taskonaut.agent_graph_instance import LaunchInputs, record_inputs
 from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
     AgentGraphAuthority,
@@ -36,7 +37,7 @@ from taskonaut.agent_graph_models import (
 )
 from taskonaut.agent_graph_service import GRAPH_WEBHOOK_INPUT, AgentGraphs
 from taskonaut.agent_graph_wait import GraphWaits
-from taskonaut.contracts import Grant, PreparedTurn, RunScope
+from taskonaut.contracts import Grant, GuidanceChanged, PreparedTurn, RunScope
 from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
 from taskonaut.models import Artifact, Event, Session, Turn, User
 from taskonaut.security import Security
@@ -53,14 +54,17 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         self.security = Security(Fernet.generate_key())
         self.allowed = True
+        self.guidance: str | None = None
 
         async def authorize(scope, *, input_id=None, db=None, settled_receipt=False):
             if not self.allowed:
                 raise PermissionError("Revoked.")
+            if self.guidance is not None and input_id is not None and input_id != self.guidance:
+                raise GuidanceChanged("New guidance superseded the input.")
             return []
 
         async def frontier(db, turn_id):
-            return "input"
+            return self.guidance or "input"
 
         async def product_turn(db, turn, grant):
             return None
@@ -75,8 +79,10 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
         database.graphs = self.graphs
         self.waits = GraphWaits(database)
         spec = (PredicateWait(operation="gitlab_projects", grant_id="grant", predicate='result["ready"] == True',
-                              interval_seconds=5, max_attempts=2)
-                if self._testMethodName.startswith("test_read_") else TimerWait(duration_seconds=10))
+                               interval_seconds=5, max_attempts=2)
+                 if self._testMethodName.startswith("test_read_") else TimerWait(duration_seconds=10))
+        if self._testMethodName == "test_noninteractive_question_follows_unavailable_edge":
+            spec = QuestionWait(question="Which project is in scope?")
         self.node = WaitNode(id="wait", label="Wait", outcomes=("satisfied", "timeout", "unavailable"),
                               wait=spec, timeout_seconds=30, reason="Waiting",
                               inputs={"search": InputBinding(kind="input", key="ticket")}
@@ -108,6 +114,17 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.engine.dispose()
 
+    async def test_noninteractive_question_follows_unavailable_edge(self):
+        async with self.sessions.begin() as db:
+            turn = await db.get(Turn, self.scope.turn_id)
+            record_inputs(self.waits.database, db, turn, LaunchInputs(parameters={"interactive": False}),
+                          start_instance=False)
+        decision = await self.waits.advance(self.scope, "input")
+        self.assertEqual(decision.kind, "complete")
+        self.assertEqual(decision.result.outcome, "unavailable")
+        recovered = await self.waits.advance(self.scope, "input", recover=True)
+        self.assertEqual(recovered, decision)
+
     async def test_dispatch_identity_cannot_be_reused_by_another_visit(self):
         async with self.sessions.begin() as db:
             await self.graphs.reserve(db, self.scope, "tool", "logical-operation")
@@ -131,6 +148,38 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
         self.allowed = False
         with self.assertRaises(PermissionError):
             await self.waits.advance(self.scope, "input")
+
+    async def test_retained_timer_settles_after_new_guidance_without_changing_its_binding(self):
+        first = await self.waits.advance(self.scope, "input")
+        self.guidance = "new-input"
+        recovered = await self.waits.advance(self.scope, "input", recover=True)
+        self.assertEqual(recovered, first)
+        with self.assertRaisesRegex(PermissionError, "retained graph wait is invalid"):
+            await self.waits.advance(self.scope, self.guidance)
+        with patch("taskonaut.agent_graph_wait.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat(first.progress.ready_at) + timedelta(milliseconds=1)
+            result = await self.waits.advance(self.scope, "input")
+        self.assertEqual(result.result.outcome, "satisfied")
+        self.assertEqual(result.progress.started_at, first.progress.started_at)
+        self.assertEqual(result.progress.ready_at, first.progress.ready_at)
+        self.assertEqual(await self.waits.advance(self.scope, "input", recover=True), result)
+        self.allowed = False
+        with self.assertRaisesRegex(PermissionError, "Revoked"):
+            await self.waits.advance(self.scope, "input")
+        self.allowed = True
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id="turn")).decode()
+        objects = SimpleNamespace(put=AsyncMock(return_value="object"))
+        self.assertTrue(await self.graphs.complete(self.scope, result.result, conversation, objects))
+        self.assertTrue(await self.graphs.complete(self.scope, result.result, conversation, objects))
+        objects.put.assert_awaited_once()
+
+    async def test_unstarted_timer_rejects_superseded_input(self):
+        self.guidance = "new-input"
+        with self.assertRaises(GuidanceChanged):
+            await self.waits.advance(self.scope, "input")
+        async with self.sessions() as db:
+            self.assertIsNone(await self.waits.progress(db, self.scope.graph))
+        self.assertEqual((await self.waits.advance(self.scope, self.guidance)).kind, "sleep")
 
     async def test_timer_reaches_its_original_ready_time(self):
         first = await self.waits.advance(self.scope, "input")
@@ -223,6 +272,18 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
             result = await self.waits.advance(self.scope, "input")
         self.assertEqual(result.result.outcome, "unavailable")
         self.assertEqual(tool.await_count, 1)
+
+    async def test_read_wait_remains_fenced_after_new_guidance(self):
+        tool = AsyncMock(return_value={"ready": False})
+        runtime = SimpleNamespace(product_connections=SimpleNamespace(execution=SimpleNamespace(tool=tool)))
+        with patch("taskonaut.runtime.current", return_value=runtime):
+            first = await self.waits.advance(self.scope, "input")
+            self.assertEqual(first.kind, "sleep")
+            self.guidance = "new-input"
+            for recover in (False, True):
+                with self.assertRaises(GuidanceChanged):
+                    await self.waits.advance(self.scope, "input", recover=recover)
+        tool.assert_awaited_once()
 
     async def test_read_uses_admitted_webhook_arguments(self):
         async with self.sessions.begin() as db:

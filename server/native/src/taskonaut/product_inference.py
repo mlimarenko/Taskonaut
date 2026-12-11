@@ -34,7 +34,7 @@ from .inference_routes import (
     verified_decision_bound,
 )
 from .inference_usage import InferenceUsage
-from .inference_wire import validate_decision_headers, validate_wire_user
+from .inference_wire import NonTextInputError, validate_decision_headers, validate_wire_user
 from .models import Base, Session, Turn, User, now
 from .product_inference_transport import BrokerUpstream
 
@@ -49,7 +49,7 @@ UNSENT_CLEANUP_TIMEOUT_SECONDS = 10.0
 
 
 InferenceDenialBasis = Literal[
-    "standing_budget", "incomplete_coverage", "graph_model_steps", "other",
+    "standing_budget", "incomplete_coverage", "graph_model_steps", "prior_dispatch", "non_text_input", "other",
 ]
 TRANSPORTED_DENIAL_BASES = frozenset(get_args(InferenceDenialBasis))
 
@@ -324,12 +324,12 @@ class ProductInferenceService:
             raise InferenceAdmissionError("Product inference admission is not running.")
         return self.upstream.client(self.database.settings.model_timeout_seconds)
 
-    async def verify_gateway_model(self, scope: RunScope) -> None:
+    async def verify_gateway_model(self, scope: RunScope, *, alias: str | None = None) -> None:
         from pydantic import SecretStr
 
         from .gateway_catalog import GatewayCatalogError, fetch_gateway_models
 
-        route = self.model_route(scope)
+        route = self.model_route(scope, alias=alias)
         try:
             models = await fetch_gateway_models(
                 self.settings.litellm_api_base, SecretStr(self.settings.litellm_api_key),
@@ -339,9 +339,9 @@ class ProductInferenceService:
         if route.model not in models:
             raise InferenceAdmissionError("The model is no longer available to the gateway key.")
 
-    def model_route(self, scope: RunScope) -> InferenceRoute:
+    def model_route(self, scope: RunScope, *, alias: str | None = None) -> InferenceRoute:
         try:
-            route = self.database.settings.route_for(scope.model)
+            route = self.database.settings.route_for(scope.model if alias is None else alias)
         except ValueError:
             raise InferenceAdmissionError("The model/account route is not configured.") from None
         if route.transport != "litellm":
@@ -390,7 +390,8 @@ class ProductInferenceService:
             raise InferenceAdmissionError("Product inference admission is not running.")
         if not self.remote and self.slots.capacity != self.settings.max_concurrent_model_requests:
             raise InferenceAdmissionError("Model capacity policy changed; restart this broker before admitting work.")
-        selected_route = self.model_route(capture.activity.scope)
+        fallback, scope = capture.activity.fallback, capture.activity.scope
+        selected_route = self.model_route(scope, alias=fallback.model) if fallback else self.model_route(scope)
         protocol = selected_route.protocol
         if request.extensions.get("taskonaut_route", selected_route).authority_identity != selected_route.authority_identity:
             raise InferenceAdmissionError("The model/account route changed before admission.")
@@ -402,6 +403,11 @@ class ProductInferenceService:
             else ("responses", "responses/compact", "chat/completions")
         )
         routes = {expected.path + part for part in operations}
+        if fallback is not None and (
+            self.remote or policy is not None or scope.graph is None
+            or protocol != "responses" or target.path != expected.path + "responses"
+        ):
+            raise InferenceAdmissionError("The fallback does not bind an eligible agent request.")
         if (
             (target.scheme, target.host, target.port) != (expected.scheme, expected.host, expected.port)
             or target.path not in routes or target.query
@@ -449,6 +455,8 @@ class ProductInferenceService:
         elif budget is not None:
             try:
                 budget.validate_wire(selected_route.alias, body)
+            except NonTextInputError:
+                raise InferenceAdmissionError("Only text model input is permitted.", basis="non_text_input") from None
             except (ValueError, TypeError, RecursionError):
                 raise InferenceAdmissionError(
                     "The native request does not meet the standing inference budget."
@@ -458,6 +466,8 @@ class ProductInferenceService:
                 if protocol != "responses" or target.path != expected.path + "responses":
                     raise ValueError("Acceptance requires its selected Responses route.")
                 policy.validate_wire(selected_route.alias, body, len(request.content), capture.values["created_at"])
+            except NonTextInputError:
+                raise InferenceAdmissionError("Only text model input is permitted.", basis="non_text_input") from None
             except (ValueError, TypeError, RecursionError):
                 raise InferenceAdmissionError("The native request does not meet the active acceptance limits.") from None
         return self.scope()
@@ -469,7 +479,8 @@ class ProductInferenceService:
             raise InferenceAdmissionError("Only the product broker can admit inference.")
         gateway, key_hash = self.validate_request(request, capture)
         activity, scope = capture.activity, capture.activity.scope
-        selected_route = self.model_route(scope)
+        fallback = activity.fallback
+        selected_route = self.model_route(scope, alias=fallback.model) if fallback else self.model_route(scope)
         protocol = selected_route.protocol
         budget = self.database.settings.inference_budget
         if budget is not None and budget.since is not None:
@@ -487,9 +498,11 @@ class ProductInferenceService:
                 raise InferenceAdmissionError("A Decisions visit can dispatch only one request.")
             # A different worker attempt cannot pay again for the same graph visit.
             logical_identity = f"decisions/{scope.graph.run_id}/{scope.graph.visit}"
-        logical_key = hashlib.sha256(
-            f"{logical_identity}/{activity.requests}".encode()
-        ).hexdigest()
+        primary_key = hashlib.sha256(f"{logical_identity}/{activity.requests}".encode()).hexdigest()
+        logical_key = primary_key
+        if fallback is not None:
+            logical_identity = f"{logical_identity}/fallback/{activity.requests}"
+            logical_key = hashlib.sha256(f"{logical_identity}/{activity.requests}".encode()).hexdigest()
         request_id = str(uuid4())  # Allocated before any cancellable admission I/O.
         graph_remaining: float | None = None
         permit = await self.slots.acquire()
@@ -511,7 +524,7 @@ class ProductInferenceService:
                 if session is None or actor is None:
                     raise InferenceAdmissionError("Inference authority changed before dispatch.")
                 try:
-                    self.model_route(scope).authorize(actor.role)
+                    selected_route.authorize(actor.role)
                 except PermissionError:
                     raise InferenceAdmissionError("The model/account is not permitted for this role.") from None
                 if (
@@ -527,6 +540,21 @@ class ProductInferenceService:
                     raise InferenceAdmissionError("Connection access changed before inference dispatch.")
                 from .agent_graph_models import AgentGraphAdmission
                 graph_admission = await db.get(AgentGraphAdmission, scope.turn_id)
+                if fallback is not None:
+                    rejected = await db.scalar(select(ProductInferenceRequest.id).where(
+                        ProductInferenceRequest.request_key == fallback.rejected_request_key,
+                        ProductInferenceRequest.logical_key == primary_key,
+                        ProductInferenceRequest.status == "failed",
+                        ProductInferenceRequest.finished_at.is_not(None),
+                        ProductInferenceRequest.model == scope.model,
+                        ProductInferenceRequest.turn_id == scope.turn_id,
+                        ProductInferenceRequest.session_id == scope.session_id,
+                        ProductInferenceRequest.actor_id == scope.actor_id,
+                        ProductInferenceRequest.gateway_scope == gateway,
+                        ProductInferenceRequest.key_hash == key_hash,
+                    ))
+                    if rejected is None:
+                        raise InferenceAdmissionError("The primary inference rejection is not settled.")
                 if budget is not None and budget.since is not None:
                     # Resumed graph turns inherit their root's authority; a new
                     # conversation turn with no parent remains independent.
@@ -557,6 +585,8 @@ class ProductInferenceService:
                             db, scope, json.loads(request.content), capture.values,
                             logical_identity=logical_identity,
                             fingerprint=hashlib.sha256(request.content).hexdigest(),
+                            fallback=fallback,
+                            responses=protocol == "responses" and request.url.path.endswith("/responses"),
                         )
                         node = await self.database.graphs.authorize(db, scope)
                         graph_remaining = await self.database.graphs.remaining_seconds(db, scope, node)
@@ -586,7 +616,8 @@ class ProductInferenceService:
                 ).limit(1))
                 if prior is not None:
                     raise InferenceAdmissionError(
-                        "This model activity already dispatched a request. Its paid outcome cannot be replayed."
+                        "This model activity already dispatched a request. Its paid outcome cannot be replayed.",
+                        basis="prior_dispatch",
                     )
                 decision = self.decision_bound(selected_route) if protocol == "decisions" else None
                 if budget is None:

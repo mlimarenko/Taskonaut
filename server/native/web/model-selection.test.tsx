@@ -3,7 +3,7 @@ import test from "node:test"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import type { ModelDescriptor } from "./generated/api"
-import { agentModelOptions, defaultAgentModel, FixedModelLabel, ModelSelectionControl, selectableModels } from "./model-selection"
+import { agentModelOptions, defaultAgentModel, fallbackModelOptions, FallbackModelControl, FixedModelLabel, ModelSelectionControl, selectableModels } from "./model-selection"
 import { setLocale } from "./i18n"
 
 function descriptor(alias: string, overrides: Partial<ModelDescriptor> = {}): ModelDescriptor {
@@ -51,6 +51,41 @@ test("a saved hidden choice keeps its label and model switch while its effort st
     <ModelSelectionControl models={[pro, flash]} value={{ model: "deepseek-flash", effort: "low" }} onChange={() => {}} />,
   )
   assert.doesNotMatch(trigger(selectable, "Reasoning effort"), /disabled=""/)
+})
+
+test("reserve routes reuse callable agent routes and exclude the current primary", () => {
+  assert.deepEqual(fallbackModelOptions([pro, decisions, flash, descriptor("deepseek-max")], "deepseek-flash").map(model => model.alias), ["deepseek-max"])
+  assert.deepEqual(fallbackModelOptions([pro, decisions, flash], "deepseek-pro").map(model => model.alias), ["deepseek-flash"])
+})
+
+test("a reserve choice stays compact and keeps a missing or duplicate saved alias visible", () => {
+  setLocale("en")
+  const empty = renderToStaticMarkup(
+    <FallbackModelControl models={[pro, decisions, flash]} primary="deepseek-flash" value={null} onChange={() => {}} />,
+  )
+  assert.match(empty, /No reserve model/)
+  assert.doesNotMatch(empty, /Timeouts and incomplete answers/)
+  assert.doesNotMatch(empty, /role="alert"/)
+
+  const retained = renderToStaticMarkup(
+    <FallbackModelControl models={[pro, decisions, flash]} primary="deepseek-flash" value="deepseek-pro" onChange={() => {}} />,
+  )
+  assert.match(retained, /DeepSeek Pro/)
+  assert.doesNotMatch(retained, /Not available as a reserve route/)
+  assert.doesNotMatch(retained, /The saved reserve route is no longer available/)
+
+  const missing = renderToStaticMarkup(
+    <FallbackModelControl models={[pro, decisions, flash]} primary="deepseek-flash" value="retired-route" onChange={() => {}} />,
+  )
+  assert.match(missing, /Not available as a reserve route · retired-route/)
+  assert.match(missing, /The saved reserve route is no longer available/)
+
+  const duplicate = renderToStaticMarkup(
+    <FallbackModelControl models={[pro, decisions, flash]} primary="deepseek-flash" value="deepseek-flash" onChange={() => {}} />,
+  )
+  assert.match(duplicate, /Same as primary · deepseek-flash/)
+  assert.match(duplicate, /The reserve model matches the primary model/)
+  assert.match(duplicate, /Timeouts and incomplete answers do not switch models/)
 })
 
 function trigger(markup: string, label: string): string {

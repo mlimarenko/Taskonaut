@@ -1,10 +1,10 @@
 import { strict as assert } from "node:assert"
 import { test } from "node:test"
 import {
-  activeProcessConnections, homeSubmission, isLaunchBlockerError, launchBlocker, launchBlockerError,
+  activeProcessConnections, canSubmitConversationInput, conversationProcessState, homeSubmission, isLaunchBlockerError, launchBlocker, launchBlockerError,
   messageLaunchFields, parseLaunchParameters, processConnectionsReady, processStarters,
 } from "./process-launch-state"
-import type { GraphParameterOutput } from "./generated/api"
+import type { GraphParameterOutput, GraphPinnedRevision } from "./generated/api"
 import { visibleGraphReference } from "./agent-graph-selection-state"
 import { localizedError, setLocale } from "./i18n"
 
@@ -50,6 +50,24 @@ test("the session pin takes precedence over stale local and initial selections",
   assert.deepEqual(visibleGraphReference(true, actual, stale, initial), actual)
   assert.deepEqual(visibleGraphReference(false, actual, stale, initial), stale)
   assert.deepEqual(visibleGraphReference(false, actual, null, initial), initial)
+})
+
+test("a missing executable pin blocks new input, but not a reply or queued edit", () => {
+  const unavailable = conversationProcessState({ instance: true, pinned: null }, true)
+  assert.equal(unavailable, "unavailable-pin")
+  assert.equal(canSubmitConversationInput(unavailable, "send"), false)
+  assert.equal(canSubmitConversationInput(unavailable, "reply"), true)
+  assert.equal(canSubmitConversationInput(unavailable, "save"), true)
+
+  const pinned: GraphPinnedRevision = {
+    graph: { id: "pinned", revision: 3 }, name: "Retained revision",
+    entry: { id: "timer", label: "Timer", kind: "wait", selection: null },
+    allow_entry_override: false,
+  }
+  const retained = conversationProcessState({ instance: true, pinned }, false)
+  assert.equal(canSubmitConversationInput(retained, "send"), true)
+  assert.equal(canSubmitConversationInput(conversationProcessState({ instance: false, pinned: null }, true), "send"), true)
+  assert.equal(canSubmitConversationInput(conversationProcessState(undefined, false), "send"), false)
 })
 
 test("first admission carries launch fields; pinned messages and replies never relaunch", () => {

@@ -89,11 +89,13 @@ export class InterfaceError extends Error {
 // Exact application-owned turn messages only; unknown diagnostics stay verbatim.
 export const inferenceRateLimitMessage = "Check Activity to see what already ran before another request. The model gateway reported a rate limit for this step, so it may have stopped before or during the model response." as const
 export const inferenceOverloadMessage = "Check Activity to see what already ran before another request. The model gateway reported an overload for this step, so it may have stopped before or during the model response." as const
+export const inferenceNonTextInputMessage = "This installation sends only text to models. The request was not sent. Start a new conversation and describe the attachment in text instead." as const
 
 const turnFailureKeys = {
   "The agent could not complete this turn. Inspect the saved activity before repeating a possibly completed action.": "workspace.turnFailureGeneric",
   [inferenceRateLimitMessage]: "workspace.turnFailureRateLimit",
   [inferenceOverloadMessage]: "workspace.turnFailureOverload",
+  [inferenceNonTextInputMessage]: "workspace.turnFailureNonTextInput",
 } as const
 
 /** Localize a known application-owned turn failure without rewriting other diagnostics. */
@@ -103,9 +105,10 @@ export function localizedTurnError(message: string | null | undefined): string {
 }
 
 /** The exact notices own a distinct safe next step from unknown outcomes. */
-export function turnFailureNotice(message: string | null | undefined): "rate-limit" | "overload" | null {
+export function turnFailureNotice(message: string | null | undefined): "rate-limit" | "overload" | "non-text-input" | null {
   if (message === inferenceRateLimitMessage) return "rate-limit"
   if (message === inferenceOverloadMessage) return "overload"
+  if (message === inferenceNonTextInputMessage) return "non-text-input"
   return null
 }
 

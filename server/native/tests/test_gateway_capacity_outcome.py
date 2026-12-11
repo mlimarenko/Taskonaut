@@ -61,6 +61,8 @@ from taskonaut.product_continuation_errors import (
     INFERENCE_BUDGET_EXHAUSTED_TYPE,
     INFERENCE_GRAPH_MODEL_STEPS_MESSAGE,
     INFERENCE_OVERLOAD_MESSAGE,
+    INFERENCE_PRIOR_DISPATCH_MESSAGE,
+    INFERENCE_PRIOR_DISPATCH_TYPE,
     INFERENCE_RATE_LIMIT_MESSAGE,
     admission_error_type,
     public_inference_message,
@@ -262,7 +264,18 @@ class GatewayCapacityOutcomeTests(unittest.IsolatedAsyncioTestCase):
                         with self.assertRaisesRegex(InferenceAdmissionError, "already dispatched") as refused:
                             await _send(service, deps, gateway, "logical-b")
                         # The broker maps this refusal to 409; no HTTP replay reached the fixture.
-                        self.assertEqual(_denied(refused.exception).status_code, 409)
+                        denial = _denied(refused.exception)
+                        self.assertEqual(denial.status_code, 409)
+                        self.assertEqual(getattr(refused.exception, "basis", None), "prior_dispatch")
+                        self.assertEqual(denial.headers["x-taskonaut-inference-basis"], "prior_dispatch")
+                        wrapped = ApplicationError(
+                            "Product inference admission refused; no new model request was dispatched.",
+                            type=admission_error_type(refused.exception.basis), non_retryable=True,
+                        )
+                        self.assertEqual(
+                            public_inference_message(_activity_error(wrapped)),
+                            INFERENCE_PRIOR_DISPATCH_MESSAGE,
+                        )
                         raise _activity_error(error) from error
                 self.fail("The competing request unexpectedly produced a model response.")
                 yield
@@ -353,6 +366,15 @@ class GatewayCapacityOutcomeTests(unittest.IsolatedAsyncioTestCase):
             type=INFERENCE_BUDGET_EXHAUSTED_TYPE, non_retryable=True,
         )
         self.assertEqual(public_inference_message(budget), INFERENCE_BUDGET_EXHAUSTED_MESSAGE)
+        prior = ApplicationError(
+            "Product inference admission refused; no new model request was dispatched.",
+            type=INFERENCE_PRIOR_DISPATCH_TYPE, non_retryable=True,
+        )
+        self.assertEqual(admission_error_type("prior_dispatch"), INFERENCE_PRIOR_DISPATCH_TYPE)
+        self.assertEqual(public_inference_message(prior), INFERENCE_PRIOR_DISPATCH_MESSAGE)
+        self.assertNotEqual(INFERENCE_PRIOR_DISPATCH_MESSAGE, INFERENCE_ADMISSION_DENIED_MESSAGE)
+        self.assertIn("no repeat request was sent", INFERENCE_PRIOR_DISPATCH_MESSAGE.lower())
+        self.assertIn("may remain unknown", INFERENCE_PRIOR_DISPATCH_MESSAGE.lower())
 
     async def test_only_the_sdk_category_reaches_a_neutral_notice(self):
         rate = ModelHTTPError.for_category(

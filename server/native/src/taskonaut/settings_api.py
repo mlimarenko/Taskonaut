@@ -33,7 +33,7 @@ from .product_secrets import CredentialInventory
 from .pull_requests import PullRequestService
 from .security import password_hash
 from .settings_models import SettingAutomation, SettingAutomationRun, SettingSecret, SettingSkill
-from .settings_runtime import automation_readiness, reconcile_schedule
+from .settings_runtime import automation_readiness, reconcile_schedule, require_standalone_schedule_activation
 from .settings_views import (
     AnalyticsReport,
     AuthenticationPolicyApplied,
@@ -273,10 +273,7 @@ async def change_user(runtime: Any, caller: User, identity: str, changes: UserEd
             row.auth_version += 1
             # Use native stopped status so existing authority checks fence tools
             # immediately and the normal dispatcher cancels active workflows.
-            await db.execute(update(Turn).where(
-                Turn.actor_id == row.id,
-                Turn.status.in_(["queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted"]),
-            ).values(status="stopped", finished_at=now()))
+            await runtime.database.stop_turns(db, Turn.actor_id == row.id)
         return user_view(row)
 
 
@@ -473,8 +470,13 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
                        "durability": "temporal", "sandbox": "modal"},
         })
 
+    async def standalone_skill_actor(user: User = Depends(actor)) -> User:
+        if getattr(runtime, "product_skill_catalog", None) is not None:
+            raise HTTPException(404, "Use the product skill library.")
+        return user
+
     @router.get("/skills", operation_id="listSettingsSkills")
-    async def skills(user: User = Depends(actor)) -> SettingsSkillList:
+    async def skills(user: User = Depends(standalone_skill_actor)) -> SettingsSkillList:
         async with runtime.database.sessions() as db:
             rows = await db.scalars(select(SettingSkill).where(accessible(SettingSkill, user)).order_by(
                 SettingSkill.name,
@@ -485,7 +487,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             })
 
     @router.post("/skills", status_code=201, operation_id="createSettingsSkill")
-    async def create_skill(body: SkillInput, user: User = Depends(actor)) -> SettingsSkill:
+    async def create_skill(body: SkillInput, user: User = Depends(standalone_skill_actor)) -> SettingsSkill:
         key = scope_key(body.scope, user)
         try:
             async with runtime.database.sessions.begin() as db:
@@ -502,7 +504,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             raise HTTPException(409, "A skill with this name already exists in that scope.") from None
 
     @router.patch("/skills/{identity}", operation_id="updateSettingsSkill")
-    async def edit_skill(identity: str, body: SkillInput, user: User = Depends(actor)) -> SettingsSkill:
+    async def edit_skill(identity: str, body: SkillInput, user: User = Depends(standalone_skill_actor)) -> SettingsSkill:
         key = scope_key(body.scope, user)
         try:
             async with runtime.database.sessions.begin() as db:
@@ -518,7 +520,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             raise HTTPException(409, "A skill with this name already exists in that scope.") from None
 
     @router.delete("/skills/{identity}", operation_id="deleteSettingsSkill")
-    async def delete_skill(identity: str, user: User = Depends(actor)) -> SettingsDeleted:
+    async def delete_skill(identity: str, user: User = Depends(standalone_skill_actor)) -> SettingsDeleted:
         async with runtime.database.sessions.begin() as db:
             await lock_actor(db, user)
             await db.delete(await resource(db, SettingSkill, identity, user))
@@ -701,6 +703,8 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
 
     @router.patch("/automations/{identity}", operation_id="updateSettingsAutomation")
     async def edit_automation(identity: str, body: AutomationEdit, user: User = Depends(actor)) -> SettingsAutomation:
+        if not body.paused:
+            require_standalone_schedule_activation(runtime)
         async with runtime.database.sessions.begin() as db:
             await lock_actor(db, user)
             await db.execute(update(SettingAutomation).where(

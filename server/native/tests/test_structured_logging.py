@@ -85,6 +85,29 @@ class FormatterTest(unittest.TestCase):
         self.assertEqual(payload["trace_id"], "0123456789abcdef0123456789abcdef")
         self.assertEqual(payload["span_id"], "0123456789abcdef")
 
+    def test_background_identity_and_protected_request_id(self):
+        stream = io.StringIO()
+        with patch.dict(os.environ, {
+            "TASKONAUT_RUNTIME_ROLE": "broker", "TASKONAUT_INSTALLATION_ID": "fixture",
+        }, clear=True):
+            try:
+                configure_logging(stream=stream, force=True)
+                log_event("exception", "background failure", level="error", request_id="untrusted")
+                token = structured_logging.request_id.set("a" * 32)
+                try:
+                    log_event("exception", "request failure", level="error", request_id="untrusted")
+                finally:
+                    structured_logging.request_id.reset(token)
+            finally:
+                configure_logging(stream=io.StringIO(), force=True)
+                logging.getLogger().handlers.clear()
+                structured_logging._CONFIGURED = False
+        background, request = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual(background["taskonaut.role"], "broker")
+        self.assertEqual(background["taskonaut.installation.id"], "fixture")
+        self.assertNotIn("request_id", background)
+        self.assertEqual(request["request_id"], "a" * 32)
+
     def test_redacts_bearer_token_and_email(self):
         text = "Authorization: Bearer abc.def.ghi user@example.com"
         redacted = redact_text(text)

@@ -13,6 +13,7 @@ import {
 } from "./agent-graph-selection-state"
 import { useResource } from "./settings-state"
 import { useI18n, InterfaceError, formatNumber } from "./i18n"
+import { conversationProcessState } from "./process-launch-state"
 
 function browserStorage(): DraftStorage | undefined {
   try { return typeof window === "undefined" ? undefined : window.localStorage } catch { return undefined }
@@ -99,6 +100,7 @@ export function useAgentGraphSelection(scope: string, sessionId?: string, enable
   // the stored pin's override and does not re-pin the session.
   const submission = graphSubmission(selection.configuration, selection.canOverride, authored)
   const ready = Boolean(!catalog.loading && !catalog.error && submission)
+  const processState = conversationProcessState(catalog.data, ready)
   const remember = (value: GraphDraft | null) => {
     setDraft(value ? { key, ...value } : null)
     setStored({ key, value })
@@ -123,11 +125,17 @@ export function useAgentGraphSelection(scope: string, sessionId?: string, enable
     setDraft(previous => previous?.key === key ? previous : null)
     setStored(previous => previous.key === key ? previous : { key, value: readGraphDraft(browserStorage(), storageKey) })
   }, [key, storageKey])
-  return { catalog, reference, publication, pin, choices, entry, effective, override, canOverride, supportedEntry, modelAvailable, effortSupported, overrideSelectable, ready, choose, chooseModel, admission, dialogEntry: Boolean(sessionId || draftKey),
+  return { catalog, reference, publication, pin, choices, entry, effective, override, canOverride, supportedEntry, modelAvailable, effortSupported, overrideSelectable, ready, processState, choose, chooseModel, admission, dialogEntry: Boolean(sessionId || draftKey),
     consumeDraft }
 }
 
 type GraphReadiness = { tone: "status" | "alert"; text: string; action?: React.ReactNode }
+
+function GraphModelResetButton({ onClick, disabled }: { onClick: () => void; disabled?: boolean }) {
+  const { t } = useI18n()
+  return <Button type="button" className="graph-model-reset" size="sm" variant="outline" disabled={disabled}
+    onClick={onClick}>{t("graphs.useModel")}</Button>
+}
 
 export function AgentGraphSelectionNotice({ state, admin = false, hiddenGraphIds = [] }: {
   state: ReturnType<typeof useAgentGraphSelection>; admin?: boolean; hiddenGraphIds?: readonly string[]
@@ -141,10 +149,11 @@ export function AgentGraphSelectionNotice({ state, admin = false, hiddenGraphIds
   const setup = admin ? <Button type="button" size="sm" asChild>
     <a href="#settings/agent-graphs" title={t("graphs.nonePublished")}>{t("graphs.configure")}</a>
   </Button> : undefined
-  const useGraphModel = reference ? <Button type="button" size="sm" variant="outline" onClick={() => state.choose(reference)}>{t("graphs.useModel")}</Button> : undefined
+  const useGraphModel = reference ? <GraphModelResetButton onClick={() => state.choose(reference)} /> : undefined
   let readiness: GraphReadiness | null = null
   const data = catalog.data
-  if (catalog.error && !catalog.data) readiness = { tone: "alert", text: t("graphs.loadError"), action: retry }
+  if (state.processState === "unavailable-pin") readiness = { tone: "alert", text: t("graphs.pinnedUnavailable") }
+  else if (catalog.error && !catalog.data) readiness = { tone: "alert", text: t("graphs.loadError"), action: retry }
   else if (catalog.loading) readiness = { tone: "status", text: t("graphs.loading") }
   else if (!data) return null
   else if (reference && !publication && !pin) readiness = {
@@ -164,11 +173,13 @@ export function AgentGraphSelectionNotice({ state, admin = false, hiddenGraphIds
   </div> : null
 }
 
-export function AgentGraphSelectionControl({ state, disabled = false, hiddenGraphIds = [], compact = false }: {
+export function AgentGraphSelectionControl({ state, disabled = false, hiddenGraphIds = [], compact = false, onResetSavedModel }: {
   state: ReturnType<typeof useAgentGraphSelection>; disabled?: boolean; hiddenGraphIds?: readonly string[]; compact?: boolean
+  onResetSavedModel?: () => void
 }) {
   const { t } = useI18n()
   const { catalog, reference, publication, pin, choices, entry, effective } = state
+  const graphTrigger = useRef<HTMLButtonElement>(null)
   if (!catalog.data) return null
   if (!reference && !choices.length) return null
   const hidden = new Set(hiddenGraphIds)
@@ -188,7 +199,7 @@ export function AgentGraphSelectionControl({ state, disabled = false, hiddenGrap
       const next = offered.find(choice => `${choice.graph.id}:${choice.graph.revision}` === value)
       if (next) state.choose(next.graph)
     }}>
-      <SelectTrigger className="model-selection-graph-trigger"
+      <SelectTrigger className="model-selection-graph-trigger" ref={graphTrigger}
         aria-label={title ? `${t("graphs.process")}: ${title}` : t("graphs.process")}
         title={title}>
         <SelectValue placeholder={t("graphs.choose")}>{reference && <span className="model-selection-graph-value">
@@ -222,5 +233,9 @@ export function AgentGraphSelectionControl({ state, disabled = false, hiddenGrap
     </span> : null}
     {!compact && entry?.kind === "decision" ? <span className="model-selection-fixed">{t("graphFields.decisionAlias")} · {entry.selection?.model}</span> : null}
     {!compact && effective ? <FixedModelLabel models={catalog.data.models} value={effective} /> : null}
+    {onResetSavedModel && <GraphModelResetButton disabled={disabled} onClick={() => {
+      onResetSavedModel()
+      graphTrigger.current?.focus()
+    }} />}
   </div>
 }

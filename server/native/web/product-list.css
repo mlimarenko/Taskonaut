@@ -1,5 +1,6 @@
 .ns-badge.ns-status { gap: 6px; white-space: normal; }
 .ns-empty { display: flex; align-items: flex-start; flex-direction: column; gap: 12px; padding: 28px 24px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); background: var(--ui-subtle); }
+.ns-empty:is([data-empty="records"], [data-empty="filter"]) { border: 0; border-radius: 0; background: transparent; }
 .ns-empty p { color: var(--ui-muted); max-width: 65ch; overflow-wrap: anywhere; }
 .ns-empty[data-empty="unavailable"] { border-color: var(--ui-danger-border); }
 .ns-empty[data-empty="unavailable"] > :is(h2, h3) { color: var(--ui-danger); }

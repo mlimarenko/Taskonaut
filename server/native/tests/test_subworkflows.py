@@ -280,6 +280,70 @@ class SubworkflowFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class SubworkflowCoreTests(SubworkflowFixture):
+    async def test_child_dispatch_limits_are_local_and_root_authority_is_shared(self):
+        child = agent_graph("child-graph")
+        child = child.model_copy(update={"limits": child.limits.model_copy(
+            update={"tool_calls": 2, "model_steps": 2},
+        )})
+        await self.publish(child)
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node("child-graph", items=["x"])),
+        )
+        plan = await self.plan(scope)
+        async with self.database.sessions.begin() as db:
+            invocation = await db.get(AgentGraphInvocation, plan.items[0].invocation_id)
+            binding, _ = await self.graphs.binding(db, "root", invocation_id=invocation.id)
+            child_scope = replace(scope, graph=binding, authority_id=invocation.authority_id)
+            for kind in ("tool", "model"):
+                async def reserve(target, identity):
+                    result = await self.graphs.reserve(db, target, kind, identity, fingerprint=identity)
+                    await db.flush()
+                    return result
+
+                for index in range(4):
+                    self.assertTrue(await reserve(scope, f"{kind}-parent-{index}"))
+                for index in range(2):
+                    self.assertTrue(await reserve(child_scope, f"{kind}-child-{index}"))
+                with self.assertRaisesRegex(GraphBudgetExceeded, "finite graph dispatch"):
+                    await reserve(child_scope, f"{kind}-child-over")
+                for index in range(4, 18):
+                    self.assertTrue(await reserve(scope, f"{kind}-parent-{index}"))
+                with self.assertRaisesRegex(GraphBudgetExceeded, "retained graph authority"):
+                    await reserve(child_scope, f"{kind}-root-over")
+
+    async def test_child_output_cap_narrows_but_does_not_partition_the_root(self):
+        child = agent_graph("child-graph")
+        child = child.model_copy(update={"limits": child.limits.model_copy(update={"output_bytes": 1024})})
+        await self.publish(child)
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node("child-graph", items=["x", "y"])),
+        )
+        plan = await self.plan(scope)
+        graphs = self.graphs
+        async with self.database.sessions.begin() as db:
+            await graphs.lock_run(db, scope.graph.run_id)
+            children = []
+            for item in plan.items:
+                binding, _ = await graphs.binding(db, "root", invocation_id=item.invocation_id)
+                children.append(replace(scope, graph=binding, authority_id=item.authority_id))
+            first, second = children
+            root_limit = await graphs.output_allowance(db, scope)
+            self.assertEqual(root_limit, 262144)
+            self.assertEqual(await graphs.output_allowance(db, first), 1024)
+            self.assertTrue(await graphs.reserve(db, first, "output", "first", fingerprint="a", units=1024))
+            await db.flush()
+            self.assertFalse(await graphs.reserve(db, first, "output", "first", fingerprint="a", units=1024))
+            with self.assertRaises(GraphBudgetExceeded):
+                await graphs.output_allowance(db, first)
+            with self.assertRaisesRegex(PermissionError, "original output reservation"):
+                await graphs.recovery_output_hold(db, second, "first", fingerprint="a")
+            self.assertEqual(await graphs.output_allowance(db, second), 1024)
+            await graphs.reserve(db, scope, "output", "root-output", fingerprint="b", units=root_limit - 1025)
+            await db.flush()
+            self.assertEqual(await graphs.output_allowance(db, second), 1)
+            with self.assertRaises(GraphBudgetExceeded):
+                await graphs.reserve(db, second, "output", "second", fingerprint="c", units=2)
+
     async def test_retired_optional_tools_do_not_block_nested_child_planning(self):
         child = agent_graph("child-graph")
         node = child.nodes[0].model_copy(update={"tools": (
@@ -430,6 +494,41 @@ class SubworkflowCoreTests(SubworkflowFixture):
         self.assertEqual([item["mapped_data"]["draft"] for item in join.result.data["results"]],
                          ["A", "B"])
         self.assertTrue(all(item["state"] == "succeeded" for item in join.result.data["results"]))
+
+    async def test_parent_continues_after_join_without_reusing_a_child_ordinal(self):
+        await self.publish(agent_graph("child-graph"))
+        caller = subworkflow_node("child-graph", items=["a", "b"], max_concurrency=2)
+        check = ConditionNode(
+            id="check_join", label="Check join",
+            inputs={"results": ReferenceBinding(node_id=caller.id, field="results")},
+            predicate="len(results) == 2 and results[0]['state'] == 'succeeded' and results[1]['state'] == 'succeeded'",
+            outcomes=("true", "false", "missing", "error"),
+            limits=NodeLimits(visits=1, inference_requests=0),
+        )
+        edges = (
+            AgentEdge(id="check", source_node_id=caller.id, on_outcome="done", target_node_id=check.id),
+            *(AgentEdge(id=f"check-{outcome}", source_node_id=check.id, on_outcome=outcome, target_node_id=None)
+              for outcome in check.outcomes),
+        )
+        scope, _ = await self.new_turn("root", root_graph("root", caller, (check,), edges))
+        plan = await self.plan(scope)
+        for item, text in zip(await self.invocations(), ("a", "b"), strict=True):
+            await self.settle(item, NodeResult(outcome="done", summary="Child complete", data={"draft": text}))
+        join = await self.join(scope)
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id=scope.conversation_id)).decode()
+        objects = SimpleNamespace(put=AsyncMock(return_value="ref"))
+
+        self.assertFalse(await self.graphs.complete(scope, join.result, conversation, objects))
+        self.assertFalse(await self.graphs.complete(scope, join.result, conversation, objects))
+        objects.put.assert_awaited_once()
+        async with self.database.sessions() as db:
+            binding, _ = await self.graphs.binding(db, "root")
+            steps = (await self.graphs.steps(db, "root")).steps
+        self.assertEqual(binding.visit, plan.items[-1].visit + 1)
+        self.assertEqual(steps[0].next_visit, binding.visit)
+        self.assertEqual(steps[-1].node_id, check.id)
+        result = await self.graphs.execute_condition(replace(scope, graph=binding), "root")
+        self.assertEqual(result.outcome, "true")
 
     async def test_collect_policy_keeps_sibling_and_propagates_failure(self):
         await self.publish(agent_graph("child-graph"))
@@ -1757,6 +1856,7 @@ class SubworkflowWorkflowTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("taskonaut.workflow.workflow.execute_activity", side_effect=execute),
             patch("taskonaut.workflow.workflow.info", return_value=info),
+            patch("taskonaut.workflow.workflow.patched", return_value=False),
             patch.object(instance, "maintenance_checkpoint", new=AsyncMock()),
             self.assertRaises(ApplicationError) as caught,
         ):

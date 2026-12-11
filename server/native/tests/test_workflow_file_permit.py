@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_gitlab_account_authority
+import test_graph_capability_admission
 from pydantic_ai import RunContext
 from pydantic_ai.durable_exec._workspace import (
     DurableWorkspace,
@@ -173,6 +174,7 @@ class _RecordingDurability:
 class WorkflowFilePermitTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await test_gitlab_account_authority.AccountAuthorityTests.asyncSetUp(self)
+        test_graph_capability_admission.configure_shell_admission(self.database.settings)
         async with self.database.engine.begin() as connection:
             await connection.run_sync(InferenceUsage.metadata.create_all)
         self.tools = FileSystemToolset(id="builtin-files", allowed_patterns=[], denied_patterns=[],

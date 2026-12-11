@@ -37,7 +37,10 @@ export function useResource<T>(path: string | null, load: (signal: AbortSignal) 
     load(0)
     return () => { controller.abort(); if (timer !== undefined) window.clearTimeout(timer) }
   }, [path, revision])
-  const refresh = useCallback(() => setRevision(value => value + 1), [])
+  const refresh = useCallback(() => {
+    setState(previous => ({ ...previous, loading: true, error: "" }))
+    setRevision(value => value + 1)
+  }, [])
   return { data: state.path === path ? state.data : undefined, loading: state.path !== path || state.loading, error: state.path === path && state.error ? errorText(state.error) : "", refresh }
 }
 
@@ -54,10 +57,7 @@ export function useMutation() {
     pending.current = true; setBusy(true); setError("")
     try { await action(); if (alive.current && csrfToken() === requestAuth) done() }
     catch (error) {
-      if (alive.current && csrfToken() === requestAuth) {
-        setError(error)
-        if (error instanceof ApiError && error.status === 403) window.dispatchEvent(new Event("taskonaut:access-changed"))
-      }
+      if (alive.current && csrfToken() === requestAuth) setError(error)
     }
     finally { pending.current = false; if (alive.current && csrfToken() === requestAuth) setBusy(false) }
   }

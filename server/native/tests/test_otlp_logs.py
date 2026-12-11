@@ -1,13 +1,16 @@
 import logging
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from opentelemetry import trace
 from opentelemetry.sdk._logs.export import LogExportResult
+from pydantic import SecretStr
 
 from taskonaut import otlp_logs
-from taskonaut.structured_logging import JsonFormatter, log_event
+from taskonaut.lens import Lens
+from taskonaut.structured_logging import JsonFormatter, log_event, request_id
 
 
 class EndpointTests(unittest.TestCase):
@@ -56,20 +59,25 @@ class HandlerTests(unittest.TestCase):
             "taskonaut", logging.ERROR, __file__, 1, "password=secret", (), None,
         )
         record.taskonaut_event = "inference.error"
-        record.taskonaut_fields = {"token": "Bearer abc", "count": 2}
+        record.taskonaut_fields = {"token": "Bearer abc", "count": 2, "request_id": "untrusted"}
         context = trace.SpanContext(
             trace_id=0x4BF92F3577B34DA6A3CE929D0E0E4736,
             span_id=0x00F067AA0BA902B7,
             is_remote=False,
             trace_flags=trace.TraceFlags(1),
         )
-        with trace.use_span(trace.NonRecordingSpan(context)):
-            translated = handler._translate(record)
+        token = request_id.set("a" * 32)
+        try:
+            with trace.use_span(trace.NonRecordingSpan(context)):
+                translated = handler._translate(record)
+        finally:
+            request_id.reset(token)
         self.assertNotIn("secret", translated.body)
         self.assertNotIn("Bearer abc", str(translated.attributes))
         self.assertEqual(translated.attributes["event"], "inference.error")
         self.assertEqual(translated.attributes["token"], "Bearer [redacted]")
         self.assertEqual(translated.attributes["count"], 2)
+        self.assertEqual(translated.attributes["request_id"], "a" * 32)
         self.assertEqual(translated.attributes["trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736")
         self.assertEqual(translated.attributes["span_id"], "00f067aa0ba902b7")
 
@@ -93,6 +101,30 @@ class FakeExporter:
 class ExportTests(unittest.TestCase):
     def tearDown(self):
         otlp_logs.shutdown()
+
+    def test_trace_and_log_exporters_share_safe_resource(self):
+        environment = {
+            "TASKONAUT_RUNTIME_ROLE": "broker",
+            "TASKONAUT_INSTALLATION_ID": "installation-1",
+            "TASKONAUT_BUILD_SHA": "a" * 40,
+            "TRACE_ENVIRONMENT": "production",
+            "OTEL_RESOURCE_ATTRIBUTES": "host.name=node-1,secret=private",
+        }
+        settings = SimpleNamespace(
+            litellm_trace_endpoint="http://collector.svc/v1/traces",
+            litellm_trace_api_key=SecretStr(""),
+        )
+        with patch.dict(os.environ, environment, clear=True), patch("taskonaut.lens.OTLPSpanExporter"):
+            lens = Lens(settings)
+            self.assertIsNotNone(lens._provider)
+            expected = dict(otlp_logs._resource().attributes)
+            self.assertEqual(dict(lens._provider.resource.attributes), expected)
+            self.assertEqual(expected["taskonaut.role"], "broker")
+            self.assertEqual(expected["taskonaut.installation.id"], "installation-1")
+            self.assertEqual(expected["deployment.environment.name"], "production")
+            self.assertEqual(expected["service.version"], "a" * 40)
+            self.assertNotIn("secret", expected)
+            lens._provider.shutdown()
 
     def test_one_record_reaches_the_configured_exporter(self):
         fake = FakeExporter()

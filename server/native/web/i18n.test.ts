@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { catalogs, currentLocale, formatDate, formatNumber, formatRelativeTime, i18n, inferenceOverloadMessage, inferenceRateLimitMessage, InterfaceError, localizedError, localizedTurnError, setLocale, t } from "./i18n.ts"
+import { catalogs, currentLocale, formatDate, formatNumber, formatRelativeTime, i18n, inferenceNonTextInputMessage, inferenceOverloadMessage, inferenceRateLimitMessage, InterfaceError, localizedError, localizedTurnError, setLocale, t } from "./i18n.ts"
 import { browserLocale, isLocale, localeStorageKey, readPublicLocale, resolveLocale, writePublicLocale } from "./locale-preference.ts"
 import { toolIdentity, toolLabel } from "./tool-labels.ts"
 import { ApiError, SendFailure } from "./api.ts"
@@ -113,6 +113,7 @@ test("known application-owned turn failure localizes without rewriting unknown d
     assert.equal(localizedTurnError(generic), t("workspace.turnFailureGeneric"))
     assert.equal(localizedTurnError(inferenceRateLimitMessage), t("workspace.turnFailureRateLimit"))
     assert.equal(localizedTurnError(inferenceOverloadMessage), t("workspace.turnFailureOverload"))
+    assert.equal(localizedTurnError(inferenceNonTextInputMessage), t("workspace.turnFailureNonTextInput"))
   }
   setLocale("ru")
   assert.equal(localizedTurnError(generic), "Агент не смог завершить этот запуск. Проверьте сохраненную активность, прежде чем повторять действие, которое, возможно, уже выполнено.")
@@ -168,6 +169,10 @@ test("API errors keep diagnostics but show only the localized explanation", () =
   const budgetRateLimited = new ApiError("The standing inference budget is exhausted.", 429)
   const network = new ApiError("", 0, "network")
   const budget = new ApiError("The standing inference budget has incomplete coverage.", 409)
+  const process = new ApiError("Start a new chat to change the process or its launch parameters.", 409)
+  assert.equal(process.isProcessInstanceConflict(), true)
+  assert.equal(budget.isProcessInstanceConflict(), false)
+  assert.equal(new ApiError(process.details, 503).isProcessInstanceConflict(), false)
   for (const locale of ["ru", "en"] as const) {
     setLocale(locale)
     assert.equal(denied.details, details)
@@ -189,6 +194,7 @@ test("API errors keep diagnostics but show only the localized explanation", () =
     assert.equal(new SendFailure(denied).localizedMessage(), t("common.errorForbidden"))
     assert.equal(new SendFailure(budgetRateLimited).localizedMessage(), t("budget.errorExhausted"))
     assert.equal(new SendFailure(budget).localizedMessage(), t("budget.errorIncomplete"))
+    assert.equal(new SendFailure(process).localizedMessage(), t("chat.processInstanceConflict"))
     assert.equal(new SendFailure(network).localizedMessage(), t("common.errorNetwork"))
     assert.equal((new SendFailure(rateLimited).cause as ApiError).status, 429)
     assert.equal((new SendFailure(rateLimited).cause as ApiError).traceId, "6ba7b8109dad11d180b400c04fd430c8")

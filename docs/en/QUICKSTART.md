@@ -19,12 +19,11 @@ Install the latest release:
 curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/master/server/deploy/docker/install.sh | sh
 ```
 
-The script defaults to the latest release. To pin a version, use the matching
-tag and `--version`:
+For this and later releases, the tag in the URL selects the version to install:
 
 ```sh
-VERSION=0.0.6
-curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh -s -- --version "${VERSION}"
+VERSION=0.0.7
+curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh
 ```
 
 Or build from a checkout:

@@ -46,6 +46,10 @@ class DeliveryFixture:
         self.current_triggers = []
         self.base_triggers = []
         self.mr_sha = SHA
+        self.pipeline_head_sha = SHA
+        self.mr_id = 71
+        self.mr_reads = 0
+        self.later_head_pipeline = {}
         self.target_head = BASE
         self.base_pipeline_available = True
         self.artifacts = {}
@@ -56,14 +60,16 @@ class DeliveryFixture:
         self.calls.append((request.method, request.url.path, dict(request.url.params)))
         path = request.url.path.removeprefix("/api/v4")
         if path == f"/projects/{PROJECT}/merge_requests/{MR_IID}":
+            self.mr_reads += 1
+            head = {**self.current_pipeline, "sha": self.pipeline_head_sha}
+            if self.mr_reads > 1:
+                head.update(self.later_head_pipeline)
             return httpx.Response(200, json={
-                "id": 71, "iid": MR_IID, "project_id": int(PROJECT),
+                "id": self.mr_id, "iid": MR_IID, "project_id": int(PROJECT),
                 "source_project_id": int(PROJECT), "target_project_id": int(PROJECT),
                 "state": "opened", "sha": self.mr_sha, "source_branch": SOURCE,
                 "target_branch": TARGET,
-                "head_pipeline": {"id": PIPELINE, "project_id": int(PROJECT), "sha": SHA,
-                                  "ref": MERGE_REQUEST_REF, "source": "merge_request_event",
-                                  "status": self.current_pipeline["status"]},
+                "head_pipeline": head,
             })
         if path == f"/projects/{PROJECT}/repository/commits/{SOURCE}":
             return httpx.Response(200, json={"id": self.mr_sha})
@@ -119,6 +125,129 @@ class DeliveryCiTests(unittest.IsolatedAsyncioTestCase):
             PROJECT, SHA, SOURCE, TARGET, BASE, "merge_request_event",
             credentials=CREDENTIALS, merge_request_iid=MR_IID, pipeline_id=PIPELINE,
         )
+
+    async def observe_mr_check(self):
+        return await GitLab(SimpleNamespace()).call(
+            "gitlab_merge_request_ci", {
+                "project_id": PROJECT, "iid": MR_IID, "mr_id": 71, "sha": SHA,
+                "source_branch": SOURCE, "target_branch": TARGET,
+            }, credentials=CREDENTIALS, instance_id="fixture",
+        )
+
+    async def test_exact_mr_check_distinguishes_required_failure_from_advisory_failure(self):
+        fixture = self.fixture
+        fixture.current_pipeline["status"] = "failed"
+        fixture.current_jobs = [
+            {**check(1, "unit-tests", "failed", pipeline_value=fixture.current_pipeline),
+             "failure_reason": "script_failure"},
+            check(2, "advisory-lint", "failed", pipeline_value=fixture.current_pipeline, allow_failure=True),
+        ]
+        result = await self.observe_mr_check()
+        self.assertEqual((result["state"], result["sha"], result["mr_id"]), ("failed", SHA, 71))
+        self.assertEqual([(job["id"], job["allow_failure"], job["failure_reason"]) for job in result["required"]],
+                         [(1, False, "script_failure")])
+        self.assertEqual([(job["id"], job["allow_failure"]) for job in result["advisory"]], [(2, True)])
+        self.assertTrue(result["complete"])
+        self.assertFalse(self.base_requests())
+        fixture.current_jobs[0]["status"] = "success"
+        self.assertEqual((await self.observe_mr_check())["state"], "ready")
+        fixture.current_jobs.pop(0)
+        self.assertEqual((await self.observe_mr_check())["state"], "advisory_only")
+
+    async def test_named_job_evidence_is_separate_from_ci_policy(self):
+        fixture = self.fixture
+        pipeline_value = fixture.current_pipeline
+        fixture.current_jobs = [
+            check(1, "api-tests", "failed", pipeline_value=pipeline_value, allow_failure=True),
+            check(2, "frontend-tests", "success", pipeline_value=pipeline_value, allow_failure=True),
+        ]
+        fixture.current_triggers = [{
+            **check(3, "bridge", "success", pipeline_value=pipeline_value, allow_failure=True),
+            "downstream_pipeline": None,
+        }]
+        result = await self.observe_mr_check()
+        self.assertEqual((result["state"], result["sha"], result["pipeline"]["id"], result["complete"]),
+                         ("advisory_only", SHA, PIPELINE, True))
+        self.assertEqual(result["job_states"], {
+            "api-tests": {"id": 1, "status": "failed"},
+            "frontend-tests": {"id": 2, "status": "success"},
+        })
+        self.assertEqual(result["required"], [])
+        self.assertEqual(len(result["advisory"]), 3)
+        job_paths = [path for _method, path, _args in fixture.calls if path.endswith("/jobs") or "/jobs/" in path]
+        self.assertEqual(job_paths, [f"/api/v4/projects/{PROJECT}/pipelines/{PIPELINE}/jobs"])
+
+    async def test_duplicate_job_names_cannot_produce_a_named_receipt(self):
+        fixture = self.fixture
+        fixture.current_jobs = [
+            check(1, "api-tests", "success", pipeline_value=fixture.current_pipeline, allow_failure=True),
+            check(2, "api-tests", "failed", pipeline_value=fixture.current_pipeline, allow_failure=True, stage="verify"),
+        ]
+        with self.assertRaisesRegex(ConnectorError, "duplicate current acceptance checks"):
+            await self.observe_mr_check()
+
+    async def test_exact_mr_check_waits_for_current_pipeline_and_refuses_another_mr(self):
+        fixture = self.fixture
+        fixture.pipeline_head_sha = BASE
+        pending = await self.observe_mr_check()
+        self.assertEqual((pending["state"], pending["complete"], pending["pipeline"]), ("pending", False, None))
+        self.assertEqual(len(fixture.calls), 1)
+        fixture.pipeline_head_sha = SHA
+        fixture.mr_id += 1
+        with self.assertRaisesRegex(ConnectorError, "exact delivery merge request"):
+            await self.observe_mr_check()
+        fixture.mr_id -= 1
+        fixture.mr_sha = BASE
+        with self.assertRaisesRegex(ConnectorError, "exact delivery merge request"):
+            await self.observe_mr_check()
+
+    async def test_exact_mr_check_accounts_for_required_trigger_jobs(self):
+        fixture = self.fixture
+        fixture.current_jobs = [check(1, "build", "success", pipeline_value=fixture.current_pipeline)]
+        fixture.current_triggers = [{**check(2, "trigger-ci", "running", pipeline_value=fixture.current_pipeline),
+                                    "downstream_pipeline": None}]
+        self.assertEqual((await self.observe_mr_check())["state"], "pending")
+        fixture.current_triggers[0]["status"] = "manual"
+        self.assertEqual((await self.observe_mr_check())["state"], "manual")
+        fixture.current_triggers[0]["status"] = "canceled"
+        self.assertEqual((await self.observe_mr_check())["state"], "blocked")
+
+    async def test_same_pipeline_retry_invalidates_its_earlier_failed_inventory(self):
+        fixture = self.fixture
+        fixture.current_pipeline["status"] = "failed"
+        fixture.current_jobs = [check(1, "unit-tests", "failed", pipeline_value=fixture.current_pipeline)]
+        for update in ({"status": "running"}, {"updated_at": "2026-01-02T01:02:00+00:00"}):
+            with self.subTest(update=update):
+                fixture.mr_reads = 0
+                fixture.later_head_pipeline = update
+                pending = await self.observe_mr_check()
+                self.assertEqual((pending["state"], pending["complete"], pending["required"]),
+                                 ("pending", False, []))
+                self.assertEqual(pending["job_states"], {})
+
+    async def test_trigger_status_is_not_replaced_by_its_downstream_status(self):
+        fixture = self.fixture
+        bridge = check(2, "trigger-ci", "success", pipeline_value=fixture.current_pipeline)
+        bridge["downstream_pipeline"] = {"id": 101, "status": "failed", "sha": SHA, "ref": SOURCE}
+        fixture.current_triggers = [bridge]
+        result = await self.observe_mr_check()
+        observed, = result["required"]
+        self.assertEqual((result["state"], observed["status"], observed["downstream_pipeline"]["status"]),
+                         ("ready", "success", "failed"))
+        bridge["status"] = "failed"
+        self.assertEqual((await self.observe_mr_check())["state"], "failed")
+
+    async def test_absent_trigger_evidence_cannot_authorize_success_or_repair(self):
+        fixture = self.fixture
+        fixture.current_triggers = [check(2, "trigger-ci", "success", pipeline_value=fixture.current_pipeline)]
+        for job_status in ("success", "failed"):
+            with self.subTest(job_status=job_status):
+                fixture.current_jobs = [check(1, "unit-tests", job_status, pipeline_value=fixture.current_pipeline)]
+                with self.assertRaisesRegex(ConnectorError, "complete trigger job evidence"):
+                    await self.observe_mr_check()
+        fixture.current_triggers[0]["downstream_pipeline"] = None
+        result = await self.observe_mr_check()
+        self.assertEqual((result["state"], result["complete"]), ("failed", True))
 
     def add_job(self, job, *, base=False, artifact=None):
         (self.fixture.base_jobs if base else self.fixture.current_jobs).append(job)

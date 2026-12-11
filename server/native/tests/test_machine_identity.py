@@ -10,7 +10,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx2
 import jwt
@@ -35,6 +35,8 @@ from taskonaut.product_machine_models import (
     ProductExecutionDelegationRevocation,
 )
 from taskonaut.product_machine_routes import routes as delegation_routes
+from taskonaut.product_routes import ProductReadService
+from taskonaut.product_routes import routes as history_routes
 from taskonaut.product_schema import register_application_models
 
 ISSUER = "https://keycloak.example.test/realms/main"
@@ -165,6 +167,59 @@ class MachineIdentityTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as denied:
             await self.authenticate(self.token(), admin=True)
         self.assertEqual(denied.exception.status_code, 403)
+
+    async def test_history_reader_reuses_the_original_principal_but_rechecks_revocation(self):
+        principal = await self.identity.authenticate(bearer(self.token()))
+        user = User(id=principal.id, auth_version=principal.native_auth_version)
+        runtime = SimpleNamespace(
+            product_identity=self.identity, database=SimpleNamespace(user=AsyncMock(return_value=user)),
+        )
+        incoming, actor_user = None, user
+
+        async def actor(request: Request) -> User:
+            request.state.product_principal = incoming
+            return actor_user
+
+        app = FastAPI()
+        app.include_router(history_routes(runtime, actor))
+        page = {"sessions": [], "has_more": False, "next_offset": None}
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch.object(self.identity, "authenticate", wraps=self.identity.authenticate) as authenticate,
+                patch.object(self.identity, "require_current", wraps=self.identity.require_current) as current,
+                patch.object(ProductReadService, "native_list", AsyncMock(return_value=page)) as native,
+                patch.object(ProductReadService, "native_search", AsyncMock(return_value=page)) as search,
+                patch.object(ProductReadService, "native_recheck", AsyncMock(return_value=set())),
+            ):
+                path = "/api/history/sessions?source=native"
+                self.assertEqual((await client.get(path)).status_code, 401)
+                incoming = principal
+                actor_user = User(id="other", auth_version=user.auth_version)
+                self.assertEqual((await client.get(path)).status_code, 403)
+                native.assert_not_awaited()
+
+                actor_user = user
+                response = await client.get(path)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                self.assertIs(native.await_args.args[0].principal, principal)
+                self.assertEqual(current.await_count, 2)
+
+                async def revoke_during_read(*_args, **_kwargs):
+                    await self._sqlite(self.source_path, f"UPDATE users SET enabled=0 WHERE id='{MACHINE_ID}'")
+                    return {"sessions": [{"id": "never-release", "title": "Private marker"}],
+                            "has_more": False, "next_offset": None}
+
+                search.side_effect = revoke_during_read
+                revoked = await client.get("/api/history/search?source=native&q=synthetic")
+                self.assertEqual(revoked.status_code, 401)
+                self.assertNotIn("Private marker", revoked.text)
+                search.assert_awaited_once()
+                self.assertEqual(current.await_count, 4)
+                native.reset_mock()
+                self.assertEqual((await client.get(path)).status_code, 401)
+                native.assert_not_awaited()
+            authenticate.assert_not_awaited()
 
     async def test_token_profile_rejects_wrong_binding_and_browser_tokens(self):
         moment = int(datetime.now(UTC).timestamp())

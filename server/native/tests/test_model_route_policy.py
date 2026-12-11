@@ -85,24 +85,54 @@ class ModelRoutePolicyTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             settings.authorize_model("primary", "member")
 
-    def test_only_the_known_flash_responses_route_can_opt_out_of_thinking(self):
+    def test_only_the_known_flash_responses_route_offers_explicit_thinking_levels(self):
         def route(model, *, protocol="responses"):
             return InferenceRoute(alias="flash", model=model, transport="litellm", protocol=protocol)
 
         off = ModelSelection(model="flash", effort=ReasoningEffort.NONE)
+        efforts = (ReasoningEffort.NONE, ReasoningEffort.HIGH, ReasoningEffort.MAX)
         for model in ("deepseek-flash", "deepseek/deepseek-flash"):
             with self.subTest(model=model):
                 flash = route(model)
-                self.assertEqual(describe_model(flash).supported_efforts, (ReasoningEffort.NONE,))
+                self.assertEqual(describe_model(flash).supported_efforts, efforts)
                 self.assertIsNone(describe_model(flash).default_effort)
                 validate_selection(flash, ModelSelection(model="flash"))
-                validate_selection(flash, off)
+                for effort in efforts:
+                    validate_selection(flash, ModelSelection(model="flash", effort=effort))
                 with self.assertRaises(ValueError):
-                    validate_selection(flash, ModelSelection(model="flash", effort=ReasoningEffort.HIGH))
+                    validate_selection(flash, ModelSelection(model="flash", effort=ReasoningEffort.LOW))
         for other in (route("deepseek-v4-pro"), route("deepseek-flash", protocol="decisions")):
             self.assertEqual(describe_model(other).supported_efforts, ())
             with self.assertRaises(ValueError):
                 validate_selection(other, off)
+
+    def test_only_the_exact_gateway_sol_identity_accepts_max_without_a_default(self):
+        def route(model: str, *, protocol="responses") -> InferenceRoute:
+            return InferenceRoute(
+                alias=model, model=model, transport="litellm", protocol=protocol, roles=("admin",),
+            )
+
+        sol = route("openai/gpt-6.2-sol")
+        descriptor = describe_model(sol)
+        self.assertEqual(descriptor.supported_efforts, (ReasoningEffort.MAX,))
+        self.assertIsNone(descriptor.default_effort)
+        validate_selection(sol, ModelSelection(model=sol.alias))
+        validate_selection(sol, ModelSelection(model=sol.alias, effort=ReasoningEffort.MAX))
+        for effort in (ReasoningEffort.NONE, ReasoningEffort.HIGH):
+            with self.subTest(effort=effort), self.assertRaisesRegex(ValueError, "does not support"):
+                validate_selection(sol, ModelSelection(model=sol.alias, effort=effort))
+        for other in (
+            route("openai/gpt-6.2"), route("openai/gpt-6.2-sol-preview"),
+            route("openai/gpt-6.2-sol", protocol="decisions"),
+            InferenceRoute(
+                alias="sol", model="openai/gpt-6.2-sol", transport="openai_subscription",
+                account="owner", roles=("admin",),
+            ),
+        ):
+            with self.subTest(model=other.model, transport=other.transport, protocol=other.protocol):
+                self.assertEqual(describe_model(other).supported_efforts, ())
+                with self.assertRaises(ValueError):
+                    validate_selection(other, ModelSelection(model=other.alias, effort=ReasoningEffort.MAX))
 
     def test_policy_validation_is_offline_and_grants_no_inference(self):
         declared = InferenceRoute(alias="primary", model="gpt-a", transport="litellm")

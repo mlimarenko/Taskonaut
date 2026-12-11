@@ -33,6 +33,7 @@ from .acceptance_evidence import delivery_artifact_bytes
 from .artifacts import SOURCE_CAPTURE_PREFIX
 from .background_stop import finish, pause
 from .failure_report import FailureReport
+from .links import session_url
 from .models import (
     Artifact,
     Delivery,
@@ -69,7 +70,7 @@ from .product_slack_installation import (
 from .product_slack_models import ProductSlackBinding
 from .slack_control import control_turn
 from .slack_file_delivery import SlackFileDelivery
-from .slack_messages import navigation_action, pr_cards, session_url, thread_message
+from .slack_messages import navigation_action, pr_cards, thread_message
 from .slack_questions import CHOICE_ACTION, SUBMIT_ACTION, SlackQuestions
 
 if TYPE_CHECKING:

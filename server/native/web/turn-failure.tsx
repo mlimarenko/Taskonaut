@@ -72,6 +72,7 @@ export function TurnFailure({ sessionId, turn, canInspect, onDenied, noSavedAnsw
   const notice = turnFailureNotice(turn.error)
   const guidance = notice === "rate-limit" ? t("workspace.turnFailureRateLimitGuidance")
     : notice === "overload" ? t("workspace.turnFailureOverloadGuidance")
+    : notice === "non-text-input" ? `${localizedTurnError(turn.error)} ${t("workspace.turnFailureNonTextInputGuidance")}`
     : t("workspace.turnFailureGuidance")
   const duration = elapsed !== null && Number.isFinite(elapsed)
     ? elapsed > 0 && elapsed < 1

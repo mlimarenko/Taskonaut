@@ -6,6 +6,7 @@ identity and ``Database.admit_automation`` all run unmocked. The graph starts
 the dialog at ``first`` and the cron declaration at ``cron_step``.
 """
 
+import hashlib
 import json
 import os
 import secrets
@@ -33,10 +34,12 @@ from taskonaut.agent_graph_contracts import (
     AgentGraphDefinition,
     AgentNode,
     GraphEntry,
+    GraphParameter,
 )
 from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
     AgentGraphDefault,
+    AgentGraphPublication,
     AgentGraphRun,
     AgentGraphVisit,
 )
@@ -55,6 +58,7 @@ from taskonaut.product_automation_events import routes as event_routes
 from taskonaut.product_automation_models import ProductAutomationBinding as Binding
 from taskonaut.product_automation_models import ProductAutomationOccurrence as Occurrence
 from taskonaut.product_automations import ProductAutomationService, definition_digest
+from taskonaut.product_automations import routes as automation_routes
 from taskonaut.product_config import CORE_IDENTITY
 from taskonaut.product_identity import ProductIdentityAdapter
 from taskonaut.security import Security
@@ -162,6 +166,7 @@ def graph():
         entries=(GraphEntry.model_validate({
             "id": "cron", "kind": "schedule", "target_node_id": "cron_step", "schedule": TIMING,
         }),),
+        parameters=(GraphParameter(key="interactive", label="Ask questions", type="boolean", default=True),),
         nodes=(first, cron),
         edges=(
             AgentEdge(id="first-done", source_node_id="first", on_outcome="done", target_node_id=None),
@@ -199,7 +204,10 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             admin.execute(
                 f'CREATE TABLE "{self.product}".automations '
                 "(id text PRIMARY KEY, owner_id text NOT NULL, revision integer NOT NULL, "
-                "paused boolean NOT NULL, definition text NOT NULL)"
+                "paused integer NOT NULL, definition text NOT NULL, "
+                "synced_revision integer NOT NULL DEFAULT 0, synced_schedule_version integer NOT NULL DEFAULT 0, "
+                "sync_error text NOT NULL DEFAULT '', created_at text NOT NULL DEFAULT '', "
+                "updated_at text NOT NULL DEFAULT '')"
             )
             admin.execute(
                 f'CREATE TABLE "{self.product}".automation_runs '
@@ -271,6 +279,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             taskonaut_native_schema=self.native, taskonaut_schema_mode="verify",
             session_secret="s" * 32, encryption_key=Fernet.generate_key().decode(),
             workspace_password="workspace-password",
+            workspace_member_password="synthetic-member-password",
         )
         self.source_engine = create_async_engine(
             "postgresql+asyncpg://" + POSTGRES.split("://", 1)[1],
@@ -290,6 +299,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             "triggers": [{"id": "cron", "schedule": TIMING.model_dump(mode="json")}],
             "graph": {"id": "cron-ingress", "revision": 1},
             "connection_ids": [], "harness": CORE_IDENTITY,
+            "parameters": {"interactive": False},
         })
         self.automation = "a" * 32
         async with self.database.sessions.begin() as db:
@@ -314,7 +324,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         with psycopg.connect(POSTGRES, autocommit=True) as admin:
             admin.execute(
                 f'INSERT INTO "{self.product}".automations (id,owner_id,revision,paused,definition) '
-                "VALUES (%s,%s,1,true,%s)",
+                "VALUES (%s,%s,1,1,%s)",
                 (self.automation, OWNER, self.definition.model_dump_json()),
             )
 
@@ -433,6 +443,136 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         async with self.database.sessions() as db:
             await self.service.graph_configuration(db, OWNER, definition, selection_source="new")
 
+    async def test_launch_fields_and_paused_automation_round_trip(self):
+        manifest = graph().model_dump(mode="json")
+        manifest["id"] = "launch-fields"
+        manifest["parameters"] = [
+            {"key": "interactive", "label": "Ask questions", "type": "boolean", "required": True},
+            {"key": "count", "label": "Count", "type": "integer", "required": True},
+            {"key": "other", "label": "Other", "type": "integer", "required": True},
+        ]
+        manifest["nodes"][1]["inputs"] = {"count": {"kind": "input", "key": "count"}}
+        event_node = manifest["nodes"][1] | {
+            "id": "event_step", "label": "04",
+            "inputs": {"other": {"kind": "input", "key": "other"}},
+        }
+        manifest["nodes"].append(event_node)
+        manifest["edges"].append({
+            "id": "event-done", "source_node_id": "event_step",
+            "on_outcome": "done", "target_node_id": None,
+        })
+        manifest["entries"].append({
+            "id": "support", "kind": "event", "target_node_id": "event_step",
+            "connection_id": SUPPORT, "event": SLACK_EVENT.model_dump(mode="json"),
+        })
+        definition = AgentGraphDefinition.model_validate(manifest)
+        async with self.database.sessions.begin() as db:
+            actor = await db.get(User, OWNER)
+            actor.username = "product:" + hashlib.sha256(OWNER.encode()).hexdigest()
+            draft = await self.database.graphs.save(definition, 0, actor, transaction=db)
+            await self.database.graphs.publish(definition.id, draft.version, actor, transaction=db)
+        application = FastAPI()
+        application.include_router(automation_routes(self.service))
+        sid = "launch-fields-test"
+        cookie = self.identity.legacy_security.signer.dumps({"sid": sid, "role": "admin", "method": "password"})
+        headers = {"origin": "http://localhost", "x-csrf-token": self.identity.legacy_security.csrf(sid)}
+        with psycopg.connect(POSTGRES, autocommit=True) as db:
+            db.execute(f'INSERT INTO "{self.product}".users VALUES '
+                       "('shared:password:member', 'shared', '', 'Member', '2026-01-01T00:00:00+00:00', 1, 1, NULL)")
+        schedule = {"id": "cron", "schedule": TIMING.model_dump(mode="json")}
+        event = {"id": "event", "event": SLACK_EVENT.model_dump(mode="json")}
+        query = {"graph": {"id": definition.id, "revision": 1}, "triggers": [schedule]}
+        saved = {
+            "name": "Launch fields", "prompt": "Run the scheduled step.",
+            "graph": query["graph"], "triggers": [schedule], "harness": CORE_IDENTITY,
+            "connection_ids": [],
+        }
+
+        def counts():
+            with psycopg.connect(POSTGRES) as db:
+                return tuple(db.execute(f'SELECT count(*) FROM "{schema}"."{table}"').fetchone()[0]
+                             for schema, table in (
+                                 (self.product, "automations"), (self.product, "automation_runs"),
+                                 (self.native, "taskonaut_turns"),
+                                 (self.native, "taskonaut_product_automation_operations"),
+                                 (self.native, "taskonaut_agent_graph_runs"),
+                                 (self.native, "taskonaut_agent_graph_visits"),
+                                 (self.native, "taskonaut_agent_graph_invocations"),
+                             ))
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=application), base_url="http://localhost",
+            cookies={"workspace_session": cookie}, headers=headers,
+        ) as client:
+            before = counts()
+            denied = await client.post("/api/product/automations/launch-fields", json=query, headers={"x-csrf-token": ""})
+            self.assertEqual(denied.status_code, 403, denied.text)
+            preview = await client.post("/api/product/automations/launch-fields", json=query)
+            self.assertEqual(preview.status_code, 200, preview.text)
+            self.assertEqual({field["key"] for field in preview.json()["fields"]}, {"interactive", "count"})
+            self.assertEqual(preview.json()["incompatible"], [])
+            mixed = await client.post("/api/product/automations/launch-fields", json=query | {"triggers": [schedule, event]})
+            self.assertEqual(mixed.status_code, 200, mixed.text)
+            self.assertEqual(set(mixed.json()["incompatible"]), {"Count", "Other"})
+            self.assertEqual(counts(), before)
+            missing = await client.post("/api/product/automations", json={
+                "revision": 0, "request_key": "missing-parameters", "definition": saved,
+            })
+            self.assertEqual(missing.status_code, 422, missing.text)
+            self.assertEqual(counts(), before)
+            saved["parameters"] = {"interactive": False, "count": 0}
+            created = await client.post("/api/product/automations", json={
+                "revision": 0, "request_key": "create-automation", "definition": saved,
+            })
+            self.assertEqual(created.status_code, 200, created.text)
+            identity = created.json()["id"]
+            after_create = counts()
+            reopened = await client.get(f"/api/product/automations/{identity}/preview")
+            self.assertEqual(reopened.status_code, 200, reopened.text)
+            self.assertEqual(reopened.json()["definition"]["parameters"], saved["parameters"])
+            self.assertTrue(reopened.json()["legacy_paused"])
+            self.assertEqual(counts(), after_create)
+            saved["parameters"] = {"interactive": False, "count": 2}
+            updated = await client.put(f"/api/product/automations/{identity}", json={
+                "revision": created.json()["revision"], "request_key": "update-automation", "definition": saved,
+            })
+            self.assertEqual(updated.status_code, 200, updated.text)
+            reopened = await client.get(f"/api/product/automations/{identity}/preview")
+            self.assertEqual(reopened.json()["definition"]["parameters"], saved["parameters"])
+            self.assertTrue(reopened.json()["legacy_paused"])
+            async with self.database.sessions.begin() as db:
+                publication = await db.get(AgentGraphPublication, definition.id)
+                publication.listed = False
+            retained = await client.post("/api/product/automations/launch-fields", json=query | {"identity": identity})
+            self.assertEqual(retained.status_code, 200, retained.text)
+            member_sid = "nonowner-fields-test"
+            member_cookie = self.identity.legacy_security.signer.dumps({
+                "sid": member_sid, "role": "member", "method": "password",
+                "password_tag": hashlib.sha256(b"synthetic-member-password").hexdigest(),
+            })
+            nonowner = await client.post("/api/product/automations/launch-fields", json=query | {"identity": identity}, headers={
+                "cookie": f"workspace_session={member_cookie}",
+                "x-csrf-token": self.identity.legacy_security.csrf(member_sid),
+            })
+            self.assertEqual(nonowner.status_code, 403, nonowner.text)
+            self.assertNotIn("fields", nonowner.json())
+            new = await client.post("/api/product/automations/launch-fields", json=query)
+            self.assertEqual(new.status_code, 422, new.text)
+            forged = await client.post("/api/product/automations/launch-fields", json=query | {"identity": self.automation})
+            self.assertEqual(forged.status_code, 422, forged.text)
+            retained_update = await client.put(f"/api/product/automations/{identity}", json={
+                "revision": updated.json()["revision"], "request_key": "retained-automation", "definition": saved,
+            })
+            self.assertEqual(retained_update.status_code, 200, retained_update.text)
+            reopened = await client.get(f"/api/product/automations/{identity}/preview")
+            self.assertEqual(reopened.status_code, 200, reopened.text)
+            self.assertEqual(reopened.json()["definition"]["parameters"], saved["parameters"])
+            self.assertTrue(reopened.json()["legacy_paused"])
+            final = counts()
+            self.assertEqual(final[1:3], before[1:3])
+            self.assertEqual(final[4:], before[4:])
+        self.service.connect.assert_not_awaited()
+
     async def test_one_youtrack_scope_get_reaches_step_03_once(self):
         import hashlib
         from unittest.mock import patch
@@ -481,7 +621,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         with psycopg.connect(POSTGRES, autocommit=True) as admin:
             admin.execute(
                 f'INSERT INTO "{self.product}".automations (id,owner_id,revision,paused,definition) '
-                "VALUES (%s,%s,1,true,%s)",
+                "VALUES (%s,%s,1,1,%s)",
                 (automation, OWNER, definition.model_dump_json()),
             )
         async with self.database.sessions.begin() as db:
@@ -576,6 +716,42 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(binding.selection.model, CRON_MODEL)
         self.assertEqual(session.surface, "automation")
 
+    async def test_the_canonical_cron_admission_retains_false_launch_parameters(self):
+        from taskonaut.agent_graph_instance import admitted_parameters
+
+        # A typed false is a real supplied value; an omitted map stays absent.
+        self.assertEqual(self.definition.parameters, {"interactive": False})
+        missing = Definition.model_validate(
+            self.definition.model_dump(mode="json", exclude={"parameters"}),
+        )
+        self.assertIsNone(missing.parameters)
+        self.assertNotIn("parameters", missing.model_dump(mode="json"))
+        self.assertNotEqual(definition_digest(missing), definition_digest(self.definition))
+        exact = Definition.model_validate({
+            **self.definition.model_dump(mode="json"),
+            "parameters": {"note": " leading and trailing spaces "},
+        })
+        self.assertEqual(exact.parameters, {"note": " leading and trailing spaces "})
+
+        scheduled = datetime.now(UTC).replace(microsecond=0)
+        occurrence = self.occurrence(scheduled)
+        result = await self.service.admit(
+            self.automation, 1, 1, "cron", occurrence, scheduled.isoformat(),
+        )
+        self.assertEqual(result["status"], "admitted", result)
+        async with self.database.sessions() as db:
+            # The runtime question policy reads this persisted admission snapshot;
+            # an unbound declaration must still retain its supplied false.
+            self.assertEqual(
+                await admitted_parameters(self.database, db, result["turn_id"]),
+                {"interactive": False},
+            )
+
+        # An undeclared value is refused before a run, never silently dropped.
+        await self.assert_nothing_recorded(lambda: self._configuration_call(
+            self.definition.model_copy(update={"parameters": {"undeclared": True}}),
+        ))
+
     async def test_the_verified_event_instance_records_step_03_and_refuses_another_sender(self):
         import hashlib
 
@@ -613,7 +789,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         with psycopg.connect(POSTGRES, autocommit=True) as admin:
             admin.execute(
                 f'INSERT INTO "{self.product}".automations (id,owner_id,revision,paused,definition) '
-                "VALUES (%s,%s,1,true,%s)",
+                "VALUES (%s,%s,1,1,%s)",
                 (automation, OWNER, definition.model_dump_json()),
             )
 
@@ -724,7 +900,8 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             )
         with psycopg.connect(POSTGRES, autocommit=True) as admin:
             admin.execute(
-                f'INSERT INTO "{self.product}".automations VALUES (%s,%s,1,true,%s)',
+                f'INSERT INTO "{self.product}".automations (id,owner_id,revision,paused,definition) '
+                "VALUES (%s,%s,1,1,%s)",
                 (automation, OWNER, definition.model_dump_json()),
             )
         application = FastAPI()

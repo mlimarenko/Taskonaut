@@ -23,5 +23,5 @@
 .process-launch-details-list dd { margin: 0; color: var(--ui-foreground); font-family: var(--ui-font-mono); overflow-wrap: anywhere; }
 .launch-blocker-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 @media (max-width: 600px), (pointer: coarse) {
-  .process-launch-field select { min-height: 44px; font-size: 16px; }
+  .process-launch-field :is(input, select) { min-height: 44px; font-size: 16px; }
 }

@@ -1,19 +1,30 @@
 """Graph output holds settle with the bytes the consumer actually received."""
 
 import hashlib
+import io
+import json
+import logging
 import unittest
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx2 as httpx
 from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from taskonaut.contracts import RunScope
 from taskonaut.inference_usage import (
     INFERENCE_ACTIVITY,
+    InferenceActivity,
     InferenceUsageTransport,
     ObservedStream,
+    UsageCapture,
 )
+from taskonaut.structured_logging import JsonFormatter
+from taskonaut.telemetry import SafeTracer
 
 
 class _Stream:
@@ -122,7 +133,7 @@ class StreamClosureTests(unittest.IsolatedAsyncioTestCase):
         capture = _capture(database, "pending")
         activity = SimpleNamespace(
             database=database, scope=SimpleNamespace(graph=None, model="test"),
-            capture=lambda _request: capture, foreground=False,
+            capture=lambda _request: capture, foreground=False, fallback=None,
         )
         transport = InferenceUsageTransport(_RefusingTransport())
         request = httpx.Request("POST", "http://gateway.example/v1/responses", content=b'{"model":"test"}')
@@ -134,6 +145,81 @@ class StreamClosureTests(unittest.IsolatedAsyncioTestCase):
             INFERENCE_ACTIVITY.reset(token)
         database.graphs.settle_output.assert_awaited_once()
         self.assertEqual(database.graphs.settle_output.await_args.kwargs["actual_bytes"], 0)
+
+    async def test_attempt_log_uses_the_model_span_on_completion_failure_and_close(self):
+        output = io.StringIO()
+        handler = logging.StreamHandler(output)
+        handler.setFormatter(JsonFormatter())
+        event_logger = logging.getLogger("taskonaut")
+        self.addCleanup(event_logger.setLevel, event_logger.level)
+        event_logger.setLevel(logging.INFO)
+        event_logger.addHandler(handler)
+        self.addCleanup(event_logger.removeHandler, handler)
+        provider = TracerProvider()
+        exporter = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        self.addCleanup(provider.shutdown)
+        database = _Database()
+        database.tracer = SafeTracer(provider.get_tracer("test"))
+
+        for code, close_early, expected in [
+            (200, False, "completed"),
+            (429, False, "failed"),
+            (200, True, "interrupted"),
+            (None, False, "failed"),
+        ]:
+            with self.subTest(code=code, close_early=close_early):
+                output.seek(0)
+                output.truncate()
+                exporter.clear()
+                activity = InferenceActivity(database, RunScope("session", "turn", "actor", "test"), "activity")
+
+                async def respond(request):
+                    if code is None:
+                        raise httpx.ReadTimeout("private provider timeout", request=request)
+                    return httpx.Response(
+                        code, request=request,
+                        stream=httpx.ByteStream(b'{"model":"private provider model","usage":{"input_tokens":3}}'),
+                    )
+
+                transport = InferenceUsageTransport(httpx.MockTransport(respond))
+                request = httpx.Request("POST", "http://gateway.example/v1/responses", json={"model": "test"})
+                token = INFERENCE_ACTIVITY.set(activity)
+                try:
+                    with patch.object(UsageCapture, "persist", new_callable=AsyncMock):
+                        with database.tracer.start_as_current_span("parent") as parent:
+                            if code is None:
+                                with self.assertRaises(httpx.ReadTimeout):
+                                    await transport.handle_async_request(request)
+                            else:
+                                response = await transport.handle_async_request(request)
+                                if not close_early:
+                                    await response.aread()
+                                with self.assertNoLogs("opentelemetry.sdk.trace", level="WARNING"):
+                                    await response.aclose()
+                            self.assertIs(trace.get_current_span(), parent)
+                finally:
+                    INFERENCE_ACTIVITY.reset(token)
+                    await transport.aclose()
+
+                (span,) = [item for item in exporter.get_finished_spans() if item.name == "taskonaut.inference.attempt"]
+                context = span.get_span_context()
+                self.assertTrue(context.is_valid)
+                records = [json.loads(line) for line in output.getvalue().splitlines()]
+                (event,) = [row for row in records if row["event"] == "inference.attempt"]
+                self.assertEqual(event["trace_id"], f"{context.trace_id:032x}")
+                self.assertEqual(event["span_id"], f"{context.span_id:016x}")
+                self.assertEqual(event["outcome"], expected)
+                self.assertEqual(event["upstream_status"], code)
+                upstream_status = (span.attributes or {}).get("http.response.status_code")
+                if code is not None:
+                    self.assertIs(type(upstream_status), int)
+                self.assertEqual(upstream_status, code)
+                self.assertEqual(
+                    span.status.status_code,
+                    trace.StatusCode.UNSET if expected == "completed" else trace.StatusCode.ERROR,
+                )
+                self.assertNotIn("private provider", output.getvalue())
 
 
 if __name__ == "__main__":

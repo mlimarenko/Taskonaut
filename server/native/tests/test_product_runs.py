@@ -5,24 +5,40 @@ child sessions. A neighbouring root in the same conversation must keep its own
 state, and another person's private run must not be readable.
 """
 
+import asyncio
+import copy
+import json
+import os
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 
+import psycopg
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select
+from psycopg import sql
+from sqlalchemy import func, select, text
+from test_graph_historical_integrity import OLD_GRAPH, historical_digest
 
+from taskonaut.agent_graph_api import routes as graph_routes
 from taskonaut.agent_graph_contracts import GraphReference
-from taskonaut.agent_graph_models import AgentGraphAdmission
+from taskonaut.agent_graph_models import (
+    AgentGraphAdmission,
+    AgentGraphDraft,
+    AgentGraphPublication,
+    AgentGraphRun,
+)
 from taskonaut.contracts import NewMessage
 from taskonaut.database import Database
 from taskonaut.delegation_models import DelegatedSession
-from taskonaut.models import Artifact, Base, Event, Session, Turn, User
+from taskonaut.effects import confirm_effect
+from taskonaut.models import Artifact, Base, Effect, Event, Session, Turn, User
 from taskonaut.product_runs import routes
 from taskonaut.security import Security
 from taskonaut.settings import Settings
@@ -49,11 +65,12 @@ def turn(turn_id: str, session: str, status: str = "running", actor: str = "owne
 
 
 class RunFixture(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
+    async def asyncSetUp(self, *, database_url="", database_schema=""):
         directory = tempfile.TemporaryDirectory(prefix="product-runs-")
         self.addCleanup(directory.cleanup)
         self.settings = Settings(
             _env_file=None, data_dir=Path(directory.name), product_mode="standalone",
+            database_url=database_url, database_schema=database_schema,
         )
         self.security = Security(Fernet.generate_key())
         self.database = Database(self.settings, self.security)
@@ -108,13 +125,14 @@ class RunFixture(unittest.IsolatedAsyncioTestCase):
                 await db.flush()
 
     def app(self, actor: User) -> FastAPI:
-        runtime = SimpleNamespace(database=self.database, connect=self.connect)
+        runtime = SimpleNamespace(database=self.database, connect=self.connect, settings=self.settings)
 
         async def current() -> User:
             return actor
 
         app = FastAPI()
         app.include_router(routes(runtime, current))
+        app.include_router(graph_routes(runtime, current))
         return app
 
     async def request(self, actor: User, method: str, path: str, **kwargs):
@@ -125,6 +143,138 @@ class RunFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class RunCancelTests(RunFixture):
+    async def graph_run(self):
+        graph = {**copy.deepcopy(OLD_GRAPH), "id": "graph"}
+        definition = json.dumps(graph)
+        await self.seed(
+            [AgentGraphDraft(id="graph", version=1, definition=definition, published_revision=1)],
+            [AgentGraphPublication(graph_id="graph", revision=1, definition=definition,
+                                   digest=historical_digest(graph), author_id="owner")],
+            [AgentGraphRun(turn_id="run-a", node_id="worker", visit=1, transitions=0, state="active")],
+        )
+
+    async def test_acknowledged_starting_stop_retires_and_retains_audit(self):
+        await self.graph_run()
+        await self.seed(
+            [admission("run-b", "run-b")],
+            [AgentGraphRun(turn_id="run-b", node_id="worker", visit=1, transitions=0, state="active")],
+        )
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, "run-a")).status = "starting"
+        await self.database.stop(self.owner, "session-a")
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(Turn, "run-b")).status, "stopped")
+            self.assertEqual((await db.get(AgentGraphRun, "run-b")).state, "stopped")
+            self.assertEqual((await db.get(AgentGraphRun, "run-a")).state, "active")
+            self.assertEqual((await db.get(Session, "session-a")).active_turn, "run-a")
+        self.owner.role = "admin"
+        path = "/api/settings/agent-graphs/graph/retire"
+        self.assertEqual((await self.request(self.owner, "POST", path)).status_code, 409)
+        await self.database.stopped("run-a")
+        self.assertEqual((await self.request(self.owner, "POST", path)).status_code, 204)
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(AgentGraphRun, "run-a")).state, "stopped")
+            self.assertEqual((await db.get(Turn, "run-a")).status, "stopped")
+            self.assertIsNone((await db.get(Session, "session-a")).active_turn)
+            self.assertIsNotNone(await db.get(AgentGraphAdmission, "run-a"))
+            self.assertIsNotNone(await db.get(AgentGraphAdmission, "run-b"))
+            self.assertTrue(json.loads((await db.get(AgentGraphDraft, "graph")).definition)["retired"])
+
+    async def test_acknowledged_stop_keeps_confirmed_and_late_effects(self):
+        await self.graph_run()
+        async with self.database.sessions.begin() as db:
+            db.add_all([
+                Effect(id="confirmed", session_id="session-a", turn_id="run-a", actor_id="owner",
+                       tool_name="write", arguments="{}", fingerprint="confirmed", state="confirmed"),
+                Effect(id="late", session_id="session-a", turn_id="run-a", actor_id="owner",
+                       tool_name="write", arguments="{}", fingerprint="late", state="pending"),
+            ])
+        await self.database.stop(self.owner, "session-a")
+        await self.database.stopped("run-a")
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(Effect, "late")).state, "failed")
+        await confirm_effect(self.database, "late")
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(Effect, "confirmed")).state, "confirmed")
+            self.assertEqual((await db.get(Effect, "late")).state, "confirmed")
+
+    async def test_acknowledgement_of_old_turn_keeps_live_continuation(self):
+        await self.graph_run()
+        async with self.database.sessions.begin() as db:
+            original = await db.get(Turn, "run-a")
+            original.status = "stopped"
+            original.created_at = "2026-01-01T00:00:00+00:00"
+            continuation = turn("resume", "session-a", "running")
+            continuation.created_at = "2026-01-02T00:00:00+00:00"
+            db.add(continuation)
+            await db.flush()
+            db.add(admission("resume", "run-a"))
+            (await db.get(Session, "session-a")).active_turn = "resume"
+        await self.database.stopped("run-a")
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(AgentGraphRun, "run-a")).state, "active")
+            self.assertEqual((await db.get(Turn, "resume")).status, "running")
+            self.assertEqual((await db.get(Session, "session-a")).active_turn, "resume")
+        with self.assertRaises(HTTPException) as active:
+            await self.database.graphs.retire("graph")
+        self.assertEqual(active.exception.status_code, 409)
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, "resume")).status = "stopped"
+        await self.database.stopped("resume")
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(AgentGraphRun, "run-a")).state, "stopped")
+        await self.database.graphs.retire("graph")
+
+    async def test_acknowledgement_preserves_an_accepted_answer(self):
+        await self.graph_run()
+        async with self.database.sessions.begin() as db:
+            saved = await db.get(Turn, "run-a")
+            saved.status = "saving"
+            saved.result_accepted = True
+        await self.database.stopped("run-a")
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(Turn, "run-a")).status, "completed")
+            self.assertEqual((await db.get(AgentGraphRun, "run-a")).state, "active")
+
+    async def test_acknowledgement_leaves_another_active_run_protected(self):
+        await self.graph_run()
+        await self.seed(
+            [admission("run-c", "run-c")],
+            [AgentGraphRun(turn_id="run-c", node_id="worker", visit=1, transitions=0, state="active")],
+        )
+        await self.database.stop(self.owner, "session-a")
+        await self.database.stopped("run-a")
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(AgentGraphRun, "run-a")).state, "stopped")
+            self.assertEqual((await db.get(AgentGraphRun, "run-c")).state, "active")
+            self.assertEqual((await db.get(Turn, "run-c")).status, "running")
+        with self.assertRaises(HTTPException) as active:
+            await self.database.graphs.retire("graph")
+        self.assertEqual(active.exception.status_code, 409)
+
+    async def test_only_current_owner_failure_releases_graph_and_keeps_audit(self):
+        await self.graph_run()
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, "run-a")).status = "resumed"
+            (await db.get(Turn, "run-b")).status = "running"
+            (await db.get(Session, "session-a")).active_turn = "run-b"
+            db.add(admission("run-b", "run-a"))
+        await self.database.fail("run-a", "Synthetic late failure")
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(AgentGraphRun, "run-a")).state, "active")
+            self.assertEqual((await db.get(Session, "session-a")).active_turn, "run-b")
+        with self.assertRaises(HTTPException) as active:
+            await self.database.graphs.retire("graph")
+        self.assertEqual(active.exception.status_code, 409)
+        await self.database.fail("run-b", "Synthetic settled failure", only_unsettled=True)
+        await self.database.graphs.retire("graph")
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(AgentGraphRun, "run-a")).state, "blocked")
+            failed = await db.get(Turn, "run-b")
+            self.assertEqual((failed.status, failed.error), ("failed", "Synthetic settled failure"))
+            self.assertIsNone((await db.get(Session, "session-a")).active_turn)
+            self.assertIsNotNone(await db.get(AgentGraphAdmission, "run-b"))
+
     async def test_cancel_stops_one_lineage_without_the_session_queue(self):
         result = await self.database.cancel_run(self.owner, "run-a")
         self.assertEqual(set(result.turn_ids), {"run-a", "child-turn"})
@@ -165,6 +315,35 @@ class RunCancelTests(RunFixture):
         self.assertEqual(neighbour.status, "queued")
         self.assertEqual(session.status, "idle")
 
+    async def test_failed_graph_settlement_rolls_back_queued_run_cancellation(self):
+        await self.seed(
+            [admission("run-b", "run-b")],
+            [AgentGraphRun(turn_id="run-b", node_id="worker", visit=1, transitions=0, state="active")],
+        )
+        settle = self.database.graphs.settle_cancelled_queued
+
+        async def fail_before_commit(db, turn_ids):
+            await settle(db, turn_ids)
+            raise RuntimeError("Interrupted cancellation")
+
+        with (
+            patch.object(self.database.graphs, "settle_cancelled_queued", fail_before_commit),
+            self.assertRaisesRegex(RuntimeError, "^Interrupted cancellation$"),
+        ):
+            await self.database.cancel_run(self.owner, "run-b")
+        async with self.database.sessions() as db:
+            saved = await db.get(Turn, "run-b")
+            self.assertEqual(saved.status, "queued")
+            self.assertIsNone(saved.finished_at)
+            self.assertEqual((await db.get(AgentGraphRun, "run-b")).state, "active")
+
+        result = await self.database.cancel_run(self.owner, "run-b")
+        self.assertEqual(result.turn_ids, ("run-b",))
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(Turn, "run-b")).status, "stopped")
+            self.assertEqual((await db.get(AgentGraphRun, "run-b")).state, "stopped")
+            self.assertIsNotNone(await db.get(AgentGraphAdmission, "run-b"))
+
     async def test_private_run_of_another_person_is_not_cancellable(self):
         with self.assertRaises(HTTPException) as error:
             await self.database.cancel_run(self.owner, "run-c")
@@ -187,6 +366,125 @@ class RunCancelTests(RunFixture):
         self.assertTrue(
             self.client.get_workflow_handle.return_value.cancel.await_count >= 1,
         )
+
+
+@unittest.skipUnless(os.environ.get("TASKONAUT_TEST_POSTGRES"), "Disposable PostgreSQL is not configured")
+class RunCancelPostgresTests(RunFixture):
+    async def asyncSetUp(self):
+        url = os.environ["TASKONAUT_TEST_POSTGRES"]
+        schema = "taskonaut_run_cancel_" + uuid4().hex
+        name = sql.Identifier(schema)
+        admin = await self.enterAsyncContext(
+            await psycopg.AsyncConnection.connect(url, autocommit=True, connect_timeout=5)
+        )
+        await admin.execute(sql.SQL("CREATE SCHEMA {}").format(name))
+        self.addAsyncCleanup(admin.execute, sql.SQL("DROP SCHEMA {} CASCADE").format(name))
+        await super().asyncSetUp(database_url=url, database_schema=schema)
+
+    async def cancel_while_locked(self, root, prepare):
+        async with (
+            asyncio.timeout(10),
+            asyncio.TaskGroup() as group,
+            self.database.sessions.begin() as writer,
+        ):
+            await prepare(writer)
+            blocker = await writer.scalar(select(func.pg_backend_pid()))
+            pending = group.create_task(self.database.cancel_run(self.owner, root))
+            # Release only once the real cancellation is waiting on this writer.
+            while not pending.done():
+                if await writer.scalar(text("""
+                    SELECT EXISTS (
+                        SELECT FROM pg_locks
+                        WHERE NOT granted AND :blocker = ANY(pg_blocking_pids(pid))
+                    )
+                """), {"blocker": blocker}):
+                    break
+            else:
+                self.fail("Cancellation did not wait for the concurrent turn update.")
+        return pending.result()
+
+    async def test_cancel_stops_a_correction_requeued_while_waiting(self):
+        correction = turn("correction", "session-a", "steering")
+        correction.parent_turn = "run-a"
+        await self.seed(
+            [correction],
+            [admission("correction", "correction")],
+            [AgentGraphRun(turn_id="correction", node_id="worker", visit=1, transitions=0, state="active")],
+        )
+
+        async def requeue(db):
+            @asynccontextmanager
+            async def transaction(_):
+                yield db
+
+            with patch.object(self.database, "_admission_session", transaction):
+                await self.database.steering_receipt("correction", None)
+            await db.flush()
+
+        cancelled = await self.cancel_while_locked("run-a", requeue)
+        self.assertIn("correction", cancelled.turn_ids)
+        async with self.database.sessions() as db:
+            saved = await db.get(Turn, "correction")
+            self.assertIsNone(saved.parent_turn)
+            self.assertEqual(saved.status, "stopped")
+            self.assertEqual((await db.get(AgentGraphRun, "correction")).state, "stopped")
+            self.assertEqual((await db.get(Turn, "run-b")).status, "queued")
+
+    async def test_cancel_keeps_graph_owned_by_concurrent_dispatch(self):
+        await self.seed(
+            [Session(id="dispatch", owner_id="owner", model="test", visibility="private")],
+            [turn("dispatch-root", "dispatch", "queued")],
+            [admission("dispatch-root", "dispatch-root")],
+            [AgentGraphRun(turn_id="dispatch-root", node_id="worker", visit=1, transitions=0, state="active")],
+        )
+
+        async def claim(db):
+            @asynccontextmanager
+            async def transaction():
+                yield db
+
+            with patch.object(self.database.sessions, "begin", transaction):
+                claimed = await self.database.claim_next()
+            self.assertEqual((claimed.id, claimed.status), ("dispatch-root", "starting"))
+
+        cancelled = await self.cancel_while_locked("dispatch-root", claim)
+        self.assertEqual(cancelled.turn_ids, ("dispatch-root",))
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(Turn, "dispatch-root")).status, "stopped")
+            self.assertEqual((await db.get(AgentGraphRun, "dispatch-root")).state, "active")
+            self.assertEqual((await db.get(Session, "dispatch")).active_turn, "dispatch-root")
+        await self.database.stopped("dispatch-root")
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(AgentGraphRun, "dispatch-root")).state, "stopped")
+
+
+class QueuedSettlementTests(RunFixture):
+    async def test_settle_cancelled_queued_keeps_owner_runs(self):
+        await self.seed(
+            [turn("resume", "session-a", "queued"), turn("claimed", "session-b", "starting")],
+            [admission("resume", "run-a"), admission("run-b", "run-b"), admission("claimed", "claimed")],
+            [
+                AgentGraphRun(turn_id="run-a", node_id="worker", visit=1, transitions=0, state="active"),
+                AgentGraphRun(turn_id="run-b", node_id="worker", visit=1, transitions=0, state="active"),
+                AgentGraphRun(turn_id="claimed", node_id="worker", visit=1, transitions=0, state="active"),
+            ],
+        )
+        async with self.database.sessions.begin() as db:
+            # The caller may observe these already stopped by another
+            # cancellation: a resumed continuation and a claimed turn.
+            (await db.get(Turn, "resume")).status = "stopped"
+            (await db.get(Turn, "claimed")).status = "stopped"
+            (await db.get(Turn, "run-b")).status = "stopped"
+            (await db.get(Session, "session-b")).active_turn = "claimed"
+        async with self.database.sessions.begin() as db:
+            await self.database.graphs.settle_cancelled_queued(
+                db, ["resume", "claimed", "run-b"],
+            )
+        async with self.database.sessions() as db:
+            self.assertEqual((await db.get(AgentGraphRun, "run-a")).state, "active")
+            self.assertEqual((await db.get(AgentGraphRun, "claimed")).state, "active")
+            self.assertEqual((await db.get(AgentGraphRun, "run-b")).state, "stopped")
+            self.assertIsNotNone(await db.get(AgentGraphAdmission, "run-b"))
 
 
 class RunStatusTests(RunFixture):

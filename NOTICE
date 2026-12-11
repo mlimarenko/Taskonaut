@@ -9,6 +9,14 @@ The source and imported revision are recorded in server/UPSTREAM.toml.
 Taskonaut modifications and integration are distributed under Apache-2.0;
 the included upstream components retain their respective licenses.
 
+The GitHub, GitLab, Kubernetes, Linear, Notion, SonarQube and YouTrack marks
+come from SVG Logos by Gil Barbara, as distributed in @iconify-json/logos
+1.2.21 under CC0-1.0 (https://github.com/gilbarbara/logos). The SonarQube
+mark is cropped from the wordmark. The IronRAG icon comes from
+apps/web/public/favicon.svg at IronRAG revision
+c5df28e0dffabb4533a0473f3428a584b10d6ee7 and carries its MIT notice in the SVG.
+Service marks identify the respective services.
+
 The server UI build generates THIRD-PARTY-LICENSES.json beside its static assets.
 That artifact records bundled third-party package versions, license identifiers,
 and upstream LICENSE, LICENCE, COPYING and NOTICE files. It is included in the

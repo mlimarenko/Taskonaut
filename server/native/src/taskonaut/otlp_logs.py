@@ -31,8 +31,8 @@ from .structured_logging import (
     JsonFormatter,
     RedactionFilter,
     _span_ids,
-    deployment_release,
-    deployment_service,
+    resource_attributes,
+    request_id,
     redact_text,
     redact_value,
 )
@@ -83,16 +83,7 @@ def configured_endpoint(environment: dict[str, str] | None = None) -> str | None
 
 
 def _resource(environment: dict[str, str] | None = None) -> Resource:
-    values = os.environ if environment is None else environment
-    attributes: dict[str, str] = {
-        "service.name": deployment_service(values),
-        "service.version": deployment_release(values),
-    }
-    for entry in values.get("OTEL_RESOURCE_ATTRIBUTES", "").split(","):
-        key, separator, value = entry.partition("=")
-        if separator and key.strip() and value.strip():
-            attributes[key.strip()] = value.strip()
-    return Resource.create(attributes)
+    return Resource(resource_attributes(environment))
 
 
 class _ProductRecords(logging.Filter):
@@ -110,6 +101,8 @@ class _OtlpLogHandler(LoggingHandler):
         fields = getattr(record, "taskonaut_fields", None)
         if isinstance(fields, dict):
             for key, value in fields.items():
+                if str(key) == "request_id":
+                    continue
                 bounded = redact_value(value)
                 if bounded is not None:
                     attributes[str(key)] = bounded
@@ -121,6 +114,8 @@ class _OtlpLogHandler(LoggingHandler):
             attributes["trace_id"] = trace_id
         if span_id:
             attributes["span_id"] = span_id
+        if request_id.get():
+            attributes["request_id"] = request_id.get()
         return attributes
 
 

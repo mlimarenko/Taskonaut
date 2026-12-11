@@ -38,7 +38,7 @@ from .goal_contracts import (
 )
 from .goal_models import Goal, GoalReceipt, GoalTurn
 from .model_catalog import ModelSelection
-from .models import Effect, Message, MessageSource, Session, Turn, TurnImage, User, now
+from .models import STOPPABLE_TURN_STATES, Effect, Message, MessageSource, Session, Turn, TurnImage, User, now
 from .swarm_models import SwarmMember
 
 logger = logging.getLogger(__name__)
@@ -55,7 +55,7 @@ class _GoalAuthorizationRace(Exception):
 if TYPE_CHECKING:
     from .database import Database
 
-BUSY = ("queued", "starting", "running", "saving", "waiting", "steering", "signal_sent", "accepted")
+BUSY = (*STOPPABLE_TURN_STATES, "saving")
 HELP = "Use /goal <objective>, /goal edit <objective>, /goal pause, /goal resume, or /goal clear."
 COMMAND = re.compile(r"^/goal(?:\s|$)")
 
@@ -497,11 +497,10 @@ class Goals:
             and session.status != "saving" and (not keep_queued or session.status != "waiting")
         ):
             session.status = "stopped"
-        stopped = list(await db.scalars(update(Turn).where(
-            Turn.id.in_(bound), Turn.status.in_(tuple(
-                s for s in BUSY if s != "saving" and (not keep_queued or s not in {"queued", "waiting"})
-            )),
-        ).values(status="stopped", finished_at=now()).returning(Turn.id)))
+        scope = [Turn.id.in_(bound)]
+        if keep_queued:
+            scope.append(Turn.status.not_in(("queued", "waiting")))
+        stopped = await self.database.stop_turns(db, *scope)
         if keep_queued and stopped:
             # An intentional pause is not an execution failure on Resume when
             # retained user input requires keeping the current generation.
@@ -512,13 +511,14 @@ class Goals:
     async def pause_continuation(self, db: AsyncSession, goal: Goal, reason: str) -> None:
         """Hold future automatic work without revoking an already admitted turn."""
         self.change(goal, "paused", reason)
-        cancelled = list(await db.scalars(update(Turn).where(
+        cancelled = await self.database.stop_turns(
+            db,
             Turn.id.in_(select(GoalTurn.turn_id).where(
                 GoalTurn.session_id == goal.session_id, GoalTurn.generation == goal.generation,
                 GoalTurn.generated.is_(True),
             )),
             Turn.status == "queued",
-        ).values(status="stopped", finished_at=now()).returning(Turn.id)))
+        )
         if cancelled:
             await db.execute(update(GoalTurn).where(
                 GoalTurn.turn_id.in_(cancelled),

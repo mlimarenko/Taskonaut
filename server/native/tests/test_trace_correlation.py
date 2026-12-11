@@ -4,10 +4,12 @@ import asyncio
 import io
 import json
 import logging
+import os
 import socket
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -18,13 +20,23 @@ from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from starlette.requests import ClientDisconnect, Request
+from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.service import RPCError, RPCStatusCode
 
 from taskonaut import structured_logging
+from taskonaut.api import COOKIE, create_app
 from taskonaut.error_reporting import ApiErrorReporter, ApiErrorReporting
 from taskonaut.lens_config import validate_lens_pair
+from taskonaut.models import Base, Session, User
+from taskonaut.postgres import create_engine
+from taskonaut.product_routes import ProductReadService, Reader
+from taskonaut.runtime import Runtime
+from taskonaut.settings import Settings
 from taskonaut.structured_logging import configure_logging
-from taskonaut.telemetry import RequestTracing, SafeTracer
+from taskonaut.telemetry import HISTORY_DB_ATTRIBUTES, RequestTracing, SafeTracer, history_phase
 
 INBOUND = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 INBOUND_TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -134,11 +146,15 @@ class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
                 await client.get("/api/items/boom")
         report.assert_called_once_with()
         [access] = self.records("http.request")
-        self.assertEqual((access["method"], access["route"], access["status"]), ("GET", "/api/items/{item_id}", 500))
+        self.assertEqual((access["method"], access["route"], access["outcome"]), ("GET", "/api/items/{item_id}", "error"))
+        self.assertNotIn("status", access)
         [failure] = self.records("exception")
         self.assertFalse(failure["handled"])
         self.assertEqual(failure["exception_type"], "RuntimeError")
         self.assertEqual(failure["route"], "/api/items/{item_id}")
+        self.assertRegex(failure["fingerprint"], r"^[0-9a-f]{16}$")
+        self.assertNotIn("exception_message", failure)
+        self.assertNotIn("stack", failure)
 
     async def test_only_internal_500_reports_once_without_request_or_error_data(self):
         tracer, _ = recording_tracer()
@@ -170,7 +186,7 @@ class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
         report.assert_not_called()
 
     async def test_real_request_stream_disconnect_propagates_without_reporting(self):
-        tracer, _ = recording_tracer()
+        tracer, exporter = recording_tracer()
         report = Mock()
         receive = AsyncMock(return_value={"type": "http.disconnect"})
         send = AsyncMock()
@@ -184,6 +200,99 @@ class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
             )
         send.assert_not_awaited()
         report.assert_not_called()
+        self.assertEqual(self.records("exception"), [])
+        [access] = self.records("http.request")
+        self.assertEqual(access["outcome"], "disconnected")
+        self.assertNotIn("status", access)
+        [span] = exporter.get_finished_spans()
+        self.assertEqual(span.attributes["taskonaut.http.outcome"], "disconnected")
+        self.assertEqual(span.status.status_code, trace.StatusCode.UNSET)
+        self.assertEqual(access["trace_id"], format(span.context.trace_id, "032x"))
+
+    async def test_disconnect_after_response_start_preserves_status(self):
+        tracer, exporter = recording_tracer()
+        report = Mock()
+
+        async def disconnected(_scope, _receive, send):
+            await send({"type": "http.response.start", "status": 201})
+            raise ClientDisconnect
+
+        with self.assertRaises(ClientDisconnect):
+            await RequestTracing(disconnected, tracer, report_internal_error=report)(
+                {"type": "http", "method": "POST"}, None, AsyncMock(),
+            )
+        report.assert_not_called()
+        self.assertEqual(self.records("exception"), [])
+        [access] = self.records("http.request")
+        self.assertEqual((access["outcome"], access["status"]), ("disconnected", 201))
+        [span] = exporter.get_finished_spans()
+        self.assertEqual(span.attributes["taskonaut.http.outcome"], "disconnected")
+        self.assertEqual(span.status.status_code, trace.StatusCode.UNSET)
+
+    async def test_cancellation_records_actual_status_only_when_started(self):
+        for status in (None, 202, 503):
+            with self.subTest(status=status):
+                self.stream.seek(0)
+                self.stream.truncate()
+                tracer, exporter = recording_tracer()
+                report = Mock()
+
+                async def cancelled(_scope, _receive, send, response_status=status):
+                    if response_status is not None:
+                        await send({"type": "http.response.start", "status": response_status})
+                    raise asyncio.CancelledError
+
+                with self.assertRaises(asyncio.CancelledError):
+                    await RequestTracing(cancelled, tracer, report_internal_error=report)(
+                        {"type": "http", "method": "GET"}, None, AsyncMock(),
+                    )
+                report.assert_not_called()
+                self.assertEqual(self.records("exception"), [])
+                [access] = self.records("http.request")
+                self.assertEqual(access["outcome"], "cancelled")
+                if status is None:
+                    self.assertNotIn("status", access)
+                else:
+                    self.assertEqual(access["status"], status)
+                [span] = exporter.get_finished_spans()
+                self.assertEqual(span.attributes["taskonaut.http.outcome"], "cancelled")
+                expected = trace.StatusCode.ERROR if status == 503 else trace.StatusCode.UNSET
+                self.assertEqual(span.status.status_code, expected)
+
+    async def test_health_failure_does_not_create_incident(self):
+        tracer, exporter = recording_tracer()
+        report = Mock()
+
+        async def health(_scope, _receive, send):
+            await send({"type": "http.response.start", "status": 503})
+
+        await RequestTracing(health, tracer, report_internal_error=report)(
+            {"type": "http", "method": "GET", "path": "/health"}, None, AsyncMock(),
+        )
+        report.assert_not_called()
+        self.assertEqual(self.records("exception"), [])
+        [span] = exporter.get_finished_spans()
+        self.assertEqual(span.status.status_code, trace.StatusCode.ERROR)
+
+    async def test_health_exception_propagates_without_incident(self):
+        tracer, exporter = recording_tracer()
+        report = Mock()
+
+        async def health(_scope, _receive, _send):
+            raise RuntimeError("private")
+
+        with self.assertRaises(RuntimeError):
+            await RequestTracing(health, tracer, report_internal_error=report)(
+                {"type": "http", "method": "GET", "path": "/health"}, None, AsyncMock(),
+            )
+        report.assert_not_called()
+        self.assertEqual(self.records("exception"), [])
+        [access] = self.records("http.request")
+        self.assertEqual(access["outcome"], "error")
+        self.assertNotIn("status", access)
+        [span] = exporter.get_finished_spans()
+        self.assertEqual(span.status.status_code, trace.StatusCode.ERROR)
+        self.assertEqual(span.attributes["taskonaut.error.type"], "RuntimeError")
 
 
 class ApiErrorReporterTests(unittest.IsolatedAsyncioTestCase):
@@ -211,6 +320,7 @@ class ApiErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             reporter.record()
         report = reporter._queue.get_nowait()
         reader = AsyncMock()
+        reader.readexactly.return_value = b"HTTP/1.1 200 "
         writer = Mock()
         writer.drain = AsyncMock()
         answers = Mock()
@@ -220,10 +330,10 @@ class ApiErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             patch("taskonaut.error_reporting.Resolver", return_value=resolver),
             patch("taskonaut.error_reporting.asyncio.open_connection", return_value=(reader, writer)) as connect,
         ):
-            await reporter._send(report)
+            self.assertEqual(await reporter._send(report), "receiver_2xx")
         resolver.resolve_name.assert_awaited_once_with(host, search=True, lifetime=2.0)
         connect.assert_awaited_once_with("192.0.2.1", 8000, family=socket.AF_INET, flags=socket.AI_NUMERICHOST, limit=1024)
-        reader.read.assert_awaited_once_with(1)
+        reader.readexactly.assert_awaited_once_with(13)
         writer.transport.abort.assert_called_once_with()
         request = writer.write.call_args.args[0]
         headers, body = request.split(b"\r\n\r\n")
@@ -273,6 +383,7 @@ class ApiErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             reporter.record()
         report = reporter._queue.get_nowait()
         reader = AsyncMock()
+        reader.readexactly.return_value = b"HTTP/1.1 202 "
         writer = Mock()
         writer.drain = AsyncMock()
         answers = Mock()
@@ -282,7 +393,7 @@ class ApiErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             patch("taskonaut.error_reporting.Resolver", return_value=resolver),
             patch("taskonaut.error_reporting.asyncio.open_connection", return_value=(reader, writer)) as connect,
         ):
-            await reporter._send(report)
+            self.assertEqual(await reporter._send(report), "receiver_2xx")
         connect.assert_awaited_once_with(
             "192.0.2.1", 443, family=socket.AF_INET, flags=socket.AI_NUMERICHOST,
             limit=1024, ssl=context, server_hostname=host,
@@ -305,6 +416,87 @@ class ApiErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             reporter.record()
         self.assertFalse(reporter._queue.empty())
 
+    async def test_report_delivery_logs_one_terminal_outcome_without_receiver_text(self):
+        responses = iter((b"HTTP/1.1 202 ", b"HTTP/1.1 429 ", b"HTTP/1.0 503 ", b"malformed"))
+
+        async def receive(reader, writer):
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                length = next(int(line.split(b":", 1)[1]) for line in head.splitlines()
+                              if line.lower().startswith(b"content-length:"))
+                await reader.readexactly(length)
+                writer.write(next(responses) + b" private-receiver-text\r\n\r\n")
+                await writer.drain()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(receive, "127.0.0.1", 0)
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            answers = Mock()
+            answers.addresses_and_families.return_value = (("127.0.0.1", socket.AF_INET),)
+            resolver = Mock(resolve_name=AsyncMock(return_value=answers))
+            capture = io.StringIO()
+            configure_logging(stream=capture, force=True)
+            try:
+                with (
+                    patch("taskonaut.error_reporting.Resolver", return_value=resolver),
+                    patch("taskonaut.error_reporting._QUEUE_CAPACITY", 4),
+                    patch("taskonaut.error_reporting._SEND_INTERVAL", 0),
+                ):
+                    reporter = ApiErrorReporter(
+                        "http", "receiver.fixture.svc", port, "42", "fixture-key", **REPORT_METADATA,
+                    )
+                    reporter.record()
+                    with trace.use_span(trace.NonRecordingSpan(span_context())):
+                        for _ in range(5):
+                            reporter.record()
+                    worker = asyncio.create_task(reporter.run())
+                    try:
+                        await asyncio.wait_for(reporter._queue.join(), timeout=2)
+                    finally:
+                        worker.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await worker
+            finally:
+                configure_logging(stream=io.StringIO(), force=True)
+            logs = capture.getvalue()
+            records = [json.loads(line) for line in logs.splitlines()]
+            self.assertEqual(
+                [(record["outcome"], record["count"]) for record in records
+                 if record["event"] == "error_report.delivery"],
+                [(item, 1) for item in ("no_correlation", "queue_full", "receiver_2xx",
+                                       "rate_limited", "receiver_error", "invalid_response")],
+            )
+            for value in ("private-receiver-text", "fixture-key", "receiver.fixture.svc"):
+                self.assertNotIn(value, logs)
+
+    async def test_shutdown_counts_the_interrupted_send_and_queued_report_once(self):
+        reporter = ApiErrorReporter(
+            "http", "receiver.fixture.svc", 8000, "42", "fixture", **REPORT_METADATA,
+        )
+        started = asyncio.Event()
+
+        async def send(_context):
+            started.set()
+            await asyncio.Future()
+
+        with trace.use_span(trace.NonRecordingSpan(span_context())):
+            reporter.record()
+            reporter.record()
+        with patch.object(reporter, "_send", new=send), patch("taskonaut.error_reporting.log_event") as log:
+            worker = asyncio.create_task(reporter.run())
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+            finally:
+                worker.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker
+            await asyncio.wait_for(reporter._queue.join(), timeout=2)
+        log.assert_called_once_with(
+            "error_report.delivery", "error report delivery outcome", outcome="shutdown", count=2,
+        )
+
     async def test_internal_error_captures_the_request_span(self):
         tracer, exporter = recording_tracer()
         reporter = ApiErrorReporter(
@@ -319,6 +511,31 @@ class ApiErrorReporterTests(unittest.IsolatedAsyncioTestCase):
         context = reporter._queue.get_nowait()
         self.assertEqual(context.trace_id, format(span.context.trace_id, "032x"))
         self.assertEqual(context.span_id, format(span.context.span_id, "016x"))
+
+    async def test_untraced_internal_error_uses_local_request_id_once(self):
+        stream = io.StringIO()
+        configure_logging(stream=stream, force=True)
+        reporter = ApiErrorReporter(
+            "http", "receiver.fixture.svc", 8000, "42", "fixture", **REPORT_METADATA,
+        )
+        try:
+            async with traced_app(
+                SafeTracer(trace.NoOpTracer()), raise_app_exceptions=False,
+                report_internal_error=reporter.record,
+            ) as client:
+                response = await client.get("/api/internal?private=query")
+            self.assertEqual(response.status_code, 500)
+            records = [json.loads(line) for line in stream.getvalue().splitlines()]
+            access = [record for record in records if record["event"] == "http.request"]
+            failures = [record for record in records if record["event"] == "exception"]
+            self.assertEqual((len(access), len(failures), reporter._queue.qsize()), (1, 1, 1))
+            report = reporter._queue.get_nowait()
+            self.assertRegex(report.request_id, r"^[0-9a-f]{32}$")
+            self.assertEqual(access[0]["request_id"], report.request_id)
+            self.assertEqual(failures[0]["request_id"], report.request_id)
+            self.assertNotIn("private", json.dumps(records).lower())
+        finally:
+            configure_logging(stream=io.StringIO(), force=True)
 
     async def test_dns_timeout_leaves_no_lookup_running_before_next_event(self):
         loop = asyncio.get_running_loop()
@@ -359,6 +576,7 @@ class ApiErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             patch("taskonaut.error_reporting._SEND_INTERVAL", 0),
             patch.object(loop, "getaddrinfo", side_effect=AssertionError("shared executor DNS")) as getaddrinfo,
             patch("taskonaut.error_reporting.asyncio.open_connection") as connect,
+            patch("taskonaut.error_reporting.log_event") as log,
         ):
             worker = asyncio.create_task(reporter.run())
             try:
@@ -371,19 +589,67 @@ class ApiErrorReporterTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(queries), 2)
         getaddrinfo.assert_not_awaited()
         connect.assert_not_awaited()
+        self.assertEqual([call.kwargs["outcome"] for call in log.call_args_list], ["timeout", "timeout"])
+
+
+class WorkflowDispatchTelemetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dispatch_outcomes_preserve_retry_decision_and_trace_link(self):
+        from taskonaut.worker import _start_turn
+
+        tracer, exporter = recording_tracer()
+        runtime = SimpleNamespace(
+            database=SimpleNamespace(tracer=tracer),
+            settings=SimpleNamespace(temporal_queue="fixture-queue"),
+            product_config=SimpleNamespace(role="coordinator"),
+        )
+        turn = SimpleNamespace(id="fixture-turn", workflow_id="fixture-workflow")
+        for error, outcome, dispatched in (
+            (None, "started", True),
+            (WorkflowAlreadyStartedError(turn.workflow_id, "TurnWorkflow"), "already_started", True),
+            (TimeoutError("private-temporal-detail"), "timeout", False),
+            (RPCError("private-temporal-detail", RPCStatusCode.UNAVAILABLE, b""), "unavailable", False),
+            (RPCError("private-temporal-detail", RPCStatusCode.RESOURCE_EXHAUSTED, b""), "throttled", False),
+            (RPCError("private-temporal-detail", RPCStatusCode.PERMISSION_DENIED, b""), "rpc_error", False),
+            (asyncio.CancelledError(), "cancelled", None),
+        ):
+            with self.subTest(outcome=outcome):
+                capture = io.StringIO()
+                configure_logging(stream=capture, force=True)
+                exporter.clear()
+                client = SimpleNamespace(start_workflow=AsyncMock(side_effect=error))
+                try:
+                    if dispatched is None:
+                        with self.assertRaises(asyncio.CancelledError):
+                            await _start_turn(runtime, client, turn)
+                    else:
+                        self.assertEqual(await _start_turn(runtime, client, turn), dispatched)
+                finally:
+                    configure_logging(stream=io.StringIO(), force=True)
+                client.start_workflow.assert_awaited_once()
+                [span] = exporter.get_finished_spans()
+                [event] = [json.loads(line) for line in capture.getvalue().splitlines()]
+                self.assertEqual(event["event"], "temporal.workflow_start")
+                self.assertEqual(event["outcome"], span.attributes["taskonaut.temporal.outcome"])
+                self.assertEqual(event["trace_id"], format(span.context.trace_id, "032x"))
+                self.assertEqual(span.status.status_code == trace.StatusCode.ERROR, dispatched is False)
+                self.assertNotIn("private-temporal-detail", capture.getvalue())
 
 
 class SanitizingSpanTests(unittest.TestCase):
     def test_dynamic_names_attributes_and_exception_text_are_dropped(self):
         tracer, exporter = recording_tracer()
-        with self.assertRaises(RuntimeError):
-            with tracer.start_as_current_span(
+        with (
+            self.assertRaises(RuntimeError),
+            tracer.start_as_current_span(
                 "prompt.echo", attributes={"taskonaut.prompt": "private", "http.request.method": "POST"},
-            ) as span:
-                span.set_attribute("taskonaut.content", "private")
-                span.record_exception(RuntimeError("private"))
-                span.add_event("private")
-                raise RuntimeError("private")
+            ) as span,
+        ):
+            span.set_attribute("taskonaut.content", "private")
+            span.set_attribute("taskonaut.history.db.acquire_us", "private")
+            span.set_attribute("taskonaut.history.db.statement_count", -1)
+            span.record_exception(RuntimeError("private"))
+            span.add_event("private")
+            raise RuntimeError("private")
         recorded = exporter.get_finished_spans()[0]
         self.assertEqual(recorded.name, "temporal.operation")
         self.assertEqual(dict(recorded.attributes), {"http.request.method": "POST"})
@@ -410,3 +676,195 @@ class ExportTargetTests(unittest.TestCase):
             validate_lens_pair("https://user:pass@lens.example/v1/traces", "synthetic-key")
         with self.assertRaises(ValueError):
             validate_lens_pair("https://lens.example/ingest", "synthetic-key")
+
+
+class HistoryPhaseSpanTests(unittest.IsolatedAsyncioTestCase):
+    """The history listing traces its read and authority boundaries without content."""
+
+    async def asyncSetUp(self):
+        self.directory = TemporaryDirectory(prefix="history-phases-")
+        self.addCleanup(self.directory.cleanup)
+        token = Path(self.directory.name) / "runner-token"
+        token.write_text("test-runner-token\n")
+        self.runtime = Runtime(Settings(
+            _env_file=None, data_dir=Path(self.directory.name),
+            database_url="sqlite+aiosqlite:///:memory:", product_mode="standalone",
+            database_schema="", default_model="test", runner_bindings=[], runner_capacity=[],
+            runner_identity_token_file=token,
+        ))
+        self.addAsyncCleanup(self.runtime.close)
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        self.addCleanup(provider.shutdown)
+        self.exporter = exporter
+        self.runtime.database.tracer = SafeTracer(provider.get_tracer("test"))
+        async with self.runtime.database.engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with self.runtime.database.sessions.begin() as db:
+            user = User(id="actor", username="actor", display_name="Actor", password="unused", role="admin")
+            db.add(user)
+            await db.flush()
+            db.add(Session(
+                id="session-one", owner_id=user.id, title="Private title", model="test-model",
+                visibility="private",
+            ))
+            cookie, csrf = self.runtime.security.issue_session(user.id, user.auth_version)
+        self.cookie = cookie
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app(self.runtime, run_dispatcher=False)),
+            base_url="http://test", cookies={COOKIE: cookie}, headers={"x-taskonaut-csrf": csrf},
+        )
+        self.addAsyncCleanup(self.client.aclose)
+
+    async def test_listing_phases_are_fixed_name_children_without_content(self):
+        response = await self.client.get("/api/history/sessions")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([row["id"] for row in response.json()["sessions"]], ["session-one"])
+        spans = self.exporter.get_finished_spans()
+        http = next(span for span in spans if span.name == "taskonaut.http.request")
+        names = [span.name for span in spans]
+        self.assertEqual(names.count("taskonaut.history.actor"), 1)
+        self.assertEqual(names.count("taskonaut.history.authority"), 4)
+        self.assertEqual(names.count("taskonaut.history.native"), 1)
+        self.assertEqual(names.count("taskonaut.history.recheck"), 2)
+        self.assertNotIn("taskonaut.history.legacy", names)
+        parents = {span.context.span_id: span.name for span in spans}
+        for span in spans:
+            if not span.name.startswith("taskonaut.history."):
+                continue
+            parent = parents[span.parent.span_id]
+            nested = {
+                "taskonaut.history.authority": "taskonaut.history.recheck",
+                "taskonaut.history.recheck": "taskonaut.history.native",
+            }
+            self.assertIn(parent, (http.name, nested.get(span.name)))
+            self.assertEqual(span.context.trace_id, http.context.trace_id)
+            self.assertGreater(span.end_time, span.start_time)
+            self.assertEqual(dict(span.attributes), {})
+            self.assertEqual(span.events, ())
+            self.assertEqual(span.status.status_code, trace.StatusCode.UNSET)
+        recorded = " ".join(
+            f"{span.name} {dict(span.attributes)} {span.status.description or ''}" for span in spans
+        )
+        for content in ("session-one", "Private title", self.cookie):
+            self.assertNotIn(content, recorded)
+
+    async def test_detail_read_emits_no_phase_spans(self):
+        response = await self.client.get("/api/history/sessions/session-one", params={"source": "native"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            [span.name for span in self.exporter.get_finished_spans()], ["taskonaut.http.request"],
+        )
+
+    async def test_final_child_authority_check_is_timed_and_drops_revoked_row(self):
+        page = {
+            "sessions": [{
+                "id": "session-one", "key": "native:session-one", "source": "native", "parent_session_id": "parent",
+            }],
+            "has_more": False, "next_offset": None,
+        }
+        with (
+            patch.object(ProductReadService, "native_list", AsyncMock(return_value=page)),
+            patch.object(ProductReadService, "native_ancestors", AsyncMock(return_value=[])),
+            patch.object(ProductReadService, "native_recheck", AsyncMock(side_effect=[{"session-one"}, set()])),
+        ):
+            response = await self.client.get("/api/history/sessions", params={"source": "native"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["sessions"], [])
+        names = [span.name for span in self.exporter.get_finished_spans()]
+        self.assertEqual(names.count("taskonaut.history.recheck"), 2)
+
+
+class HistoryLegacyPhaseTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tracer, self.exporter = recording_tracer()
+        self.user = SimpleNamespace(id="actor", auth_version=1)
+
+    def service(self):
+        return ProductReadService(SimpleNamespace(
+            product_identity=None,
+            product_history=SimpleNamespace(
+                sessions=AsyncMock(return_value={
+                    "sessions": [{"id": "legacy-one", "parent_session_id": None}],
+                    "has_more": False, "next_offset": None,
+                }),
+                recheck=AsyncMock(return_value={"legacy-one"}),
+            ),
+            product_files=None,
+            product_continuations=None,
+            database=SimpleNamespace(user=AsyncMock(return_value=self.user), tracer=self.tracer),
+        ))
+
+    async def test_legacy_read_is_its_own_child_span(self):
+        service = self.service()
+        scope = {"route": SimpleNamespace(operation_id="listHistorySessions")}
+        with self.tracer.start_as_current_span(
+            "taskonaut.http.request", kind=trace.SpanKind.SERVER,
+        ) as http:
+            page = await service.listing(
+                Reader(self.user, SimpleNamespace()), source="legacy", request_scope=scope,
+            )
+        self.assertEqual([row["key"] for row in page["sessions"]], ["legacy:legacy-one"])
+        spans = {span.name: span for span in self.exporter.get_finished_spans()}
+        legacy = spans["taskonaut.history.legacy"]
+        self.assertEqual(legacy.parent.span_id, http.get_span_context().span_id)
+        self.assertGreater(legacy.end_time, legacy.start_time)
+        self.assertEqual(dict(legacy.attributes), {})
+        self.assertEqual(legacy.events, ())
+        self.assertEqual(legacy.status.status_code, trace.StatusCode.UNSET)
+
+    async def test_another_operation_gains_no_phase_span(self):
+        self.exporter.clear()
+        with self.tracer.start_as_current_span("taskonaut.http.request", kind=trace.SpanKind.SERVER):
+            await self.service().listing(
+                Reader(self.user, SimpleNamespace()), source="legacy",
+                request_scope={"route": SimpleNamespace(operation_id="searchHistory")},
+            )
+        self.assertEqual([span.name for span in self.exporter.get_finished_spans()], ["taskonaut.http.request"])
+
+
+@unittest.skipUnless(os.environ.get("TASKONAUT_TEST_POSTGRES"), "Disposable PostgreSQL is not configured")
+class HistoryDatabaseTimingPostgresTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pool_wait_and_statements_are_separate_and_content_free(self):
+        engine = create_engine(os.environ["TASKONAUT_TEST_POSTGRES"], pool_size=1, max_overflow=0)
+        self.addAsyncCleanup(engine.dispose)
+        tracer, exporter = recording_tracer()
+        scope = {"route": SimpleNamespace(operation_id="listHistorySessions")}
+        waiting = asyncio.Event()
+
+        async def read():
+            with history_phase(scope, "native", owned_tracer=tracer):
+                waiting.set()
+                async with engine.connect() as conn:
+                    value = await conn.scalar(
+                        text("SELECT CAST(:value AS text) FROM pg_sleep(0.03) /* private-statement */"),
+                        {"value": "private-parameter"},
+                    )
+                    self.assertEqual(value, "private-parameter")
+                    with (
+                        history_phase(None, "authority", owned_tracer=tracer),
+                        self.assertRaises(DBAPIError),
+                    ):
+                        await conn.execute(text("SELECT 1 / 0 /* private-failure */"))
+
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group, engine.connect():
+            pending = group.create_task(read())
+            await waiting.wait()
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(pending), 0.05)
+
+        spans = {span.name: span for span in exporter.get_finished_spans()}
+        native = spans["taskonaut.history.native"]
+        authority = spans["taskonaut.history.authority"]
+        self.assertEqual(authority.parent.span_id, native.context.span_id)
+        for span in (native, authority):
+            self.assertEqual(span.attributes.keys(), HISTORY_DB_ATTRIBUTES)
+            self.assertTrue(all(type(value) is int and value >= 0 for value in span.attributes.values()))
+            self.assertEqual(span.events, ())
+        self.assertEqual(native.attributes["taskonaut.history.db.acquire_count"], 1)
+        self.assertGreaterEqual(native.attributes["taskonaut.history.db.acquire_us"], 50_000)
+        self.assertEqual(native.attributes["taskonaut.history.db.statement_count"], 1)
+        self.assertGreaterEqual(native.attributes["taskonaut.history.db.statement_us"], 30_000)
+        self.assertEqual(authority.attributes["taskonaut.history.db.acquire_count"], 0)
+        self.assertEqual(authority.attributes["taskonaut.history.db.statement_count"], 1)

@@ -24,6 +24,10 @@ FORBIDDEN_FIELDS = (
 )
 
 
+class NonTextInputError(ValueError):
+    """The protected Responses input contains a non-text part."""
+
+
 def wire_user_id(actor_id: str) -> str:
     """Stable pseudonymous provider attribution for one full native actor identity.
 
@@ -45,7 +49,7 @@ def validate_text_input(value: Any) -> None:
     if isinstance(value, dict):
         kind = value.get("type")
         if kind is not None and kind not in TEXT_PART_TYPES:
-            raise ValueError("Only text model input is permitted.")
+            raise NonTextInputError("Only text model input is permitted.")
         for child in value.values():
             validate_text_input(child)
     elif isinstance(value, list):

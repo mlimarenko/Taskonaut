@@ -1,9 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
-  describeNodeRemoval, nodeRemovalBlock, rebaseGraph, removeGraphNode, removeGraphNodeWithSnapshot,
+  copyGraphDraft, describeNodeRemoval, nodeRemovalBlock, rebaseGraph, removeGraphNode, removeGraphNodeWithSnapshot,
   resolveValidationDisplay, templateDraft, undoNodeRemoval, parsePortableDocument, portableImportBody,
   uneditableNumberPaths, externalEventWaitDraft, externalEventWaitIssues, incomingTransitions, outcomeHintKey,
+  blankWaitReasonNodeId, waitReasonFieldId,
   type ValidationRecord,
 } from "./agent-graph-editor-state.ts"
 import { createGraphNode } from "./agent-graph-fields-model.ts"
@@ -54,6 +55,27 @@ test("a template is an independent editable definition with no publication ident
   assert.equal(original.nodes[0].label, "agent")
 })
 
+test("copying does not depend on the visible library or mutate the source definition", () => {
+  const original = { ...graph(), id: "printum-default" }
+  const retiredCopyId = `${original.id}-copy`
+  const first = copyGraphDraft(original, "copy"), second = copyGraphDraft(original, "copy")
+  assert.equal(new Set([original.id, retiredCopyId, first.id, second.id]).size, 4)
+  assert.deepEqual({ ...first, id: original.id, name: original.name }, original)
+  assert.equal(first.name, "Example (copy)")
+  first.nodes[0].label = "Edited copy"
+  assert.equal(original.nodes[0].label, "agent")
+  assert.equal(second.nodes[0].label, "agent")
+})
+
+test("copy identifiers and Unicode names stay inside the draft contract", () => {
+  const original = { ...graph(), id: "p".repeat(64), name: "🧪".repeat(200) }
+  const copy = copyGraphDraft(original, "копия")
+  assert.match(copy.id, /^[a-z][a-z0-9_-]{0,63}$/)
+  assert.notEqual(copy.id, original.id)
+  assert.equal(copy.name, `${"🧪".repeat(192)} (копия)`)
+  assert.equal([...copy.name].length, 200)
+})
+
 test("portable submission preserves original duplicate keys and compound fields for the strict server boundary", () => {
   const raw = '{"digest":"abc","definition":{"id":"one","id":"two","future":{"x":[0,false,null]}}}'
   const document = parsePortableDocument(raw)
@@ -74,6 +96,38 @@ test("an external-event wait draft keeps the event unpinned and reports the iden
   assert.deepEqual(externalEventWaitIssues({ ...bound, trigger: { ...bound.trigger, event: "  " } }), ["event"])
   assert.deepEqual(externalEventWaitIssues({ ...bound, resource: "   " }), ["resource"])
 })
+
+test("every wait kind requires one nonempty reason before save or validate", () => {
+  const kinds = ["timer", "read_predicate", "question", "approval", "external_event"] as const
+  for (const kind of kinds) {
+    const node = waitNode(kind, kind, "")
+    assert.equal(blankWaitReasonNodeId([node]), kind, kind)
+    assert.equal(waitReasonFieldId(kind), `wait-reason-${kind}`, kind)
+    node.reason = "Wait for the synthetic event"
+    assert.equal(blankWaitReasonNodeId([node]), null, `${kind} accepts a filled reason`)
+    // The server's min_length accepts whitespace, so the editor must not reject it either.
+    node.reason = "   "
+    assert.equal(blankWaitReasonNodeId([node]), null, `${kind} preserves the server's whitespace contract`)
+  }
+  const agent = createGraphNode("agent", "agent", "test")
+  const second = waitNode("approval", "approval", "")
+  assert.equal(blankWaitReasonNodeId([agent, waitNode("timer", "timer", "kept"), second]), "approval")
+})
+
+function waitNode<K extends "timer" | "read_predicate" | "question" | "approval" | "external_event">(
+  id: string, kind: K, reason: string,
+) {
+  const node = createGraphNode("wait", id, "")
+  if (node.kind !== "wait") throw new Error("expected wait")
+  const waits = {
+    timer: { kind: "timer", duration_seconds: 1 },
+    read_predicate: { kind: "read_predicate", operation: "read", grant_id: "grant", predicate: "true", interval_seconds: 1, max_attempts: 1 },
+    question: { kind: "question", question: "Continue?" },
+    approval: { kind: "approval", message: "Approve" },
+    external_event: externalEventWaitDraft(),
+  } as const
+  return { ...node, reason, wait: structuredClone(waits[kind]) } as typeof node
+}
 
 test("HTTP error retains all typed locations but does not project echoed inputs into field errors", async () => {
   const original = globalThis.fetch

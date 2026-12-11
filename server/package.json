@@ -16,7 +16,7 @@
     "@lexical/react": "0.53.0",
     "@lexical/utils": "0.53.0",
     "@novnc/novnc": "1.7.0",
-    "@piping-space/ui": "0.2.0",
+    "@piping-space/ui": "0.2.5",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "highlight.js": "^11.11.1",

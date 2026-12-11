@@ -67,7 +67,11 @@ class YouTrackIssueScopeTests(unittest.IsolatedAsyncioTestCase):
                     "id": "1-123", "idReadable": "ABC-123", "project": {"id": "0-1"},
                     "summary": "Selected", "description": "Synthetic", "updated": 10,
                 })
-            if path in {"/api/issues/1-123/comments", "/api/issues/1-124/comments"}:
+            if path == "/api/issues/1-123/comments":
+                return httpx.Response(200, json=[{
+                    "id": "4-1", "text": "Provider comment", "author": {"id": "1-8", "name": "Author"},
+                }])
+            if path == "/api/issues/1-124/comments":
                 return httpx.Response(200, json=[])
             if path in {"/api/issues/ABC-124", "/api/issues/1-124"}:
                 return httpx.Response(200, json={
@@ -119,6 +123,10 @@ class YouTrackIssueScopeTests(unittest.IsolatedAsyncioTestCase):
         with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)):
             result = await self.database.graphs.execute_deterministic(prepared.scope, turn.id)
         self.assertEqual(result.data["issue"]["idReadable"], "ABC-123")
+        self.assertEqual([comment["id"] for comment in result.data["comments"]], ["4-1"])
+        self.assertEqual(result.data["next_arguments"]["skip"], 1)
+        self.assertEqual(result.data["next_arguments"]["custom_fields"], [])
+        self.assertFalse(result.data["complete"])
         self.assertTrue(self.requests)
         self.assertTrue(all(host == "youtrack-one.example.test" for host, _ in self.requests))
         self.requests.clear()

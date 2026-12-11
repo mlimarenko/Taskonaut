@@ -137,8 +137,24 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
             publication = await db.get(AgentGraphPublication, "example")
             publication.revision = 3
             (await db.get(AgentGraphDraft, "example")).published_revision = 3
-        response = await self.client.get("/api/agent-graphs/default")
+        with patch.object(self.graphs, "lock_selection", wraps=self.graphs.lock_selection) as lock:
+            response = await self.client.get("/api/agent-graphs/default")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["latest"])
         self.assertEqual(response.json()["graph"]["revision"], 3)
+        lock.assert_not_awaited()
+
+    async def test_default_read_preserves_a_fixed_pin_after_publication_changes(self):
+        response = await self.client.put(
+            "/api/agent-graphs/default", json={"id": "example", "revision": 1, "latest": False},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        async with self.sessions.begin() as db:
+            (await db.get(AgentGraphPublication, "example")).revision = 2
+        response = await self.client.get("/api/agent-graphs/default")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["graph"], {"id": "example", "revision": 1})
+        self.assertFalse(response.json()["latest"])
 
     async def test_publishing_twice_replaces_one_current_publication(self):
         first = await self.client.post("/api/settings/agent-graphs/example/publish", json={"expected_version": 1})

@@ -183,6 +183,44 @@ class AccountClientTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.outcome, 'done')
                     self.assertEqual({key: result.data[key] for key in fields}, fields)
 
+    async def test_pipeline_job_history_includes_retried_attempts_on_continuation(self):
+        async def credentials(_):
+            return {'base_url': 'https://git.example.test', 'token': 'fixture-token', 'account_scope': 'full'}
+
+        calls = []
+
+        def respond(request):
+            self.assertEqual((request.method, request.url.path), ('GET', '/api/v4/projects/7/pipelines/42/jobs'))
+            query = request.url.params
+            calls.append((query.get('include_retried'), query['page']))
+            if query['page'] == '2':
+                return httpx.Response(200, json=[{'id': 8, 'name': 'version', 'status': 'failed'}],
+                                      headers={'x-next-page': ''})
+            return httpx.Response(200, json=[{'id': 9, 'name': 'version', 'status': 'success'}],
+                                  headers={'x-next-page': '2' if query.get('include_retried') == 'true' else ''})
+
+        client = GitLab(SimpleNamespace(credentials=credentials))
+        arguments = {'project_id': '7', 'pipeline_id': 42, 'per_page': 1}
+        operation = 'gitlab_pipeline_jobs'
+        original = httpx.AsyncClient
+        transport = httpx.MockTransport(respond)
+        with patch('app.gitlab.httpx.AsyncClient', side_effect=lambda **kw: original(transport=transport, **kw)):
+            history = await adapter_call(client, operation, {**arguments, 'include_retried': True})
+            self.assertTrue(history['coverage']['has_more'])
+            self.assertIs(history['coverage']['include_retried'], True)
+            continuation = await adapter_call(client, operation, history['next_arguments'])
+            self.assertEqual([j['status'] for j in history['items'] + continuation['items']], ['success', 'failed'])
+            self.assertIs(continuation['coverage']['include_retried'], True)
+            self.assertFalse(continuation['coverage']['has_more'])
+            self.assertIsNone(continuation['next_arguments'])
+            latest = await adapter_call(client, operation, arguments)
+            self.assertEqual([j['id'] for j in latest['items']], [9])
+            self.assertIs(latest['coverage']['include_retried'], False)
+            self.assertIsNone(latest['next_arguments'])
+            with self.assertRaises(ValidationError):
+                await adapter_call(client, operation, {**arguments, 'include_retried': 'true'})
+        self.assertEqual(calls, [('true', '1'), ('true', '2'), ('false', '1')])
+
     async def test_encoded_repository_components_reach_fixed_origin(self):
         async def credentials(_):
             return {'base_url': 'https://git.example/install', 'token': 'fixture-token', 'account_scope': 'full'}

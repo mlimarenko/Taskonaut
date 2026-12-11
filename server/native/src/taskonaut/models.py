@@ -90,6 +90,9 @@ class SessionRead(Base):
     unread: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
+STOPPABLE_TURN_STATES = ("queued", "starting", "running", "waiting", "steering", "signal_sent", "accepted")
+
+
 class Turn(Base):
     __tablename__ = "taskonaut_turns"
     __table_args__ = (

@@ -1,4 +1,4 @@
-import type { GraphConfigurationOutput, GraphParameterOutput, NewMessage, NewSession } from "./generated/api"
+import type { GraphConfigurationOutput, GraphParameterOutput, GraphPinnedRevision, NewMessage, NewSession } from "./generated/api"
 import { InterfaceError, type catalogs } from "./i18n"
 
 export type LaunchParameterIssue = {
@@ -26,6 +26,22 @@ export type LaunchBlocker =
   | { kind: "issue-unavailable" }
   | { kind: "issue-required"; focusField: string }
   | { kind: "issue-invalid"; focusField: string }
+
+type ConversationProcessState = "ready" | "selecting" | "unavailable-pin"
+
+export function conversationProcessState(
+  catalog: { instance: boolean; pinned: GraphPinnedRevision | null } | undefined,
+  selectionReady: boolean,
+): ConversationProcessState {
+  if (catalog?.instance) return catalog.pinned ? "ready" : "unavailable-pin"
+  return catalog && selectionReady ? "ready" : "selecting"
+}
+
+export function canSubmitConversationInput(
+  state: ConversationProcessState, mode: "send" | "reply" | "save",
+): boolean {
+  return mode !== "send" || state === "ready"
+}
 
 export function parameterValue<T>(values: Record<string, T>, key: string): T | undefined {
   return Object.prototype.hasOwnProperty.call(values, key) ? values[key] : undefined

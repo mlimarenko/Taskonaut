@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import httpx
 from fastapi import HTTPException
@@ -33,6 +33,8 @@ from .workspace_recovery import (
 )
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from .database import Database
 
 logger = logging.getLogger(__name__)
@@ -372,9 +374,25 @@ class AnswerSettlement:
             await db.flush()
             await settle_failed_action_attempts(db, session_id)
             if session and session.active_turn == turn.id:
+                await self._settle_owned_graph(db, turn, "blocked")
                 session.active_turn = None
                 session.status = "failed"
                 session.updated_at = turn.finished_at or now()
+
+    @staticmethod
+    async def _settle_owned_graph(db: AsyncSession, turn: Turn, state: Literal["blocked", "stopped"]) -> None:
+        """Settle the shared run only from its owning conversation's locked current turn."""
+        from .agent_graph_models import AgentGraphAdmission, AgentGraphRun
+
+        admission = await db.get(AgentGraphAdmission, turn.id)
+        if admission is None:
+            return
+        root = await db.get(Turn, admission.root_turn_id)
+        if root is not None and root.session_id == turn.session_id:
+            await db.execute(update(AgentGraphRun).where(
+                AgentGraphRun.turn_id == admission.root_turn_id,
+                AgentGraphRun.state == "active",
+            ).values(state=state))
 
     async def stopped(self, turn_id: str, conversation: str | None = None) -> None:
         async with self.database._admission_session(None) as db:
@@ -410,6 +428,7 @@ class AnswerSettlement:
             from .agent_graph_evidence_session import close_evidence_children
 
             await close_evidence_children(db, turn.id, "stopped")
+            await self._settle_owned_graph(db, turn, "stopped")
             session.active_turn = None
             session.status = "stopped"
             session.updated_at = turn.finished_at or now()

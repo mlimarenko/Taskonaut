@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { AgentGraphDefinitionOutput } from "./generated/api"
-import { declaredTerminalMap, graphIdentifierPattern, graphToolRows, materializeConnectorTools, setConnectorGrantTools, setConnectorToolsDefault, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model.ts"
+import { declaredTerminalMap, graphIdentifierPattern, graphToolRows, materializeConnectorTools, parseGraphInteger, setConnectorGrantTools, setConnectorToolsDefault, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model.ts"
 
 type Node = Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "agent" }>
 type Subflow = Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "subworkflow" }>
@@ -159,6 +159,40 @@ test("a single attempt clears authored rework only on failure terminals", () => 
   assert.equal(next.max_attempts, 1)
   assert.equal(declaredTerminalMap(next.terminal_maps.stop)?.rework, false)
   assert.equal(declaredTerminalMap(next.terminal_maps.finish)?.outcome, "success")
+})
+
+test("a cleared integer draft stays empty and the retyped number replaces the old value", () => {
+  let text = "130"
+  let committed = 130
+  let pending = false
+  const type = (next: string) => {
+    text = next
+    const parsed = parseGraphInteger(next, 1, 86400)
+    pending = parsed.value === null
+    if (parsed.value !== null) committed = parsed.value
+    return parsed
+  }
+  // Ctrl+A, Backspace must not restore 130 and must not be saved as a number.
+  assert.deepEqual(type(""), { value: null, issue: null })
+  assert.equal(text, "")
+  assert.equal(committed, 130)
+  assert.equal(pending, true)
+  // Typing 3 then 0 replaces the cleared draft instead of appending to 130.
+  assert.deepEqual(type("3"), { value: 3, issue: null })
+  assert.equal(pending, false)
+  assert.deepEqual(type("30"), { value: 30, issue: null })
+  assert.equal(text, "30")
+  assert.equal(committed, 30)
+  assert.equal(pending, false)
+})
+
+test("an integer draft commits only inside its bounds and never guesses a fallback", () => {
+  assert.deepEqual(parseGraphInteger("1", 1, 86400), { value: 1, issue: null })
+  assert.deepEqual(parseGraphInteger("86400", 1, 86400), { value: 86400, issue: null })
+  assert.deepEqual(parseGraphInteger("0", 1, 86400), { value: null, issue: "bounds" })
+  assert.deepEqual(parseGraphInteger("86401", 1, 86400), { value: null, issue: "bounds" })
+  assert.deepEqual(parseGraphInteger("1.5", 1, 10), { value: null, issue: "invalid" })
+  assert.deepEqual(parseGraphInteger("9007199254740993", 1, Number.MAX_SAFE_INTEGER), { value: null, issue: "precision" })
 })
 
 test("rework is only selectable on a failure terminal with a second attempt", () => {

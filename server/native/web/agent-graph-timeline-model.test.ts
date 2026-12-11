@@ -1,0 +1,175 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import type { GraphStep, TurnWorkProgress } from "./generated/api"
+import {
+  buildRunTimeline, runWindowTiming, timelinePoint, timelinePosition, type ProductRunWindow,
+} from "./agent-graph-timeline-model.ts"
+
+const window: ProductRunWindow = {
+  created_at: "2026-12-10T10:00:00.000Z",
+  finished_at: "2026-12-10T10:10:00.000Z",
+}
+
+function step(overrides: Partial<GraphStep> & Pick<GraphStep, "ordinal" | "node_id" | "started_at">): GraphStep {
+  return {
+    outcome: "ok", updated_at: null, error: null, wait: null, delegated: false,
+    attempts: [], attempts_limited: false, ...overrides,
+  } as unknown as GraphStep
+}
+
+function attempt(overrides: Partial<GraphStep["attempts"][number]>) {
+  return {
+    id: "attempt", phase: "inference", status: "completed", model: "deepseek-flash",
+    started_at: "2026-12-10T10:01:30.000Z", finished_at: "2026-12-10T10:04:59.000Z",
+    ...overrides,
+  } as GraphStep["attempts"][number]
+}
+
+const work = {
+  messages: [],
+  subagents: [
+    {
+      id: "agent-linked", name: "Worker", status: "completed", created_at: "2026-12-10T10:02:00.000Z",
+      updated_at: "2026-12-10T10:03:00.000Z", source_step_ordinal: 2, source_turn_id: "turn-1",
+    },
+    {
+      id: "agent-unlinked", name: "Orphan", status: "completed", created_at: "2026-12-10T10:07:00.000Z",
+      updated_at: "2026-12-10T10:08:00.000Z", source_step_ordinal: 99, source_turn_id: "turn-1",
+    },
+    {
+      id: "agent-other-turn", name: "Elsewhere", status: "completed", created_at: "2026-12-10T10:07:30.000Z",
+      updated_at: "2026-12-10T10:08:30.000Z", source_step_ordinal: 2, source_turn_id: "turn-2",
+    },
+    {
+      id: "agent-no-turn", name: "Unproven", status: "completed", created_at: "2026-12-10T10:07:30.000Z",
+      updated_at: "2026-12-10T10:08:30.000Z", source_step_ordinal: 2, source_turn_id: null,
+    },
+  ],
+  subagents_limited: false,
+  tools: [
+    { id: "visit_2", name: "read_file", status: "running", created_at: "2026-12-10T10:02:30.000Z", finished_at: null },
+    { id: "call_1", name: "write_file", status: "completed", created_at: "2026-12-10T10:06:00.000Z", finished_at: "2026-12-10T10:06:30.000Z" },
+  ],
+  tools_limited: false,
+} as unknown as TurnWorkProgress
+
+const steps: GraphStep[] = [
+  step({ ordinal: 1, node_id: "choose", started_at: "2026-12-10T10:00:01.000Z" }),
+  step({
+    ordinal: 2, node_id: "agent", started_at: "2026-12-10T10:01:00.000Z", updated_at: "2026-12-10T10:05:00.000Z",
+    attempts: [attempt({})],
+  }),
+  step({ ordinal: 3, node_id: "choose", started_at: "2026-12-10T10:06:00.000Z", updated_at: "2026-12-10T10:09:00.000Z" }),
+  step({ ordinal: 4, node_id: "branch", started_at: "2026-12-10T10:03:00.000Z", updated_at: "2026-12-10T10:07:00.000Z" }),
+]
+
+test("completed scale is exactly the admitted and backend-finished window", () => {
+  const timing = runWindowTiming(window, false)
+  assert.deepEqual(timing, {
+    startedAt: "2026-12-10T10:00:00.000Z",
+    finishedAt: "2026-12-10T10:10:00.000Z",
+    durationMs: 600_000,
+  })
+  const timeline = buildRunTimeline({ steps, work, turnId: "turn-1", window, open: false })
+  assert.equal(timeline.durationMs, 600_000)
+  assert.equal(timeline.domainStart, Date.parse(window.created_at))
+  assert.equal(timeline.domainEnd, Date.parse(window.finished_at!))
+})
+
+test("updated_at is a recorded observation, never a visit finish", () => {
+  const timeline = buildRunTimeline({ steps, work, turnId: "turn-1", window, open: false })
+  const finished = timeline.visits[1]
+  assert.equal(finished.observedAt, Date.parse("2026-12-10T10:05:00.000Z"))
+  assert.equal(Object.hasOwn(finished, "end"), false)
+  assert.equal(Object.hasOwn(finished, "endKnown"), false)
+  const observed = timelinePoint(finished.observedAt, timeline.domainStart, timeline.domainEnd)
+  assert.ok(observed !== null && observed > 0 && observed < 100)
+})
+
+test("repeated visits are linked by ordinal and counted per node", () => {
+  const timeline = buildRunTimeline({ steps, work, turnId: "turn-1", window, open: false })
+  const repeats = timeline.visits.filter(visit => visit.nodeId === "choose")
+  assert.deepEqual(repeats.map(visit => [visit.ordinal, visit.nodeVisitIndex, visit.nodeVisitCount]), [[1, 1, 2], [3, 2, 2]])
+  assert.deepEqual(timeline.visits.map(visit => visit.ordinal), [1, 2, 3, 4])
+})
+
+test("measured attempts and linked subagents stay with their visit", () => {
+  const timeline = buildRunTimeline({ steps, work, turnId: "turn-1", window, open: false })
+  const agent = timeline.visits[1]
+  assert.equal(agent.attempts.length, 1)
+  assert.equal(agent.attempts[0].endKnown, true)
+  assert.equal(agent.attempts[0].inconsistent, false)
+  assert.equal(agent.attempts[0].end! - agent.attempts[0].start!, 209_000)
+  assert.deepEqual(agent.operations.map(operation => operation.id), ["agent-linked"])
+  assert.equal(agent.operations[0].linked, true)
+  assert.equal(agent.operations[0].end, null)
+})
+
+test("operations without a visit association stay in a separate unlinked lane", () => {
+  const timeline = buildRunTimeline({ steps, work, turnId: "turn-1", window, open: false })
+  assert.deepEqual(timeline.unlinked.map(operation => operation.id).sort(),
+    ["agent-no-turn", "agent-other-turn", "agent-unlinked", "call_1", "visit_2"])
+  assert.ok(timeline.unlinked.every(operation => operation.linked === false))
+  const running = timeline.unlinked.find(operation => operation.id === "visit_2")!
+  assert.equal(running.endKnown, false)
+  assert.equal(running.end, null)
+})
+
+test("parallel visits never bound each other or claim overlap", () => {
+  const timeline = buildRunTimeline({ steps, work, turnId: "turn-1", window, open: false })
+  const agent = timeline.visits[1]
+  const branch = timeline.visits[3]
+  assert.equal(agent.observedAt, Date.parse("2026-12-10T10:05:00.000Z"))
+  assert.equal(branch.observedAt, Date.parse("2026-12-10T10:07:00.000Z"))
+  assert.equal(Object.hasOwn(agent, "overlaps"), false)
+  assert.equal(Object.hasOwn(branch, "overlaps"), false)
+  const point = timelinePoint(agent.observedAt, timeline.domainStart, timeline.domainEnd)
+  assert.ok(point !== null && point > 0 && point < 100)
+})
+
+test("an inverted native interval is not a measured span", () => {
+  const inverted = [
+    step({
+      ordinal: 1, node_id: "agent", started_at: "2026-12-10T10:01:00.000Z",
+      attempts: [attempt({ started_at: "2026-12-10T10:02:00.000Z", finished_at: "2026-12-10T10:01:30.000Z" })],
+    }),
+  ]
+  const timeline = buildRunTimeline({ steps: inverted, turnId: "turn-1", window, open: false })
+  const row = timeline.visits[0].attempts[0]
+  assert.equal(row.endKnown, true)
+  assert.equal(row.inconsistent, true)
+  assert.equal(timelinePosition(row.start, row.end, timeline.domainStart, timeline.domainEnd), null)
+})
+
+test("an active run has no finish and a pending visit never claims one", () => {
+  const activeSteps = [
+    step({ ordinal: 1, node_id: "agent", started_at: "2026-12-10T10:00:01.000Z", updated_at: "2026-12-10T10:01:00.000Z", outcome: null }),
+  ]
+  const timeline = buildRunTimeline({
+    steps: activeSteps, turnId: "turn-1", open: true,
+    window: { created_at: window.created_at, finished_at: null },
+  })
+  assert.equal(timeline.finishedAt, null)
+  assert.equal(timeline.durationMs, null)
+  assert.equal(timeline.open, true)
+  assert.equal(timeline.visits[0].observedAt, Date.parse("2026-12-10T10:01:00.000Z"))
+  assert.equal(timeline.domainEnd, Date.parse("2026-12-10T10:01:00.000Z"))
+  assert.deepEqual(runWindowTiming({ created_at: window.created_at, finished_at: null }, true), {
+    startedAt: "2026-12-10T10:00:00.000Z", finishedAt: null, durationMs: null,
+  })
+})
+
+test("invalid timestamps stay unknown instead of inventing bounds", () => {
+  const timeline = buildRunTimeline({
+    steps: [step({ ordinal: 1, node_id: "agent", started_at: "not-a-date" })],
+    turnId: "turn-1", window: { created_at: "not-a-date", finished_at: "also-not-a-date" }, open: false,
+  })
+  assert.equal(timeline.admittedAt, null)
+  assert.equal(timeline.finishedAt, null)
+  assert.equal(timeline.domainStart, null)
+  assert.equal(timeline.domainEnd, null)
+  assert.equal(timeline.visits[0].start, null)
+  assert.deepEqual(runWindowTiming({ created_at: "not-a-date", finished_at: "also-not-a-date" }, false), {
+    startedAt: null, finishedAt: null, durationMs: null,
+  })
+})

@@ -98,3 +98,47 @@ test("buffered navigation and paint require consent at initial initialization", 
     assert.deepEqual(metrics, scenario === "pregranted" ? [["TTFB", 80], ["FCP", 0], ["LCP", 50]] : [], scenario)
   }
 })
+
+test("superseded reads are not network errors, but timeouts and HTTP refusals are reported", async (t) => {
+  const messages = []
+  const window = new EventTarget()
+  window.setInterval = () => 0
+  const controller = new AbortController()
+  const timeout = new DOMException("timeout", "TimeoutError")
+  const offline = new TypeError("fetch failed")
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+  Object.assign(globalThis, {
+    window,
+    document: new EventTarget(),
+    location: { pathname: "/", href: "https://taskonaut.example/", origin: "https://taskonaut.example" },
+    localStorage: { getItem: () => "granted" },
+    performance: { now: () => 10, getEntriesByType: () => [] },
+    PerformanceObserver: undefined,
+    fetch: async (url, init) => {
+      if (init?.signal?.aborted) throw init.signal.reason
+      if (url === "/api/timeout") throw timeout
+      if (url === "/api/offline") throw offline
+      return new Response(null, { status: 403 })
+    },
+  })
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { sendBeacon: (_url, blob) => { messages.push(blob.text()); return true } },
+  })
+  const source = await readFile(new URL("./rum.ts", import.meta.url), "utf8")
+  const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText
+  const rum = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}#navigation`)
+  rum.initializeRum()
+  controller.abort()
+  await assert.rejects(fetch("/api/session/read", { signal: controller.signal }), { name: "AbortError" })
+  await assert.rejects(fetch("/api/timeout"), { name: "TimeoutError" })
+  await assert.rejects(fetch("/api/offline"), TypeError)
+  assert.equal((await fetch("/api/forbidden")).status, 403)
+  window.dispatchEvent(new Event("pagehide"))
+  const errors = (await Promise.all(messages)).flatMap(body => JSON.parse(body).events)
+    .filter(event => event.type === "error")
+  assert.deepEqual(errors.map(event => [event.error_type, event.status, event.route]), [
+    ["network", 0, "/api"], ["network", 0, "/api"], ["http", 403, "/api"],
+  ])
+})

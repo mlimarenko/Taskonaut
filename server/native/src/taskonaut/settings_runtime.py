@@ -160,6 +160,11 @@ def schedule_id(automation_id: str) -> str:
     return f"taskonaut-setting-{automation_id}"
 
 
+def require_standalone_schedule_activation(runtime: Any) -> None:
+    if getattr(runtime, "product_identity", None) is not None:
+        raise HTTPException(409, "Use canonical product automation migration before enabling scheduled work.")
+
+
 async def reconcile_schedule(runtime: Any, automation_id: str, *, attempts: int = 3) -> None:
     """Reconcile saved intent; repeated calls repair missing acknowledgments.
 
@@ -175,8 +180,8 @@ async def reconcile_schedule(runtime: Any, automation_id: str, *, attempts: int 
         if not paused and row.graph_configuration is None:
             raise HTTPException(409, "Configure a published graph explicitly before enabling this historical schedule.")
         interval = row.interval_minutes
-    if getattr(runtime, "product_identity", None) is not None and not deleted and not paused:
-        raise HTTPException(409, "Use canonical product automation migration before enabling scheduled work.")
+    if not deleted and not paused:
+        require_standalone_schedule_activation(runtime)
     client = await runtime.connect()
     handle = client.get_schedule_handle(schedule_id(automation_id))
     if deleted:

@@ -11,11 +11,14 @@ import ssl
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from dns.asyncresolver import Resolver
-from dns.exception import DNSException
+from dns.exception import DNSException, Timeout as DNSTimeout
 from opentelemetry import trace
+
+from .structured_logging import log_event, request_id
 
 _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _ORIGIN = re.compile(
@@ -26,6 +29,17 @@ _MAX_DSN_BYTES = 2048
 _QUEUE_CAPACITY = 16
 _DELIVERY_SECONDS = 2.0
 _SEND_INTERVAL = 1.0
+
+type DeliveryOutcome = Literal[
+    "no_correlation", "queue_full", "shutdown", "timeout", "transport_error",
+    "invalid_response", "rate_limited", "receiver_error", "receiver_2xx",
+]
+
+
+def _record_outcome(outcome: DeliveryOutcome, count: int = 1) -> None:
+    # These are delivery receipts, not additional product incidents. A 2xx
+    # only acknowledges the HTTP request; it says nothing about issue storage.
+    log_event("error_report.delivery", "error report delivery outcome", outcome=outcome, count=count)
 
 
 @dataclass(frozen=True)
@@ -45,6 +59,7 @@ def _default_port(scheme: str) -> int:
 class _TraceContext:
     trace_id: str
     span_id: str
+    request_id: str = ""
 
 
 def _active_trace() -> _TraceContext | None:
@@ -120,25 +135,51 @@ class ApiErrorReporter:
     def record(self) -> None:
         context = _active_trace()
         if context is None:
-            return
+            local_id = request_id.get()
+            if not local_id:
+                _record_outcome("no_correlation")
+                return
+            context = _TraceContext("", "", local_id)
         try:
             self._queue.put_nowait(context)
         except asyncio.QueueFull:
-            pass
+            _record_outcome("queue_full")
 
     async def run(self) -> None:
-        while True:
-            context = await self._queue.get()
-            try:
-                await asyncio.wait_for(self._send(context), timeout=_DELIVERY_SECONDS)
-            except (DNSException, OSError, TimeoutError):
-                pass
-            finally:
+        interrupted = 0
+        try:
+            while True:
+                context = await self._queue.get()
+                try:
+                    outcome = await asyncio.wait_for(self._send(context), timeout=_DELIVERY_SECONDS)
+                except asyncio.CancelledError:
+                    interrupted = 1
+                    raise
+                except (TimeoutError, DNSTimeout):
+                    outcome = "timeout"
+                except (DNSException, OSError):
+                    outcome = "transport_error"
+                finally:
+                    self._queue.task_done()
+                _record_outcome(outcome)
+                await asyncio.sleep(_SEND_INTERVAL)
+        except asyncio.CancelledError:
+            pending = self._queue.qsize()
+            for _ in range(pending):
+                self._queue.get_nowait()
                 self._queue.task_done()
-            await asyncio.sleep(_SEND_INTERVAL)
+            if interrupted + pending:
+                _record_outcome("shutdown", interrupted + pending)
+            raise
 
-    async def _send(self, context: _TraceContext) -> None:
+    async def _send(self, context: _TraceContext) -> DeliveryOutcome:
         event_id = uuid4().hex
+        correlation = (
+            {"tags": {"service": self._service, "trace_id": context.trace_id},
+             "contexts": {"trace": {"trace_id": context.trace_id, "span_id": context.span_id}}}
+            if context.trace_id else
+            {"tags": {"service": self._service, "request_id": context.request_id}}
+        )
         body = b"\n".join((
             json.dumps({"event_id": event_id}).encode("ascii"),
             b'{"type":"event"}',
@@ -149,15 +190,12 @@ class ApiErrorReporter:
                 "message": "internal",
                 "release": self._release,
                 "environment": self._environment,
-                "tags": {"service": self._service, "trace_id": context.trace_id},
-                "contexts": {"trace": {
-                    "trace_id": context.trace_id, "span_id": context.span_id,
-                }},
+                **correlation,
             }).encode("ascii"),
             b"",
         ))
-        # Send one fixed HTTP request through the sidecar. Remote headers, reason
-        # phrases and bodies never reach an HTTP client's diagnostics.
+        # Send one fixed HTTP request through the sidecar. Only its response
+        # status prefix is parsed; receiver text never enters telemetry.
         authority = (
             self._host if self._port == _default_port(self._scheme)
             else f"{self._host}:{self._port}"
@@ -183,10 +221,21 @@ class ApiErrorReporter:
             except OSError:
                 continue
         else:
-            return
+            return "transport_error"
         try:
             writer.write(head + body)
             await writer.drain()
-            await reader.read(1)
+            try:
+                prefix = await reader.readexactly(13)
+            except asyncio.IncompleteReadError:
+                return "invalid_response"
+            if re.fullmatch(rb"HTTP/1\.[01] [1-5][0-9]{2} ", prefix) is None:
+                return "invalid_response"
+            status = prefix[9:12]
+            if status.startswith(b"2"):
+                return "receiver_2xx"
+            if status == b"429":
+                return "rate_limited"
+            return "receiver_error"
         finally:
             writer.transport.abort()

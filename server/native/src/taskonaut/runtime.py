@@ -96,6 +96,12 @@ class Runtime:
             from .product_slack import ProductSlack, ProductSlackAuthority
             self.product_connections = ProductConnections(self.product, self.database)
             self.database.product_connections = self.product_connections
+            if self.product_config is not None:
+                from .runner_probe import remote_probe_for_role
+
+                self.database.graphs.remote_runner_probe = remote_probe_for_role(
+                    self.product_config.role, settings.installation_id, self.product.settings.session_secret,
+                )
             from .source_captures import SourceCaptures
             self.product_connections.source_captures = SourceCaptures(self.database, self.objects, self.product_connections)
             self.product_workspace = ProductWorkspaceCompatibility(self)

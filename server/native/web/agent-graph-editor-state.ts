@@ -63,6 +63,17 @@ export function templateDraft(definition: AgentGraphDefinitionOutput): AgentGrap
   return { ...structuredClone(definition), id: "", name: "" }
 }
 
+export function copyGraphDraft(definition: AgentGraphDefinitionOutput, copyLabel: string): AgentGraphDefinitionOutput {
+  // Hidden drafts retain their IDs, and another tab may be copying the same process.
+  const idSuffix = `-copy-${crypto.randomUUID()}`
+  const nameSuffix = ` (${copyLabel})`
+  return {
+    ...structuredClone(definition),
+    id: `${definition.id.slice(0, 64 - idSuffix.length)}${idSuffix}`,
+    name: `${[...definition.name].slice(0, 200 - [...nameSuffix].length).join("")}${nameSuffix}`,
+  }
+}
+
 export function parsePortableDocument(raw: string): GraphPortable {
   let value: unknown
   try { value = JSON.parse(raw) } catch { throw new InterfaceError("editor.invalidFile") }
@@ -84,6 +95,20 @@ export function externalEventWaitDraft() {
     kind: "external_event" as const, trigger: { provider: "", event: "" }, resource: "",
     version: "", include_body: false, max_cycles: 1,
   } as unknown as Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "wait" }>["wait"]
+}
+
+/** One stable control id per wait node so validation can move focus to its reason. */
+export function waitReasonFieldId(nodeId: string): string {
+  return `wait-reason-${nodeId}`
+}
+
+/**
+ * Every wait kind inherits the node-level `reason`; the server rejects an empty value.
+ * A blank node may be outside the inspector, so the editor checks the whole definition
+ * before a save or validate request. Whitespace stays valid because the server accepts it.
+ */
+export function blankWaitReasonNodeId(nodes: readonly GraphNode[]): string | null {
+  return nodes.find(node => node.kind === "wait" && !node.reason)?.id ?? null
 }
 
 export type ExternalEventWaitField = "provider" | "event" | "resource"

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { GraphStep } from "./generated/api"
 import {
-  mergeVisits, needsFinalRefresh, parseStepSelection, readVisitCursor, resolveVisitSelection, traceVisits, visitRecoveryDelay,
+  isUnsettledVisit, mergeVisits, needsFinalRefresh, parseStepSelection, readVisitCursor, resolveVisitSelection, visitRecoveryDelay,
   visitState, withStepSelection, writeVisitCursor,
 } from "./agent-graph-step-state.ts"
 
@@ -22,16 +22,15 @@ function step(ordinal: number, nodeId = "agent"): GraphStep {
   }
 }
 
-test("trace keeps earlier unresolved concurrent visits and recent repeated visits", () => {
-  const steps = [step(1), { ...step(2), outcome: "done" }, { ...step(3), outcome: "done" },
-    { ...step(4), error: "failed" }, { ...step(5), outcome: "done" }]
-  assert.deepEqual(traceVisits(steps).map(item => item.ordinal), [1, 3, 4, 5])
-  assert.equal(visitState(steps[0]), "unfinished")
-  assert.equal(visitState(steps[3]), "error")
-  assert.equal(visitState(steps[4]), "finished")
-  assert.equal(visitState({ ...step(6), wait: { state: "waiting" } as GraphStep["wait"] }), "waiting")
-  const settled = mergeVisits(steps, [{ ...step(1), outcome: "done" }])
-  assert.deepEqual(traceVisits(settled).map(item => item.ordinal), [3, 4, 5])
+test("a stopped run keeps its retained question but no longer shows a waiting visit", () => {
+  const pending = { ...step(2, "question"), wait: { mode: "question", state: "deferred" } as GraphStep["wait"] }
+  assert.equal(visitState(pending, "active"), "waiting")
+  assert.equal(visitState(pending, "stopped"), "stopped")
+  assert.equal(visitState(pending, "blocked"), "unfinished")
+  assert.equal(visitState({ ...pending, outcome: "satisfied" }, "stopped"), "finished")
+  assert.equal(visitState({ ...pending, error: "failed" }, "stopped"), "error")
+  assert.equal(isUnsettledVisit(pending), true)
+  assert.equal(pending.wait?.state, "deferred")
 })
 
 test("the active-to-inactive transition refreshes even during the first fetch", () => {

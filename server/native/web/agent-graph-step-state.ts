@@ -1,4 +1,4 @@
-import type { GraphStep } from "./generated/api"
+import type { GraphRunStatus, GraphStep } from "./generated/api"
 
 /** Deep links carry the turn and the visit ordinal, never a node label or list index. */
 export type GraphStepSelection = { turnId: string; ordinal: number }
@@ -42,20 +42,19 @@ export function mergeVisits(existing: readonly GraphStep[], incoming: readonly G
   return [...byOrdinal.values()].sort((left, right) => left.ordinal - right.ordinal)
 }
 
-export function visitState(step: GraphStep): "error" | "waiting" | "finished" | "unfinished" {
-  if (step.error) return "error"
-  if (step.wait && (step.wait.state === "waiting" || step.wait.state === "deferred")) return "waiting"
-  if (step.outcome !== null) return "finished"
-  return "unfinished"
+export function isUnsettledVisit(step: Pick<GraphStep, "error" | "outcome">): boolean {
+  return !step.error && step.outcome === null
 }
 
-export function traceVisits(steps: readonly GraphStep[]): GraphStep[] {
-  const recent = steps.slice(-3)
-  const unresolved = steps.filter(step => {
-    const state = visitState(step)
-    return state === "unfinished" || state === "waiting"
-  })
-  return mergeVisits(unresolved, recent)
+export function isPendingWait(wait: GraphStep["wait"]): boolean {
+  return wait?.state === "waiting" || wait?.state === "deferred"
+}
+
+export function visitState(step: GraphStep, runState: GraphRunStatus["state"]) {
+  if (!isUnsettledVisit(step)) return step.error ? "error" : "finished"
+  if (runState === "stopped") return "stopped"
+  if (runState === "active" && isPendingWait(step.wait)) return "waiting"
+  return "unfinished"
 }
 
 export function needsFinalRefresh(

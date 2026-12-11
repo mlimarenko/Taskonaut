@@ -44,6 +44,30 @@ test("wait timeout reason localizes the cause and keeps the raw detail", () => {
   setLocale("en")
 })
 
+test("a blank wait reason localizes the server cause and names the reason field", () => {
+  const raw = "String should have at least 1 character"
+  const error = new ApiError("Invalid value", 422, "http", [
+    { type: "string_too_short", loc: ["body", "nodes", 0, "reason"], msg: raw, input: "" },
+  ])
+  const nodes = [{ ...createGraphNode("wait", "timer", ""), label: "QA таймер" }]
+  const expectations = [
+    ["ru", "Укажите причину ожидания.", "Причина"],
+    ["en", "Enter a reason for the wait.", "Reason"],
+  ] as const
+  for (const [locale, message, field] of expectations) {
+    setLocale(locale)
+    const markup = renderToStaticMarkup(<WorkflowErrors error={error} nodes={nodes} onSelect={() => {}} />)
+    const [primary, details] = markup.split("<details")
+    assert.ok(primary.includes("QA таймер"), locale)
+    assert.ok(primary.includes(field), locale)
+    assert.ok(primary.includes(message), locale)
+    assert.ok(!primary.includes(raw), locale)
+    assert.ok(details?.includes("nodes.0.reason"), locale)
+    assert.ok(details?.includes(raw), locale)
+  }
+  setLocale("en")
+})
+
 test("error navigation stays disabled while an authored field is pending", () => {
   const error = new ApiError("Invalid grant", 422, "http", [{ type: "value_error", loc: ["body", "nodes", 0, "grant_id"], msg: "Invalid grant" }])
   const nodes = [createGraphNode("deterministic", "read", "")]

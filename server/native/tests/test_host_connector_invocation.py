@@ -282,6 +282,162 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(condition.outcome, "true")
         self.assertEqual(len(self.calls), 1)
 
+    async def test_native_publication_and_ci_repair_keep_the_same_merge_request(self):
+        from pydantic_ai import Conversation, ConversationTypeAdapter
+
+        base, initial, repaired = ("a" * 40, "b" * 40, "c" * 40)
+        project, target = "9876", "main"
+        branch = head = None
+        contents = {initial: "broken\n", repaired: "valid\n"}
+        posted = []
+        stamp = "2026-01-01T00:00:00Z"
+
+        def respond(request):
+            nonlocal branch, head
+            path = request.url.path.removeprefix(f"/installation/api/v4/projects/{project}")
+            response = lambda value: httpx.Response(200, json=value, headers={"x-next-page": ""})
+            if request.method == "POST":
+                body = json.loads(request.content)
+                posted.append((path, body))
+                if path == "/repository/commits":
+                    if head is None:
+                        self.assertEqual(body["start_sha"], base)
+                        branch, head = body["branch"], initial
+                    else:
+                        self.assertNotIn("start_sha", body)
+                        self.assertEqual((body["branch"], head), (branch, initial))
+                        head = repaired
+                    self.assertEqual(body["actions"][0]["content"], contents[head])
+                    self.assertIs(body["force"], False)
+                    return response(commit(head))
+                self.assertEqual((path, body["source_branch"], body["target_branch"]),
+                                 ("/merge_requests", branch, target))
+                return response(merge_request())
+            if path == "":
+                return response({"id": int(project), "default_branch": target})
+            if path == "/repository/branches/main":
+                return response({"name": target, "protected": True, "commit": {"id": base}})
+            if path.startswith("/repository/branches/"):
+                return response({"name": branch, "protected": False, "commit": {"id": head}}) if branch else httpx.Response(404)
+            if path.startswith("/repository/commits/"):
+                return response(commit(path.rsplit("/", 1)[-1] if not path.endswith("/" + str(branch)) else head))
+            if path == "/repository/files/probe.txt":
+                rev = request.url.params["ref"]
+                if rev == base:
+                    return httpx.Response(404)
+                return response({"file_path": "probe.txt", "last_commit_id": rev,
+                                 "content_sha256": hashlib.sha256(contents[rev].encode()).hexdigest()})
+            if path == "/merge_requests":
+                return response([])
+            if path == "/merge_requests/7":
+                return response(merge_request())
+            if path == "/pipelines":
+                return response([pipeline()])
+            if path == f"/pipelines/{pipeline()['id']}":
+                return response(pipeline())
+            if path == f"/pipelines/{pipeline()['id']}/jobs":
+                return response([{"id": pipeline()["id"] + 100, "name": "required", "stage": "test",
+                                  "pipeline": pipeline(), "status": pipeline()["status"], "allow_failure": False,
+                                  "started_at": stamp, "finished_at": stamp}])
+            if path == f"/pipelines/{pipeline()['id']}/trigger_jobs":
+                return response([])
+            raise AssertionError((request.method, path))
+
+        def commit(sha):
+            return {"id": sha, "parent_ids": [base if sha == initial else initial],
+                    "message": "fix(TSK-1): CI proof" if sha == initial else "fix(TSK-1): repair CI proof"}
+
+        def pipeline():
+            return {"id": 31 if head == initial else 32, "project_id": int(project), "sha": head,
+                    "source": "merge_request_event", "ref": "refs/merge-requests/7/head", "updated_at": stamp,
+                    "status": "failed" if head == initial else "success", "web_url": "https://git.example.test/pipeline"}
+
+        def merge_request():
+            return {"id": 741, "iid": 7, "project_id": int(project), "source_project_id": int(project),
+                    "target_project_id": int(project), "source_branch": branch, "target_branch": target,
+                    "state": "opened", "title": "CI proof", "description": "", "sha": head,
+                    "head_pipeline": pipeline(), "updated_at": stamp}
+
+        def deterministic(node_id, operation, inputs, outputs):
+            return DeterministicNode(id=node_id, label=node_id, operation=operation, grant_id=self.grant.id,
+                                     inputs=inputs, outputs=outputs, outcomes=("success",))
+
+        lit = lambda value: LiteralBinding(value=value)
+        ref = lambda node, field: ReferenceBinding(node_id=node, field=field)
+        commit_outputs = ("project_id", "id", "branch", "start_sha")
+        first = deterministic("commit", "gitlab_create_commit", {
+            "project_id": lit(project), "start_sha": lit(base), "commit_message": lit(commit(initial)["message"]),
+            "actions": lit([{"action": "create", "file_path": "probe.txt", "content": contents[initial]}]),
+        }, commit_outputs)
+        publish = deterministic("publish", "gitlab_create_merge_request", {
+            "project_id": ref("commit", "project_id"), "source_branch": ref("commit", "branch"),
+            "target_branch": lit(target), "title": lit("CI proof"),
+        }, ("id", "iid", "project_id", "source_branch", "target_branch", "source_sha"))
+        ci_inputs = {key: ref("publish", key) for key in ("project_id", "iid", "source_branch", "target_branch")}
+        ci_inputs["mr_id"] = ref("publish", "id")
+        ci = deterministic("ci", "gitlab_merge_request_ci", {**ci_inputs, "sha": ref("publish", "source_sha")},
+                           ("state", "complete", "sha", "source_branch", "pipeline"))
+        gate = ConditionNode(id="required-failed", label="Required failed", outcomes=("true", "false", "missing", "error"),
+                             inputs={"state": ref("ci", "state"), "complete": ref("ci", "complete")},
+                             predicate="complete is True and state == 'failed'")
+        repair = deterministic("repair", "gitlab_create_commit", {
+            "project_id": ref("publish", "project_id"), "branch": ref("ci", "source_branch"),
+            "start_sha": ref("ci", "sha"), "commit_message": lit(commit(repaired)["message"]),
+            "actions": lit([{"action": "update", "file_path": "probe.txt", "content": contents[repaired],
+                             "last_commit_id": initial}]),
+        }, commit_outputs)
+        recheck = deterministic("recheck", "gitlab_merge_request_ci", {**ci_inputs, "sha": ref("repair", "id")},
+                                ("state", "complete", "sha", "pipeline"))
+        nodes = (first, publish, ci, gate, repair, recheck)
+        edges = tuple(AgentEdge(id=f"next-{node.id}", source_node_id=node.id,
+                                on_outcome="true" if node is gate else "success",
+                                target_node_id=nodes[index + 1].id if index + 1 < len(nodes) else None)
+                      for index, node in enumerate(nodes))
+        graph = AgentGraphDefinition(id="exact-publication", name="Exact publication", entry_node_id=first.id, nodes=nodes,
+                                     edges=(*edges, *(AgentEdge(id=f"end-{outcome}", source_node_id=gate.id,
+                                             on_outcome=outcome, target_node_id=None) for outcome in gate.outcomes[1:])))
+        graphs = self.database.graphs
+        bad = publish.model_copy(update={"inputs": {**publish.inputs, "source_branch": lit("taskonaut/unrelated")}})
+        with self.assertRaisesRegex(ValueError, "same commit receipt"):
+            graphs.publication_commit_node(graph, bad)
+        draft = await graphs.save(graph, 0, self.user)
+        publication = await graphs.publish(graph.id, draft.version, self.user)
+        async with self.database.engine.begin() as connection:
+            await connection.run_sync(InferenceUsage.metadata.create_all)
+        async with self.database.sessions.begin() as db:
+            db.add(Session(id="publication", owner_id="actor", model=self.database.settings.default_model,
+                           visibility="private", surface="web"))
+        turn = await self.database.submit(self.user, "publication", NewMessage(
+            prompt="Verify one candidate", request_key="exact-publication", connections=[self.grant.id],
+            graph=publication.graph,
+        ))
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, turn.id)).status = "starting"
+            session = await db.get(Session, "publication")
+            session.active_turn, session.status = turn.id, "queued"
+        prepared = await self.database.prepare(turn.id)
+        objects = SimpleNamespace(put=AsyncMock(return_value="a" * 64))
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id=turn.id)).decode()
+        results = {}
+        transport = httpx.MockTransport(respond)
+        with (patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)),
+              patch("app.gitlab.httpx.AsyncClient", side_effect=lambda **kw: self.original_client(transport=transport, **kw))):
+            for node in nodes:
+                scope = prepared.scope
+                self.assertEqual(scope.graph.node_id, node.id)
+                result = await (graphs.execute_condition if node is gate else graphs.execute_deterministic)(scope, turn.id)
+                results[node.id] = result.data
+                finished = await graphs.complete(scope, result, conversation, objects)
+                if not finished:
+                    prepared = await graphs.begin(prepared, objects)
+        self.assertTrue(finished)
+        self.assertEqual([path for path, _ in posted],
+                         ["/repository/commits", "/merge_requests", "/repository/commits"])
+        self.assertEqual((results["publish"]["source_sha"], results["repair"]["start_sha"]), (initial, initial))
+        self.assertEqual((results["ci"]["state"], results["recheck"]["state"]), ("failed", "ready"))
+        self.assertEqual((results["ci"]["iid"], results["recheck"]["iid"]), (7, 7))
+        self.assertEqual((results["ci"]["sha"], results["recheck"]["sha"]), (initial, repaired))
+
     async def test_submitted_root_narrowed_connector_dispatch_accounts_output(self):
         async with self.database.engine.begin() as connection:
             await connection.run_sync(InferenceUsage.metadata.create_all)
@@ -402,6 +558,57 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         condition_result = await self.database.graphs.execute_condition(next_prepared.scope, turn.id)
         self.assertEqual(condition_result.outcome, "true")
         self.assertTrue(await self.database.graphs.complete(next_prepared.scope, condition_result, conversation, objects))
+
+    async def test_failed_deterministic_output_still_reaches_the_condition_missing_outcome(self):
+        from pydantic_ai import Conversation, ConversationTypeAdapter
+
+        async with self.database.engine.begin() as connection:
+            await connection.run_sync(InferenceUsage.metadata.create_all)
+        fetch = DeterministicNode(
+            id="fetch", label="Fetch", operation="gitlab_projects", grant_id=self.grant.id,
+            inputs={"search": LiteralBinding(value="taskonaut")}, outputs=("projects",),
+            outcomes=("success", "failure"), success_outcome="success", error_outcome="failure",
+        )
+        condition = ConditionNode(
+            id="check", label="Check", predicate="len(projects) > 0",
+            inputs={"projects": ReferenceBinding(node_id="fetch", field="projects")},
+            outcomes=("true", "false", "missing", "error"),
+        )
+        graph = AgentGraphDefinition(
+            id="failed-upstream", name="Failed upstream", entry_node_id="fetch",
+            nodes=(fetch, condition),
+            edges=(
+                AgentEdge(id="success", source_node_id="fetch", on_outcome="success", target_node_id="check"),
+                AgentEdge(id="failure", source_node_id="fetch", on_outcome="failure", target_node_id="check"),
+                *(AgentEdge(id=f"end-{outcome}", source_node_id="check", on_outcome=outcome, target_node_id=None)
+                  for outcome in condition.outcomes),
+            ),
+        )
+        await self.database.graphs.save(graph, 0, self.user)
+        await self.database.graphs.publish(graph.id, 1, self.user)
+        async with self.database.sessions.begin() as db:
+            db.add(Session(id="failed-session", owner_id="actor", model=self.database.settings.default_model,
+                           visibility="private", surface="web"))
+        turn = await self.database.submit(self.user, "failed-session", NewMessage(
+            prompt="Read and check", request_key="failed-upstream",
+            connections=[self.grant.id], graph=GraphReference(id=graph.id, revision=1),
+        ))
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, turn.id)).status = "starting"
+            session = await db.get(Session, "failed-session")
+            session.active_turn, session.status = turn.id, "queued"
+        prepared = await self.database.prepare(turn.id)
+        with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)), \
+                patch.object(self.service.execution, "tool", new=AsyncMock(side_effect=RuntimeError("provider failed"))):
+            result = await self.database.graphs.execute_deterministic(prepared.scope, turn.id)
+        self.assertEqual(result.outcome, "failure")
+        objects = SimpleNamespace(put=AsyncMock(return_value="a" * 64))
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id=turn.id)).decode()
+        self.assertFalse(await self.database.graphs.complete(prepared.scope, result, conversation, objects))
+        next_prepared = await self.database.graphs.begin(prepared, objects)
+        self.assertEqual(next_prepared.scope.graph.node_id, "check")
+        condition_result = await self.database.graphs.execute_condition(next_prepared.scope, turn.id)
+        self.assertEqual(condition_result.outcome, condition.missing_outcome)
 
     async def test_narrowed_model_request_uses_native_transport_and_shared_limits(self):
         async with self.database.engine.begin() as connection:
@@ -1014,13 +1221,17 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [])
 
     async def test_host_write_retained_without_replay(self):
-        args = self.write_args()
+        self.database.settings.public_url = "https://taskonaut.example.test"
+        args = {**self.write_args(), "description": "Original description."}
         identity = self.identity("gitlab_create_merge_request", args)
         first = await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
         effect_id = self.effect_id()
+        description = "Taskonaut: [session](<https://taskonaut.example.test/#session>) · turn `turn`\n\nOriginal description."
         async with self.database.sessions() as db:
             evidence = load_evidence(self.database, await db.get(Effect, effect_id))
             self.assertEqual(evidence.host_result, {"value": first})
+            self.assertEqual(evidence.dispatch.payload["description"], description)
+        self.assertEqual(first["description"], description)
         repeated = await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args, host_invocation=identity)
         self.assertEqual(first, repeated)
         self.assertEqual(sum(method == "POST" for method, _, _ in self.calls), 1)

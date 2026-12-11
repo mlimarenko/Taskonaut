@@ -212,6 +212,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
             user, body.session_id, message,
             received_at=getattr(request.state, "taskonaut_received_at", None),
             entry_source="api",
+            require_entry_connection=True,
         )
         async with database.sessions() as db:
             _, root = await _root(db, turn.id)

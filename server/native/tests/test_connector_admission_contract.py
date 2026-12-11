@@ -621,6 +621,22 @@ class NodePolicyDefaultAllTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tools, [definition])
         self.assertEqual(database.graphs.calls, [("gitlab_projects", "grant")])
 
+    async def test_batch_is_fresh_and_empty_batch_still_authorizes_scope(self):
+        database = _Database(self.node, self.policy)
+        database.authorize_scope = AsyncMock()
+        policy = NodePolicy(database)
+        selected = _connector_definition(self.grant, "gitlab_projects")
+        denied = _connector_definition(self.grant, "gitlab_create_commit")
+        ctx = self.ctx(self.scope())
+        with patch.object(policy, "permitted_tools", wraps=policy.permitted_tools) as batch:
+            self.assertEqual(await policy.filter_definitions(ctx, [selected, denied]), [selected])
+            self.assertEqual(await policy.filter_definitions(ctx, [selected, denied]), [selected])
+            self.assertEqual(batch.await_count, 2)
+        self.assertEqual(database.authorize_scope.await_count, 2)
+        database.authorize_scope.side_effect = PermissionError("revoked")
+        with self.assertRaises(PermissionError):
+            await policy.filter_definitions(ctx, [])
+
     async def test_explicit_piping_reference_exposes_only_its_selected_connection(self):
         from app.capabilities import descriptor_for
         from app.piping_mcp import MCP_OPERATION

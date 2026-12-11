@@ -26,13 +26,6 @@ def plain_slack_title(text: str) -> str:
     return re.sub(r"<(https?://[^<>|\s]+)(?:\|([^<>\n]*))?>", lambda match: unescape(match[2] or match[1]), text)
 
 
-def session_url(public_url: str, session_id: str, source_run_id: str = "") -> str:
-    if not public_url:
-        return ""
-    route = "run=" + source_run_id if re.fullmatch(r"[0-9a-f]{32}", source_run_id) else session_id
-    return public_url.rstrip("/") + "/#" + route
-
-
 def button(label: str, url: str, action: str, *, primary: bool = False) -> dict[str, Any]:
     # Slack only supports green/red button styles, not custom brand colors.
     # The primary PR action uses green; PR attachments carry our violet.

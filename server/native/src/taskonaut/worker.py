@@ -8,8 +8,9 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+from opentelemetry.trace import StatusCode
 from pydantic_ai.durable_exec.temporal import AgentPlugin
-from temporalio.client import WorkflowExecutionStatus
+from temporalio.client import Client, WorkflowExecutionStatus
 from temporalio.common import VersioningBehavior, WorkerDeploymentVersion, WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
@@ -121,6 +122,51 @@ class DispatchState:
     mail: MailDispatch = field(default_factory=MailDispatch)
 
 
+async def _start_turn(runtime: Runtime, client: Client, turn: Turn) -> bool:
+    attributes = {"taskonaut.turn.id": turn.id, "temporalWorkflowID": turn.workflow_id}
+    with runtime.database.tracer.start_as_current_span("taskonaut.temporal.workflow_start", attributes=attributes) as span:
+        started = time.monotonic()
+        outcome = None
+        rpc_status = None
+        try:
+            async with asyncio.timeout(10):
+                await client.start_workflow(
+                    TurnWorkflow.run, turn.id, id=turn.workflow_id,
+                    task_queue=runtime.settings.temporal_queue,
+                    id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+                )
+        except WorkflowAlreadyStartedError:
+            # The deterministic ID also reconciles a lost acknowledgment.
+            outcome = "already_started"
+        except TimeoutError:
+            outcome = "timeout"
+        except RPCError as error:
+            rpc_status = error.status.name.lower()
+            outcome = {
+                RPCStatusCode.DEADLINE_EXCEEDED: "timeout",
+                RPCStatusCode.UNAVAILABLE: "unavailable",
+                RPCStatusCode.RESOURCE_EXHAUSTED: "throttled",
+            }.get(error.status, "rpc_error")
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        else:
+            outcome = "started"
+        finally:
+            if outcome is not None:
+                span.set_attribute("taskonaut.temporal.outcome", outcome)
+                failed = outcome in {"timeout", "unavailable", "throttled", "rpc_error"}
+                if failed:
+                    span.set_status(StatusCode.ERROR)
+                log_event(
+                    "temporal.workflow_start", "Temporal workflow start outcome",
+                    level="warn" if failed else "info", role=runtime_role(runtime),
+                    outcome=outcome, rpc_status=rpc_status, turn_id=turn.id,
+                    duration_ms=round((time.monotonic() - started) * 1000, 2),
+                )
+        return outcome in {"started", "already_started"}
+
+
 async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) -> int:
     state = state if state is not None else DispatchState()
     state.backlog = False
@@ -151,20 +197,7 @@ async def dispatch_once(runtime: Runtime, state: DispatchState | None = None) ->
 
     async def start(turn: Turn) -> bool:
         async with slots:
-            try:
-                async with asyncio.timeout(10):
-                    await client.start_workflow(
-                        TurnWorkflow.run, turn.id, id=turn.workflow_id,
-                        task_queue=runtime.settings.temporal_queue,
-                        id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
-                    )
-            except WorkflowAlreadyStartedError:
-                # The deterministic ID also reconciles a lost acknowledgment.
-                pass
-            except (RPCError, TimeoutError):
-                logger.warning("Temporal did not acknowledge dispatch; the saved request will be reconciled.")
-                return False
-            return True
+            return await _start_turn(runtime, client, turn)
 
     results = await asyncio.gather(*(start(turn) for turn in starting))
     dispatched = sum(results)

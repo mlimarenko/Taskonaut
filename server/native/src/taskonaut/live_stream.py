@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import suppress
 
+import anyio
 from fastapi import HTTPException
 
 from .product_identity import ProductAuthorityBusy
+from .telemetry import record_stream_authority_cleanup
 
 
 async def authorized_events(
@@ -19,15 +20,33 @@ async def authorized_events(
     interval: float = 2,
     reconnect: asyncio.Event | None = None,
 ) -> AsyncIterator[str]:
-    """Check even an idle stream; cancel and close its owned SDK reader on exit."""
+    """Check even an idle stream and settle its owned work before exit."""
     pending: asyncio.Task[str] | None = None
+    checking: asyncio.Task[None] | None = None
+    authorizing = False
     stopping = asyncio.create_task(reconnect.wait()) if reconnect is not None else None
 
     async def pull() -> str:
         return await anext(source)
 
+    async def check() -> None:
+        nonlocal authorizing
+        authorizing = True
+        try:
+            await authorize()
+        finally:
+            authorizing = False
+
+    async def recheck() -> None:
+        nonlocal checking
+        # Give the database check one cancellation, not repeated cancellation
+        # from the ASGI scope while SQLAlchemy is closing the connection.
+        checking = asyncio.create_task(check())
+        await asyncio.shield(checking)
+        checking = None
+
     try:
-        await authorize()
+        await recheck()
         while not await disconnected():
             if reconnect is not None and reconnect.is_set():
                 # No id, finished, refresh or revocation event: EventSource
@@ -43,7 +62,7 @@ async def authorized_events(
                 return
             # Recheck after every wait, including idle intervals, and immediately
             # before delivery. The preceding event's check need not be repeated.
-            await authorize()
+            await recheck()
             if not done:
                 yield ": keepalive\n\n"
                 continue
@@ -59,13 +78,17 @@ async def authorized_events(
         else:
             yield 'event: refresh\ndata: {}\n\n'
     finally:
-        if stopping is not None:
-            stopping.cancel()
-            await asyncio.gather(stopping, return_exceptions=True)
-        if pending is not None:
-            pending.cancel()
-            with suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
-                await pending
-        close = getattr(source, "aclose", None)
-        if close is not None:
-            await close()
+        # A disconnected ASGI client cancels the enclosing task group. Its
+        # cancellation must not interrupt cleanup of the work this stream owns.
+        interrupted = authorizing
+        with anyio.CancelScope(shield=True):
+            tasks = [task for task in (stopping, pending, checking) if task is not None]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            close = getattr(source, "aclose", None)
+            if close is not None:
+                await close()
+            if interrupted and checking is not None and checking.cancelled():
+                record_stream_authority_cleanup()

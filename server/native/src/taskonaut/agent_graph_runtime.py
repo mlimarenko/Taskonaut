@@ -29,7 +29,7 @@ from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness import SummarizingCompaction
-from temporalio import activity
+from temporalio import activity, workflow
 
 from .agent_graph_contracts import (
     AgentNode,
@@ -182,31 +182,40 @@ class NodePolicy(AbstractCapability[RunScope]):
         async with self.database.sessions() as db:
             await self.database.authorize_scope(scope, db=db)
             node = await self.database.graphs.authorize(db, scope)
-            if not permits(node, scope, definition):
-                return False
-            binding = canonical_connection_operation(scope, definition.name, definition)
-            if scope.authority_id is None:
-                if definition.name == EVIDENCE_TOOL:
-                    return False
-                # A default-all connector op has no explicit ref; without the
-                # retained authority there is no admitted operation set to
-                # check, so fail closed. Builtins and explicit subsets keep
-                # their existing behavior.
-                return not (
-                    isinstance(node, AgentNode)
-                    and node.connector_tools_default
-                    and binding is not None
-                )
-            from pydantic_ai.exceptions import ToolFailed
+            return await self._permits_definition(db, node, scope, definition)
 
-            try:
-                operation, grant_id = binding if binding is not None else (definition.name, None)
-                await self.database.graphs.authorize_authority(
-                    db, scope, operation=operation, grant_id=grant_id, tool_definition=definition,
-                )
-            except (PermissionError, ToolFailed):
+    @durable_operation("permitted_tools")
+    async def permitted_tools(self, scope: RunScope, definitions: list[ToolDefinition]) -> list[bool]:
+        async with self.database.sessions() as db:
+            await self.database.authorize_scope(scope, db=db)
+            node = await self.database.graphs.authorize(db, scope)
+            return [await self._permits_definition(db, node, scope, definition) for definition in definitions]
+
+    async def _permits_definition(
+        self, db: Any, node: GraphNode, scope: RunScope, definition: ToolDefinition,
+    ) -> bool:
+        if not permits(node, scope, definition):
+            return False
+        binding = canonical_connection_operation(scope, definition.name, definition)
+        if scope.authority_id is None:
+            if definition.name == EVIDENCE_TOOL:
                 return False
-            return True
+            # Default-all connector operations require retained authority.
+            return not (
+                isinstance(node, AgentNode)
+                and node.connector_tools_default
+                and binding is not None
+            )
+        from pydantic_ai.exceptions import ToolFailed
+
+        try:
+            operation, grant_id = binding if binding is not None else (definition.name, None)
+            await self.database.graphs.authorize_authority(
+                db, scope, operation=operation, grant_id=grant_id, tool_definition=definition,
+            )
+        except (PermissionError, ToolFailed):
+            return False
+        return True
 
     @durable_operation("context_effect")
     async def context_effect(self, scope: RunScope) -> None:
@@ -232,12 +241,19 @@ class NodePolicy(AbstractCapability[RunScope]):
     def get_wrapper_toolset(self, toolset: AbstractToolset[RunScope]) -> AbstractToolset[RunScope]:
         return toolset.prepared(self.filter_definitions)
 
+    async def _filter_permitted(self, scope: RunScope, definitions: list[ToolDefinition]) -> list[ToolDefinition]:
+        # Histories recorded before batching scheduled one activity per definition.
+        if workflow.in_workflow() and not workflow.patched("node-policy-batch-v1"):
+            return [definition for definition in definitions if await self.permitted_tool(scope, definition)]
+        admitted = await self.permitted_tools(scope, definitions)
+        return [definition for definition, allowed in zip(definitions, admitted, strict=True) if allowed]
+
     async def filter_definitions(
         self, ctx: RunContext[RunScope], tool_defs: list[ToolDefinition]
     ) -> list[ToolDefinition]:
         if ctx.deps.graph is None:
             return tool_defs
-        return [definition for definition in tool_defs if await self.permitted_tool(ctx.deps, definition)]
+        return await self._filter_permitted(ctx.deps, tool_defs)
 
     async def before_model_request(
         self, ctx: RunContext[RunScope], request_context: ModelRequestContext
@@ -247,14 +263,12 @@ class NodePolicy(AbstractCapability[RunScope]):
         node = await self.binding(ctx.deps)
         if not isinstance(node, AgentNode):
             raise PermissionError("Non-agent graph nodes cannot dispatch model inference.")
+        definitions = request_context.model_request_parameters.function_tools
+        admitted = await self._filter_permitted(ctx.deps, definitions)
         parameters = replace(
             request_context.model_request_parameters,
             native_tools=[],
-            function_tools=[
-                definition
-                for definition in request_context.model_request_parameters.function_tools
-                if await self.permitted_tool(ctx.deps, definition)
-            ],
+            function_tools=admitted,
         )
         settings = dict(request_context.model_settings or {})
         # Omission remains provider default; it is not explicit reasoning "none".

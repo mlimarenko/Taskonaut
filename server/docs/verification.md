@@ -70,6 +70,8 @@ gateway deployment, tariffs, ceiling enforcement and lower-layer no-repost
 behavior remain separately verified operator prerequisites before any live
 activation. Source checks prove the implementation, not provider entitlement,
 live gateway enforcement or permission to spend.
+An agent step's reserve model is not used during qualification. The receipt
+must remain tied to the selected route.
 
 ## Deployment evidence
 

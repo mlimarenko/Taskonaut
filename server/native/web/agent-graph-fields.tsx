@@ -1,32 +1,32 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from "react"
+import React, { useEffect, useId, useRef, useState } from "react"
 import { ChevronDown } from "lucide-react"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Button, Checkbox, Input, Textarea } from "@piping-space/ui"
 import type { AgentGraphDefinitionOutput, AgentNodeOutput, ConnectionView, GraphLimitsOutput, GraphPublication, ModelDescriptor } from "./generated/api"
-import { ModelSelectionControl } from "./model-selection"
+import { FallbackModelControl, ModelSelectionControl } from "./model-selection"
 import { useI18n } from "./i18n"
 import { connectionProviderLabel } from "./connection-instances"
-import { compoundLiteralError, declaredTerminalMap, deliveryDraftValue, eligibleDeliveryRevision, graphToolLabel, graphToolRows, materializeConnectorTools, parseGraphNumber, renameGraphInput, setConnectorGrantTools, setConnectorToolsDefault, setNodeToolGrant, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleNodeTool, toolRefKey, updatePendingFields } from "./agent-graph-fields-model"
+import { compoundLiteralError, declaredTerminalMap, deliveryDraftValue, eligibleDeliveryRevision, graphToolLabel, graphToolRows, materializeConnectorTools, parseGraphNumber, renameGraphInput, setAgentPrimarySelection, setConnectorGrantTools, setConnectorToolsDefault, setNodeToolGrant, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model"
 import { authoredParameters, type GraphParameter } from "./agent-graph-parameters-model"
 import { setGateDeciders, setGateSubject } from "./agent-graph-node-wiring-model"
-import { externalEventWaitDraft, externalEventWaitIssues } from "./agent-graph-editor-state"
+import { externalEventWaitDraft, externalEventWaitIssues, waitReasonFieldId } from "./agent-graph-editor-state"
+import { usePendingField, usePendingFieldReport, type PendingChange } from "./agent-graph-pending-fields"
+import { GraphNumberField } from "./graph-number-field"
 import { ExternalDecisionFields } from "./goal-policy-fields"
 export { createGraphNode, supportedGraphNodeKinds } from "./agent-graph-fields-model"
 
 type Node = AgentGraphDefinitionOutput["nodes"][number]
+type Agent = Extract<Node, { kind: "agent" }>
 type EvidenceGate = Extract<Node, { kind: "evidence_gate" }>
 type Tool = AgentNodeOutput["tools"][number]
 type ConnectorTool = Extract<Tool, { kind: "connector" }>
 type Binding = Node["inputs"][string]
 
-function TextField({ label, value, onChange, maxLength, readOnly = false, required = false }: { label: string; value: string; onChange?: (value: string) => void; maxLength?: number; readOnly?: boolean; required?: boolean }) {
-  const id = useId()
-  return <div className="ns-field"><Label htmlFor={id}>{label}</Label><Input id={id} value={value} readOnly={readOnly} required={required} maxLength={maxLength} onChange={event => onChange?.(event.target.value)} /></div>
-}
-function NumberField({ label, value, onChange, min = 1, max, hint }: { label: string; value: number; onChange: (value: number) => void; min?: number; max: number; hint?: string }) {
-  const id = useId()
-  return <div className="ns-field"><Label htmlFor={id}>{label}</Label><Input id={id} type="number" required min={min} max={max} step={1} value={value} onChange={event => { if (event.target.value !== "") onChange(event.target.valueAsNumber) }} />{hint && <p className="ns-muted">{hint}</p>}</div>
+function TextField({ id: givenId, label, value, onChange, maxLength, readOnly = false, required = false }: { id?: string; label: string; value: string; onChange?: (value: string) => void; maxLength?: number; readOnly?: boolean; required?: boolean }) {
+  const generatedId = useId()
+  const id = givenId ?? generatedId
+  return <div className="ns-field"><Label htmlFor={id}><span>{label}{required && <span className="ns-required" aria-hidden="true"> *</span>}</span></Label><Input id={id} value={value} readOnly={readOnly} required={required} maxLength={maxLength} onChange={event => onChange?.(event.target.value)} /></div>
 }
 function Choice({ label, value, options, onChange, disabled = false, hint }: { label: string; value: string; options: readonly { value: string; label: string }[]; onChange: (value: string) => void; disabled?: boolean; hint?: string }) {
   const id = useId()
@@ -40,7 +40,7 @@ function Choice({ label, value, options, onChange, disabled = false, hint }: { l
  * A saved ID stays visible when it is missing or no longer authorized, so the
  * operator chooses the change instead of the UI selecting a sibling.
  */
-function GrantSelect({ grants, operation, value, onChange, allowAny, disabled = false, active = true, label, ariaLabel }: {
+function GrantSelect({ grants, operation, value, onChange, allowAny, disabled = false, active = true, label, ariaLabel, triggerRef, onCloseAutoFocus }: {
   grants: readonly ConnectionView[]
   operation: string
   value: string | null
@@ -50,6 +50,8 @@ function GrantSelect({ grants, operation, value, onChange, allowAny, disabled = 
   active?: boolean
   label: string
   ariaLabel?: string
+  triggerRef?: React.Ref<HTMLButtonElement>
+  onCloseAutoFocus?: React.ComponentProps<typeof SelectContent>["onCloseAutoFocus"]
 }) {
   const { t } = useI18n()
   const id = useId()
@@ -64,8 +66,8 @@ function GrantSelect({ grants, operation, value, onChange, allowAny, disabled = 
       if (next === "__none__") return
       onChange(next === "__any__" ? null : next)
     }}>
-      <SelectTrigger id={id} aria-label={ariaLabel ?? label}><SelectValue /></SelectTrigger>
-      <SelectContent>
+      <SelectTrigger ref={triggerRef} id={id} aria-label={ariaLabel ?? label}><SelectValue /></SelectTrigger>
+      <SelectContent onCloseAutoFocus={onCloseAutoFocus}>
         {allowAny && <SelectItem value="__any__">{t("graphFields.grantAny")}</SelectItem>}
         {!allowAny && !value && <SelectItem value="__none__" disabled>{t("graphFields.grantChoose")}</SelectItem>}
         {value && missing && <SelectItem value={value}>{t("graphFields.grantUnavailable", { id: value })}</SelectItem>}
@@ -96,13 +98,6 @@ function shortToolLabel(tool: Tool, kind: string): string {
   const full = graphToolLabel(tool)
   const prefix = `${connectionProviderLabel(kind)} · `
   return full.startsWith(prefix) && full.length > prefix.length ? full.slice(prefix.length) : full
-}
-
-type PendingChange = (key: string, fieldId: string, pending: boolean) => void
-function usePendingField(report: PendingChange, fieldId: string) {
-  const id = useId()
-  useEffect(() => () => report(id, fieldId, false), [id, fieldId, report])
-  return (pending: boolean) => report(id, fieldId, pending)
 }
 
 function DeliveryFields({ gate, definition, grants, publications, onChange, report }: {
@@ -252,6 +247,26 @@ function Mapping({ label, value, outcomes, onChange, optional = false, hint }: {
   ]} onChange={value => onChange(value === "__none__" ? null : value)} />
 }
 
+/**
+ * The primary route and its optional reserve share one adjacent pair. A primary
+ * change that meets the reserve clears it with a visible notice instead of
+ * silently substituting a different reserve route.
+ */
+function AgentModelFields({ node, models, onChange }: { node: Agent; models: readonly ModelDescriptor[]; onChange: (node: Node) => void }) {
+  const { t } = useI18n()
+  const [clearedFallback, setClearedFallback] = useState<string | null>(null)
+  return <>
+    <ModelSelectionControl models={models} value={node.selection} onChange={selection => {
+      const next = setAgentPrimarySelection(node, selection)
+      setClearedFallback(next.clearedFallback)
+      onChange(next.node)
+    }} />
+    <FallbackModelControl models={models} primary={node.selection.model} value={node.fallback_model ?? null}
+      onChange={fallback_model => { setClearedFallback(null); onChange({ ...node, fallback_model }) }} />
+    {clearedFallback !== null && <p className="ns-muted" role="status">{t("graphFields.fallbackCleared", { alias: clearedFallback })}</p>}
+  </>
+}
+
 export function GraphNodeFields({ node, nodes, definition, graphLimits, models, tools, grants, deliveryGrants = [], publications = [], onChange, onDefinitionChange, onPendingChange }: {
   node: Node
   nodes: Node[]
@@ -270,24 +285,11 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
   const { t } = useI18n()
   const id = useId()
   const [expandedInstances, setExpandedInstances] = useState<Set<string>>(() => new Set())
-  const pendingFields = useRef<ReadonlyMap<string, string>>(new Map())
-  const pendingCallback = useRef(onPendingChange)
-  pendingCallback.current = onPendingChange
-  const reported = useRef<string | null | undefined>(undefined)
-  const [pending, setPending] = useState(false)
-  const reportPending = useCallback<PendingChange>((key, fieldId, value) => {
-    pendingFields.current = updatePendingFields(pendingFields.current, key, fieldId, value)
-    const remaining = [...pendingFields.current.values()]
-    const last = remaining.at(-1) ?? null
-    // The notice route points at a control that is still unfinished.
-    if (reported.current === last) return
-    reported.current = last
-    setPending(remaining.length > 0)
-    pendingCallback.current?.(remaining.length > 0, last)
-  }, [])
+  const pendingToolFocus = useRef<{ from: string; to: string } | null>(null)
+  const toolControls = useRef(new Map<string, HTMLButtonElement>())
+  const { pending, report: reportPending } = usePendingFieldReport(onPendingChange)
   const rowIds = useRef(new Map<string, number>())
   const nextRowId = useRef(0)
-  useEffect(() => () => { if (pendingFields.current.size) pendingCallback.current?.(false, null) }, [])
   if (node.kind === "subworkflow") {
     const failureMaps = Object.entries(node.terminal_maps).flatMap(([edgeId, value]) => {
       const map = declaredTerminalMap(value)
@@ -299,7 +301,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
       <TextField label={t("graphFields.name")} value={node.label} readOnly />
       <TextField label={t("graphFields.childGraph")} value={node.graph_id} readOnly />
       <TextField label={t("graphFields.childRevision")} value={node.revision === null ? t("graphFields.none") : String(node.revision)} readOnly />
-      <NumberField label={t("graphFields.attempts")} value={node.max_attempts} min={1} max={8}
+      <GraphNumberField report={reportPending} label={t("graphFields.attempts")} value={node.max_attempts} min={1} max={8}
         onChange={value => onChange(setSubworkflowMaxAttempts(node, value))}
         hint={t("graphFields.maxAttemptsHelp")} />
       <section className="agent-graph-tools"><h3>{t("graphFields.rework")}</h3>
@@ -374,7 +376,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
           </label>
         }) : <p className="agent-graph-wiring-empty">{t("graphFields.gateDecidersEmpty")}</p>}
       </section>
-      <NumberField label={t("graphFields.gateRequired")} value={gate.required_decisions} min={1} max={requiredMax} hint={t("graphFields.gateRequiredHelp")}
+      <GraphNumberField report={reportPending} label={t("graphFields.gateRequired")} value={gate.required_decisions} min={1} max={requiredMax} hint={t("graphFields.gateRequiredHelp")}
         onChange={required_decisions => update({ ...gate, required_decisions })} />
       <label className="agent-graph-check"><Checkbox checked={gate.distinct_model} onChange={event => update({ ...gate, distinct_model: event.target.checked })} /><span>{t("graphFields.gateDistinctModel")}</span></label>
       <p className="ns-muted">{t("graphFields.gateDistinctModelHelp")}</p>
@@ -391,7 +393,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
             }} />
           <span>{item.label}{selected[0] === item.id && <small>{t("graphFields.gateReworkDefault")}</small>}</span>
         </label>)}
-        {rework && <NumberField label={t("graphFields.gateReworkAttempts")} value={rework.max_attempts}
+        {rework && <GraphNumberField report={reportPending} label={t("graphFields.gateReworkAttempts")} value={rework.max_attempts}
           min={2} max={8} onChange={max_attempts => update({ ...gate, rework: { ...rework, max_attempts } })} />}
         {rework && gate.delivery && <Choice label={t("graphFields.gateReturnProcess")}
           value={rework.return_process ? processKey(rework.return_process) : "__none__"}
@@ -423,6 +425,10 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
       .sort((left, right) => left.name.localeCompare(right.name)) }))
   const connectedKeys = new Set(connectedGrants.flatMap(grant => grantTools(grant).map(tool => toolRefKey({ ...tool, grant_id: grant.id }))))
   const unavailableTools = usedTools.filter((tool): tool is ConnectorTool => tool.kind === "connector" && !connectedKeys.has(toolRefKey(tool)))
+  const toolFocusRef = (key: string) => (control: HTMLButtonElement | null) => {
+    if (control) toolControls.current.set(key, control)
+    else toolControls.current.delete(key)
+  }
   const builtinTools = graphToolRows(tools.filter(tool => tool.kind === "builtin"), usedTools.filter(tool => tool.kind === "builtin"))
   const connectedToolCount = connectedGrants.reduce((count, grant) => count + grantTools(grant).length, 0)
   const selectedConnectorCount = usedTools.filter(tool => tool.kind === "connector").length
@@ -438,7 +444,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
   return <div className="agent-graph-node-fields">
     <TextField label={t("graphFields.name")} value={node.label} maxLength={200} onChange={label => onChange({ ...node, label })} />
     {node.kind === "agent" && <>
-      <ModelSelectionControl models={models} value={node.selection} onChange={selection => onChange({ ...node, selection: { ...node.selection, ...selection, effort: selection.effort ?? null } })} />
+      <AgentModelFields node={node} models={models} onChange={onChange} />
       <div className="ns-field"><Label htmlFor={`${id}-instructions`}>{t("editor.agentTask")}</Label>
         <Textarea id={`${id}-instructions`} aria-describedby={`${id}-instructions-help`} value={node.instructions} maxLength={32768} rows={4} onChange={event => onChange({ ...node, instructions: event.target.value })} />
         <p id={`${id}-instructions-help`} className="ns-field-hint">{t("editor.agentTaskHelp")}</p>
@@ -478,7 +484,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
               return <div className="agent-graph-instance" key={grant.id}>
                 <div className="agent-graph-instance-head">
                   <TriStateCheckbox checked={node.connector_tools_default || all} mixed={!node.connector_tools_default && mixed} disabled={node.connector_tools_default} label={t("graphFields.selectAllInstanceTools", { name: grant.name })} onChange={checked => onChange(setConnectorGrantTools(node, grant.id, toolsForGrant, checked))} />
-                  <button type="button" className="agent-graph-instance-toggle" aria-expanded={expanded} aria-controls={panelId} onClick={() => toggleInstance(key)}>
+                  <button ref={toolFocusRef(`instance:${grant.id}`)} type="button" className="agent-graph-instance-toggle" aria-expanded={expanded} aria-controls={panelId} onClick={() => toggleInstance(key)}>
                     <span className="agent-graph-instance-name">{grant.name}</span>
                     <small>{t("graphFields.toolCount", { count: toolsForGrant.length })}{selected > 0 && selected < toolsForGrant.length ? ` · ${t("graphFields.selectedToolsShort", { count: selected })}` : ""}</small>
                     <ChevronDown className={expanded ? "" : "closed"} size={14} aria-hidden="true" />
@@ -503,7 +509,25 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
             const key = toolRefKey(tool)
             return <div className="agent-graph-tool" key={key}>
               <label className="agent-graph-check"><Checkbox checked onChange={event => onChange(toggleNodeTool(node, tool, event.target.checked))} /><span>{t("graphFields.toolUnavailable", { name: graphToolLabel(tool) })}</span></label>
-              <GrantSelect grants={grants} operation={tool.operation} value={tool.grant_id ?? null} onChange={grant_id => onChange(setNodeToolGrant(node, tool, grant_id))} allowAny label={t("graphFields.grantAccount")} ariaLabel={`${t("graphFields.grantAccount")} · ${tool.operation}`} />
+              <GrantSelect grants={grants} operation={tool.operation} value={tool.grant_id ?? null} triggerRef={toolFocusRef(key)}
+                onChange={grant_id => {
+                  const next = setNodeToolGrant(node, tool, grant_id)
+                  if (next === node) return
+                  const nextKey = toolRefKey({ ...tool, grant_id })
+                  pendingToolFocus.current = { from: key, to: grant_id && connectedKeys.has(nextKey) ? `instance:${grant_id}` : nextKey }
+                  onChange(next)
+                }}
+                onCloseAutoFocus={event => {
+                  const pending = pendingToolFocus.current
+                  if (pending?.from !== key) return
+                  pendingToolFocus.current = null
+                  const control = toolControls.current.get(pending.to)
+                  if (control?.isConnected) {
+                    // The original trigger was replaced when the tool changed rows.
+                    event.preventDefault()
+                    control.focus()
+                  }
+                }} allowAny label={t("graphFields.grantAccount")} ariaLabel={`${t("graphFields.grantAccount")} · ${tool.operation}`} />
             </div>
           })}</div>
         </details>}
@@ -538,8 +562,8 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
       {node.command.argv.map((arg, index) => <div className="agent-graph-output-row" key={index}><div className="ns-field"><Label htmlFor={`${id}-arg-${index}`}>{t("graphFields.argument", { number: index + 1 })}</Label><Textarea id={`${id}-arg-${index}`} value={arg} maxLength={4096} required onChange={event => onChange({ ...node, command: { ...node.command, argv: node.command.argv.map((value, i) => i === index ? event.target.value : value) } })} /></div><Button type="button" variant="outline" disabled={node.command.argv.length <= 1} onClick={() => onChange({ ...node, command: { ...node.command, argv: node.command.argv.filter((_, i) => i !== index) } })}>{t("graphFields.remove")}</Button></div>)}
       <Button type="button" variant="outline" disabled={node.command.argv.length >= 128} onClick={() => onChange({ ...node, command: { ...node.command, argv: [...node.command.argv, ""] } })}>{t("graphFields.addArgument")}</Button>
       <TextField label={t("graphFields.cwd")} value={node.command.cwd} maxLength={1024} onChange={cwd => onChange({ ...node, command: { ...node.command, cwd } })} />
-      <NumberField label={t("graphFields.timeout")} value={node.command.timeout_seconds} max={900} hint={t("graphFields.timeoutHelp")} onChange={timeout_seconds => onChange({ ...node, command: { ...node.command, timeout_seconds } })} />
-      <NumberField label={t("graphFields.outputBytes")} value={node.command.max_output_bytes} max={65536} onChange={max_output_bytes => onChange({ ...node, command: { ...node.command, max_output_bytes } })} />
+      <GraphNumberField report={reportPending} label={t("graphFields.timeout")} value={node.command.timeout_seconds} max={900} hint={t("graphFields.timeoutHelp")} onChange={timeout_seconds => onChange({ ...node, command: { ...node.command, timeout_seconds } })} />
+      <GraphNumberField report={reportPending} label={t("graphFields.outputBytes")} value={node.command.max_output_bytes} max={65536} onChange={max_output_bytes => onChange({ ...node, command: { ...node.command, max_output_bytes } })} />
       <Mapping label={t("graphFields.success")} value={node.success_outcome} outcomes={node.outcomes} onChange={value => { if (value !== null) onChange({ ...node, success_outcome: value }) }} />
       <Mapping label={t("graphFields.failure")} value={node.failure_outcome} outcomes={node.outcomes} onChange={value => { if (value !== null) onChange({ ...node, failure_outcome: value }) }} />
       <Mapping label={t("graphFields.timeoutOutcome")} hint={t("graphFields.timeoutOutcomeHelp")} value={node.timeout_outcome} outcomes={node.outcomes} onChange={value => { if (value !== null) onChange({ ...node, timeout_outcome: value }) }} />
@@ -553,7 +577,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
       <Mapping label={t("graphFields.missing")} value={node.missing_outcome} outcomes={node.outcomes} onChange={value => { if (value !== null) onChange({ ...node, missing_outcome: value }) }} />
       <Mapping label={t("graphFields.error")} value={node.error_outcome} outcomes={node.outcomes} onChange={value => { if (value !== null) onChange({ ...node, error_outcome: value }) }} />
     </>}
-    {node.kind === "wait" && <WaitFields node={node} operations={operations} grants={grants} onChange={onChange} />}
+    {node.kind === "wait" && <WaitFields node={node} operations={operations} grants={grants} onChange={onChange} report={reportPending} />}
     <details className="agent-graph-panel agent-graph-disclosure agent-graph-step-details">
       <summary>{t("editor.stepDetails")}</summary>
       <div className="agent-graph-panel-body">
@@ -582,7 +606,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
         </section>
         <section className="agent-graph-node-fields"><h3>{t("graphFields.outputs")}</h3>{node.outputs.map((output, index) => <div className="agent-graph-output-row" key={index}><TextField label={t("graphFields.output")} value={output} maxLength={100} onChange={value => onChange({ ...node, outputs: node.outputs.map((item, i) => i === index ? value : item) })} /><Button type="button" variant="outline" onClick={() => onChange({ ...node, outputs: node.outputs.filter((_, i) => i !== index) })}>{t("graphFields.remove")}</Button></div>)}
           <Button type="button" variant="outline" disabled={node.outputs.length >= 64} onClick={() => onChange({ ...node, outputs: [...node.outputs, ""] })}>{t("graphFields.addOutput")}</Button></section>
-        <section className="agent-graph-node-fields"><h3>{t("graphFields.limits")}</h3><div className="agent-graph-form-grid">{(["visits", "inference_requests", "deadline_seconds"] as const).map(key => <div key={key}><NumberField label={key === "visits" ? t("graphFields.visits") : key === "inference_requests" ? t("graphFields.inference") : t("graphFields.deadline")} value={node.limits[key]} min={key === "inference_requests" ? 0 : 1} max={Math.min(graphLimits[key], key === "visits" ? 256 : key === "inference_requests" ? 1024 : 86400)} onChange={value => onChange({ ...node, limits: { ...node.limits, [key]: value } })} /><small>{t("graphFields.graphBound", { value: graphLimits[key] })}</small></div>)}</div></section>
+        <section className="agent-graph-node-fields"><h3>{t("graphFields.limits")}</h3><div className="agent-graph-form-grid">{(["visits", "inference_requests", "deadline_seconds"] as const).map(key => <div key={key}><GraphNumberField report={reportPending} label={key === "visits" ? t("graphFields.visits") : key === "inference_requests" ? t("graphFields.inference") : t("graphFields.deadline")} value={node.limits[key]} min={key === "inference_requests" ? 0 : 1} max={Math.min(graphLimits[key], key === "visits" ? 256 : key === "inference_requests" ? 1024 : 86400)} onChange={value => onChange({ ...node, limits: { ...node.limits, [key]: value } })} /><small>{t("graphFields.graphBound", { value: graphLimits[key] })}</small></div>)}</div></section>
       </div>
     </details>
   </div>
@@ -611,7 +635,7 @@ function RenameInput({ name, existing, onRename, readOnly, report }: { name: str
   </div>
 }
 
-function WaitFields({ node, onChange, operations, grants }: { node: Extract<Node, { kind: "wait" }>; onChange: (node: Node) => void; operations: readonly { value: string; label: string }[]; grants: readonly ConnectionView[] }) {
+function WaitFields({ node, onChange, operations, grants, report: reportPending }: { node: Extract<Node, { kind: "wait" }>; onChange: (node: Node) => void; operations: readonly { value: string; label: string }[]; grants: readonly ConnectionView[]; report: PendingChange }) {
   const { t } = useI18n()
   const wait = node.wait
   const externalIssues = wait.kind === "external_event" ? externalEventWaitIssues(wait) : []
@@ -630,7 +654,7 @@ function WaitFields({ node, onChange, operations, grants }: { node: Extract<Node
       else if (kind === "approval") onChange({ ...node, wait: { kind, message: "" } })
       else if (kind === "external_event") onChange({ ...node, wait: externalEventWaitDraft() })
     }} />
-    {wait.kind === "timer" && <NumberField label={t("graphFields.duration")} value={wait.duration_seconds} max={86400} onChange={duration_seconds => onChange({ ...node, wait: { ...wait, duration_seconds } })} />}
+    {wait.kind === "timer" && <GraphNumberField report={reportPending} label={t("graphFields.duration")} value={wait.duration_seconds} max={86400} onChange={duration_seconds => onChange({ ...node, wait: { ...wait, duration_seconds } })} />}
     {wait.kind === "read_predicate" && <>
       <Choice label={t("graphFields.operation")} value={wait.operation} options={operations} onChange={operation => onChange({ ...node, wait: { ...wait, operation } })} /><p className="ns-muted">{t("graphFields.readOperationHelp")}</p>
       <GrantSelect grants={grants} operation={wait.operation} value={wait.grant_id || null}
@@ -638,8 +662,8 @@ function WaitFields({ node, onChange, operations, grants }: { node: Extract<Node
         label={t("graphFields.grantAccount")} ariaLabel={`${t("graphFields.grantAccount")} · ${wait.operation}`} />
       <TextField label={t("graphFields.predicate")} value={wait.predicate} maxLength={1000} onChange={predicate => onChange({ ...node, wait: { ...wait, predicate } })} />
       <p className="ns-muted">{t("graphFields.predicateHelp")} {t("graphFields.waitContext")}</p>
-      <NumberField label={t("graphFields.interval")} value={wait.interval_seconds} max={3600} onChange={interval_seconds => onChange({ ...node, wait: { ...wait, interval_seconds } })} />
-      <NumberField label={t("graphFields.attempts")} value={wait.max_attempts} max={256} onChange={max_attempts => onChange({ ...node, wait: { ...wait, max_attempts } })} />
+      <GraphNumberField report={reportPending} label={t("graphFields.interval")} value={wait.interval_seconds} max={3600} onChange={interval_seconds => onChange({ ...node, wait: { ...wait, interval_seconds } })} />
+      <GraphNumberField report={reportPending} label={t("graphFields.attempts")} value={wait.max_attempts} max={256} onChange={max_attempts => onChange({ ...node, wait: { ...wait, max_attempts } })} />
     </>}
     {wait.kind === "question" && <TextField label={t("graphFields.question")} value={wait.question} maxLength={500} onChange={question => onChange({ ...node, wait: { ...wait, question } })} />}
     {wait.kind === "approval" && <TextField label={t("graphFields.message")} value={wait.message} maxLength={4000} onChange={message => onChange({ ...node, wait: { ...wait, message } })} />}
@@ -652,14 +676,14 @@ function WaitFields({ node, onChange, operations, grants }: { node: Extract<Node
       <TextField label={t("graphFields.eventVersion")} value={wait.version} maxLength={80} onChange={version => onChange({ ...node, wait: { ...wait, version } })} />
       <p className="ns-muted">{t("graphFields.eventVersionHelp")}</p>
       <label className="agent-graph-check"><Checkbox checked={wait.include_body} onChange={event => onChange({ ...node, wait: { ...wait, include_body: event.target.checked } })} /><span>{t("graphFields.eventIncludeBody")}<small>{t("graphFields.eventIncludeBodyHelp")}</small></span></label>
-      <NumberField label={t("graphFields.eventMaxCycles")} value={wait.max_cycles} max={256} onChange={max_cycles => onChange({ ...node, wait: { ...wait, max_cycles } })} />
+      <GraphNumberField report={reportPending} label={t("graphFields.eventMaxCycles")} value={wait.max_cycles} max={256} onChange={max_cycles => onChange({ ...node, wait: { ...wait, max_cycles } })} />
       <p className="ns-muted">{t("graphFields.eventMaxCyclesHelp")}</p>
       {externalIssues.length > 0 && <p role="alert">{t("graphFields.eventWaitIncomplete", {
         fields: externalIssues.map(field => externalIssueLabels[field]).join(", "),
       })}</p>}
     </>}
-    <TextField label={t("graphFields.reason")} value={node.reason} maxLength={500} onChange={reason => onChange({ ...node, reason })} />
-    <NumberField label={t("graphFields.timeout")} value={node.timeout_seconds} max={86400} hint={t("graphFields.timeoutHelp")} onChange={timeout_seconds => onChange({ ...node, timeout_seconds })} />
+    <TextField id={waitReasonFieldId(node.id)} label={t("graphFields.reason")} value={node.reason} required maxLength={500} onChange={reason => onChange({ ...node, reason })} />
+    <GraphNumberField report={reportPending} label={t("graphFields.timeout")} value={node.timeout_seconds} max={86400} hint={t("graphFields.timeoutHelp")} onChange={timeout_seconds => onChange({ ...node, timeout_seconds })} />
     <Mapping label={t("graphFields.satisfied")} value={node.satisfied_outcome} outcomes={node.outcomes} onChange={value => { if (value !== null) onChange({ ...node, satisfied_outcome: value }) }} />
     <Mapping label={t("graphFields.timeoutOutcome")} hint={t("graphFields.timeoutOutcomeHelp")} value={node.timeout_outcome} outcomes={node.outcomes} onChange={value => { if (value !== null) onChange({ ...node, timeout_outcome: value }) }} />
     <Mapping label={t("graphFields.unavailable")} value={node.unavailable_outcome} outcomes={node.outcomes} onChange={value => { if (value !== null) onChange({ ...node, unavailable_outcome: value }) }} />

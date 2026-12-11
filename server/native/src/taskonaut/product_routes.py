@@ -12,6 +12,7 @@ import asyncio
 import base64
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
@@ -43,6 +44,7 @@ from .product_history import (
 from .product_history import routes as legacy_routes
 from .product_identity import ProductAuthorityBusy
 from .swarm_models import SwarmMember
+from .telemetry import HISTORY_LIST_OPERATION_ID, history_phase
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -152,27 +154,25 @@ class ProductReadService:
         self.runtime = runtime
         self.history = getattr(runtime, "product_history", None)
         self.files = getattr(runtime, "product_files", None)
-        self.identity = getattr(runtime, "product_identity", None) or (
-            self.history.identity if self.history is not None else None
-        )
+        self.identity = runtime.product_identity
         self.continuations = getattr(runtime, "product_continuations", None)
+        self.tracer = getattr(getattr(runtime, "database", None), "tracer", None)
 
-    async def authenticate(self, request: Request, user: User) -> Reader:
-        principal = await self.identity.authenticate(request) if self.identity else None
+    def bind_reader(self, request: Request, user: User) -> Reader:
+        principal = getattr(request.state, "product_principal", None) if self.identity is not None else None
         if principal is not None and principal.id != user.id:
             raise HTTPException(403, "Product and native identities must refer to the same account.")
-        reader = Reader(user, principal)
-        await self.current(reader)
-        return reader
+        return Reader(user, principal)
 
-    async def current(self, reader: Reader) -> None:
-        if self.identity:
-            if reader.principal is None:
-                raise HTTPException(401, "Current product authorization is required.")
-            await self.identity.require_current(reader.principal.grant)
-        current = await self.runtime.database.user(reader.user.id)
-        if current.auth_version != reader.user.auth_version:
-            raise HTTPException(401, "Your session expired.")
+    async def current(self, reader: Reader, request_scope: Mapping[str, Any] | None = None) -> None:
+        with history_phase(request_scope, "authority", owned_tracer=self.tracer):
+            if self.identity:
+                if reader.principal is None:
+                    raise HTTPException(401, "Current product authorization is required.")
+                await self.identity.require_current(reader.principal.grant)
+            current = await self.runtime.database.user(reader.user.id)
+            if current.auth_version != reader.user.auth_version:
+                raise HTTPException(401, "Your session expired.")
 
     async def machine_readable(self, reader: Reader, session_ids: set[str]) -> set[str]:
         """A machine run's protected output ends with its admitted authority."""
@@ -411,7 +411,8 @@ class ProductReadService:
                     ))
             rows = list((await db.execute(query.order_by(Session.updated_at.desc(), Session.id.desc())
                                           .offset(offset).limit(limit + 1))).mappings())
-        valid = await self.native_recheck(reader, [r["id"] for r in rows], deleted=deleted)
+        with history_phase(None, "recheck", owned_tracer=self.tracer):
+            valid = await self.native_recheck(reader, [r["id"] for r in rows], deleted=deleted)
         return {"sessions": [self.native_view(r) for r in rows[:limit] if r["id"] in valid],
                 "has_more": len(rows) > limit, "next_offset": offset + limit if len(rows) > limit else None}
 
@@ -572,13 +573,13 @@ class ProductReadService:
     async def listing(
         self, reader: Reader, *, source: Sources = "all", query: str = "", limit: int = 50,
         cursor: str | None = None, archived: bool = False, deleted: bool = False,
-        scope: NavigationScope = "all",
+        scope: NavigationScope = "all", request_scope: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         bounded(limit)
         query = query.strip()
         if len(query) > 200:
             raise HTTPException(422, "Search text must contain at most 200 characters.")
-        await self.current(reader)
+        await self.current(reader, request_scope)
         cursor_scope = self.cursor_scope(reader, source, query, archived, deleted, scope)
         offsets = self.offsets(cursor, cursor_scope)
         pages: dict[str, dict[str, Any]] = {}
@@ -590,25 +591,26 @@ class ProductReadService:
                     raise HTTPException(503, "Existing product history is not configured.")
                 return
             try:
-                async with asyncio.timeout(10):
-                    if selected == "native":
-                        page = await self.native_search(reader, query, limit=limit, offset=offsets[selected]) if query else \
-                            await self.native_list(reader, limit=limit, offset=offsets[selected],
-                                                   archived=archived, deleted=deleted, scope=scope)
-                    else:
-                        if reader.principal is None:
-                            raise HTTPException(401, "Current product authorization is required.")
-                        if self.history is None:
-                            raise HTTPException(503, "Existing product history is not configured.")
-                        page = await self.history.search(
-                            reader.principal, query, limit=limit, offset=offsets[selected],
-                            **({"exclude_continued": True} if source == "all" and self.continuations else {}),
-                        ) \
-                            if query else await self.history.sessions(
-                                reader.principal, limit=limit, offset=offsets[selected], archived=archived, deleted=deleted,
-                                 personal=scope == "mine",
+                with history_phase(request_scope, selected, owned_tracer=self.tracer):
+                    async with asyncio.timeout(10):
+                        if selected == "native":
+                            page = await self.native_search(reader, query, limit=limit, offset=offsets[selected]) if query else \
+                                await self.native_list(reader, limit=limit, offset=offsets[selected],
+                                                       archived=archived, deleted=deleted, scope=scope)
+                        else:
+                            if reader.principal is None:
+                                raise HTTPException(401, "Current product authorization is required.")
+                            if self.history is None:
+                                raise HTTPException(503, "Existing product history is not configured.")
+                            page = await self.history.search(
+                                reader.principal, query, limit=limit, offset=offsets[selected],
                                 **({"exclude_continued": True} if source == "all" and self.continuations else {}),
-                            )
+                            ) \
+                                if query else await self.history.sessions(
+                                    reader.principal, limit=limit, offset=offsets[selected],
+                                    archived=archived, deleted=deleted, personal=scope == "mine",
+                                    **({"exclude_continued": True} if source == "all" and self.continuations else {}),
+                                )
                 pages[selected], states[selected] = page, "available"
                 if page.get("notice"):
                     notices.append(page["notice"])
@@ -633,19 +635,20 @@ class ProductReadService:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
         # Current authority fences partial results too. A source failure never downgrades ACL.
-        await self.current(reader)
-        if "native" in pages:
-            page = pages["native"]
-            valid = await self.native_recheck(reader, [r["id"] for r in page["sessions"]], deleted=deleted)
-            valid &= await self.machine_readable(reader, valid)
-            page["sessions"] = [row for row in page["sessions"] if row["id"] in valid]
-        if "legacy" in pages:
-            if self.history is None:
-                raise HTTPException(503, "Existing product history is not configured.")
-            page = pages["legacy"]
-            valid = await self.history.recheck(reader.principal, [r["id"] for r in page["sessions"]],
-                                               deleted=deleted)
-            page["sessions"] = [row for row in page["sessions"] if row["id"] in valid]
+        await self.current(reader, request_scope)
+        with history_phase(request_scope, "recheck", owned_tracer=self.tracer):
+            if "native" in pages:
+                page = pages["native"]
+                valid = await self.native_recheck(reader, [r["id"] for r in page["sessions"]], deleted=deleted)
+                valid &= await self.machine_readable(reader, valid)
+                page["sessions"] = [row for row in page["sessions"] if row["id"] in valid]
+            if "legacy" in pages:
+                if self.history is None:
+                    raise HTTPException(503, "Existing product history is not configured.")
+                page = pages["legacy"]
+                valid = await self.history.recheck(reader.principal, [r["id"] for r in page["sessions"]],
+                                                    deleted=deleted)
+                page["sessions"] = [row for row in page["sessions"] if row["id"] in valid]
         merged = merge_session_lists(pages.get("native", {}).get("sessions", []),
                                      pages.get("legacy", {}).get("sessions", []))
         if not merged and "unavailable" in states.values():
@@ -667,15 +670,16 @@ class ProductReadService:
         if not query and not deleted and any(
             row["source"] == "native" and row.get("parent_session_id") for row in chosen
         ):
-            try:
-                async with asyncio.timeout(3):
-                    ancestors = await self.native_ancestors(reader, chosen, archived=archived, scope=scope)
-            except ProductAuthorityBusy:
-                raise
-            except (SQLAlchemyError, TimeoutError):
-                notices.append("Some parent conversations are temporarily unavailable. Refresh to retry.")
-            valid = await self.native_recheck(reader, [row["id"] for row in chosen if row["source"] == "native"])
-            valid &= await self.machine_readable(reader, valid)
+            with history_phase(request_scope, "recheck", owned_tracer=self.tracer):
+                try:
+                    async with asyncio.timeout(3):
+                        ancestors = await self.native_ancestors(reader, chosen, archived=archived, scope=scope)
+                except ProductAuthorityBusy:
+                    raise
+                except (SQLAlchemyError, TimeoutError):
+                    notices.append("Some parent conversations are temporarily unavailable. Refresh to retry.")
+                valid = await self.native_recheck(reader, [row["id"] for row in chosen if row["source"] == "native"])
+                valid &= await self.machine_readable(reader, valid)
             chosen = [row for row in chosen if row["source"] != "native" or row["id"] in valid]
         native_rows = [row for row in [*chosen, *ancestors] if row["source"] == "native"]
         if native_rows:
@@ -766,24 +770,30 @@ def routes(runtime: Runtime, actor) -> APIRouter:
     router = APIRouter()
     service = ProductReadService(runtime)
 
-    async def reader(request: Request, response: Response, user: User = Depends(actor)) -> Reader:
+    async def bound_reader(request: Request, response: Response, user: User = Depends(actor)) -> Reader:
         response.headers["Cache-Control"] = "no-store"
-        return await service.authenticate(request, user)
+        return service.bind_reader(request, user)
 
-    @router.get("/api/history/sessions", operation_id="listHistorySessions", response_model=HistorySessionList)
+    async def reader(request: Request, current: Reader = Depends(bound_reader)) -> Reader:
+        await service.current(current, request.scope)
+        return current
+
+    @router.get("/api/history/sessions", operation_id=HISTORY_LIST_OPERATION_ID, response_model=HistorySessionList)
     async def sessions(
+        request: Request,
         source: Sources = "all", limit: int = Query(50, ge=1, le=MAX_PAGE),
         cursor: str | None = Query(None, max_length=512), archived: bool = False, deleted: bool = False,
         scope: NavigationScope = "all",
-        current: Reader = Depends(reader),
+        current: Reader = Depends(bound_reader),
     ):
         return await service.listing(current, source=source, limit=limit, cursor=cursor,
-                                     archived=archived, deleted=deleted, scope=scope)
+                                     archived=archived, deleted=deleted, scope=scope,
+                                     request_scope=request.scope)
 
     @router.get("/api/history/search", operation_id="searchHistory", response_model=HistorySessionList)
     async def search(
         q: str = Query("", max_length=200), source: Sources = "all", limit: int = Query(20, ge=1, le=MAX_PAGE),
-        cursor: str | None = Query(None, max_length=512), current: Reader = Depends(reader),
+        cursor: str | None = Query(None, max_length=512), current: Reader = Depends(bound_reader),
     ):
         return await service.listing(current, source=source, query=q, limit=limit, cursor=cursor)
 

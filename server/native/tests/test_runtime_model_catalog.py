@@ -9,18 +9,29 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import httpx2 as sdk_httpx
 from fastapi import FastAPI, HTTPException
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from pydantic import SecretStr
-from pydantic_ai.messages import ModelRequest
+from pydantic_ai import DeferredToolRequests
+from pydantic_ai._output import OutputSchema
+from pydantic_ai.messages import ModelRequest, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import ModelRequestParameters
 
-from taskonaut.agent import Authority
+from taskonaut.agent import Authority, inference_models
 from taskonaut.agent_graph_api import routes
-from taskonaut.agent_graph_contracts import AgentEdge, AgentGraphDefinition, AgentNode, ModelSelection
+from taskonaut.agent_graph_contracts import (
+    AgentEdge,
+    AgentGraphDefinition,
+    AgentNode,
+    BuiltinToolRef,
+    ModelSelection,
+    graph_result_output,
+)
 from taskonaut.agent_graph_runtime import NodePolicy
 from taskonaut.contracts import NewMessage, NewSession
 from taskonaut.gateway_catalog import GatewayCatalogError
 from taskonaut.inference_routes import InferenceRoute
 from taskonaut.inference_usage import INFERENCE_ACTIVITY, InferenceActivity, InferenceUsage
+from taskonaut.model_catalog import ReasoningEffort, validate_selection
 from taskonaut.models import User
 from taskonaut.runtime import Runtime
 from taskonaut.settings import Settings
@@ -78,8 +89,56 @@ class RuntimeModelCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.fetch.assert_not_awaited()
 
 
+class GatewayMaxReasoningWireTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exact_gateway_sol_preserves_its_model_and_max_effort_on_the_wire(self):
+        route = InferenceRoute(
+            alias="openai/gpt-6.2-sol", model="openai/gpt-6.2-sol",
+            transport="litellm", roles=("admin",),
+        )
+        validate_selection(route, ModelSelection(model=route.alias, effort=ReasoningEffort.MAX))
+        settings = SimpleNamespace(
+            models=[route.alias], route_for={route.alias: route}.__getitem__,
+            gateway_url="http://127.0.0.1:4141/v1", gateway_key=SecretStr("catalog-fixture"),
+            model_timeout_seconds=10, product_mode="standalone",
+        )
+        requests = []
+
+        class Capture(sdk_httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                requests.append(request)
+                payload = {
+                    "id": "resp_sol", "object": "response", "model": route.model, "created_at": 1,
+                    "status": "completed", "output": [{
+                        "type": "message", "id": "msg_sol", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": "Draft ready.", "annotations": []}],
+                    }], "usage": {"input_tokens": 2, "output_tokens": 2, "total_tokens": 4},
+                }
+                return sdk_httpx.Response(
+                    200, headers={"content-type": "application/json"},
+                    stream=sdk_httpx.ByteStream(json.dumps(payload).encode()),
+                )
+
+        client = AsyncOpenAI(
+            base_url=settings.gateway_url, api_key="catalog-fixture", max_retries=0,
+            http_client=DefaultAsyncHttpxClient(
+                transport=Capture(), headers={"Accept-Encoding": "identity"},
+            ),
+        )
+        self.addAsyncCleanup(client.close)
+        self.enterContext(patch("taskonaut.agent.gateway_client", return_value=client))
+        model = inference_models(settings)[route.alias]
+        response = await model.request(
+            [ModelRequest.user_text_prompt("Draft a reply")],
+            {"openai_reasoning_effort": ReasoningEffort.MAX.value}, ModelRequestParameters(),
+        )
+        self.assertEqual(response.text, "Draft ready.")
+        body = json.loads(requests[-1].content)
+        self.assertEqual(body["model"], route.model)
+        self.assertEqual(body["reasoning"], {"effort": "max"})
+
+
 class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
-    async def test_pinned_flash_none_reaches_the_responses_wire(self):
+    async def test_pinned_flash_efforts_and_tool_reasoning_reach_the_responses_wire(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         route = InferenceRoute(alias="flash", model="deepseek-flash", transport="litellm", roles=("admin",))
@@ -99,14 +158,25 @@ class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(request.url.path, "/v1/responses")
                 body = json.loads(request.content)
                 self.assertEqual(body["model"], route.model)
-                observed.append((body.get("reasoning") or {}).get("effort"))
+                observed.append(body)
                 payload = {
                     "id": "resp_flash", "object": "response", "model": route.model, "created_at": 1,
                     "status": "completed", "output": [{
-                        "type": "message", "id": "msg_flash", "role": "assistant", "status": "completed",
-                        "content": [{"type": "output_text", "text": "Draft ready.", "annotations": []}],
+                        "type": "function_call", "name": "final_result", "call_id": "call_result",
+                        "id": "fc_result", "status": "completed",
+                        "arguments": '{"outcome":"done","summary":"Draft ready.","data":{"receipt":"fixture"}}',
                     }], "usage": {"input_tokens": 2, "output_tokens": 2, "total_tokens": 4},
                 }
+                if not any(item.get("type") == "function_call_output" for item in body["input"]):
+                    payload["output"] = [
+                        {"type": "function_call", "name": "search_tools", "arguments": '{"query":"evidence"}',
+                         "call_id": "call_fixture", "id": "fc_fixture", "status": "completed"},
+                    ]
+                    if (body.get("reasoning") or {}).get("effort") != "none":
+                        payload["output"].insert(0, {
+                            "type": "reasoning", "id": "rs_fixture",
+                            "summary": [{"type": "summary_text", "text": "Synthetic reasoning for the fixture."}],
+                        })
             return wire.Response(200, headers={"content-type": "application/json"},
                                  stream=wire.ByteStream(json.dumps(payload).encode()))
 
@@ -119,39 +189,82 @@ class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
         admin = User(id="admin", username="admin", display_name="Admin", password="unused", role="admin")
         async with db.sessions.begin() as session:
             session.add(admin)
-        node = AgentNode(
-            id="answer", label="Answer", selection=ModelSelection(model=route.alias, effort="none"),
-            outcomes=("done",),
-        )
-        definition = AgentGraphDefinition(
-            id="flash", name="Flash", entry_node_id=node.id, nodes=(node,),
-            edges=(AgentEdge(id="end", source_node_id=node.id, on_outcome="done", target_node_id=None),),
-        )
-        draft = await db.graphs.save(definition, 0, admin)
-        publication = await db.graphs.publish(definition.id, draft.version, admin)
-        session = await db.create_session(admin, NewSession())
-        turn = await db.submit(admin, session.id, NewMessage(prompt="Draft a reply", request_key="first",
-                                                           graph=publication.graph))
-        self.assertEqual((await db.claim_next()).id, turn.id)
-        prepared = await db.graphs.begin(await db.prepare(turn.id), runtime.objects)
-        scope = prepared.scope
-        self.assertEqual(scope.graph.selection, node.selection)
-        ctx = SimpleNamespace(run_id=scope.root_run_id, deps=scope)
         request = make_dataclass("Request", [("model_request_parameters", ModelRequestParameters), ("model_settings", dict)])
-        configured = await NodePolicy(db).before_model_request(
-            ctx, request(ModelRequestParameters(), Authority(db).get_model_settings()(ctx)),
-        )
-        activity = InferenceActivity(db, scope, "flash-request", logical_identity="flash-visit")
-        token = INFERENCE_ACTIVITY.set(activity)
-        try:
-            response = await runtime.models[scope.model].request(
-                [ModelRequest.user_text_prompt(prepared.prompt)], configured.model_settings,
-                configured.model_request_parameters,
-            )
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
-        self.assertEqual(response.text, "Draft ready.")
-        self.assertEqual(observed, ["none"])
+
+        async def dispatch(scope, configured, identity, messages):
+            token = INFERENCE_ACTIVITY.set(InferenceActivity(db, scope, identity, logical_identity=identity))
+            try:
+                return await runtime.models[scope.model].request(
+                    messages, configured.model_settings, configured.model_request_parameters,
+                )
+            finally:
+                INFERENCE_ACTIVITY.reset(token)
+
+        for effort in (ReasoningEffort.NONE, ReasoningEffort.HIGH, ReasoningEffort.MAX, None):
+            with self.subTest(effort=effort):
+                node = AgentNode(
+                    id="answer", label="Answer", selection=ModelSelection(model=route.alias, effort=effort),
+                    outcomes=("done",), outputs=("receipt",), tools=(BuiltinToolRef(name="search_tools"),),
+                )
+                definition = AgentGraphDefinition(
+                    id=f"flash-{effort.value if effort is not None else 'default'}",
+                    name="Flash", entry_node_id=node.id, nodes=(node,),
+                    edges=(AgentEdge(id="end", source_node_id=node.id, on_outcome="done", target_node_id=None),),
+                )
+                draft = await db.graphs.save(definition, 0, admin)
+                publication = await db.graphs.publish(definition.id, draft.version, admin)
+                session = await db.create_session(admin, NewSession())
+                turn = await db.submit(admin, session.id, NewMessage(
+                    prompt="Draft a reply", request_key="first", graph=publication.graph,
+                ))
+                self.assertEqual((await db.claim_next()).id, turn.id)
+                prepared = await db.graphs.begin(await db.prepare(turn.id), runtime.objects)
+                scope = prepared.scope
+                self.assertEqual(scope.graph.selection, node.selection)
+                ctx = SimpleNamespace(run_id=scope.root_run_id, deps=scope)
+                schema = OutputSchema.build([graph_result_output(
+                    prepared.graph_node, prepared.contract_outcomes, prepared.artifact_outputs,
+                ), DeferredToolRequests])
+                assert schema.toolset is not None
+                search_tool, _, _ = db.graphs.builtin_snapshot("search_tools")
+                parameters = ModelRequestParameters(
+                    function_tools=[search_tool], output_tools=list(schema.toolset._tool_defs),
+                    allow_text_output=schema.allows_text, output_mode=schema.mode,
+                )
+                configured = await NodePolicy(db).before_model_request(
+                    ctx, request(parameters, Authority(db).get_model_settings()(ctx)),
+                )
+                user_prompt = ModelRequest.user_text_prompt(prepared.prompt)
+                recorded = len(observed)
+                first = await dispatch(scope, configured, "flash-call", [user_prompt])
+                call, = (part for part in first.parts if isinstance(part, ToolCallPart))
+                result = ModelRequest(parts=[ToolReturnPart(
+                    tool_name=call.tool_name, content="Fixture receipt.", tool_call_id=call.tool_call_id,
+                )])
+                response = await dispatch(scope, configured, "flash-return", [user_prompt, first, result])
+                final, = (part for part in response.parts if isinstance(part, ToolCallPart))
+                self.assertEqual(final.tool_name, "final_result")
+                parsed = schema.toolset.processors[final.tool_name].validator.validate_python(final.args_as_dict())
+                self.assertEqual((parsed.outcome, parsed.data), ("done", {"receipt": "fixture"}))
+                wires = observed[recorded:]
+                expected_effort = effort.value if effort is not None else None
+                self.assertEqual([(body.get("reasoning") or {}).get("effort") for body in wires], [expected_effort] * 2)
+                choice = "required" if effort == ReasoningEffort.NONE else "auto"
+                self.assertEqual([body["tool_choice"] for body in wires], [choice] * 2)
+                for body in wires:
+                    self.assertEqual({tool["name"] for tool in body["tools"]}, {"search_tools", "final_result"})
+                self.assertEqual(
+                    [item["call_id"] for item in wires[1]["input"]
+                     if item.get("type") in ("function_call", "function_call_output")],
+                    ["call_fixture", "call_fixture"],
+                )
+                items = [item for item in wires[1]["input"] if item.get("type") == "reasoning"]
+                if effort == ReasoningEffort.NONE:
+                    self.assertEqual(items, [])
+                else:
+                    reasoning, = items
+                    self.assertEqual(reasoning["id"], "rs_fixture")
+                    self.assertEqual(reasoning["summary"][0]["text"], "Synthetic reasoning for the fixture.")
 
     async def test_unavailable_installation_default_does_not_block_an_authorized_dialog_step(self):
         directory = tempfile.TemporaryDirectory()

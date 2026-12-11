@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { GraphRunStatus, GraphStep } from "./generated/api"
-import { currentRunStep, nextRunAction, nodeVisitSelection, parentVisitHref, readableStepLabel, runTiming, stepAction } from "./agent-graph-run-presentation.ts"
+import { formatDuration, currentRunStep, nextRunAction, nodeVisitSelection, parentVisitHref, readableStepLabel, stepAction } from "./agent-graph-run-presentation.ts"
+import { formatNumber, setLocale } from "./i18n.ts"
 
 function step(ordinal: number, startedAt: string, updatedAt: string | null = null): GraphStep {
   return { ordinal, started_at: startedAt, updated_at: updatedAt } as unknown as GraphStep
@@ -44,50 +45,16 @@ test("terminal states fall back to the recorded history, limits or diagnostics",
   assert.deepEqual(nextRunAction(run({ state: "completed" }), []), { kind: "diagnostics" })
 })
 
-test("only a pending question or approval points into the chat; an active step points to stop", () => {
-  const waiting = (mode: string) => ({ wait: { mode } }) as unknown as GraphStep
+test("only an unresolved question or approval in progress points into the chat", () => {
+  const waiting = (mode: string, state = "deferred") => ({ wait: { mode, state } }) as unknown as GraphStep
   assert.equal(stepAction(waiting("question"), true), "answer")
   assert.equal(stepAction(waiting("approval"), true), "answer")
   assert.equal(stepAction(waiting("timer"), true), "stop")
   assert.equal(stepAction({ wait: null } as GraphStep, true), "stop")
   assert.equal(stepAction({ wait: null } as GraphStep, false), "none")
-  assert.equal(stepAction(waiting("question"), false), "answer")
-})
-
-test("timing uses the first visit start and the last recorded finish", () => {
-  const steps = [
-    step(1, "2026-12-04T10:00:00Z", "2026-12-04T10:00:10Z"),
-    step(2, "2026-12-04T10:01:00Z", "2026-12-04T10:02:00Z"),
-  ]
-  assert.deepEqual(runTiming(run({ state: "completed" }), steps), {
-    startedAt: "2026-12-04T10:00:00Z",
-    finishedAt: "2026-12-04T10:02:00Z",
-    durationMs: 120000,
-  })
-})
-
-test("an active run has no finish, and the result evaluation wins over later step updates", () => {
-  const active = [step(1, "2026-12-04T10:00:00Z", "2026-12-04T10:00:10Z")]
-  assert.deepEqual(runTiming(run({ state: "active" }), active), {
-    startedAt: "2026-12-04T10:00:00Z",
-    finishedAt: null,
-    durationMs: null,
-  })
-  const result = { visit: 1, evaluated_at: "2026-12-04T10:05:00Z" } as unknown as NonNullable<GraphRunStatus["result"]>
-  assert.deepEqual(runTiming(run({ state: "completed", result }), active), {
-    startedAt: "2026-12-04T10:00:00Z",
-    finishedAt: "2026-12-04T10:05:00Z",
-    durationMs: 300000,
-  })
-})
-
-test("invalid timestamps never invent a duration", () => {
-  const steps = [step(1, "not-a-date", "also-not-a-date")]
-  assert.deepEqual(runTiming(run({ state: "completed" }), steps), {
-    startedAt: null,
-    finishedAt: null,
-    durationMs: null,
-  })
+  assert.equal(stepAction(waiting("question"), false), "none")
+  assert.equal(stepAction(waiting("approval"), false), "none")
+  assert.equal(stepAction(waiting("question", "satisfied"), true), "stop")
 })
 
 test("readableStepLabel prefers recorded name and falls back without leaking node_id", () => {
@@ -143,4 +110,17 @@ test("parentVisitHref deep-links to recorded parent visit and falls back cleanly
   assert.equal(parentVisitHref("parent-sess", "turn-1", 3), "?step=turn-1.3#parent-sess")
   assert.equal(parentVisitHref("parent-sess", null, null), "#parent-sess")
   assert.equal(parentVisitHref("parent-sess", "turn-1", 0), "#parent-sess")
+})
+
+test("durations keep native subsecond precision in the active locale", () => {
+  setLocale("en")
+  assert.equal(formatDuration(804), formatNumber(0.804, {
+    style: "unit", unit: "second", unitDisplay: "narrow", maximumFractionDigits: 3,
+  }))
+  assert.match(formatDuration(804), /0\.804/)
+  assert.equal(formatDuration(5_000), "5s")
+  setLocale("ru")
+  assert.match(formatDuration(804), /0,804/)
+  assert.equal(formatDuration(5_000), "5 с")
+  setLocale("en")
 })

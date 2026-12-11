@@ -265,14 +265,15 @@ def safe_projection(body, token):
         elif isinstance(value, list):
             return [project(item) for item in value]
         elif isinstance(value, dict):
-            result = ProjectedObject({project(key): project(item) for key, item in value.items()})
-            # Conservative: any credential in an article response prevents editing,
-            # even if it appeared outside the selected editable fields.
-            result.redacted = changed
-            return result
+            return {project(key): project(item) for key, item in value.items()}
         return value
 
-    return project(json.loads(body))
+    result = project(json.loads(body))
+    if isinstance(result, dict):
+        # Edit checks need provenance on the response, not in nested JSON values.
+        result = ProjectedObject(result)
+        result.redacted = changed
+    return result
 
 
 def failure(message, *, code="invalid_response", dispatched=True):
@@ -334,7 +335,6 @@ def comment_projection(value):
     """Selected comment fields with plain bounded author scalars for the strict graph boundary."""
     author = value.get("author")
     if isinstance(author, dict):
-        # The provider wraps nested objects in the credential-safe projection.
         author = {key: author[key] for key in ("id", "name")
                   if isinstance(author.get(key), str) and len(author[key]) <= 256}
     elif author is not None:
@@ -592,7 +592,7 @@ class YouTrack:
     async def call(self, name, arguments, *, instance_id: str, run=None):
         if name not in TOOLS:
             raise failure("Unknown YouTrack operation.", dispatched=False)
-        args = TOOLS[name][2].model_validate(arguments).model_dump()
+        args = TOOLS[name][2].model_validate(arguments).model_dump(mode="json")
         # Capture the generation before the credential await so a concurrent
         # reconnect or policy change invalidates this dispatch.
         generation = self.connectors.instance(instance_id)["generation"]

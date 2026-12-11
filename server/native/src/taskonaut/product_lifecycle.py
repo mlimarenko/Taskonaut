@@ -13,6 +13,7 @@ from starlette.responses import JSONResponse
 
 from .models import now
 from .product_quiesce import ProductQuiescence
+from .runner_probe import RUNNER_PROBE_PATH
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -277,9 +278,10 @@ class ProductRoleMiddleware:
         life, path = self.lifecycle, scope.get("path", "")
         health = path == "/health"
         computer = COMPUTER_ROUTE.fullmatch(path) is not None
+        runner_probe = path == RUNNER_PROBE_PATH
         allowed = health or (
-            life.role == "api" and not computer and not path.startswith(("/broker/", "/hooks/"))
-            or life.role == "worker" and computer
+            life.role == "api" and not computer and not runner_probe and not path.startswith(("/broker/", "/hooks/"))
+            or life.role == "worker" and (computer or runner_probe)
             or life.role == "coordinator" and path.startswith("/hooks/")
             or life.role == "broker" and path.startswith("/broker/native/")
         )

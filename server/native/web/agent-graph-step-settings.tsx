@@ -69,6 +69,10 @@ export function GraphStepSettings({ step, definition, models, grants }: {
           {model.effort && <span className="agent-graph-step-secondary"> · {effortLabel(model.effort)}</span>}
         </dd>
       </div>}
+      {step.kind === "agent" && step.fallback_model && <div>
+        <dt>{t("graphFields.fallback")}</dt>
+        <dd>{models.find(item => item.alias === step.fallback_model)?.label ?? t("graphFields.fallbackUnavailable", { alias: step.fallback_model })}</dd>
+      </div>}
       {step.kind === "agent" && <div>
         <dt>{t("graphFields.tools")}</dt>
         <dd>

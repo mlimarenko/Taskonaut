@@ -418,6 +418,10 @@ export type AgentNodeInput = {
     connector_tools_default?: boolean;
     context?: ContextRequirements | null;
     /**
+     * Fallback Model
+     */
+    fallback_model?: string | null;
+    /**
      * Id
      */
     id: string;
@@ -474,6 +478,10 @@ export type AgentNodeOutput = {
      */
     connector_tools_default: boolean;
     context: ContextRequirements | null;
+    /**
+     * Fallback Model
+     */
+    fallback_model?: string | null;
     /**
      * Id
      */
@@ -2138,6 +2146,12 @@ export type AutomationDefinition = {
      */
     overlap?: 'allow_all' | 'skip' | 'queue';
     /**
+     * Parameters
+     */
+    parameters?: {
+        [key: string]: unknown | string | number | boolean;
+    } | null;
+    /**
      * Prompt
      */
     prompt: string;
@@ -2212,6 +2226,40 @@ export type AutomationInput = {
      * Session Id
      */
     session_id: string;
+};
+
+/**
+ * AutomationLaunchFields
+ */
+export type AutomationLaunchFields = {
+    /**
+     * Fields
+     */
+    fields: Array<GraphParameterOutput>;
+    /**
+     * Incompatible
+     */
+    incompatible: Array<string>;
+};
+
+/**
+ * AutomationLaunchFieldsQuery
+ */
+export type AutomationLaunchFieldsQuery = {
+    graph: GraphReference;
+    /**
+     * Identity
+     */
+    identity?: string | null;
+    selection?: ModelSelectionInput | null;
+    /**
+     * Session Id
+     */
+    session_id?: string | null;
+    /**
+     * Triggers
+     */
+    triggers: Array<TriggerInput>;
 };
 
 /**
@@ -5315,6 +5363,10 @@ export type DeliveryAcceptancePolicyInput = {
      * Project Id
      */
     project_id: string;
+    /**
+     * Sonar Project
+     */
+    sonar_project?: string | null;
     stand?: DeliveryStandRequirement | null;
     structured_review?: StructuredReviewPolicyInput | null;
     /**
@@ -5358,6 +5410,10 @@ export type DeliveryAcceptancePolicyOutput = {
      * Project Id
      */
     project_id: string;
+    /**
+     * Sonar Project
+     */
+    sonar_project?: string | null;
     stand: DeliveryStandRequirement | null;
     structured_review?: StructuredReviewPolicyOutput | null;
     /**
@@ -7952,6 +8008,12 @@ export type GraphLimitsInput = {
      */
     model_steps?: number;
     /**
+     * Output Bytes
+     *
+     * Retained output budget in bytes. If omitted, a root gets 100 MiB and a child inherits its parent limit.
+     */
+    output_bytes?: number;
+    /**
      * Tool Calls
      */
     tool_calls?: number;
@@ -7981,6 +8043,12 @@ export type GraphLimitsOutput = {
      * Model Steps
      */
     model_steps: number;
+    /**
+     * Output Bytes
+     *
+     * Retained output budget in bytes. If omitted, a root gets 100 MiB and a child inherits its parent limit.
+     */
+    output_bytes?: number;
     /**
      * Tool Calls
      */
@@ -9967,6 +10035,12 @@ export type IssueRead = {
  */
 export type Jobs = {
     /**
+     * Include Retried
+     *
+     * Include prior attempts. Omit to read only the current jobs.
+     */
+    include_retried?: boolean;
+    /**
      * Page
      */
     page?: number;
@@ -11839,6 +11913,12 @@ export type ProductAutomationDefinition = {
      */
     overlap: 'allow_all' | 'skip' | 'queue';
     /**
+     * Parameters
+     */
+    parameters?: {
+        [key: string]: unknown | string | number | boolean;
+    } | null;
+    /**
      * Prompt
      */
     prompt: string;
@@ -13395,6 +13475,20 @@ export type ProductSessionPage = {
 };
 
 /**
+ * ProductSkillArchive
+ */
+export type ProductSkillArchive = {
+    /**
+     * Archived
+     */
+    archived: boolean;
+    /**
+     * Expected Revision
+     */
+    expected_revision: number;
+};
+
+/**
  * ProductSkillCapabilities
  */
 export type ProductSkillCapabilities = {
@@ -13418,6 +13512,32 @@ export type ProductSkillCapabilities = {
      * Update
      */
     update: boolean;
+};
+
+/**
+ * ProductSkillCreate
+ */
+export type ProductSkillCreate = {
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Instructions
+     */
+    instructions: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Request Key
+     */
+    request_key: string;
+    /**
+     * Scope
+     */
+    scope: 'personal' | 'organization';
 };
 
 /**
@@ -13514,6 +13634,10 @@ export type ProductSkillFile = {
  */
 export type ProductSkillLibrary = {
     /**
+     * Can Create Personal
+     */
+    can_create_personal: boolean;
+    /**
      * Can Publish
      */
     can_publish: boolean;
@@ -13534,6 +13658,28 @@ export type ProductSkillLibrary = {
      * Skills
      */
     skills: Array<ProductSkillSummary>;
+    /**
+     * Source
+     */
+    source: 'canonical';
+};
+
+/**
+ * ProductSkillMutation
+ */
+export type ProductSkillMutation = {
+    /**
+     * Archived
+     */
+    archived: boolean;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Revision
+     */
+    revision: number;
     /**
      * Source
      */
@@ -13592,6 +13738,24 @@ export type ProductSkillSummary = {
      * Updated At
      */
     updated_at: string;
+};
+
+/**
+ * ProductSkillUpdate
+ */
+export type ProductSkillUpdate = {
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Expected Revision
+     */
+    expected_revision: number;
+    /**
+     * Instructions
+     */
+    instructions: string;
 };
 
 /**
@@ -17862,6 +18026,10 @@ export type TerminalGateDeliveryInput = {
      */
     project_id: string;
     /**
+     * Sonar Project
+     */
+    sonar_project?: string | null;
+    /**
      * Target Ref
      */
     target_ref: string;
@@ -17902,6 +18070,10 @@ export type TerminalGateDeliveryOutput = {
      * Project Id
      */
     project_id: string;
+    /**
+     * Sonar Project
+     */
+    sonar_project?: string | null;
     /**
      * Target Ref
      */
@@ -21499,6 +21671,31 @@ export type CreateProductAutomationResponses = {
 
 export type CreateProductAutomationResponse = CreateProductAutomationResponses[keyof CreateProductAutomationResponses];
 
+export type PreviewProductAutomationLaunchFieldsData = {
+    body: AutomationLaunchFieldsQuery;
+    path?: never;
+    query?: never;
+    url: '/api/product/automations/launch-fields';
+};
+
+export type PreviewProductAutomationLaunchFieldsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PreviewProductAutomationLaunchFieldsError = PreviewProductAutomationLaunchFieldsErrors[keyof PreviewProductAutomationLaunchFieldsErrors];
+
+export type PreviewProductAutomationLaunchFieldsResponses = {
+    /**
+     * Successful Response
+     */
+    200: AutomationLaunchFields;
+};
+
+export type PreviewProductAutomationLaunchFieldsResponse = PreviewProductAutomationLaunchFieldsResponses[keyof PreviewProductAutomationLaunchFieldsResponses];
+
 export type UpdateProductAutomationData = {
     body: Save;
     path: {
@@ -23068,6 +23265,31 @@ export type ListProductSkillsResponses = {
 
 export type ListProductSkillsResponse = ListProductSkillsResponses[keyof ListProductSkillsResponses];
 
+export type CreateProductSkillData = {
+    body: ProductSkillCreate;
+    path?: never;
+    query?: never;
+    url: '/api/product/skills';
+};
+
+export type CreateProductSkillErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type CreateProductSkillError = CreateProductSkillErrors[keyof CreateProductSkillErrors];
+
+export type CreateProductSkillResponses = {
+    /**
+     * Successful Response
+     */
+    201: ProductSkillMutation;
+};
+
+export type CreateProductSkillResponse = CreateProductSkillResponses[keyof CreateProductSkillResponses];
+
 export type GetProductSkillData = {
     body?: never;
     path: {
@@ -23102,6 +23324,66 @@ export type GetProductSkillResponses = {
 };
 
 export type GetProductSkillResponse = GetProductSkillResponses[keyof GetProductSkillResponses];
+
+export type UpdateProductSkillData = {
+    body: ProductSkillUpdate;
+    path: {
+        /**
+         * Skill Id
+         */
+        skill_id: string;
+    };
+    query?: never;
+    url: '/api/product/skills/{skill_id}';
+};
+
+export type UpdateProductSkillErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UpdateProductSkillError = UpdateProductSkillErrors[keyof UpdateProductSkillErrors];
+
+export type UpdateProductSkillResponses = {
+    /**
+     * Successful Response
+     */
+    200: ProductSkillMutation;
+};
+
+export type UpdateProductSkillResponse = UpdateProductSkillResponses[keyof UpdateProductSkillResponses];
+
+export type SetProductSkillArchiveData = {
+    body: ProductSkillArchive;
+    path: {
+        /**
+         * Skill Id
+         */
+        skill_id: string;
+    };
+    query?: never;
+    url: '/api/product/skills/{skill_id}/archive';
+};
+
+export type SetProductSkillArchiveErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type SetProductSkillArchiveError = SetProductSkillArchiveErrors[keyof SetProductSkillArchiveErrors];
+
+export type SetProductSkillArchiveResponses = {
+    /**
+     * Successful Response
+     */
+    200: ProductSkillMutation;
+};
+
+export type SetProductSkillArchiveResponse = SetProductSkillArchiveResponses[keyof SetProductSkillArchiveResponses];
 
 export type FileApiProductSkillsSkillIdFilesPathGetData = {
     body?: never;

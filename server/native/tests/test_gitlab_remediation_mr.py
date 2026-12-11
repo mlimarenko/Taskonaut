@@ -135,9 +135,10 @@ class Fixture:
             body = json.loads(request.content)
             self.mr_bodies.append(body)
             mr = {"id": 1000, "iid": 1, "project_id": int(PROJECT), "title": body["title"],
-                  "description": body.get("description", ""), "updated_at": "2026-12-03T00:00:00Z",
-                  "source_branch": body["source_branch"], "target_branch": body["target_branch"],
-                  "state": "opened"}
+              "description": body.get("description", ""), "updated_at": "2026-12-03T00:00:00Z",
+                   "source_branch": body["source_branch"], "target_branch": body["target_branch"],
+                   "state": "opened", "source_project_id": int(PROJECT), "target_project_id": int(PROJECT),
+                   "sha": self.branches.get(body["source_branch"])}
             self.merge_requests.append(mr)
             return httpx.Response(201, json=mr)
         raise AssertionError(f"Unexpected operation: {method} {path}")
@@ -153,7 +154,52 @@ class RemediationMergeRequestTests(unittest.IsolatedAsyncioTestCase):
         original = httpx.AsyncClient
         transport = httpx.MockTransport(fixture.respond)
         return adapter, patch("app.gitlab.httpx.AsyncClient",
-                              side_effect=lambda **kw: original(transport=transport, **kw))
+                 side_effect=lambda **kw: original(transport=transport, **kw))
+
+    async def test_native_publication_rejects_moved_source_without_replacing_its_receipt(self):
+        branch = "taskonaut/candidate"
+        fixture = Fixture(default_sha="e" * 40)
+        fixture.branches[branch] = NEXT
+        adapter, transport = self.adapter(fixture)
+        adapter.lifecycle = SimpleNamespace(
+            publication_source_sha=COMMIT, prepare=AsyncMock(), acknowledge=AsyncMock(), observe=AsyncMock(),
+        )
+        with transport:
+            with self.assertRaises(ConnectorError) as refusal:
+                await adapter_call(adapter, "gitlab_create_merge_request", mr_args(branch))
+            self.assertIs(refusal.exception.dispatched, False)
+            self.assertEqual(fixture.post_mrs, 0)
+            fixture.branches[branch] = COMMIT
+            result = await adapter_call(adapter, "gitlab_create_merge_request", mr_args(branch))
+        self.assertEqual((result["source_sha"], result["source_branch"]), (COMMIT, branch))
+        self.assertEqual(fixture.post_mrs, 1)
+        self.assertNotIn("source_sha", fixture.mr_bodies[0])
+        self.assertEqual(adapter.lifecycle.prepare.await_args.args[1]["source_sha"], COMMIT)
+
+    async def test_native_publication_never_repairs_a_contradictory_opening_ack_with_readback(self):
+        fixture = Fixture()
+        branch = "taskonaut/candidate"
+        fixture.branches[branch] = COMMIT
+        respond = fixture.respond
+
+        def changed_ack(request):
+            response = respond(request)
+            if request.method == "POST":
+                return httpx.Response(response.status_code, json={**response.json(), "sha": NEXT})
+            return response
+
+        fixture.respond = changed_ack
+        adapter, transport = self.adapter(fixture)
+        adapter.lifecycle = SimpleNamespace(
+            publication_source_sha=COMMIT, prepare=AsyncMock(), acknowledge=AsyncMock(), observe=AsyncMock(),
+        )
+        with transport, self.assertRaisesRegex(ConnectorError, "conflict"):
+            await adapter_call(adapter, "gitlab_create_merge_request", mr_args(branch))
+        self.assertEqual(fixture.merge_requests[0]["sha"], COMMIT)
+        self.assertEqual(adapter.lifecycle.acknowledge.await_args.args[0]["source_sha"], NEXT)
+        adapter.lifecycle.observe.assert_awaited_once_with("conflict", "acknowledged_identity", None)
+        self.assertEqual(fixture.post_mrs, 1)
+        self.assertEqual(fixture.calls[-1], ("POST", f"/projects/{PROJECT}/merge_requests"))
 
     async def test_delivery_source_is_rechecked_before_merge_request(self):
         fixture = Fixture()

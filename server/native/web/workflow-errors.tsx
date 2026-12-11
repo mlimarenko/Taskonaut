@@ -10,8 +10,13 @@ function issueMessage(message: string): string {
 }
 
 /** Authored cause copy for stable backend diagnostic types; never inferred from a node kind. */
-const causes: Partial<Record<string, { field: "editor.field.timeout"; message: "editor.cause.waitTimeout" }>> = {
+type FieldCause = { field: "editor.field.timeout" | "editor.field.reason"; message: "editor.cause.waitTimeout" | "editor.cause.reasonRequired" }
+const causes: Partial<Record<string, FieldCause>> = {
   wait_timeout_exceeds_deadline: { field: "editor.field.timeout", message: "editor.cause.waitTimeout" },
+}
+/** A field-scoped cause keeps the wait reason's short-string error from covering other authored text. */
+const fieldCauses: Partial<Record<string, FieldCause>> = {
+  "string_too_short:reason": { field: "editor.field.reason", message: "editor.cause.reasonRequired" },
 }
 
 export function WorkflowErrors({ error, nodes, onSelect, selectionDisabled = false }: {
@@ -24,6 +29,7 @@ export function WorkflowErrors({ error, nodes, onSelect, selectionDisabled = fal
   const fieldLabels: Record<string, string> = {
     wait: t("editor.field.wait"),
     timeout_seconds: t("editor.field.timeout"),
+    reason: t("editor.field.reason"),
     predicate: t("editor.field.predicate"),
     outcomes: t("editor.field.outcomes"),
     selection: t("editor.field.selection"),
@@ -42,8 +48,8 @@ export function WorkflowErrors({ error, nodes, onSelect, selectionDisabled = fal
     <ul>{issues.map((issue, index) => {
       const nodeIndex = issue.loc[issue.loc.indexOf("nodes") + 1]
       const node = typeof nodeIndex === "number" ? nodes?.[nodeIndex] : undefined
-      const cause = causes[issue.type]
       const field = [...issue.loc].reverse().find(part => typeof part === "string" && part !== "body")
+      const cause = causes[issue.type] ?? (typeof field === "string" ? fieldCauses[`${issue.type}:${field}`] : undefined)
       const fieldLabel = cause ? t(cause.field) : typeof field === "string" ? fieldLabels[field] : undefined
       return <li key={index}>
         <p className="agent-graph-issue-head"><strong>{node ? node.label : t("editor.validationGraph")}</strong>{fieldLabel && <span> · {fieldLabel}</span>}</p>

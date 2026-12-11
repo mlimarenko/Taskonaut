@@ -50,6 +50,7 @@ class HostInvocation:
     # leave these empty, so saved receipts and their identity are unchanged.
     input_turn_id: str = ""
     continuation_id: str = ""
+    publication_source_sha: str | None = None
 
 
 def recover_comment_result(evidence: ConnectorEvidence, arguments: dict[str, Any],
@@ -1147,15 +1148,15 @@ class CanonicalConnectorExecution:
                 raise PermissionError("Invalid retained wait invocation identity.")
             identity = f"{scope.graph.run_id}:wait:{scope.graph.visit}:{parts[2]}:output"
         async with service.database.sessions() as db:
-            binding, node = await service.database.graphs.binding(db, scope.turn_id)
+            node = await service.database.graphs.connector_result_node(db, scope)
             row = await db.scalar(select(AgentGraphReservation).where(
                 AgentGraphReservation.turn_id == scope.graph.run_id,
                 AgentGraphReservation.kind == "output",
                 AgentGraphReservation.identity == hashlib.sha256(identity.encode()).hexdigest(),
             ))
-            if (binding != scope.graph or not (isinstance(node, DeterministicNode)
+            if (not (isinstance(node, DeterministicNode)
                     or isinstance(node, WaitNode) and isinstance(node.wait, PredicateWait))
-                    or row is None or row.authority_id != scope.authority_id):
+                    or row is None or row.visit != scope.graph.visit or row.authority_id != scope.authority_id):
                 raise PermissionError("The connector result has no retained output reservation.")
             if isinstance(node, DeterministicNode):
                 result_bytes = len(service.database.graphs.deterministic_result(node, value).model_dump_json().encode())
@@ -1485,6 +1486,8 @@ class CanonicalConnectorExecution:
             effect = ConnectorEffect(
                 service.database, eff_id, binding, full_name, args if name == MCP_OPERATION else arguments, authorize,
             )
+            if name == "gitlab_create_merge_request" and host_invocation is not None:
+                effect.publication_source_sha = host_invocation.publication_source_sha
             if review_job is not None:
                 from app.project_connections import gitlab_connection
 
@@ -1511,6 +1514,17 @@ class CanonicalConnectorExecution:
             invocation.effect = effect
 
         async def operate(bound: Any) -> Any:
+            if effect is not None and name in {"gitlab_create_commit", "gitlab_create_merge_request"}:
+                from app.gitlab import GitLabRunProvenance
+
+                from .links import session_url
+
+                bound.gitlab.run_provenance = GitLabRunProvenance(
+                    turn_id=effect.binding.scope.turn_id,
+                    session_url=session_url(service.database.settings.public_url, effect.binding.scope.session_id),
+                    effect_id=effect.identity,
+                )
+
             async def authorize_read(operation: str, requested: dict[str, Any]) -> None:
                 if operation not in {item[0] for item in planned_reads}:
                     raise PermissionError("The collector attempted an undeclared constituent operation.")

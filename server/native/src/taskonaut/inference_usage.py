@@ -15,7 +15,7 @@ import time
 import zlib
 from collections.abc import AsyncIterator
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
@@ -45,6 +45,34 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 MAX_CAPTURE_BYTES = 256 * 1024
 WRITE_TIMEOUT_SECONDS = 1.0
+MAX_REJECTION_BYTES = 16 * 1024
+FALLBACK_REJECTIONS = {
+    402: {"insufficient_balance", "payment_required"},
+    429: {"rate_limit_error", "rate_limit_exceeded", "insufficient_quota"},
+    503: {"overloaded_error", "model_unavailable", "no_available_deployments"},
+}
+
+
+def _confirmed_rejection(status: int, content: bytes | bytearray) -> bool:
+    try:
+        body = json.loads(content)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(body, dict) or body.keys() != {"error"} or not isinstance(error := body["error"], dict):
+        return False
+    codes = FALLBACK_REJECTIONS.get(status, ())
+    code, kind = error.get("code"), error.get("type")
+    if not isinstance(kind, str):
+        return False
+    if status == 503 and kind == "service_unavailable_error":
+        return code == "server_is_overloaded"
+    # LiteLLM wraps a provider 402 as invalid_request_error. It can also
+    # return 429 for a gateway budget denial, so a different type wins.
+    if kind not in codes and not (status == 402 and kind == "invalid_request_error"):
+        return False
+    if type(code) is int:
+        code = str(code)
+    return (code is None and kind in codes) or isinstance(code, str) and (code == str(status) or code in codes)
 
 
 class InferenceUsage(Base):
@@ -137,6 +165,12 @@ def _timestamp(value: object) -> str | None:
         return None
 
 
+@dataclass(frozen=True)
+class FallbackAttempt:
+    model: str
+    rejected_request_key: str
+
+
 @dataclass
 class InferenceActivity:
     database: Database
@@ -152,10 +186,12 @@ class InferenceActivity:
     acceptance_policy_verified: bool = False
     budget_digest: str | None = None
     budget_verified: bool = False
+    fallback: FallbackAttempt | None = None
 
     def capture(self, request: httpx.Request) -> UsageCapture:
         self.requests += 1
-        key = hashlib.sha256(f"{self.identity}/{self.requests}".encode()).hexdigest()
+        suffix = "/fallback" if self.fallback is not None else ""
+        key = hashlib.sha256(f"{self.identity}/{self.requests}{suffix}".encode()).hexdigest()
         self.latest = UsageCapture(self, key, request)
         return self.latest
 
@@ -261,6 +297,7 @@ class UsageCapture:
         self.admission: Admission | None = None
         self.gateway_call_id: str | None = None
         self.span: trace.Span = trace.INVALID_SPAN
+        self.upstream_status: int | None = None
         self.graph_output: tuple[str, str, int] | None = None
         self.started = time.monotonic()
 
@@ -286,6 +323,8 @@ class UsageCapture:
         self.span.end()
 
     def headers(self, response: httpx.Response) -> None:
+        self.upstream_status = response.status_code
+        self.span.set_attribute("http.response.status_code", self.upstream_status)
         self.streaming = (
             (self.request_streaming is True and response.is_success)
             or "text/event-stream" in response.headers.get("content-type", "").lower()
@@ -521,7 +560,7 @@ class UsageCapture:
         await drain(self._finish_task)
 
     def _log_attempt(self) -> None:
-        status = "ok" if self.values["status"] == "completed" else "error"
+        outcome = self.values["status"]
         cost = self.values.get("cost_usd")
         try:
             # Only an explicitly reported amount is actual cost; telemetry
@@ -530,14 +569,17 @@ class UsageCapture:
             cost_usd = float(cost) if cost is not None else None
         except (TypeError, ValueError):
             cost_usd = None
-        log_event(
-            "inference.attempt", "inference attempt", deduplicate=False,
-            model_alias=self.values.get("model"), model_name=self.values.get("response_model"),
-            transport=self.values.get("provider"), status=status,
-            duration_ms=round((time.monotonic() - self.started) * 1000, 2),
-            cost_usd=cost_usd, input_tokens=self.values.get("input_tokens"),
-            output_tokens=self.values.get("output_tokens"), request_key=self.values.get("request_key"),
-        )
+        span = self.span if self.span.get_span_context().is_valid else trace.get_current_span()
+        with trace.use_span(span, record_exception=False, set_status_on_exception=False):
+            log_event(
+                "inference.attempt", "inference attempt", deduplicate=False,
+                model_alias=self.values.get("model"), transport=self.values.get("provider"),
+                status="ok" if outcome == "completed" else "error", outcome=outcome,
+                upstream_status=self.upstream_status,
+                duration_ms=round((time.monotonic() - self.started) * 1000, 2),
+                cost_usd=cost_usd, input_tokens=self.values.get("input_tokens"),
+                output_tokens=self.values.get("output_tokens"), request_key=self.values.get("request_key"),
+            )
 
     async def persist(self) -> None:
         """Analytics failure cannot fail/retry a successful provider request.
@@ -672,7 +714,7 @@ class ObservedStream(httpx.AsyncByteStream):
 
 
 class InferenceUsageTransport(httpx.AsyncBaseTransport):
-    """Public HTTPX extension: observe, never rewrite/replay the wire stream."""
+    """Admit and observe each physical request, including an explicit fallback."""
 
     def __init__(
         self, transport: httpx.AsyncBaseTransport | None = None, *, require_admission: bool = False,
@@ -686,12 +728,17 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
         received_at = now()
         context = INFERENCE_ACTIVITY.get()
         settings = self.settings or (context.database.settings if context is not None else None)
-        route = self.route or request.extensions.get("taskonaut_route")
+        fallback = context.fallback if context is not None else None
+        route = request.extensions.get("taskonaut_route")
+        if fallback is None:
+            route = self.route or route
+        elif route is None or route.alias != fallback.model:
+            raise PermissionError("The fallback request is missing its admitted model route.")
         if route is not None:
             if route.transport != "litellm":
                 raise PermissionError("Native subscription routes cannot be used as gateway routes.")
             if settings is None or settings.route_for(route.alias).authority_identity != route.authority_identity or (
-                context is not None and context.scope.model != route.alias
+                context is not None and (fallback.model if fallback else context.scope.model) != route.alias
             ):
                 raise PermissionError("The model/account route changed before dispatch.")
             request.extensions["taskonaut_route"] = route
@@ -721,6 +768,7 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                 raise InferenceAdmissionError("Product model dispatch requires an authorized native activity.")
             return await self.transport.handle_async_request(request)
         capture = context.capture(request)
+        standalone_replay_fence = False
         service = getattr(context.database, "product_inference", None)
         if service is None and required:
             from .product_inference import InferenceAdmissionError
@@ -728,6 +776,8 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
             raise context.admission_error
         if service is not None:
             if service.remote:
+                if fallback is not None:
+                    raise PermissionError("Only the broker can dispatch the fallback.")
                 # Only the broker writes the ledger for this physical request.
                 # The SDK sees the unchanged response stream; no nested agent.
                 try:
@@ -765,11 +815,15 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                 try:
                     async with context.database.sessions.begin() as db:
                         await context.database.authorize_scope(context.scope, db=db)
+                        physical_key = capture.values["request_key"]
                         capture.graph_output = await context.database.graphs.admit_inference(
                             db, context.scope, json.loads(request.content), capture.values, product=False,
                             logical_identity=context.logical_identity,
                             fingerprint=hashlib.sha256(request.content).hexdigest(),
+                            fallback=fallback, request_ordinal=context.requests,
+                            responses=request.url.path.rstrip("/").endswith("/responses"),
                         )
+                        standalone_replay_fence = capture.values["request_key"] != physical_key
                         await db.execute(usage_upsert(
                             capture.values, postgres=bool(context.database.settings.postgres_url),
                         ))
@@ -796,10 +850,14 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                 attempt_id=capture.values["id"],
             ))
         dispatched = False
+        fallback_model = None
         try:
             if service is not None and not service.remote:
                 try:
-                    await service.verify_gateway_model(context.scope)
+                    if fallback is None:
+                        await service.verify_gateway_model(context.scope)
+                    else:
+                        await service.verify_gateway_model(context.scope, alias=fallback.model)
                 except Exception as error:
                     context.admission_error = error
                     raise
@@ -815,6 +873,10 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                         node = await context.database.graphs.authorize(db, context.scope)
                         allowance = await context.database.graphs.remaining_seconds(db, context.scope, node)
                         deadline = asyncio.get_running_loop().time() + allowance
+                        from .agent_graph_contracts import AgentNode
+
+                        if isinstance(node, AgentNode):
+                            fallback_model = node.fallback_model
                     if asyncio.get_running_loop().time() >= deadline:
                         raise PermissionError("The admitted graph inference deadline expired before dispatch.")
                     timeout = request.extensions.get("timeout", {})
@@ -830,12 +892,11 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
             with trace.use_span(capture.span, record_exception=False, set_status_on_exception=False):
                 response = await self.transport.handle_async_request(request)
         except BaseException as error:
+            unsent = not dispatched or isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
             if capture.admission is not None:
-                capture.admission.unsent = not dispatched or isinstance(
-                    error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout),
-                )
+                capture.admission.unsent = unsent
             capture.values["status"] = "interrupted" if isinstance(error, asyncio.CancelledError) else "failed"
-            if capture.admission is not None and capture.admission.unsent:
+            if unsent and (capture.admission is not None or standalone_replay_fence):
                 capture.values.update(status="not_dispatched", coverage_error="not_dispatched")
             try:
                 await capture.finish(exhausted=False)
@@ -868,7 +929,82 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
         capture.headers(response)
         assert isinstance(response.stream, httpx.AsyncByteStream)
         response.stream = ObservedStream(response.stream, capture)
+        if (
+            fallback is None and fallback_model is not None and route is not None
+            and context.logical_identity is not None and settings is not None
+            and settings.inference_acceptance is None and route.protocol == "responses"
+            and request.url.path.rstrip("/").endswith("/responses")
+        ):
+            return await self._try_fallback(request, response, capture, settings, fallback_model)
         return response
+
+    async def _try_fallback(
+        self, request: httpx.Request, response: httpx.Response, capture: UsageCapture,
+        settings: Settings, model: str,
+    ) -> httpx.Response:
+        size = response.headers.get("content-length", "")
+        if (
+            response.status_code not in FALLBACK_REJECTIONS or capture.streaming
+            or response.headers.get("content-encoding", "identity").lower() != "identity"
+            or response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json"
+            or not size.isascii() or not size.isdecimal() or len(size) > 5
+            or not 0 < int(size) <= MAX_REJECTION_BYTES
+        ):
+            return response
+        payload = json.loads(request.content)
+        # A provider-held conversation cannot be sent to a different route.
+        inputs = payload.get("input")
+        if (
+            payload.get("previous_response_id") or payload.get("conversation")
+            or payload.get("disable_fallbacks") is not True
+            or type(payload.get("num_retries")) is not int or payload["num_retries"] != 0
+            or isinstance(inputs, list) and any(
+                isinstance(item, dict) and (
+                    item.get("type") in ("item_reference", "compaction") or item.get("encrypted_content")
+                ) for item in inputs
+            )
+        ):
+            return response
+        error_body = bytearray()
+        try:
+            async with asyncio.timeout(settings.model_timeout_seconds):
+                async for chunk in response.aiter_raw():
+                    if len(error_body) + len(chunk) > int(size):
+                        raise httpx.ReadError("The model rejection exceeded its declared length.")
+                    error_body.extend(chunk)
+        finally:
+            await response.aclose()
+        if len(error_body) != int(size) or not _confirmed_rejection(response.status_code, error_body):
+            return httpx.Response(
+                response.status_code, headers=response.headers, extensions=response.extensions,
+                stream=httpx.ByteStream(bytes(error_body)),
+            )
+
+        target = settings.route_for(model)
+        payload["model"] = target.model
+        payload.pop("reasoning", None)
+        payload.pop("reasoning_effort", None)
+        payload.pop("thinking", None)
+        headers = request.headers.copy()
+        for header in ("content-length", "x-litellm-call-id", "x-litellm-spend-logs-metadata"):
+            headers.pop(header, None)
+        alternate = httpx.Request(
+            request.method, request.url, json=payload, headers=headers,
+            extensions={**request.extensions, "taskonaut_route": target},
+        )
+        activity = capture.activity
+        attempt = replace(
+            activity, requests=activity.requests - 1, latest=None, admission_error=None,
+            fallback=FallbackAttempt(model, capture.values["request_key"]),
+        )
+        # SDK totals describe the returned answer, not the rejected attempt.
+        activity.latest = None
+        token = INFERENCE_ACTIVITY.set(attempt)
+        try:
+            return await self.handle_async_request(alternate)
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
+            activity.admission_error = attempt.admission_error
 
     async def aclose(self) -> None:
         await self.transport.aclose()

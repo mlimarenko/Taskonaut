@@ -19,6 +19,7 @@ from .agent_graph_contracts import (
     WaitDecision,
     WaitNode,
 )
+from .agent_graph_instance import questions_allowed
 from .agent_graph_models import AgentGraphAdmission, AgentGraphVisit
 from .agent_graph_service import _persisted_manifest
 from .contracts import RunScope
@@ -185,6 +186,15 @@ class GraphWaits:
         except (ValueError, KeyError, TypeError) as exc:
             raise PermissionError("The retained graph wait is invalid.") from exc
 
+    async def authorize_input(
+        self, db: AsyncSession, scope: RunScope, node: WaitNode, input_id: str, receipt: Event | None,
+    ) -> None:
+        # A retained timer settles an admitted clock without dispatching from the prompt.
+        retained_timer = node.wait.kind == "timer" and receipt is not None and receipt.kind == "graph_wait"
+        await self.database.authorize_scope(scope, input_id=None if retained_timer else input_id, db=db)
+        if not retained_timer and input_id != await self.database.goals.acceptance_input_frontier(db, scope.turn_id):
+            raise PermissionError("New guidance superseded this wait's input.")
+
     async def advance(self, scope: RunScope, input_id: str, *, recover: bool = False) -> WaitDecision:
         if scope.graph is None or not input_id:
             raise PermissionError("Missing graph wait binding.")
@@ -193,12 +203,11 @@ class GraphWaits:
         identity = self.identity(binding)
         async with self.database.sessions.begin() as db:
             await graphs.lock_run(db, binding.run_id)
-            await self.database.authorize_scope(scope, input_id=input_id, db=db)
             node = await graphs.authorize(db, scope)
             if not isinstance(node, WaitNode):
                 raise PermissionError("The active graph visit is not a wait.")
-            if input_id != await self.database.goals.acceptance_input_frontier(db, scope.turn_id):
-                raise PermissionError("New guidance superseded this wait's input.")
+            row = await db.scalar(select(Event).where(Event.identity == identity))
+            await self.authorize_input(db, scope, node, input_id, row)
             actor = await db.get(User, scope.actor_id, populate_existing=True)
             if actor is None or not actor.enabled:
                 raise PermissionError("The wait requester is unavailable.")
@@ -214,7 +223,6 @@ class GraphWaits:
                 "goal_contract": scope.goal_contract.model_dump(mode="json") if scope.goal_contract else None,
                 "swarm_id": scope.swarm_id,
             }
-            row = await db.scalar(select(Event).where(Event.identity == identity))
             resumed = False
             if row is None:
                 if recover:
@@ -265,14 +273,15 @@ class GraphWaits:
                     state = json.loads(self.database.security.unseal(row.content))
                     saved = state["binding"]
                     resolution, deferred = state.get("resolution"), state.get("deferred")
-                    resumed = (isinstance(resolution, dict) and isinstance(deferred, dict)
+                    human_wait = node.wait.kind in {"question", "approval"}
+                    resumed = (human_wait and isinstance(resolution, dict) and isinstance(deferred, dict)
                                and resolution.get("turn_id") == scope.turn_id
                                and input_id == scope.turn_id
                                and resolution.get("request_fingerprint") == deferred.get("request_fingerprint")
                                and resolution.get("call_id") == deferred.get("call_id")
                                and isinstance(deferred.get("request_fingerprint"), str)
                                and isinstance(deferred.get("call_id"), str))
-                    if node.wait.kind in {"question", "approval"} and resolution is not None and not resumed:
+                    if human_wait and resolution is not None and not resumed:
                         raise ValueError("The human response does not bind the active input.")
                     comparison = dict(pins)
                     if resumed:
@@ -301,6 +310,9 @@ class GraphWaits:
 
             if progress.state in {"satisfied", "timeout", "unavailable"}:
                 return complete(progress.state, state.get("result_data"))
+            if node.wait.kind == "question" and not await questions_allowed(self.database, db, binding.run_id):
+                progress = progress.model_copy(update={"reason": "Questions are disabled for this run."})
+                return complete("unavailable")
             if isinstance(node.wait, ExternalWait):
                 resolution = state.get("resolution")
                 if isinstance(resolution, dict):

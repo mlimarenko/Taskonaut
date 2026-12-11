@@ -20,7 +20,8 @@ RUN npm run build
 FROM ${TASKONAUT_PYTHON_BASE_IMAGE} AS python-base
 ARG TASKONAUT_PYTHON_BASE_IMAGE
 RUN printf '%s\n' "$TASKONAUT_PYTHON_BASE_IMAGE" | grep -Eq '@sha256:[0-9a-f]{64}$'
-RUN apt-get update && apt-get upgrade -y \
+RUN sed -i 's|^URIs: http://deb.debian.org/|URIs: https://deb.debian.org/|' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update --error-on=any && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
@@ -48,36 +49,42 @@ FROM python-base AS server
 # Patch the shipped decoder without invalidating the native dependency build.
 RUN apt-get update && apt-get install -y --no-install-recommends libbrotli1=1.1.0-2+deb13u1 \
     && rm -rf /var/lib/apt/lists/*
-COPY pyproject.toml uv.lock LICENSE NOTICE ./
-COPY server/native/pyproject.toml ./server/native/
-COPY --from=dependencies /app/.venv /app/.venv
-COPY server/app ./server/app
-COPY server/native/src ./server/native/src
-COPY --from=ui /build/server/native/src/taskonaut/static ./server/native/src/taskonaut/static
-COPY server/native/skills ./server/native/skills
-COPY server/native/instructions.md server/native/desktop.py server/native/browser_guest.py server/native/browser_driver.py server/native/ocu_guest.py server/native/hatch_build.py ./server/native/
-COPY server/LICENSE server/UPSTREAM.toml ./server/
-COPY server/frontend/components/ui/LICENSE ./server/frontend/components/ui/LICENSE
+# Permissions are normalized where each tree enters the image with the same
+# a+rX rule the removed recursive pass applied. A restrictive checkout or
+# builder umask must not leave the tree unreadable for UID 10001, and plain
+# files must not gain execute bits.
+COPY --chmod=0644 pyproject.toml uv.lock LICENSE NOTICE ./
+COPY --chmod=a+rX server/native/pyproject.toml ./server/native/
+COPY --chmod=a+rX --from=dependencies /app/.venv /app/.venv
+COPY --chmod=a+rX server/app ./server/app
+COPY --chmod=a+rX server/native/src ./server/native/src
+COPY --chmod=a+rX --from=ui /build/server/native/src/taskonaut/static ./server/native/src/taskonaut/static
+COPY --chmod=a+rX server/native/skills ./server/native/skills
+COPY --chmod=0644 server/native/instructions.md server/native/desktop.py server/native/browser_guest.py server/native/browser_driver.py server/native/ocu_guest.py server/native/hatch_build.py ./server/native/
+COPY --chmod=0644 server/LICENSE server/UPSTREAM.toml ./server/
+COPY --chmod=a+rX server/frontend/components/ui/LICENSE ./server/frontend/components/ui/LICENSE
 # Package installation needs uv, but the serving runtime needs neither the
 # build tool nor its dependency cache. Mounts keep both out of image layers.
 # The serving process also has no use for the base interpreter's pip bootstrap.
 RUN --mount=type=bind,from=uv-source,source=/uv,target=/usr/local/bin/uv \
     --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-editable --package taskonaut-pydantic \
+    umask 022 && uv sync --frozen --no-dev --no-editable --package taskonaut-pydantic \
     && /usr/local/bin/python3 -I -m pip --isolated --disable-pip-version-check uninstall --yes pip \
     && /usr/local/bin/python3 -I -c "import shutil, sysconfig; from pathlib import Path; paths = (Path(sysconfig.get_path('stdlib')) / 'ensurepip', Path(sysconfig.get_path('purelib')) / 'pip'); [shutil.rmtree(path) for path in paths if path.exists()]"
-COPY server/render_start.py server/docker_start.py server/docker_healthcheck.py ./
-COPY images/server/verify_runtime.py ./verify_runtime.py
-RUN /app/.venv/bin/python -c "from taskonaut.product_deployment import check_runtime_dependencies; check_runtime_dependencies()"
+COPY --chmod=0644 server/render_start.py server/docker_start.py server/docker_healthcheck.py ./
+COPY --chmod=0644 images/server/verify_runtime.py ./verify_runtime.py
+RUN umask 022 && /app/.venv/bin/python -c "from taskonaut.product_deployment import check_runtime_dependencies; check_runtime_dependencies()"
 RUN useradd --uid 10001 --create-home workspace && mkdir -m 0700 /data && chown workspace:workspace /data
 ARG VERSION=""
 ARG TASKONAUT_BUILD_SHA
 ARG TASKONAUT_SOURCE_URL
+# The revision stamp is the only layer that changes with every commit. Write it
+# explicitly readable instead of normalizing the whole tree afterwards, so a
+# restrictive umask cannot hide it from UID 10001 and a new revision does not
+# re-traverse /app.
 RUN test -n "$TASKONAUT_BUILD_SHA" && test -n "$TASKONAUT_SOURCE_URL" \
-    && printf '%s\n' "$TASKONAUT_BUILD_SHA" > /app/build-revision
-# The serving process runs as UID 10001. A checkout with a restrictive umask
-# must not leave the application tree unreadable after the privilege drop.
-RUN chmod -R a+rX /app
+    && printf '%s\n' "$TASKONAUT_BUILD_SHA" > /app/build-revision \
+    && chmod 0644 /app/build-revision
 LABEL org.opencontainers.image.title="Taskonaut server" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.source="${TASKONAUT_SOURCE_URL}" \

@@ -15,6 +15,7 @@ from taskonaut.models import Base
 from taskonaut.product_automation_models import ProductAutomationBinding
 from taskonaut.product_automations import ProductAutomationService
 from taskonaut.product_config import CORE_IDENTITY
+from taskonaut.product_identity import ProductPrincipal
 from taskonaut.product_skill_catalog import ProductSkillCatalog
 from taskonaut.settings import Settings
 
@@ -62,9 +63,12 @@ class ProductSkillCatalogSearchTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute(text(
                     "INSERT INTO skills VALUES (:id, :name, :description, :scope, :icon, :owner_id, :revision, :archived, :created_at, :updated_at, :encrypted)"
                 ), dict(zip(["id", "name", "description", "scope", "icon", "owner_id", "revision", "archived", "created_at", "updated_at", "encrypted"], row)))
-        self.principal = SimpleNamespace(id="user-1", role="member")
+        self.principal = ProductPrincipal(
+            id="user-1", kind="oidc", method="oidc", email="member@example.test", name="Member",
+            role="member", enabled=True, authority_version="fixture",
+        )
         self.catalog = ProductSkillCatalog(FakeIdentity(self.engine, self.principal))
-        self.grant = SimpleNamespace()
+        self.grant = self.principal.grant
 
     async def test_search_finds_items_beyond_first_page_and_enforces_visibility_and_archive(self):
         # First page without search has limit=2 -> only alpha-one and beta-two

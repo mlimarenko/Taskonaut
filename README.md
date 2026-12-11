@@ -72,15 +72,14 @@ Install the latest release:
 curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/master/server/deploy/docker/install.sh | sh
 ```
 
-The script defaults to the latest release. To pin a version, use the matching
-tag and `--version`:
+For this and later releases, the tag in the URL selects the version to install:
 
 ```sh
-VERSION=0.0.6
-curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh -s -- --version "${VERSION}"
+VERSION=0.0.7
+curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh
 ```
 
-The installer asks for the model gateway URL, key, model and public origin,
+The installer asks for the model gateway URL, key and model,
 verifies the release bundle's SHA-256, and starts Taskonaut with PostgreSQL,
 S3-compatible object storage and Temporal in one Compose project.
 
@@ -135,8 +134,10 @@ More: [workspace tour](./docs/en/UI-TOUR.md), [connect a service](./docs/en/CONN
 
 ## Connect what you already use
 
-Taskonaut ships with fourteen connectors. Each is a named account with scope and
-write policy:
+Taskonaut ships with fourteen connectors. In **Settings → Connections → Add
+connection**, choose a service and give the connection a name.
+
+<img src="./server/docs/assets/native/connectors.png" width="680" alt="Taskonaut's Add a named connection dialog showing all fourteen connector cards.">
 
 | Connector | What it is for | Access |
 | --- | --- | --- |
@@ -155,9 +156,9 @@ write policy:
 | **Kubernetes** | Namespace, workload and event reads; approved actions | Namespace scope |
 | **HTTP API** | One reviewed HTTP endpoint | Fixed path prefix; not a general fetcher |
 
-Configure connections in **Settings → Connections** and select them per chat. An
-operation outside the connector catalog is refused before dispatch; writes require
-a grant. Full model: [CONNECTORS.md](./docs/en/CONNECTORS.md).
+Select named connections per chat. Each has its own scope and write policy.
+Operations outside the connector catalog are refused before dispatch; writes
+require a grant. See [CONNECTORS.md](./docs/en/CONNECTORS.md).
 
 ## Documentation
 

@@ -1,5 +1,6 @@
 """Retained graph authority narrows one existing graph accounting root."""
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -9,15 +10,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx2 as httpx
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
 from pydantic import ValidationError
-from pydantic_ai import Conversation, ConversationTypeAdapter
+from pydantic_ai import Conversation, ConversationTypeAdapter, RunContext
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.usage import RunUsage
 from sqlalchemy import select
 
-from taskonaut.agent import builtin_definition_digest, builtin_definition_snapshot
+from taskonaut.agent import DurableQuestions, builtin_definition_digest, builtin_definition_snapshot
 from taskonaut.agent_graph_contracts import (
     AgentEdge,
     AgentGraphDefinition,
@@ -25,6 +29,7 @@ from taskonaut.agent_graph_contracts import (
     ConnectorToolRef,
     DeterministicNode,
     GraphAuthorityPolicy,
+    GraphLimits,
     ModelSelection,
     NodeResult,
     PredicateWait,
@@ -43,6 +48,13 @@ from taskonaut.agent_graph_service import AgentGraphs, GraphBudgetExceeded
 from taskonaut.contracts import MAX_OUTPUT_HOLD, Grant, NativeToolInvocation, RunScope
 from taskonaut.database import Database
 from taskonaut.inference_routes import InferenceRoute
+from taskonaut.inference_usage import (
+    INFERENCE_ACTIVITY,
+    FallbackAttempt,
+    InferenceActivity,
+    InferenceUsage,
+    InferenceUsageTransport,
+)
 from taskonaut.models import Connection, Session, Turn, User
 from taskonaut.product_inference import ProductInferenceRequest
 from taskonaut.runner_contracts import RunnerIdentity, RunnerScope
@@ -75,7 +87,7 @@ class YouTrackIssueAuthorityTests(unittest.TestCase):
             visits=1, transitions=1, model_steps=0, inference_requests=0,
             tool_calls=0, output_bytes=1,
         )
-        child = AgentGraphs._narrowed_policy(None, policy, (set(), set(), set()), policy.deadline)
+        child = AgentGraphs._narrowed_policy(None, policy, (set(), set(), set()), policy.deadline, GraphLimits())
         self.assertEqual(child.youtrack_issue, policy.youtrack_issue)
         self.assertTrue(AgentGraphs._authority_narrows(policy, child))
         self.assertFalse(AgentGraphs._authority_narrows(
@@ -97,18 +109,30 @@ class YouTrackIssueAuthorityTests(unittest.TestCase):
                 YouTrackIssueScope(grant_id="grant-a", issue_id=issue_id)
 
 
-def authority_settings(directory: tempfile.TemporaryDirectory) -> Settings:
-    """One explicit synthetic model, provisioned before any graph admission."""
+def authority_settings(directory: tempfile.TemporaryDirectory, *additional_models: str) -> Settings:
+    aliases = (SYNTHETIC_MODEL, *additional_models)
     settings = Settings(
         _env_file=None, data_dir=Path(directory.name), database_url="sqlite+aiosqlite:///:memory:",
         product_mode="standalone", database_schema="", default_model=SYNTHETIC_MODEL,
-        model_routes=[InferenceRoute(alias=SYNTHETIC_MODEL, model=SYNTHETIC_MODEL, transport="litellm")],
+        model_routes=[InferenceRoute(alias=alias, model=alias, transport="litellm") for alias in aliases],
     )
-    settings.provision_models((SYNTHETIC_MODEL,))
+    settings.provision_models(aliases)
     return settings
 
 
 class NativeToolContractTests(unittest.TestCase):
+    def test_prepared_question_definition_matches_the_admission_pin(self):
+        toolset = DurableQuestions(answerer=None, id="ask_user").get_toolset()
+        graphs = AgentGraphs(SimpleNamespace())
+        graphs.native_toolsets = (toolset,)
+        name = "ask_user_question"
+        _, owner, pinned = graphs.builtin_snapshot(name)
+
+        context = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+        prepared = asyncio.run(toolset.get_tools(context))[name].tool_def
+        self.assertEqual(prepared.metadata, {"temporal": False})
+        self.assertEqual(builtin_definition_digest(owner, prepared, {}), pinned)
+
     def test_static_definition_snapshot_does_not_enter_toolset(self):
         def read_text(path: str) -> str:
             return path
@@ -443,17 +467,21 @@ class GraphAuthorityTests(unittest.IsolatedAsyncioTestCase):
 class _ReadOnlyCatalogAuthority(unittest.IsolatedAsyncioTestCase):
     """One writable grant and one read-only default-all node, admitted for real."""
 
+    fallback_model: str | None = None
+    output_bytes = 10
+
     async def asyncSetUp(self):
         directory = tempfile.TemporaryDirectory(prefix="read-only-catalog-")
         self.addCleanup(directory.cleanup)
         self.security = Security(Fernet.generate_key())
-        settings = authority_settings(directory)
+        settings = authority_settings(directory, *((self.fallback_model,) if self.fallback_model else ()))
         self.database = Database(settings, self.security)
         async with self.database.engine.begin() as connection:
             await connection.run_sync(ProductInferenceRequest.metadata.create_all)
         node = AgentNode(id="branch", label="Branch", outcomes=("done",), tools=(),
-                         connector_tools_default=True, connector_reads_only=True,
-                         selection=ModelSelection(model=settings.default_model))
+                          connector_tools_default=True, connector_reads_only=True,
+                         fallback_model=self.fallback_model,
+                          selection=ModelSelection(model=settings.default_model))
         definition = AgentGraphDefinition(id="graph", name="Graph", entry_node_id="branch",
                                           nodes=(node,),
                                           edges=(AgentEdge(id="end", source_node_id="branch",
@@ -492,11 +520,11 @@ class _ReadOnlyCatalogAuthority(unittest.IsolatedAsyncioTestCase):
                 if state.kind == "connector" and state.admissible
             ))
             self.policy = GraphAuthorityPolicy(
-                models=(settings.default_model,), tools=self.connector_operations,
+                models=tuple(item.model for item in node.model_selections()), tools=self.connector_operations,
                 capability_pins=self.database.graphs.capability_pins(self.connector_operations),
                 grants=("grant",), deadline=datetime.now(UTC) + timedelta(minutes=5),
                 visits=32, transitions=32, model_steps=3, inference_requests=3,
-                tool_calls=2, output_bytes=10,
+                tool_calls=2, output_bytes=self.output_bytes,
             )
             root = await self.database.graphs.admit_root_authority(db, admission, self.scope, self.policy)
             self.root = replace(self.scope, authority_id=root.id)
@@ -504,6 +532,77 @@ class _ReadOnlyCatalogAuthority(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.database.engine.dispose()
+
+
+class AgentFallbackAuthorityTests(_ReadOnlyCatalogAuthority):
+    fallback_model = "synthetic-fallback"
+    output_bytes = 1024
+
+    async def test_standalone_retries_only_unsent_before_fallback_and_cannot_replay(self):
+        requests = []
+
+        class Gateway(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                wire = json.loads(request.content)
+                requests.append(wire)
+                if len(requests) == 1:
+                    raise httpx.ConnectError("Synthetic failure before dispatch.", request=request)
+                status, body = (
+                    (402, b'{"error":{"type":"invalid_request_error","code":"402"}}')
+                    if len(requests) == 2 else (200, b'{"output":[{"type":"message"}]}')
+                )
+                return httpx.Response(status, headers={
+                    "Content-Type": "application/json", "Content-Length": str(len(body)),
+                }, stream=httpx.ByteStream(body))
+
+        settings = self.database.settings
+        route = settings.route_for(self.root.model)
+        transport = InferenceUsageTransport(Gateway(), route=route, settings=settings)
+        body = {"model": route.model, "input": "Synthetic input", "num_retries": 0, "disable_fallbacks": True}
+        async with httpx.AsyncClient(transport=transport) as client:
+            for attempt in ("unsent", "first-dispatch", "replay"):
+                activity = InferenceActivity(self.database, self.root, attempt, logical_identity="same-model-activity")
+                token = INFERENCE_ACTIVITY.set(activity)
+                try:
+                    if attempt == "unsent":
+                        with self.assertRaises(httpx.ConnectError):
+                            await client.post("http://gateway.test/v1/responses", json=body)
+                        async with self.database.sessions() as db:
+                            receipt = await db.scalar(select(InferenceUsage))
+                            self.assertEqual(receipt.status, "not_dispatched")
+                    elif attempt == "first-dispatch":
+                        response = await client.post("http://gateway.test/v1/responses", json=body)
+                        self.assertEqual(response.status_code, 200)
+                    else:
+                        with self.assertRaisesRegex(PermissionError, "already has an inference attempt"):
+                            await client.post("http://gateway.test/v1/responses", json=body)
+                finally:
+                    INFERENCE_ACTIVITY.reset(token)
+        self.assertEqual(requests, [body, body, {**body, "model": self.fallback_model}])
+        async with self.database.sessions() as db:
+            rows = (await db.scalars(select(InferenceUsage).order_by(InferenceUsage.created_at))).all()
+            self.assertCountEqual([(row.model, row.status) for row in rows], [
+                (self.root.model, "failed"), (self.fallback_model, "completed"),
+            ])
+            self.assertEqual({(row.graph_node_id, row.graph_visit) for row in rows}, {("branch", self.root.graph.visit)})
+            self.assertEqual(len({row.request_key for row in rows}), 2)
+            self.assertNotIn("not_dispatched", {row.coverage_error for row in rows})
+
+    async def test_fallback_alone_cannot_authorize_another_model(self):
+        options = dict(
+            product=False, logical_identity="unproven", fingerprint="wire", responses=True, request_ordinal=1,
+        )
+        graphs = self.database.graphs
+        for alias, reason in (
+            ("not-pinned", "did not admit the fallback"),
+            (self.fallback_model, "no settled rejection"),
+        ):
+            async with self.database.sessions.begin() as db:
+                with self.assertRaisesRegex(PermissionError, reason):
+                    await graphs.admit_inference(
+                        db, self.root, {"model": alias}, {"model": alias},
+                        fallback=FallbackAttempt(alias, "missing"), **options,
+                    )
 
 
 class ReadOnlyCatalogAuthorityTests(_ReadOnlyCatalogAuthority):
@@ -578,7 +677,7 @@ class RemediationAdmissionGraphTests(_ReadOnlyCatalogAuthority):
         )
         with self.assertRaises(HTTPException) as caught:
             self.database.graphs._validate_node_policies(
-                self.definition(wait), actor, retained_draft_models={},
+                self.definition(wait), actor, retained_draft_nodes={},
             )
         self.assertIn("predicate wait", str(caught.exception))
         agent = AgentNode(
@@ -588,7 +687,7 @@ class RemediationAdmissionGraphTests(_ReadOnlyCatalogAuthority):
         )
         with self.assertRaises(HTTPException) as caught:
             self.database.graphs._validate_node_policies(
-                self.definition(agent), actor, retained_draft_models={},
+                self.definition(agent), actor, retained_draft_nodes={},
             )
         self.assertIn("model tool", str(caught.exception))
 

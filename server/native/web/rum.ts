@@ -186,16 +186,18 @@ function observeVitals(): void {
   }
 }
 
-function installErrorHandlers(): void {
-  window.addEventListener("error", () => {
-    enqueue({
-      type: "error",
-      source: "js",
-      error_type: "error",
-      route: routeTemplate(location.pathname),
-      status: 0,
-    })
+export function recordBrowserError(): void {
+  enqueue({
+    type: "error",
+    source: "js",
+    error_type: "error",
+    route: routeTemplate(location.pathname),
+    status: 0,
   })
+}
+
+function installErrorHandlers(): void {
+  window.addEventListener("error", recordBrowserError)
   window.addEventListener("unhandledrejection", () => {
     enqueue({
       type: "error",
@@ -245,7 +247,7 @@ function wrapFetch(): void {
       return response
     } catch (error) {
       const request = apiRequest(input)
-      if (request !== null) {
+      if (request !== null && !(error instanceof DOMException && error.name === "AbortError")) {
         enqueue({
           type: "error",
           source: "api",

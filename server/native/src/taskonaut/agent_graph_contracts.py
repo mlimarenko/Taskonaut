@@ -22,6 +22,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StringConstraints,
     WithJsonSchema,
     field_validator,
     model_validator,
@@ -34,7 +35,7 @@ from .acceptance_contracts import ExternalDecisionPolicy
 from .agent_graph_plan import find_cycle
 from .agent_graph_predicates import validate_json_value, validate_predicate
 from .inference_wire import MAX_DECISION_DESCRIPTION_BYTES, MAX_DECISION_INSTRUCTIONS_BYTES
-from .model_catalog import ModelSelection
+from .model_catalog import ModelAlias, ModelSelection
 from .runner_contracts import RunnerAdmission, RunnerIdentity
 
 GraphId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
@@ -151,6 +152,11 @@ class GraphCapabilityAdmission(GraphContract):
     blocked_operations: tuple[str, ...] = Field(default=(), max_length=256)
 
 
+DEFAULT_GRAPH_OUTPUT_BYTES = 100 * 1024**2
+MAX_GRAPH_OUTPUT_BYTES = 256 * 1024**2
+GraphOutputBytes = Annotated[int, Field(strict=True, ge=1, le=MAX_GRAPH_OUTPUT_BYTES)]
+
+
 class GraphLimits(GraphContract):
     visits: int = Field(default=32, strict=True, ge=1, le=256)
     transitions: int = Field(default=32, strict=True, ge=1, le=256)
@@ -158,6 +164,15 @@ class GraphLimits(GraphContract):
     inference_requests: int = Field(default=100, strict=True, ge=1, le=1024)
     tool_calls: int = Field(default=256, strict=True, ge=1, le=4096)
     deadline_seconds: int = Field(default=3600, strict=True, ge=1, le=604800)
+    output_bytes: GraphOutputBytes | MISSING = Field(
+        default=MISSING, exclude_if=lambda value: value is MISSING,
+        description="Retained output budget in bytes. If omitted, a root gets 100 MiB and a child inherits its parent limit.",
+    )
+
+    def retained_output_bytes(self, parent_limit: int | None = None) -> int:
+        if self.output_bytes is MISSING:
+            return DEFAULT_GRAPH_OUTPUT_BYTES if parent_limit is None else parent_limit
+        return self.output_bytes if parent_limit is None else min(self.output_bytes, parent_limit)
 
 
 class GraphCapabilityPin(GraphContract):
@@ -184,7 +199,7 @@ class GraphAuthorityPolicy(GraphContract):
     model_steps: int = Field(strict=True, ge=0, le=1024)
     inference_requests: int = Field(strict=True, ge=0, le=1024)
     tool_calls: int = Field(strict=True, ge=0, le=4096)
-    output_bytes: int = Field(strict=True, ge=1, le=268435456)
+    output_bytes: GraphOutputBytes
 
     @model_validator(mode="after")
     def validate_authority(self) -> Self:
@@ -246,11 +261,12 @@ MAX_GRAPH_PARAMETERS = 32
 MAX_PARAMETER_CHOICES = 32
 MAX_PARAMETER_STRING_LENGTH = 65_536
 MAX_PARAMETER_INTEGER = 9_007_199_254_740_991
+INTERACTIVE_PARAMETER = "interactive"
 
 ParameterKey = Annotated[str, Field(min_length=1, max_length=64, pattern=PARAMETER_KEY_PATTERN)]
 ParameterType = Literal["string", "integer", "boolean"]
 LaunchParameterValue = (
-    Annotated[str, Field(strict=True, max_length=MAX_PARAMETER_STRING_LENGTH)]
+    Annotated[str, StringConstraints(strict=True, strip_whitespace=False, max_length=MAX_PARAMETER_STRING_LENGTH)]
     | Annotated[int, Field(strict=True, ge=-MAX_PARAMETER_INTEGER, le=MAX_PARAMETER_INTEGER)]
     | Annotated[bool, Field(strict=True)]
 )
@@ -387,6 +403,7 @@ class BaseNode(GraphContract):
 class AgentNode(BaseNode):
     kind: Literal["agent"] = "agent"
     selection: ModelSelection
+    fallback_model: ModelAlias | None = Field(default=None, exclude_if=lambda value: value is None)
     instructions: str = Field(default="", max_length=32768)
     tools: tuple[ToolRef, ...] = Field(default=(), max_length=128)
     # True admits every catalog operation of the caller's selected grants at
@@ -405,6 +422,8 @@ class AgentNode(BaseNode):
     @model_validator(mode="after")
     def validate_agent_node(self) -> Self:
         self._check_unique()
+        if self.fallback_model == self.selection.model:
+            raise ValueError("The fallback model must differ from the primary model.")
         identities = {
             (item.kind, item.name, None) if isinstance(item, BuiltinToolRef)
             else (item.kind, item.operation, item.grant_id)
@@ -426,6 +445,11 @@ class AgentNode(BaseNode):
 
     def required_tools(self) -> tuple[ToolRef, ...]:
         return tuple(item for item in self.tools if item.required)
+
+    def model_selections(self) -> tuple[ModelSelection, ...]:
+        if self.fallback_model is not None:
+            return self.selection, ModelSelection(model=self.fallback_model)
+        return (self.selection,)
 
 
 class DecisionNode(BaseNode):
@@ -1451,7 +1475,10 @@ class AgentGraphDefinition(GraphContract):
                         )
                     if gate.distinct_model:
                         source = nodes[producer]
-                        if not isinstance(source, AgentNode) or source.selection.model == decider.selection.model:
+                        choices = decider.model_selections() if isinstance(decider, AgentNode) else (decider.selection,)
+                        if not isinstance(source, AgentNode) or (
+                            {item.model for item in source.model_selections()} & {item.model for item in choices}
+                        ):
                             raise ValueError(
                                 f"Gate '{gate.id}' requires a model distinct from its producer model."
                             )
@@ -1904,7 +1931,7 @@ def parameters_for_entry(
     definition: AgentGraphDefinition,
     entry_node_id: str,
 ) -> AgentGraphDefinition:
-    """External starts accept only parameters bound by reachable nodes."""
+    """Keep inputs consumed by the entry or by the run's question policy."""
     if not any(node.id == entry_node_id for node in definition.nodes):
         raise ValueError(f"Unknown graph entry node '{entry_node_id}'.")
     reachable = definition.reachable_nodes(entry_node_id)
@@ -1915,7 +1942,10 @@ def parameters_for_entry(
         if binding.kind == "input"
     }
     return definition.model_copy(update={
-        "parameters": tuple(parameter for parameter in definition.parameters if parameter.key in bound),
+        "parameters": tuple(
+            parameter for parameter in definition.parameters
+            if parameter.key in bound or (parameter.key == INTERACTIVE_PARAMETER and parameter.type == "boolean")
+        ),
     })
 
 

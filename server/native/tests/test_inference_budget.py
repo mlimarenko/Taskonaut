@@ -932,6 +932,151 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
         capture = activity.capture(request)
         return await self.service.admit(request, capture)
 
+    async def fallback_dispatch(self, status, body, *, cap="0.01", declared_length=None,
+                                alternate_refuses=False, enabled=True):
+        """Exercise the real broker and transport with graph authority stubbed."""
+        from opentelemetry import trace
+
+        from taskonaut.agent_graph_contracts import AgentNode
+
+        routes = (
+            InferenceRoute(alias="test", model="primary-model", transport="litellm"),
+            InferenceRoute(alias="alternate", model="alternate-model", transport="litellm"),
+        )
+        self.policy = budget(max_cost_usd=Decimal(cap), tariffs=(
+            {"alias": "test", "input_usd_per_million": Decimal("0.5"), "output_usd_per_million": Decimal(1)},
+            {"alias": "alternate", "input_usd_per_million": Decimal(1), "output_usd_per_million": Decimal(2)},
+        ))
+        settings = self.database.settings
+        settings.inference_budget = self.policy
+        settings.product_mode = "existing"
+        settings.model_timeout_seconds = 5
+        settings.postgres_url = None
+        settings.route_for = lambda alias: next(route for route in routes if route.alias == alias)
+        self.database.product_inference = self.service
+        self.database.tracer = trace.get_tracer(__name__)
+        self.database.authorize_scope = AsyncMock()
+        node = AgentNode.model_construct(fallback_model="alternate" if enabled else None)
+        self.database.graphs = SimpleNamespace(
+            admit_inference=AsyncMock(return_value=None), authorize=AsyncMock(return_value=node),
+            remaining_seconds=AsyncMock(return_value=60),
+        )
+        self.service.model_route = lambda scope, alias=None: settings.route_for(alias or scope.model)
+        self.service.verify_gateway_model = AsyncMock()
+        self.scope.graph = SimpleNamespace(
+            run_id="turn", visit=1, node_id="agent", graph=SimpleNamespace(revision=1),
+            manifest_digest="manifest", policy_digest="policy", selection=None,
+        )
+        self.scope.authority_id = None
+        self.scope.root_run_id = "turn"
+        sent = []
+
+        class FakeTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                sent.append(json.loads(request.content))
+                content = body if len(sent) == 1 or alternate_refuses else b'{"id":"answer"}'
+                return httpx.Response(
+                    status if len(sent) == 1 or alternate_refuses else 200,
+                    headers={"content-type": "application/json",
+                             "content-length": str((declared_length if declared_length is not None else len(content))
+                                                   if len(sent) == 1 else len(content))},
+                    stream=httpx.ByteStream(content), request=request,
+                )
+
+        transport = InferenceUsageTransport(FakeTransport(), route=routes[0], settings=settings)
+
+        async def dispatch():
+            activity = InferenceActivity(self.database, self.scope, "activity", logical_identity="logical")
+            token = INFERENCE_ACTIVITY.set(activity)
+            try:
+                response = await transport.handle_async_request(httpx.Request(
+                    "POST", "https://example.invalid/responses",
+                    json={"model": "primary-model", "max_output_tokens": 100,
+                          "num_retries": 0, "disable_fallbacks": True},
+                ))
+                await response.aread()
+                await response.aclose()
+                return response
+            finally:
+                INFERENCE_ACTIVITY.reset(token)
+
+        return sent, dispatch
+
+    async def test_fallback_dispatches_once_with_distinct_reserved_rows(self):
+        cases = (
+            (402, {"type": "invalid_request_error", "code": "402"}),
+            (429, {"type": "rate_limit_error", "code": "insufficient_quota"}),
+            (503, {"type": "service_unavailable_error", "code": "server_is_overloaded"}),
+        )
+        for index, (status, error) in enumerate(cases):
+            with self.subTest(status=status):
+                # Each case has an independent logical activity and ledger.
+                if index:
+                    await self.asyncTearDown()
+                    await self.asyncSetUp()
+                sent, dispatch = await self.fallback_dispatch(
+                    status, json.dumps({"error": error}).encode())
+                response = await dispatch()
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual([item["model"] for item in sent], ["primary-model", "alternate-model"])
+                for item in sent:
+                    self.assertEqual((item["num_retries"], item["disable_fallbacks"]), (0, True))
+                async with self.sessions() as db:
+                    rows = (await db.execute(select(ProductInferenceRequest))).scalars().all()
+                    usage = (await db.execute(select(InferenceUsage))).scalars().all()
+                self.assertEqual({row.model for row in rows}, {"test", "alternate"})
+                self.assertEqual({row.model for row in usage}, {"test", "alternate"})
+                self.assertEqual(len({row.request_key for row in rows}), 2)
+                self.assertEqual({row.request_key for row in rows}, {row.request_key for row in usage})
+                primary = next(row for row in rows if row.model == "test")
+                self.assertEqual(primary.status, "failed")
+                self.assertIsNotNone(primary.finished_at)
+                self.assertEqual({row.model: Decimal(row.reserved_usd) for row in rows},
+                                 {alias: self.policy.reservation(alias) for alias in ("test", "alternate")})
+                self.assertEqual({(row.graph_node_id, row.graph_visit) for row in usage}, {("agent", 1)})
+                with self.assertRaises(InferenceAdmissionError):
+                    await dispatch()
+                self.assertEqual(len(sent), 2)
+
+    async def test_unconfigured_fallback_keeps_the_primary_error(self):
+        body = b'{"error":{"type":"invalid_request_error","code":"402"}}'
+        sent, dispatch = await self.fallback_dispatch(402, body, enabled=False)
+        response = await dispatch()
+        self.assertEqual((response.status_code, response.content), (402, body))
+        self.assertEqual([item["model"] for item in sent], ["primary-model"])
+
+    async def test_fallback_refusal_does_not_dispatch_a_third_request(self):
+        body = b'{"error":{"type":"payment_required","code":"402"}}'
+        sent, dispatch = await self.fallback_dispatch(402, body, alternate_refuses=True)
+        self.assertEqual((await dispatch()).status_code, 402)
+        self.assertEqual([item["model"] for item in sent], ["primary-model", "alternate-model"])
+        async with self.sessions() as db:
+            self.assertEqual(len((await db.execute(select(ProductInferenceRequest))).scalars().all()), 2)
+
+    async def test_fallback_refuses_unknown_partial_and_insufficient_budget(self):
+        cases = (
+            (503, b'{"error":{"code":"503"}}', None, "0.01", False),
+            (503, b'{"error":{"type":"service_unavailable_error","code":"503"}}', None, "0.01", False),
+            (429, b'{"error":{"code":"429"}}', None, "0.01", False),
+            (429, b'{"error":{"type":"budget_exceeded","code":"429"}}', None, "0.01", False),
+            (402, b'{"error":', 40, "0.01", False),
+            (402, b'{"error":{"type":"payment_required","code":"402"}}', None, "0.001", True),
+        )
+        for index, (status, body, length, cap, denied) in enumerate(cases):
+            with self.subTest(index=index):
+                if index:
+                    await self.asyncTearDown()
+                    await self.asyncSetUp()
+                sent, dispatch = await self.fallback_dispatch(status, body, cap=cap, declared_length=length)
+                if denied:
+                    with self.assertRaises(InferenceAdmissionError):
+                        await dispatch()
+                else:
+                    self.assertEqual((await dispatch()).status_code, status)
+                self.assertEqual([item["model"] for item in sent], ["primary-model"])
+                async with self.sessions() as db:
+                    self.assertEqual(len((await db.execute(select(ProductInferenceRequest))).scalars().all()), 1)
+
     async def test_unsettled_and_failed_requests_keep_their_reservation(self):
         first = await self.admit("0")
         await first.close()
@@ -1000,6 +1145,7 @@ class BudgetAdmissionTests(unittest.IsolatedAsyncioTestCase):
         )
         for header, expected in (
             ("graph_model_steps", "graph_model_steps"),
+            ("prior_dispatch", "prior_dispatch"),
             ("provider_quota", "other"),
         ):
             with self.subTest(header=header):
@@ -1335,7 +1481,7 @@ class BudgetRequestGuardTests(unittest.IsolatedAsyncioTestCase):
 
     def capture(self, model="test"):
         activity = SimpleNamespace(scope=SimpleNamespace(surface="task", model=model),
-                                   acceptance_policy_verified=False, budget_verified=False)
+                                   acceptance_policy_verified=False, budget_verified=False, fallback=None)
         return SimpleNamespace(activity=activity, values={"model": model},
                                budget_digest=self.policy.digest, acceptance_policy_digest=None)
 
@@ -1398,6 +1544,65 @@ class BudgetRequestGuardTests(unittest.IsolatedAsyncioTestCase):
         for body in ({"max_output_tokens": 101}, {"num_retries": 1}, {"disable_fallbacks": False}):
             with self.subTest(body=body), self.assertRaises(InferenceAdmissionError):
                 self.service.validate_request(self.request(**body), self.capture())
+
+    async def test_non_text_denial_precedes_admission_and_keeps_other_denials_generic(self):
+        from temporalio.exceptions import ApplicationError
+
+        from taskonaut.product_continuation_errors import (
+            INFERENCE_NON_TEXT_INPUT_MESSAGE,
+            admission_error_type,
+            public_inference_message,
+        )
+        from taskonaut.product_inference_routes import _denied
+
+        self.service.slots.acquire = AsyncMock()
+        request = self.request(input=[{"role": "user", "content": [
+            {"type": "input_image", "image_url": "data:image/png;base64,c3ludGhldGlj"},
+        ]}])
+        with self.assertRaises(InferenceAdmissionError) as caught:
+            await self.service.admit(request, self.capture())
+        self.service.slots.acquire.assert_not_awaited()
+        denial = _denied(caught.exception)
+        self.assertEqual(denial.headers["x-taskonaut-inference-basis"], "non_text_input")
+
+        class Broker(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                return httpx.Response(409, headers=dict(denial.headers), request=request)
+
+        database = SimpleNamespace(settings=self.settings, product_inference=SimpleNamespace(
+            remote=True, proxy_request=lambda request, capture: request,
+        ))
+        scope = SimpleNamespace(turn_id="turn", session_id="session", actor_id="actor", model="test",
+                                surface="task", graph=None)
+        activity = InferenceActivity(database, scope, "split", logical_identity="split")
+        token = INFERENCE_ACTIVITY.set(activity)
+        try:
+            await InferenceUsageTransport(Broker(), require_admission=True).handle_async_request(
+                httpx.Request("POST", "https://example.invalid/responses", json={"model": "test"})
+            )
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
+        self.assertEqual(activity.admission_error.basis, "non_text_input")
+        error = ApplicationError("sanitized", type=admission_error_type(activity.admission_error.basis))
+        self.assertEqual(public_inference_message(error), INFERENCE_NON_TEXT_INPUT_MESSAGE)
+        with self.assertRaises(InferenceAdmissionError) as unrelated:
+            self.service.validate_request(self.request(max_output_tokens=101), self.capture())
+        self.assertEqual(unrelated.exception.basis, "other")
+
+    def test_qualification_only_non_text_denial_uses_same_basis(self):
+        from test_inference_acceptance import InferenceAcceptanceTests
+
+        policy = InferenceAcceptanceTests().policy(selection={"model": "test", "effort": None})
+        self.settings.inference_budget = None
+        self.settings.inference_acceptance = policy
+        capture = self.capture()
+        capture.budget_digest = None
+        capture.acceptance_policy_digest = policy.policy_digest
+        capture.values["created_at"] = datetime.now(UTC).isoformat()
+        request = self.request(input=[{"type": "input_image", "image_url": "data:image/png;base64,c3ludGhldGlj"}])
+        with self.assertRaises(InferenceAdmissionError) as caught:
+            self.service.validate_request(request, capture)
+        self.assertEqual(caught.exception.basis, "non_text_input")
 
     def test_route_without_a_tariff_is_refused(self):
         capture = self.capture()

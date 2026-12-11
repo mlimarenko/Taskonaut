@@ -3,7 +3,8 @@
 import asyncio
 import unittest
 import uuid
-from contextlib import ExitStack, asynccontextmanager
+from collections.abc import Callable
+from contextlib import ExitStack, aclosing, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -15,7 +16,7 @@ from temporalio import activity
 from temporalio.client import WorkflowExecutionStatus, WorkflowUpdateStage
 from temporalio.common import WorkflowIDReusePolicy
 from temporalio.contrib.pydantic import pydantic_data_converter
-from temporalio.contrib.workflow_streams import PollInput, PollResult
+from temporalio.contrib.workflow_streams import PollInput, PollResult, WorkflowStreamClient
 from temporalio.exceptions import (
     ApplicationError,
     ChildWorkflowError,
@@ -31,10 +32,11 @@ from taskonaut.agent_graph_contracts import (
     GraphReference,
     NodeResult,
 )
+from taskonaut.computer_keepalive import Keepalive
 from taskonaut.contracts import CompletedTurn, PreparedTurn, RunScope
 from taskonaut.graph_frontier import GraphFrontier, GraphTerminalReceipt
 from taskonaut.history_handoff import HistoryLimits
-from taskonaut.live_events import PUBLIC_TOPIC
+from taskonaut.live_events import PUBLIC_TOPIC, ResponseStart, publish_workflow_event
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.product_continuation_errors import (
     GRAPH_MODEL_STEPS_EXHAUSTED_TYPE,
@@ -636,15 +638,18 @@ class DagState:
 
 
 class VisitAgent:
-    """Native iterator stand-in; every child owns its own run and conversation."""
+    """Native iterator stand-in with a separate run and conversation per visit."""
 
-    def __init__(self):
+    def __init__(self, on_visit: Callable[[RunScope], None] | None = None):
         self.runs: list[int] = []
+        self.on_visit = on_visit
 
     @asynccontextmanager
     async def iter(self, prompt, *, deps=None, **kwargs):
         ordinal = deps.graph.visit
         self.runs.append(ordinal)
+        if self.on_visit is not None:
+            self.on_visit(deps)
         conversation = Conversation(conversation_id=deps.conversation_id)
         result = SimpleNamespace(
             output=NodeResult(outcome="done", summary=f"visit {ordinal}"),
@@ -665,21 +670,51 @@ class VisitAgent:
         yield Run()
 
 
+@activity.defn(name="taskonaut_product_drain_checkpoint_v1")
+async def unpaused(turn_id: str, boundary: str, observe_only: bool = False) -> DrainDecision:
+    return DrainDecision(generation=0, paused=False)
+
+
+@activity.defn(name="taskonaut_begin_graph_visit_v1")
+async def begin_visit(prepared: PreparedTurn) -> PreparedTurn:
+    return prepared
+
+
+@activity.defn(name="taskonaut_history_limits_v1")
+async def no_rollover() -> HistoryLimits:
+    return HistoryLimits(max_bytes=10**9, max_events=10**6)
+
+
+@activity.defn(name="taskonaut_keep_computer_alive_v1")
+async def no_computer(scope: RunScope) -> Keepalive:
+    return Keepalive(False)
+
+
+@activity.defn(name="taskonaut_graph_usage_v1")
+async def one_request(scope: RunScope, conversation: str) -> dict:
+    return {"requests": 1}
+
+
+@activity.defn(name="taskonaut_save_computer_v1")
+async def save_computer(turn_id: str, reference: dict | None) -> None:
+    return None
+
+
+@activity.defn(name="taskonaut_terminal_delivery_v1")
+async def terminal_delivery(turn_id: str) -> str | None:
+    return None
+
+
 class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
     async def test_ready_visits_run_as_distinct_children_and_settle_once(self):
         from test_connector_sandbox import _test_server_download_dir
 
         from taskonaut import runtime as runtime_module
-        from taskonaut.computer_keepalive import Keepalive
 
         turn_id = str(uuid.uuid4())
         state = DagState()
         agent = VisitAgent()
         runtime = SimpleNamespace(agent=agent, models={MODEL: object()})
-
-        @activity.defn(name="taskonaut_product_drain_checkpoint_v1")
-        async def drain(turn_id: str, boundary: str, observe_only: bool = False) -> DrainDecision:
-            return DrainDecision(generation=0, paused=False)
 
         @activity.defn(name="taskonaut_prepare_turn_v1")
         async def prepare(
@@ -697,18 +732,6 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(state.barrier.wait(), timeout=10)
             return prepared_for(turn_id, root_visit)
 
-        @activity.defn(name="taskonaut_begin_graph_visit_v1")
-        async def begin(prepared: PreparedTurn) -> PreparedTurn:
-            return prepared
-
-        @activity.defn(name="taskonaut_history_limits_v1")
-        async def limits() -> HistoryLimits:
-            return HistoryLimits(max_bytes=10**9, max_events=10**6)
-
-        @activity.defn(name="taskonaut_keep_computer_alive_v1")
-        async def keepalive(scope: RunScope) -> Keepalive:
-            return Keepalive(False)
-
         @activity.defn(name="taskonaut_graph_frontier_v1")
         async def frontier(turn_id: str) -> GraphFrontier:
             return state.frontier()
@@ -723,33 +746,21 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
             state.completed.append(scope.graph.visit)
             return False
 
-        @activity.defn(name="taskonaut_graph_usage_v1")
-        async def usage(scope: RunScope, conversation: str) -> dict:
-            return {"requests": 1}
-
         @activity.defn(name="taskonaut_save_answer_v1")
         async def save(answer: CompletedTurn) -> bool:
             state.answered.append(answer)
             return True
 
-        @activity.defn(name="taskonaut_save_computer_v1")
-        async def save_computer(turn_id: str, reference: dict | None) -> None:
-            return None
-
         @activity.defn(name="taskonaut_fail_turn_v1")
         async def fail(turn_id: str, message: str, diagnostics: dict | None = None) -> None:
             state.failed.append((turn_id, message))
-
-        @activity.defn(name="taskonaut_terminal_delivery_v1")
-        async def terminal_delivery(turn_id: str) -> str | None:
-            return None
 
         @activity.defn(name="taskonaut_preserve_failed_workspace_v1")
         async def preserve_failed_workspace(turn_id: str) -> None:
             return None
 
         activities = [
-            drain, prepare, begin, limits, keepalive, frontier, terminal, complete, usage,
+            unpaused, prepare, begin_visit, no_rollover, no_computer, frontier, terminal, complete, one_request,
             save, save_computer, fail, terminal_delivery, preserve_failed_workspace,
         ]
         # The workflow sandbox needs the conversation adapters resolved before
@@ -792,7 +803,6 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
         from test_connector_sandbox import _test_server_download_dir
 
         from taskonaut import runtime as runtime_module
-        from taskonaut.computer_keepalive import Keepalive
 
         turn_id = str(uuid.uuid4())
         state = DagState()
@@ -827,18 +837,6 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
                 both_started.set()
             return prepared_for(turn_id, root_visit)
 
-        @activity.defn(name="taskonaut_begin_graph_visit_v1")
-        async def begin(prepared: PreparedTurn) -> PreparedTurn:
-            return prepared
-
-        @activity.defn(name="taskonaut_history_limits_v1")
-        async def limits() -> HistoryLimits:
-            return HistoryLimits(max_bytes=10**9, max_events=10**6)
-
-        @activity.defn(name="taskonaut_keep_computer_alive_v1")
-        async def keepalive(scope: RunScope) -> Keepalive:
-            return Keepalive(False)
-
         @activity.defn(name="taskonaut_graph_frontier_v1")
         async def frontier(turn_id: str) -> GraphFrontier:
             return state.frontier()
@@ -855,26 +853,14 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
             state.completed.append(ordinal)
             return False
 
-        @activity.defn(name="taskonaut_graph_usage_v1")
-        async def usage(scope: RunScope, conversation: str) -> dict:
-            return {"requests": 1}
-
         @activity.defn(name="taskonaut_save_answer_v1")
         async def save(answer: CompletedTurn) -> bool:
             state.answered.append(answer)
             return True
 
-        @activity.defn(name="taskonaut_save_computer_v1")
-        async def save_computer(turn_id: str, reference: dict | None) -> None:
-            return None
-
         @activity.defn(name="taskonaut_fail_turn_v1")
         async def fail(turn_id: str, message: str, diagnostics: dict | None = None) -> None:
             state.failed.append((turn_id, message))
-
-        @activity.defn(name="taskonaut_terminal_delivery_v1")
-        async def terminal_delivery(turn_id: str) -> str | None:
-            return None
 
         @activity.defn(name="taskonaut_preserve_failed_workspace_v1")
         async def preserve_failed_workspace(turn_id: str) -> None:
@@ -882,8 +868,10 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
 
         ConversationTypeAdapter.rebuild()
         ModelMessagesTypeAdapter.rebuild()
-        activities = [drain, prepare, begin, limits, keepalive, frontier, terminal,
-                      complete, usage, save, save_computer, fail, terminal_delivery, preserve_failed_workspace]
+        activities = [
+            drain, prepare, begin_visit, no_rollover, no_computer, frontier, terminal,
+            complete, one_request, save, save_computer, fail, terminal_delivery, preserve_failed_workspace,
+        ]
         with patch.object(runtime_module, "_runtime", runtime):
             async with await WorkflowEnvironment.start_time_skipping(
                 data_converter=pydantic_data_converter,
@@ -935,10 +923,6 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
         terminal_started = asyncio.Event()
         release_terminal = asyncio.Event()
 
-        @activity.defn(name="taskonaut_product_drain_checkpoint_v1")
-        async def drain(turn_id: str, boundary: str, observe_only: bool = False) -> DrainDecision:
-            return DrainDecision(generation=0, paused=False)
-
         @activity.defn(name="taskonaut_prepare_turn_v1")
         async def prepare(
             turn_id: str, recover_workspace: bool = False,
@@ -958,29 +942,17 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
             await release_terminal.wait()
             return (receipt_for(turn_id, 1),)
 
-        @activity.defn(name="taskonaut_graph_usage_v1")
-        async def usage(scope: RunScope, conversation: str) -> dict:
-            return {"requests": 1}
-
         @activity.defn(name="taskonaut_save_answer_v1")
         async def save(answer: CompletedTurn) -> bool:
             state.answered.append(answer)
             return True
-
-        @activity.defn(name="taskonaut_save_computer_v1")
-        async def save_computer(turn_id: str, reference: dict | None) -> None:
-            return None
-
-        @activity.defn(name="taskonaut_terminal_delivery_v1")
-        async def terminal_delivery(turn_id: str) -> str | None:
-            return None
 
         @activity.defn(name="taskonaut_fail_turn_v1")
         async def fail(turn_id: str, message: str, diagnostics: dict | None = None) -> None:
             state.failed.append((turn_id, message))
 
         activities = [
-            drain, prepare, frontier, terminal, usage, save, save_computer,
+            unpaused, prepare, frontier, terminal, one_request, save, save_computer,
             terminal_delivery, fail,
         ]
         ConversationTypeAdapter.rebuild()
@@ -1017,3 +989,115 @@ class RootDagTemporalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(state.answered), 1)
         self.assertEqual(state.answered[0].scope.graph.visit, 1)
         self.assertEqual(state.failed, [])
+
+    async def test_serial_visits_keep_public_events_readable_before_terminal(self):
+        from test_connector_sandbox import _test_server_download_dir
+
+        from taskonaut import runtime as runtime_module
+
+        turn_id = str(uuid.uuid4())
+        visit_a_finished = asyncio.Event()
+        allow_visit_b = asyncio.Event()
+        visit_b_gated = asyncio.Event()
+        release_terminal = asyncio.Event()
+        prepared_visits: list[int] = []
+        answered: list[CompletedTurn] = []
+        failed: list[tuple] = []
+
+        agent = VisitAgent(lambda scope: publish_workflow_event(
+            ResponseStart(run_id=scope.turn_id, step=scope.graph.visit),
+        ))
+
+        @activity.defn(name="taskonaut_prepare_turn_v1")
+        async def prepare(
+            turn_id: str, recover_workspace: bool = False,
+            invocation_id: str | None = None, root_visit: int | None = None,
+            caller_workflow_id: str | None = None, require_caller_binding: bool = False,
+        ) -> PreparedTurn:
+            ordinal = len(prepared_visits) + 1
+            prepared_visits.append(ordinal)
+            if ordinal == 2:
+                await allow_visit_b.wait()
+            return prepared_for(turn_id, ordinal)
+
+        @activity.defn(name="taskonaut_graph_frontier_v1")
+        async def frontier(turn_id: str) -> GraphFrontier:
+            return GraphFrontier(ready_visits=(), status="serial")
+
+        @activity.defn(name="taskonaut_complete_graph_visit_v1")
+        async def complete(scope: RunScope, output: NodeResult, conversation: str) -> bool:
+            if scope.graph.visit == 1:
+                visit_a_finished.set()
+                return False
+            visit_b_gated.set()
+            await release_terminal.wait()
+            return True
+
+        @activity.defn(name="taskonaut_save_answer_v1")
+        async def save(answer: CompletedTurn) -> bool:
+            answered.append(answer)
+            return True
+
+        @activity.defn(name="taskonaut_fail_turn_v1")
+        async def fail(turn_id: str, message: str, diagnostics: dict | None = None) -> None:
+            failed.append((turn_id, message))
+
+        activities = [
+            unpaused, prepare, begin_visit, no_rollover, no_computer, frontier, complete, one_request,
+            save, save_computer, terminal_delivery, fail,
+        ]
+        ConversationTypeAdapter.rebuild()
+        ModelMessagesTypeAdapter.rebuild()
+        runtime = SimpleNamespace(agent=agent, models={MODEL: object()})
+
+        with patch.object(runtime_module, "_runtime", runtime):
+            async with await WorkflowEnvironment.start_time_skipping(
+                data_converter=pydantic_data_converter,
+                download_dest_dir=_test_server_download_dir(),
+            ) as env:
+                queue = f"serial-stream-{uuid.uuid4()}"
+                async with Worker(
+                    env.client, task_queue=queue, workflows=[TurnWorkflow],
+                    activities=activities,
+                ):
+                    parent = await env.client.start_workflow(
+                        TurnWorkflow.run, turn_id, id=TurnWorkflow.turn_workflow_id(turn_id),
+                        task_queue=queue, execution_timeout=timedelta(seconds=30),
+                    )
+                    await asyncio.wait_for(visit_a_finished.wait(), 10)
+                    stream = WorkflowStreamClient(parent, client=env.client)
+
+                    async def next_frame(offset: int):
+                        async with aclosing(stream.subscribe(
+                            [PUBLIC_TOPIC], from_offset=offset, result_type=ResponseStart,
+                        )) as events:
+                            return await asyncio.wait_for(anext(events), 10)
+
+                    # A has left its agent context, and B has not started yet.
+                    item_a = await next_frame(0)
+                    self.assertEqual((item_a.offset, item_a.data.step), (0, 1))
+
+                    allow_visit_b.set()
+                    await asyncio.wait_for(visit_b_gated.wait(), 10)
+                    item_b = await next_frame(item_a.offset + 1)
+                    self.assertEqual((item_b.offset, item_b.data.step), (1, 2))
+                    self.assertEqual((item_a.data.run_id, item_b.data.run_id), (turn_id, turn_id))
+
+                    parked = await asyncio.wait_for(parent.start_update(
+                        "__temporal_workflow_stream_poll",
+                        PollInput(topics=[PUBLIC_TOPIC], from_offset=item_b.offset + 1),
+                        wait_for_stage=WorkflowUpdateStage.ACCEPTED,
+                        result_type=PollResult,
+                    ), 10)
+                    release_terminal.set()
+                    result = await asyncio.wait_for(parent.result(), 10)
+                    batch = await asyncio.wait_for(parked.result(), 10)
+
+        self.assertEqual(result, {"turn_id": turn_id, "status": "completed"})
+        self.assertEqual(batch.items, [])
+        self.assertFalse(batch.more_ready)
+        self.assertEqual(prepared_visits, [1, 2])
+        self.assertEqual(agent.runs, [1, 2])
+        self.assertEqual(len(answered), 1)
+        self.assertEqual(answered[0].scope.graph.visit, 2)
+        self.assertEqual(failed, [])

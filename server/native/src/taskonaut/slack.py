@@ -25,6 +25,7 @@ from sqlalchemy.exc import IntegrityError
 from .acceptance_evidence import delivery_artifact_bytes
 from .contracts import NewMessage
 from .failure_report import FailureReport
+from .links import session_url
 from .models import (
     STANDALONE_SLACK_INSTANCE,
     Delivery,
@@ -39,7 +40,7 @@ from .models import (
 from .slack_commands import SlackCommand
 from .slack_control import control_turn
 from .slack_file_delivery import SlackFileDelivery
-from .slack_messages import navigation_action, pr_cards, saved_message, session_url, thread_message
+from .slack_messages import navigation_action, pr_cards, saved_message, thread_message
 
 if TYPE_CHECKING:
     from .runtime import Runtime

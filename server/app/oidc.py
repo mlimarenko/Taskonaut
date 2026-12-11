@@ -15,6 +15,8 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .authentication import _native_enabled, current_policy, policy_in, source_user_enabled
+from .db import database
 from .file_links import valid_file_return_path
 from .security import Throttle, digest
 
@@ -238,14 +240,51 @@ class OIDCSignIn:
     def state_hash(self, state):
         return digest(self.security.oidc_policy() + '\0' + state)
 
+    def _store_login(self, state, browser, nonce, verifier, return_to, client):
+        with self.store.connect() as conn:
+            conn.begin_write()
+            if not policy_in(conn).permits('oidc'):
+                raise HTTPException(409, 'Organization sign-in is not configured.')
+            conn.execute('DELETE FROM login_states WHERE expires<?', (time.time(),))
+            conn.execute('DELETE FROM login_states WHERE client=? AND state_hash NOT IN '
+                         '(SELECT state_hash FROM login_states WHERE client=? ORDER BY expires DESC LIMIT 4)', (client, client))
+            conn.execute('INSERT INTO login_states(state_hash, browser_hash, nonce, verifier, return_path, expires, client) '
+                         'VALUES(?,?,?,?,?,?,?)', (self.state_hash(state), digest(browser), nonce, verifier, return_to, time.time() + 600, client))
+
+    def _consume_login(self, state, browser):
+        with self.store.connect() as conn:
+            conn.begin_write()
+            policy = policy_in(conn)
+            if not self.settings.oidc_enabled() or not policy.permits('oidc'):
+                raise HTTPException(409, 'Organization sign-in is not configured.')
+            row = conn.execute('DELETE FROM login_states WHERE state_hash=? AND browser_hash=? AND expires>? RETURNING *',
+                               (self.state_hash(state), digest(browser), time.time())).fetchone()
+        return policy, row
+
+    def _enroll_login(self, identity, policy):
+        with self.store.connect() as conn:
+            conn.begin_write()
+            current = policy_in(conn)
+            if current != policy or not current.permits('oidc'):
+                return None
+            role = self.security.organization_role(identity['email'], connection=conn)
+            actor = self.store.external_actor_in(conn, identity)
+            if actor:
+                user = conn.execute('SELECT * FROM users WHERE id=?', (actor,)).fetchone()
+                if not user or not source_user_enabled(user) or not _native_enabled(conn, self.settings.taskonaut_native_schema, actor):
+                    return None
+            actor = self.store.identity_in(conn, {'method': 'oidc', 'identity': identity, 'role': role})
+            if not _native_enabled(conn, self.settings.taskonaut_native_schema, actor):
+                raise ValueError('The account is disabled.')
+        return role
+
     def routes(self):
         router = APIRouter()
 
         @router.post('/api/auth/oidc/start', operation_id='startOidcSignIn')
         async def start(body: SignInStart, request: Request, response: Response) -> SignInRedirect:
             self.security.check_origin(request)
-            from .authentication import current_policy, policy_in
-            if not self.settings.oidc_enabled() or not current_policy(self.store).permits('oidc'):
+            if not self.settings.oidc_enabled() or not (await database(current_policy, self.store)).permits('oidc'):
                 raise HTTPException(409, 'Organization sign-in is not configured.')
             client = self.security.client_key(request)
             if self.attempts.blocked(client):
@@ -258,15 +297,7 @@ class OIDCSignIn:
             state, browser, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(4))
             allowed = re.fullmatch(r"/#(?:tasks|connections|runtime|spend|users|run=[a-f0-9]{32}(?:&credential=[a-f0-9]{32}&generation=(?:0|[1-9][0-9]{0,14}))?)", body.return_to)
             return_to = body.return_to if body.return_to == '/' or allowed or valid_file_return_path(body.return_to) else '/'
-            with self.store.connect() as conn:
-                conn.begin_write()
-                if not policy_in(conn).permits('oidc'):
-                    raise HTTPException(409, 'Organization sign-in is not configured.')
-                conn.execute('DELETE FROM login_states WHERE expires<?', (time.time(),))
-                conn.execute('DELETE FROM login_states WHERE client=? AND state_hash NOT IN '
-                             '(SELECT state_hash FROM login_states WHERE client=? ORDER BY expires DESC LIMIT 4)', (client, client))
-                conn.execute('INSERT INTO login_states(state_hash, browser_hash, nonce, verifier, return_path, expires, client) '
-                             'VALUES(?,?,?,?,?,?,?)', (self.state_hash(state), digest(browser), nonce, verifier, return_to, time.time() + 600, client))
+            await database(self._store_login, state, browser, nonce, verifier, return_to, client)
             challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
             params = {'client_id': self.settings.oidc_client_id, 'redirect_uri': self.callback,
                       'response_type': 'code', 'scope': 'openid email profile', 'state': state,
@@ -277,39 +308,21 @@ class OIDCSignIn:
 
         @router.get('/auth/oidc/callback')
         async def callback(request: Request, state: str = '', code: str = '', error: str = ''):
-            from .authentication import _native_enabled, policy_in, source_user_enabled
             if len(state) > 200 or len(code) > 4096 or len(error) > 256:
                 raise HTTPException(400, 'Invalid sign-in request.')
             browser = request.cookies.get(COOKIE, '')
-            with self.store.connect() as conn:
-                conn.begin_write()
-                policy = policy_in(conn)
-                if not self.settings.oidc_enabled() or not policy.permits('oidc'):
-                    raise HTTPException(409, 'Organization sign-in is not configured.')
-                row = conn.execute('DELETE FROM login_states WHERE state_hash=? AND browser_hash=? AND expires>? RETURNING *',
-                                   (self.state_hash(state), digest(browser), time.time())).fetchone()
+            policy, row = await database(self._consume_login, state, browser)
             response = RedirectResponse('/?signin=failed', status_code=303)
             response.delete_cookie(COOKIE, path='/auth/oidc')
             if not row or not browser or error or not code:
                 return response
             try:
                 identity = await self.exchange(code, row['verifier'], row['nonce'])
-                with self.store.connect() as conn:
-                    conn.begin_write()
-                    current = policy_in(conn)
-                    if current != policy or not current.permits('oidc'):
-                        return response
-                    role = self.security.organization_role(identity['email'], connection=conn)
-                    actor = self.store.external_actor_in(conn, identity)
-                    if actor:
-                        user = conn.execute('SELECT * FROM users WHERE id=?', (actor,)).fetchone()
-                        if not user or not source_user_enabled(user) or not _native_enabled(conn, self.settings.taskonaut_native_schema, actor):
-                            return response
-                    actor = self.store.identity_in(conn, {'method': 'oidc', 'identity': identity, 'role': role})
-                    if not _native_enabled(conn, self.settings.taskonaut_native_schema, actor):
-                        raise ValueError('The account is disabled.')
+                role = await database(self._enroll_login, identity, policy)
             except (httpx.HTTPError, jwt.PyJWTError, ValueError, KeyError, TypeError):
                 # Provider errors and identity collisions disclose no claims, tokens or codes.
+                return response
+            if role is None:
                 return response
             response = RedirectResponse(row['return_path'], status_code=303)
             response.delete_cookie(COOKIE, path='/auth/oidc')

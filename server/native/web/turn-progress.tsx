@@ -40,6 +40,7 @@ export function ModelEvidence({ turn }: { turn: Turn }) {
 }
 function statusLabel(status: string) {
   const labels: Record<string, string> = {
+    resumed: t("usage.resumed"),
     running: t("workspace.statusWorking"), starting: t("workspace.statusStarting"), completed: t("workspace.statusCompleted"), failed: t("workspace.statusFailed"), interrupted: t("workspace.statusInterrupted"), stopped: t("workspace.statusStopped"), stopping: t("workspace.progressStopping"), waiting: t("workspace.statusWaiting"), queued: t("workspace.statusQueued"), saving: t("workspace.progressSaving"), idle: t("workspace.statusIdle"),
   }
   return labels[status] ?? t("goals.workUnknown")

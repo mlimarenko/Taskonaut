@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING
 from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 
+from .links import session_url
 from .models import STANDALONE_SLACK_INSTANCE, Delivery, Event, SlackThread, Turn, new_id, now
-from .slack_messages import session_url, thread_message
+from .slack_messages import thread_message
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession

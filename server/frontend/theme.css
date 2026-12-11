@@ -81,7 +81,6 @@
   --ui-message-border: #35445a;
   --ui-focus-border: #8fb2ff;
   --ui-focus-ring: #8fb2ff40;
-  --ui-home-editor-border: #4e617c;
   --ui-backdrop: #151b25;
   --ui-prompt-muted: #a7b5c9;
   --ui-code-foreground: #e0e0e4;
@@ -130,7 +129,6 @@ html[data-theme="light"] {
   --ui-message-border: #e0e6ef;
   --ui-focus-border: #315bcb;
   --ui-focus-ring: #315bcb33;
-  --ui-home-editor-border: #c6d0df;
   --ui-backdrop: #f7f9fc;
   --ui-prompt-muted: var(--ui-muted);
   --ui-code-foreground: var(--ui-foreground);
@@ -199,6 +197,13 @@ html:is([data-brand-accent="teal"], [data-brand-accent="plum"]) {
   --pui-danger: var(--ui-danger);
   --pui-radius: var(--ui-radius-field);
   --pui-panel-radius: var(--ui-radius-surface);
+}
+
+/* Table headers and row dividers give lists structure without a second frame. */
+.pui-data-table__region {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 /* Solid surfaces are the baseline for browsers without backdrop filtering. */

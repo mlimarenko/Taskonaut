@@ -51,6 +51,7 @@ function state(overrides: Partial<ReturnType<typeof useAgentGraphSelection>> = {
     effortSupported: true,
     overrideSelectable: false,
     ready: false,
+    processState: "selecting",
     choose: () => {},
     chooseModel: () => {},
     admission: () => { throw new Error("not ready") },
@@ -69,4 +70,16 @@ test("a hidden browser draft blocks send and offers clearing the local override"
   assert.equal(renderToStaticMarkup(
     <AgentGraphSelectionNotice state={state({ overrideSelectable: true, ready: true })} />,
   ), "")
+})
+
+test("an unavailable pin explains how to start new work instead of offering a retry", () => {
+  setLocale("en")
+  const markup = renderToStaticMarkup(<AgentGraphSelectionNotice admin state={state({
+    processState: "unavailable-pin",
+    publication: undefined,
+    choices: [],
+  })} />)
+  assert.match(markup, /role="alert"/)
+  assert.match(markup, /Start a new chat for new tasks/)
+  assert.doesNotMatch(markup, /<(?:button|a)\b/)
 })

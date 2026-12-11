@@ -16,6 +16,8 @@ import { ProductListEmpty, ProductRecordTable, ProductStatus } from "./product-l
 import { useI18n, formatNumber } from "./i18n"
 import { ApiError } from "./api"
 import { GraphNodeFields } from "./agent-graph-fields"
+import { usePendingFieldReport } from "./agent-graph-pending-fields"
+import { GraphNumberField } from "./graph-number-field"
 import { GraphStepSettings } from "./agent-graph-step-settings"
 import { NodeDataPanel, NodeTransitionsPanel } from "./agent-graph-node-wiring"
 import { unconfiguredNodeOutcomes } from "./agent-graph-node-wiring-model"
@@ -26,8 +28,8 @@ import type { GraphEventChoices } from "./agent-graph-inputs-model"
 import { ResultContractFields } from "./agent-graph-result-fields"
 import { createGraphNode, graphIdentifierPattern, nodeKindLabelKeys, supportedGraphNodeKinds } from "./agent-graph-fields-model"
 import {
-  describeNodeRemoval, nodeRemovalBlock, rebaseGraph, removeGraphNodeWithSnapshot, resolveValidationDisplay,
-  templateDraft, undoNodeRemoval, uneditableNumberPaths, type DeletedNodeSnapshot, type ValidationRecord,
+  blankWaitReasonNodeId, copyGraphDraft, describeNodeRemoval, nodeRemovalBlock, rebaseGraph, removeGraphNodeWithSnapshot, resolveValidationDisplay,
+  templateDraft, undoNodeRemoval, uneditableNumberPaths, waitReasonFieldId, type DeletedNodeSnapshot, type ValidationRecord,
 } from "./agent-graph-editor-state"
 import { clearGraphEditorDraft, readGraphEditorDraft, writeGraphEditorDraft } from "./agent-graph-editor-draft"
 import { agentModelOptions, defaultAgentModel } from "./model-selection"
@@ -47,11 +49,6 @@ function emptyGraph(model: string): AgentGraphDefinitionOutput {
     edges: first.outcomes.map(on_outcome => ({ id: newEdgeId(), source_node_id: first.id, on_outcome, target_node_id: null })),
     limits: { ...graphLimits }, allow_entry_override: false, require_youtrack_issue: false, result_contract: null, system_policy: "native-v1",
     entries: [], artifact_outputs: [], needs: [], parameters: [], starters: [], internal: false, retired: false }
-}
-
-function NumberField({ label, value, max, onChange }: { label: string; value: number; max: number; onChange: (value: number) => void }) {
-  const id = useId()
-  return <div className="ns-field"><Label htmlFor={id}>{label}</Label><Input id={id} type="number" required min={1} max={max} value={value} onChange={event => onChange(Number(event.target.value))} /></div>
 }
 
 function GraphRouteHeading({ title, headingRef }: {
@@ -200,14 +197,7 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
   const copyRow = (row: GraphLibraryRow) => {
     let created = ""
     void mutation.run(async () => {
-      const taken = new Set(allRows.map(item => item.id))
-      let copyId = `${row.id}-copy`.slice(0, 64)
-      let suffix = 2
-      while (taken.has(copyId)) {
-        const tail = `-${suffix++}`
-        copyId = `${`${row.id}-copy`.slice(0, 64 - tail.length)}${tail}`
-      }
-      const definition = { ...structuredClone(row.definition), id: copyId, name: `${row.name} (${t("graphs.copySuffix")})` }
+      const definition = copyGraphDraft(row.definition, t("graphs.copySuffix"))
       const draft = (await createAgentGraph({ body: { expected_version: 0, definition } })).data
       created = draft.definition.id
     }, () => { catalog.refresh(); navigate(`agent-graphs/${created}`) })
@@ -272,7 +262,7 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
               <Button variant="ghost" size="icon-sm" aria-label={t("graphs.copyProcess")} title={t("graphs.copyProcess")} disabled={mutation.busy} onClick={() => copyRow(row)}><Copy /></Button>
               {row.publishedRevision == null && <Button variant="ghost" size="icon-sm" className="agent-graph-publish-action" aria-label={t("graphs.publishDraft")} title={t("graphs.publishDraft")} disabled={mutation.busy} onClick={() => publishRow(row)}><Upload /></Button>}
               {row.publishedRevision != null && <Button variant="ghost" size="icon-sm" aria-label={row.isDefault ? t("graphs.optionDefault") : t("graphs.makeDefault")} title={row.isDefault ? t("graphs.optionDefault") : t("graphs.makeDefault")} aria-pressed={row.isDefault} disabled={mutation.busy || row.isDefault} onClick={() => makeDefault(row)}><Star size={16} fill={row.isDefault ? "currentColor" : "none"} /></Button>}
-              <Button variant="outline" size="sm" className="agent-graph-edit-action" aria-label={row.publishedRevision != null ? t("graphs.editDraft") : t("graphs.edit")} title={row.publishedRevision != null ? t("graphs.editDraft") : t("graphs.edit")} onClick={() => navigate(`agent-graphs/${row.id}`)}><Pencil /><span className="agent-graph-action-label">{row.publishedRevision != null ? t("graphs.editDraft") : t("graphs.edit")}</span></Button>
+              <Button variant="ghost" size="sm" className="agent-graph-edit-action" aria-label={row.publishedRevision != null ? t("graphs.editDraft") : t("graphs.edit")} title={row.publishedRevision != null ? t("graphs.editDraft") : t("graphs.edit")} onClick={() => navigate(`agent-graphs/${row.id}`)}><Pencil /><span className="agent-graph-action-label">{row.publishedRevision != null ? t("graphs.editDraft") : t("graphs.edit")}</span></Button>
             </div>
           </TableCell>
         </TableRow>
@@ -302,6 +292,8 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   const [selected, setSelected] = useState(restored?.selected && definition.nodes.some(item => item.id === restored.selected) ? restored.selected : definition.entry_node_id)
   const [fieldRevision, setFieldRevision] = useState(0)
   const [pendingField, setPendingField] = useState<{ id: string | null } | null>(null)
+  const [pendingLimitField, setPendingLimitField] = useState<{ id: string | null } | null>(null)
+  const { report: reportLimitPending } = usePendingFieldReport((pending, id) => setPendingLimitField(pending ? { id } : null))
   const [validation, setValidation] = useState<ValidationRecord>({ status: "idle" })
   const [rebase, setRebase] = useState<{ latest: GraphDraft; definition: AgentGraphDefinitionOutput; conflicts: string[] } | null>(null)
   const [template, setTemplate] = useState<GraphPublication | null>(null)
@@ -333,7 +325,7 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   const [discardAction, setDiscardAction] = useState<"leave" | "reload" | null>(null)
   const [confirmAction, setConfirmAction] = useState<"publish" | "retire" | null>(null)
   const mutation = useMutation()
-  const pendingFields = pendingField !== null
+  const pendingFields = pendingField !== null || pendingLimitField !== null
   const dirty = pendingFields || JSON.stringify(definition) !== JSON.stringify(baseline)
   const needsSave = version === 0 || dirty
   const conflict = mutation.reason instanceof ApiError && mutation.reason.status === 409
@@ -342,8 +334,10 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   const modelsAvailable = !modelsLoading && !modelsError && models.length > 0
   const agentModelsAvailable = modelsAvailable && agentModelOptions(models).length > 0
   const missingModels = definition.nodes.flatMap(node => {
-    const alias = node.kind === "agent" ? node.selection.model : undefined
-    return alias && !models.some(model => model.alias === alias && model.protocol !== "decisions") ? [alias] : []
+    if (node.kind !== "agent") return []
+    return [node.selection.model, node.fallback_model].flatMap(alias =>
+      alias && !models.some(model => model.alias === alias && model.protocol !== "decisions") ? [alias] : [],
+    )
   })
   // Only agent steps consume model routes. A condition, wait, workspace or
   // deterministic process stays editable and publishable while the catalog is down.
@@ -389,6 +383,11 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
     requestFocus({ edge: routeKey })
   }
   const openPendingField = () => {
+    if (!pendingField && pendingLimitField) {
+      setScope("graph"); setPane("inspector")
+      requestFocus(pendingLimitField.id ? { field: pendingLimitField.id } : "stage")
+      return
+    }
     setScope("block"); setBlockTab("settings"); setPane("inspector")
     requestFocus(pendingField?.id ? { field: pendingField.id } : "block")
   }
@@ -512,12 +511,22 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
     setAction("validate")
     setNotice(null)
     setValidation({ status: "running", source, previousPassedSource })
+    const request = () => validateAgentGraph({ body: definition })
     void mutation.run(async () => {
       try {
-        result = (await validateAgentGraph({ body: definition })).data
+        result = (await request()).data
       } catch (error) {
-        setValidation({ status: "failed", source, previousPassedSource })
-        throw error
+        // Validation is read-equivalent: the server neither saves, publishes nor
+        // runs it. A same-actor session rotation may retry this one request with
+        // the refreshed credential; writes are never replayed.
+        if (!(error instanceof ApiError && error.sessionRefreshed)) {
+          setValidation({ status: "failed", source, previousPassedSource })
+          throw error
+        }
+        try { result = (await request()).data } catch (retry) {
+          setValidation({ status: "failed", source, previousPassedSource })
+          throw retry
+        }
       }
     }, () => setValidation({ status: "passed", source, limit: result.installation_model_steps }))
   }
@@ -693,6 +702,12 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
     <form id={formId} ref={form} className="agent-graph-workbench" data-pane={pane} onSubmit={event => {
       event.preventDefault()
       if (pendingFields || mutation.busy || rebase || uneditable.length > 0) return
+      const blankReason = blankWaitReasonNodeId(definition.nodes)
+      if (blankReason) {
+        setSelected(blankReason); setScope("block"); setBlockTab("settings"); setPane("inspector")
+        requestFocus({ field: waitReasonFieldId(blankReason) })
+        return
+      }
       const submitter = (event.nativeEvent as SubmitEvent).submitter
       if (submitter instanceof HTMLButtonElement && submitter.value === "save") { if (!conflict) save(); return }
       // Implicit submission and the validate action never write the draft.
@@ -853,12 +868,12 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
             <summary>{t("editor.limitsPanel")}</summary>
             <div className="agent-graph-panel-body">
               <fieldset disabled={locked} className="agent-graph-fields"><legend>{t("graphs.wholeRunLimits")}</legend><p>{t("editor.boundsHelp")}</p><div className="agent-graph-form-grid">
-                <NumberField label={t("graphs.totalVisits")} value={definition.limits.visits} max={256} onChange={visits => setDefinition({ ...definition, limits: { ...definition.limits, visits } })} />
-                <NumberField label={t("graphs.transitions")} value={definition.limits.transitions} max={256} onChange={transitions => setDefinition({ ...definition, limits: { ...definition.limits, transitions } })} />
-                <NumberField label={t("graphs.modelSteps")} value={definition.limits.model_steps} max={1024} onChange={model_steps => setDefinition({ ...definition, limits: { ...definition.limits, model_steps } })} />
-                <NumberField label={t("graphs.physicalInference")} value={definition.limits.inference_requests} max={1024} onChange={inference_requests => setDefinition({ ...definition, limits: { ...definition.limits, inference_requests } })} />
-                <NumberField label={t("graphs.toolCalls")} value={definition.limits.tool_calls} max={4096} onChange={tool_calls => setDefinition({ ...definition, limits: { ...definition.limits, tool_calls } })} />
-                <NumberField label={t("graphs.deadlineSeconds")} value={definition.limits.deadline_seconds} max={86400} onChange={deadline_seconds => setDefinition({ ...definition, limits: { ...definition.limits, deadline_seconds } })} />
+                <GraphNumberField report={reportLimitPending} label={t("graphs.totalVisits")} value={definition.limits.visits} max={256} onChange={visits => setDefinition({ ...definition, limits: { ...definition.limits, visits } })} />
+                <GraphNumberField report={reportLimitPending} label={t("graphs.transitions")} value={definition.limits.transitions} max={256} onChange={transitions => setDefinition({ ...definition, limits: { ...definition.limits, transitions } })} />
+                <GraphNumberField report={reportLimitPending} label={t("graphs.modelSteps")} value={definition.limits.model_steps} max={1024} onChange={model_steps => setDefinition({ ...definition, limits: { ...definition.limits, model_steps } })} />
+                <GraphNumberField report={reportLimitPending} label={t("graphs.physicalInference")} value={definition.limits.inference_requests} max={1024} onChange={inference_requests => setDefinition({ ...definition, limits: { ...definition.limits, inference_requests } })} />
+                <GraphNumberField report={reportLimitPending} label={t("graphs.toolCalls")} value={definition.limits.tool_calls} max={4096} onChange={tool_calls => setDefinition({ ...definition, limits: { ...definition.limits, tool_calls } })} />
+                <GraphNumberField report={reportLimitPending} label={t("graphs.deadlineSeconds")} value={definition.limits.deadline_seconds} max={86400} onChange={deadline_seconds => setDefinition({ ...definition, limits: { ...definition.limits, deadline_seconds } })} />
               </div></fieldset>
               <fieldset disabled={locked} className="agent-graph-result-contract">
                 <ResultContractFields

@@ -29,6 +29,17 @@ export function defaultAgentModel(models: readonly ModelDescriptor[]): string {
   return agentModelOptions(models)[0]?.alias ?? ""
 }
 
+/** A reserve route offers the same callable agent routes, never the current primary. */
+export function fallbackModelOptions(models: readonly ModelDescriptor[], primary: string): ModelDescriptor[] {
+  return agentModelOptions(models).filter(model => model.alias !== primary)
+}
+
+function AgentModelOption({ model }: { model: ModelDescriptor }) {
+  return <SelectItem value={model.alias}>
+    <span className="model-selection-option"><span>{model.label}</span><small>{model.provider} · {model.model_id}</small></span>
+  </SelectItem>
+}
+
 export function ModelSelectionControl({ models, value, onChange, disabled = false, compact = false, label }: {
   models: readonly ModelDescriptor[]
   value: ModelSelectionInput
@@ -55,9 +66,7 @@ export function ModelSelectionControl({ models, value, onChange, disabled = fals
         <SelectTrigger id={`${id}-model`} aria-label={label} aria-invalid={!available}>
           <SelectValue placeholder={t('chat.chooseModel')}>{selected ? selected.label : t('chat.modelUnavailable')}</SelectValue>
         </SelectTrigger>
-        <SelectContent>{agentModels.map(model => <SelectItem value={model.alias} key={model.alias}>
-          <span className="model-selection-option"><span>{model.label}</span><small>{model.provider} · {model.model_id}</small></span>
-        </SelectItem>)}</SelectContent>
+        <SelectContent>{agentModels.map(model => <AgentModelOption model={model} key={model.alias} />)}</SelectContent>
       </Select>
     </div>
     {efforts.length > 0 || effort !== null ? <div className="model-selection-field">
@@ -81,6 +90,57 @@ export function ModelSelectionControl({ models, value, onChange, disabled = fals
       ? t('chat.modelUnavailableError')
       : t('chat.effortUnavailableError')}</p> : null}
   </div>
+}
+
+/**
+ * The optional reserve route for one agent step. It offers the same callable
+ * agent routes as the primary picker less the current primary, keeps a saved
+ * alias visible when it is missing or no longer offered, and never carries a
+ * reasoning effort because the reserve route always uses the provider default.
+ */
+export function FallbackModelControl({ models, primary, value, onChange }: {
+  models: readonly ModelDescriptor[]
+  primary: string
+  value: string | null
+  onChange: (value: string | null) => void
+}) {
+  const { t } = useI18n()
+  const id = useId()
+  const noReserve = "no reserve"
+  const label = t('graphFields.fallback')
+  const options = fallbackModelOptions(models, primary)
+  const selected = value === null ? undefined : models.find(model => model.alias === value)
+  const duplicate = value !== null && value === primary
+  // A hidden saved Responses route stays valid; only a missing or decision-only
+  // route cannot serve a reserve attempt.
+  const unavailable = value !== null && !duplicate && (selected === undefined || selected.protocol !== "responses")
+  const unavailableLabel = t('graphFields.fallbackUnavailable', { alias: selected?.label ?? value ?? "" })
+  const selectedLabel = value === null ? t('graphFields.fallbackNone')
+    : duplicate ? t('graphFields.fallbackDuplicateValue', { alias: value })
+      : unavailable ? unavailableLabel
+        : selected?.label ?? value
+  return <>
+    <div className="model-selection model-selection-compact">
+      <div className="model-selection-field">
+        <Label htmlFor={`${id}-fallback`}>{label}</Label>
+        <Select value={value ?? noReserve} onValueChange={next => onChange(next === noReserve ? null : next)}>
+          <SelectTrigger id={`${id}-fallback`} aria-label={label} aria-invalid={duplicate || unavailable}
+            aria-describedby={value === null ? undefined : `${id}-hint${duplicate || unavailable ? ` ${id}-error` : ""}`}>
+            <SelectValue placeholder={t('graphFields.fallbackNone')}>{selectedLabel}</SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={noReserve}>{t('graphFields.fallbackNone')}</SelectItem>
+            {duplicate && <SelectItem value={value}>{t('graphFields.fallbackDuplicateValue', { alias: value })}</SelectItem>}
+            {unavailable && <SelectItem value={value}>{unavailableLabel}</SelectItem>}
+            {options.map(model => <AgentModelOption model={model} key={model.alias} />)}
+          </SelectContent>
+        </Select>
+      </div>
+    </div>
+    {value !== null && <p id={`${id}-hint`} className="ns-muted">{t('graphFields.fallbackHelp')}</p>}
+    {duplicate && <p id={`${id}-error`} className="error" role="alert">{t('graphFields.fallbackDuplicate')}</p>}
+    {unavailable && <p id={`${id}-error`} className="error" role="alert">{t('graphFields.fallbackUnavailableError', { alias: selected?.label ?? value ?? "" })}</p>}
+  </>
 }
 
 /**

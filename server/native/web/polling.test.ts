@@ -1,0 +1,129 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import { ApiError, resetAuthority, send, setAuthority } from "./api"
+import { definitiveReadDenial } from "./conversation-read-state"
+import { pollPullRequestStatuses, pollVisible } from "./polling"
+
+test("PR polling pauses on an unrecovered denial and resumes on a proven rotation", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const previousWindow = globalThis.window, previousDocument = globalThis.document, previousFetch = globalThis.fetch
+  const window = new EventTarget(), document = Object.assign(new EventTarget(), { hidden: false })
+  Object.assign(globalThis, { window, document })
+  let requests = 0, clears = 0, accepted = "old", deny = true
+  setAuthority({ csrf: "old", user: { id: "actor", role: "member", individual: true } })
+  globalThis.fetch = async (input, init) => {
+    if (input === "/api/me") return Response.json({ csrf: accepted, user: { id: "actor", role: "member", individual: true } })
+    requests++
+    return Response.json({}, { status: deny || new Headers(init?.headers).get("X-Taskonaut-CSRF") !== accepted ? 403 : 200 })
+  }
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve))
+  const stop = pollPullRequestStatuses(signal => send("/api/pull-requests/statuses", { method: "POST", signal }), () => { clears++ })
+  try {
+    await settle()
+    assert.equal(requests, 1)
+    assert.equal(clears, 1)
+    t.mock.timers.tick(60000)
+    document.dispatchEvent(new Event("visibilitychange"))
+    await settle()
+    assert.equal(requests, 1)
+
+    accepted = "rotated"
+    await assert.rejects(send("/api/other", { method: "POST" }), (error: unknown) => error instanceof ApiError && error.sessionRefreshed)
+    assert.equal(requests, 2, "the failed request is not replayed")
+    deny = false
+    t.mock.timers.tick(19999)
+    assert.equal(requests, 2)
+    t.mock.timers.tick(1)
+    await settle()
+    assert.equal(requests, 3)
+    t.mock.timers.tick(20000)
+    await settle()
+    assert.equal(requests, 4)
+  } finally {
+    stop()
+    resetAuthority()
+    Object.assign(globalThis, { window: previousWindow, document: previousDocument, fetch: previousFetch })
+  }
+})
+
+test("refreshed and transient failures clear state and retain cadence; obsolete responses cannot clear", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const previousWindow = globalThis.window, previousDocument = globalThis.document
+  const window = new EventTarget(), document = Object.assign(new EventTarget(), { hidden: false })
+  Object.assign(globalThis, { window, document })
+  let requests = 0, clears = 0, statuses = ["previous"]
+  let rejectLate: (reason: unknown) => void = () => {}
+  const refreshed = new ApiError("", 403)
+  refreshed.sessionRefreshed = true
+  const stop = pollPullRequestStatuses(() => {
+    requests++
+    if (requests === 1) return Promise.reject(refreshed)
+    if (requests === 2) return Promise.reject(new ApiError("", 503))
+    return new Promise((_, reject) => { rejectLate = reject })
+  }, () => { clears++; statuses = [] })
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve))
+  try {
+    await settle()
+    assert.equal(clears, 1)
+    assert.deepEqual(statuses, [])
+    t.mock.timers.tick(19999); await settle()
+    assert.equal(requests, 1)
+    t.mock.timers.tick(1); await settle()
+    assert.equal(clears, 2)
+    t.mock.timers.tick(20000); await settle()
+    assert.equal(requests, 3)
+    stop()
+    const stopNextContext = pollPullRequestStatuses(async () => { requests++; statuses = ["current"] }, () => { clears++; statuses = [] })
+    await settle()
+    rejectLate(new ApiError("", 403))
+    await settle()
+    assert.equal(requests, 4)
+    assert.equal(clears, 2)
+    assert.deepEqual(statuses, ["current"])
+    stopNextContext()
+  } finally {
+    stop()
+    Object.assign(globalThis, { window: previousWindow, document: previousDocument })
+  }
+})
+
+test("a denied conversation stays quiet across ticks and visibility changes until an explicit retry", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const previousWindow = globalThis.window, previousDocument = globalThis.document
+  const window = new EventTarget(), document = Object.assign(new EventTarget(), { hidden: false })
+  Object.assign(globalThis, { window, document })
+  let requests = 0, failure: unknown = new ApiError("", 404)
+  const read = () => {
+    requests++
+    return failure ? Promise.reject(failure) : Promise.resolve()
+  }
+  const onError = (reason: unknown) => { if (definitiveReadDenial(reason)) return false }
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve))
+  const denied = pollVisible(read, () => 1500, onError)
+  try {
+    await settle()
+    assert.equal(requests, 1)
+    t.mock.timers.tick(60000); await settle()
+    assert.equal(requests, 1)
+    document.hidden = true; document.dispatchEvent(new Event("visibilitychange"))
+    document.hidden = false; document.dispatchEvent(new Event("visibilitychange"))
+    await settle()
+    assert.equal(requests, 1, "showing the page does not resurrect a denied read")
+    denied()
+    // A transient failure keeps the cadence.
+    failure = new ApiError("", 503)
+    const transient = pollVisible(read, () => 1500, onError)
+    await settle(); assert.equal(requests, 2)
+    t.mock.timers.tick(1500); await settle(); assert.equal(requests, 3)
+    transient()
+    // An explicit retry issues one read and resumes normal polling on success.
+    failure = undefined
+    const retried = pollVisible(read, () => 1500, onError)
+    await settle(); assert.equal(requests, 4)
+    t.mock.timers.tick(1500); await settle(); assert.equal(requests, 5)
+    retried()
+  } finally {
+    denied()
+    Object.assign(globalThis, { window: previousWindow, document: previousDocument })
+  }
+})

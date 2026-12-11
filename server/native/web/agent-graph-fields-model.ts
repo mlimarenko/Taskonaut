@@ -1,4 +1,4 @@
-import type { AgentGraphDefinitionOutput, GraphPublication, SubworkflowTerminalMapOutput, TerminalGateDeliveryOutput } from "./generated/api"
+import type { AgentGraphDefinitionOutput, GraphPublication, ModelSelectionInput, SubworkflowTerminalMapOutput, TerminalGateDeliveryOutput } from "./generated/api"
 import { externalDecision, goalPolicyDeadline } from "./goal-policy"
 import { toolLabel } from "./tool-labels"
 
@@ -83,6 +83,23 @@ export function parseGraphNumber(text: string): { value: number; error: null } |
   return isSafeGraphNumber(value) ? { value, error: null } : { value: null, error: "precision" }
 }
 
+export type GraphIntegerIssue = "invalid" | "precision" | "bounds" | null
+
+/**
+ * A required integer draft commits only inside its declared bounds. An empty
+ * draft is not malformed; the editor keeps it pending until the operator types
+ * the replacement. Malformed, fractional, unsafe and out-of-range drafts also
+ * stay uncommitted instead of restoring the previous value.
+ */
+export function parseGraphInteger(text: string, min: number, max: number): { value: number | null; issue: GraphIntegerIssue } {
+  if (text.trim() === "") return { value: null, issue: null }
+  const parsed = parseGraphNumber(text)
+  if (parsed.value === null) return { value: null, issue: parsed.error }
+  if (!Number.isInteger(parsed.value)) return { value: null, issue: "invalid" }
+  if (parsed.value < min || parsed.value > max) return { value: null, issue: "bounds" }
+  return { value: parsed.value, issue: null }
+}
+
 export function compoundLiteralError(value: unknown): "invalid" | "precision" | null {
   if (value === null || typeof value !== "object") return "invalid"
   const pending: Array<{ value: unknown; depth: number }> = [{ value, depth: 0 }]
@@ -164,6 +181,23 @@ export function createGraphNode(kind: SupportedKind, id: string, model: string):
     case "wait":
       return { ...base, kind, outcomes: ["satisfied", "timeout", "unavailable"], wait: { kind: "timer", duration_seconds: 1 },
         timeout_seconds: 60, reason: "", satisfied_outcome: "satisfied", timeout_outcome: "timeout", unavailable_outcome: "unavailable" }
+  }
+}
+
+/**
+ * Moving the primary to the current reserve clears the reserve instead of
+ * duplicating an alias the server refuses. Any other reserve choice is retained.
+ */
+export function setAgentPrimarySelection(node: AgentNode, selection: ModelSelectionInput): { node: AgentNode; clearedFallback: string | null } {
+  const fallback = node.fallback_model ?? null
+  const clearedFallback = fallback !== null && fallback === selection.model ? fallback : null
+  return {
+    clearedFallback,
+    node: {
+      ...node,
+      selection: { ...node.selection, ...selection, effort: selection.effort ?? null },
+      ...(clearedFallback === null ? {} : { fallback_model: null }),
+    },
   }
 }
 

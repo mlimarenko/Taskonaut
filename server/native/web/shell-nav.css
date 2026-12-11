@@ -14,7 +14,6 @@
   border-radius: var(--ui-radius-field);
   background: color-mix(in srgb, var(--ui-primary) 14%, var(--ui-secondary));
   color: var(--ui-foreground);
-  border: 1px solid color-mix(in srgb, var(--ui-primary) 34%, var(--ui-border));
 }
 .shell-sections .new-chat svg { color: var(--ui-primary); }
 .shell-sections .new-chat:is(:hover, :focus-visible) {

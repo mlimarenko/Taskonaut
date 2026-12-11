@@ -38,7 +38,6 @@
 .native-analytics .analytics-footnote { margin: 10px 0 0; color: var(--ui-muted); font-size: 11px; line-height: 1.6; }
 .native-analytics .analytics-empty-chart { padding: 24px 0; color: var(--ui-muted); font-size: 13px; }
 .native-analytics .analytics-breakdown { margin-block: 20px; padding-bottom: 12px; border-bottom: 1px solid var(--ui-border); }
-.native-analytics .analytics-table-frame { max-width: 100%; overflow-x: auto; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); }
 .native-analytics .analytics-table-frame > [data-slot="table-container"] { overflow: visible; }
 .native-analytics .analytics-table-frame table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .native-analytics .analytics-table-frame :is(th, td) { padding: 12px 16px; border-bottom: 1px solid var(--ui-border); font-variant-numeric: tabular-nums; text-align: end; vertical-align: top; white-space: normal; }

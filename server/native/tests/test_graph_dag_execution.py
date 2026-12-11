@@ -43,6 +43,7 @@ from taskonaut.agent_graph_contracts import (
 from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
     AgentGraphAuthority,
+    AgentGraphDraft,
     AgentGraphRun,
     AgentGraphVisit,
 )
@@ -231,6 +232,36 @@ class ForkJoinExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def prepare(self, turn_id, ordinal):
         prepared = await self.database.prepare(turn_id, root_visit=ordinal)
         return await self.graphs.begin(prepared, self.objects)
+
+    async def test_output_budget_is_pinned_independently_of_inference(self):
+        definition = fork_join_graph()
+        async with self.database.sessions() as db:
+            actor = await db.get(User, "admin")
+
+        async def submit(limits, expected_version):
+            draft = await self.graphs.save(
+                definition.model_copy(update={"limits": limits}), expected_version, actor,
+            )
+            publication = await self.graphs.publish(definition.id, draft.version, actor)
+            session = await self.database.create_session(actor, NewSession())
+            turn = await self.database.submit(
+                actor, session.id, NewMessage(prompt="Run the process.", request_key="run", graph=publication.graph),
+            )
+            return turn, publication
+
+        first, original = await submit(definition.limits, 0)
+        async with self.database.sessions() as db:
+            draft = await db.get(AgentGraphDraft, definition.id)
+            version = draft.version
+        second, revised = await submit(definition.limits.model_copy(update={"output_bytes": 4 * 1024**2}), version)
+        self.assertNotEqual(original.digest, revised.digest)
+        self.assertNotIn("output_bytes", original.definition.limits.model_dump())
+        async with self.database.sessions() as db:
+            for turn, expected in ((first, 100 * 1024**2), (second, 4 * 1024**2)):
+                retained = await db.get(AgentGraphAuthority, self.graphs.root_authority_identity(turn.id))
+                policy = GraphAuthorityPolicy.model_validate_json(retained.policy)
+                self.assertEqual(policy.inference_requests, definition.limits.inference_requests)
+                self.assertEqual(policy.output_bytes, expected)
 
     async def test_source_entry_owns_the_frontier_and_cannot_bypass_needs(self):
         timing = Timing(frequency="hourly", timezone="UTC")
