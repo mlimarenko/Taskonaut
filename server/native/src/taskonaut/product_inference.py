@@ -279,7 +279,7 @@ class ProductInferenceService:
                 raise InferenceAdmissionError("The Decisions input bound exceeds the admitted input ceiling.")
         return bound
 
-    async def start(self, *, recovery: bool = True) -> None:
+    async def start(self) -> None:
         from app.model_slots import PostgresModelSlots
 
         from .product_inference_recovery import ProductInferenceRecovery
@@ -298,7 +298,8 @@ class ProductInferenceService:
         self.recovery = ProductInferenceRecovery(self)
         self.upstream = BrokerUpstream(self.slots.capacity)
         self.started = True
-        if recovery:
+        # A split broker can serve before it owns the maintenance singleton.
+        if self.settings.taskonaut_runtime_role == "standalone":
             self.recovery.start()
 
     async def close(self) -> None:
@@ -810,11 +811,6 @@ class ProductInferenceService:
                 row.finished_at = values["finished_at"]
                 if admission.unsent:
                     row.next_attempt_at = None
-
-    async def recover_once(self) -> int:
-        if self.recovery is None:
-            raise InferenceAdmissionError("Product inference recovery is not running.")
-        return await self.recovery.poll()
 
     def proxy_request(self, request: httpx.Request, capture: UsageCapture) -> httpx.Request:
         from .product_inference_routes import broker_request

@@ -22,7 +22,7 @@ from .effects import effect_id
 from .models import Effect, Session, now
 from .product_automations import ProductAutomationService
 from .product_identity import ProductPrincipal
-from .product_skill_catalog import ProductSkillCatalog
+from .product_skill_catalog import ProductSkillCatalog, validate_supporting_files
 
 TOOLSET_ID = "taskonaut_product_skills_v1"
 MUTATIONS = frozenset({"skill_create", "skill_update", "skill_delete"})
@@ -43,17 +43,7 @@ class SkillContent(BaseModel):
     def valid_content(self):
         if any(not value.strip() or "\x00" in value for value in (self.description, self.instructions)):
             raise ValueError("Description and instructions must be nonblank text without null bytes.")
-        files = self.supporting_files
-        if files is not None:
-            if len(files) > 50 or sum(len(value.encode()) for value in files.values()) > 262_144:
-                raise ValueError("Use at most 50 supporting files and 256 KiB of UTF-8 content.")
-            for path, value in files.items():
-                try:
-                    ProductSkillCatalog._path(path)
-                except HTTPException:
-                    raise ValueError("Use safe relative supporting-file paths.") from None
-                if "\x00" in value:
-                    raise ValueError("Supporting files must be text without null bytes.")
+        validate_supporting_files(self.supporting_files)
         return self
 
 

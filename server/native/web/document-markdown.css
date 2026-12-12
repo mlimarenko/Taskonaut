@@ -1,0 +1,16 @@
+.document-markdown { min-width: 0; max-width: 75ch; font-size: var(--ui-text-body); line-height: var(--ui-line-height-body); overflow-wrap: anywhere; }
+.document-markdown > * + * { margin-top: 12px; }
+.document-markdown :is(h1, h2, h3) { font-family: var(--ui-font); }
+.document-markdown h1 { font-size: 20px; }
+.document-markdown h2 { font-size: 18px; }
+.document-markdown h3 { font-size: 16px; }
+.document-markdown :not(pre) > code { padding: 1px 5px; border-radius: var(--ui-radius-detail); background: var(--ui-secondary); font-family: var(--ui-font-mono); font-size: .875em; }
+.document-markdown ul { list-style: disc; padding-inline-start: 24px; }
+.document-markdown ol { list-style: decimal; padding-inline-start: 24px; }
+.document-markdown blockquote { border-left: 2px solid var(--ui-control-border); padding-inline-start: 12px; color: var(--ui-foreground); }
+.document-markdown a { color: var(--ui-primary); text-decoration: underline; text-underline-offset: 3px; }
+.document-image-note { font-size: 13px; color: var(--ui-muted); }
+.document-table { max-width: 100%; overflow-x: auto; }
+.document-table table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.document-table th, .document-table td { border: 1px solid var(--ui-border); padding: 8px; text-align: start; }
+.document-markdown :is(a, .document-table):focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 3px; }

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 from pydantic_ai import Conversation, ConversationTypeAdapter
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -137,6 +138,7 @@ class DagDeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
             .removeprefix("sealed:").encode(),
         )
         self.database = SimpleNamespace(
+            product_mode="standalone",
             sessions=self.sessions,
             security=self.security,
             authorize_scope=AsyncMock(),
@@ -191,6 +193,8 @@ class DagDeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_read_only_dag_node_ignores_pending_sibling_and_hands_outputs_through_needs(self):
         AgentGraphs.validate_execution_support(self.definition)
+        async with self.sessions() as db:
+            self.assertEqual((await self.graphs.status(db, "turn")).active_visits, (1, 2))
 
         binding = await self.binding("read", 2)
         scope = RunScope(
@@ -229,6 +233,10 @@ class DagDeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
             Conversation(conversation_id=scope.conversation_id),
         ).decode()
         self.assertFalse(await self.graphs.complete(scope, output, conversation, self.objects))
+        async with self.sessions() as db:
+            status = await self.graphs.status(db, "turn")
+            self.assertEqual((status.active_visits, status.visit, status.node_id), ((1,), 1, "sibling"))
+            self.assertEqual(next(row.used for row in status.limits if row.name == "visits"), 2)
 
         consumer = self.definition.node("consumer")
         consumer_scope = replace(scope, graph=await self.binding("consumer", 3))
@@ -243,6 +251,17 @@ class DagDeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
                 db, consumer_scope, consumer, {}, self.definition,
             )
         self.assertEqual(resolved, {"graph_outputs": {"findings": FINDINGS, "coverage": COVERAGE}})
+        async with self.sessions() as db:
+            page = await self.graphs.steps(db, "turn", after=2)
+            self.assertEqual(page.steps[0].handoffs, {"findings": 2, "coverage": 2})
+            previous = await self.graphs.steps(db, "turn", limit=2)
+            self.assertEqual(previous.steps[0].handoffs, {})
+            self.assertEqual(previous.steps[1].output_data, resolved["graph_outputs"])
+            producer = await db.get(AgentGraphVisit, ("turn", 2))
+            producer.output_digest = "0" * 64
+            await db.flush()
+            invalid = await self.graphs.steps(db, "turn", after=2)
+            self.assertEqual(invalid.steps[0].handoffs, {"findings": None, "coverage": None})
 
         # A node without an explicit need never sees the settled handoff.
         sibling = self.definition.node("sibling")
@@ -252,6 +271,33 @@ class DagDeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
                 db, sibling_scope, sibling, {}, self.definition,
             )
         self.assertEqual(sibling_inputs, {})
+
+    async def test_dag_condition_completion_records_bound_finish_without_payload(self):
+        async with self.sessions.begin() as db:
+            db.add(AgentGraphVisit(
+                turn_id="turn", ordinal=4, node_id="sibling", started_at=datetime.now(UTC).isoformat(),
+            ))
+        binding = await self.binding("sibling", 4)
+        scope = RunScope(
+            session_id="session", turn_id="turn", actor_id="actor", model="model", graph=binding,
+        )
+        output = await self.graphs.execute_condition(scope, "turn")
+        conversation = ConversationTypeAdapter.dump_json(
+            Conversation(conversation_id=scope.conversation_id),
+        ).decode()
+
+        self.assertFalse(await self.graphs.complete(scope, output, conversation, self.objects))
+
+        async with self.sessions() as db:
+            row = await db.scalar(select(Event).where(
+                Event.identity == "graph_visit_finished:turn:4",
+            ))
+            self.assertIsNotNone(row)
+            binding_content = json.loads(self.security.unseal(row.content))
+            self.assertEqual((binding_content["run_id"], binding_content["ordinal"]), ("turn", 4))
+            self.assertEqual(binding_content["finished_at"], row.created_at)
+            self.assertEqual(set(binding_content), {"run_id", "ordinal", "finished_at"})
+            self.assertNotIn(output.summary, json.dumps(binding_content))
 
     async def test_dag_rejects_writes_inference_context_collection_and_artifact_arguments(self):
         reader = self.definition.node("read")

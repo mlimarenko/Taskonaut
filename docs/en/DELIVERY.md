@@ -41,7 +41,7 @@ product judgment if it misses the requested result or exceeds the boundary.
    `submit_acceptance_candidate` with IID and head.
 2. **Pin.** The host reads the MR, pipeline and configured provider observation.
 3. **Review.** An independent reviewer reads pinned files; the host asks the
-   Decisions model for technical and product verdicts.
+   Decisions route for technical and product verdicts.
 4. **CI.** Required jobs at the exact head must pass. An unchanged base failure may
    be accepted; a regression is not.
 5. **Acceptance.** The default host merges only the reviewed head. An

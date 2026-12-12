@@ -1,7 +1,7 @@
 import * as React from "react"
 import { Dialog as DialogPrimitive } from "radix-ui"
 import { X } from "lucide-react"
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
 import "./navigation-drawer.css"
 import { useI18n } from "./i18n"
 

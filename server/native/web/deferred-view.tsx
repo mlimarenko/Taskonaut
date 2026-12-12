@@ -1,5 +1,5 @@
 import { lazy, type ComponentType } from "react"
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
 import { useI18n } from "./i18n"
 import { recordBrowserError } from "./rum"
 

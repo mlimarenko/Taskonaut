@@ -5,75 +5,20 @@
 }
 
 .sidebar .rail-palette-trigger { justify-content: center; flex: none; border: 0; width: 28px; height: 28px; min-height: 28px; padding: 0; color: var(--ui-foreground); }
-.sidebar .session-title {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  max-height: 36px;
-  overflow: hidden;
-  overflow-wrap: anywhere;
-  white-space: normal;
-  text-overflow: clip;
-  font-size: 13px;
-  line-height: 18px;
-}
-.sidebar .session-title-distinct { display: grid; }
-.sidebar .session-title-distinct > span {
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .session-menu-caption { padding: 6px 8px 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ui-text-meta); color: var(--ui-muted); }
 
-/* Session list header: the divisions inside the rail, not another toolbar.
-   The top rule separates the workspace tools from the conversation list. */
-.sidebar > .rail-caption {
-  flex: none;
-  min-height: 34px;
-  gap: 4px;
-  margin-top: 8px;
-  margin-bottom: 0;
-  padding: 10px 2px 2px 6px;
-  font-weight: 500;
-}
-.sidebar > .rail-caption > span { gap: 8px; }
-.sidebar > .rail-caption > span small { font-variant-numeric: tabular-nums; }
-/* List actions keep their place but lose the foreground weight, so the caption
-   label and the session titles below it stay the read. */
-.sidebar > .rail-caption > div { gap: 2px; }
-.sidebar > .rail-caption > div button { width: 30px; height: 30px; min-height: 30px; padding: 0; color: var(--ui-muted); }
-.sidebar > .rail-caption > div button:is(:hover, :focus-visible) { color: var(--ui-foreground); }
-.sidebar > .rail-caption > div button[aria-pressed="true"] { color: var(--ui-primary); }
 .sidebar .session-group { margin-bottom: 8px; }
-/* Group headings are structure, not content: muted 12px labels above the
-   session titles, which stay the first read. */
-.sidebar .session-group-toggle {
-  height: 28px;
-  min-height: 28px;
-  min-block-size: 28px;
-  gap: 6px;
-  padding: 2px 6px;
-  padding-inline-start: 10px;
-  color: var(--ui-muted);
-  font-size: 12px;
-  font-weight: 500;
-}
-.sidebar .session-group-toggle small { font-variant-numeric: tabular-nums; }
-.sidebar .session-group-toggle:is(:hover, :focus-visible) { color: var(--ui-foreground); }
-.sidebar .session-group-toggle svg { opacity: .75; }
+.sidebar .session-group-heading { display: flex; align-items: center; min-width: 0; }
 .sidebar .session-group-heading > button:not(.session-group-toggle) {
   width: 30px;
   height: 30px;
   min-height: 30px;
   padding: 0;
 }
-.sidebar .folder-empty { padding: 2px 10px 6px 10px; font-size: 12px; line-height: 18px; }
-/* An empty archive names itself and returns to the active list with one
-   labelled action; the ordinary empty workspace keeps its own hint. */
-.sidebar .session-empty { display: grid; justify-items: start; gap: 6px; padding: 2px 10px 8px; }
-.sidebar .session-empty p { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 18px; }
-.sidebar .session-empty button { height: auto; min-height: 34px; padding-inline: 10px; white-space: normal; text-align: start; }
+.sidebar .folder-empty { padding: 2px 10px 6px; color: var(--ui-muted); font-size: var(--ui-text-meta); line-height: 1.5; }
+.sidebar .sidebar-history-status { display: grid; justify-items: start; gap: 6px; padding: 2px 10px 8px; }
+.sidebar .sidebar-history-status p { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+.sidebar .sidebar-history-status button { height: auto; min-height: 34px; padding-inline: 10px; white-space: normal; text-align: start; }
 
 /* Identity first, then its four controls distributed evenly across the rail:
    one row cannot hold the user name and the account controls in 224px without
@@ -104,9 +49,10 @@
 .sidebar :is(a, button, input):focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
 .sidebar .session-list:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
 
-/* Extend only the scrolling list through the sidebar's 12px inline padding.
-   Classic gutters stay outside the rows; the row padding also clears overlay thumbs. */
+/* Keep the scrollbar outside the controls, including when it overlays the list. */
 .sidebar .session-list {
+  flex: 1;
+  min-height: 0;
   margin-inline: -10px;
   padding: 0 6px 8px;
   overflow-x: hidden;
@@ -116,51 +62,8 @@
   scrollbar-color: var(--ui-control-border) transparent;
 }
 
-.sidebar .session-row {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: 0 4px;
-  min-width: 0;
-  min-height: 54px;
-  padding: 2px 4px;
-  margin-block: 2px;
-}
-
-/* Titles start at the row edge. The rail has no leading icon slot, so a long
-   session name keeps the width that a dot and its gap used to take. */
-.sidebar .session-row > a {
-  grid-column: 1;
-  grid-row: 1;
-  align-items: center;
-  padding: 3px 6px;
-  min-height: 26px;
-  line-height: 20px;
-}
-
 .sidebar .session-branch { min-width: 0; }
-.sidebar .session-children {
-  margin-inline-start: 8px;
-  padding-inline-start: 24px;
-  border-inline-start: 1px solid var(--ui-border);
-}
-.sidebar .session-child { min-height: 44px; }
-/* Only an expandable session reserves the start of its row, for the chevron. */
-.sidebar .session-row.session-parent > a { padding-inline-start: 30px; }
-.sidebar .session-children-toggle {
-  position: absolute;
-  z-index: 1;
-  inset-inline-start: 8px;
-  top: 4px;
-  width: 20px;
-  height: 22px;
-  min-height: 22px;
-  min-inline-size: 20px;
-  min-block-size: 22px;
-  padding: 0;
-}
-.sidebar .session-children-toggle .closed { transform: rotate(-90deg); }
+.sidebar .sidebar-load-more { max-inline-size: 100%; white-space: normal; overflow-wrap: anywhere; }
 
 /* Stretch the native link over the timestamp and row padding, retaining
    keyboard navigation, modifier clicks and the non-link deleted state. */
@@ -187,17 +90,19 @@
   z-index: 1;
 }
 
-.sidebar .session-row .session-indicator {
-  grid-column: 3;
-  grid-row: 1;
-  margin: 0 4px;
-  width: 7px;
-  height: 7px;
-}
-
 .sidebar .session-row .session-title { min-width: 0; }
 .sidebar .session-row[draggable="true"] > a { cursor: grab; }
-.sidebar .session-row.session-dragging { opacity: .55; }
+.sidebar .session-row.session-dragging { background: var(--ui-selection); }
+.sidebar .session-row.session-dragging .session-title { font-weight: 600; }
+.sidebar .session-unfile-target {
+  display: grid;
+  place-items: center;
+  min-height: var(--ui-utility-size);
+  margin: 0;
+  font-size: var(--ui-text-meta);
+  background: var(--ui-secondary);
+  border-radius: var(--ui-radius-row);
+}
 .sidebar .session-group.session-drop-target,
 .sidebar .session-list.session-drop-target {
   outline: 2px solid var(--ui-primary);
@@ -214,43 +119,18 @@
 }
 
 .sidebar .session-row-actions {
-  grid-column: 2;
+  grid-column: 3;
   grid-row: 1;
   display: flex;
   align-items: center;
-  width: 0;
-  overflow: hidden;
-  opacity: 0;
-  pointer-events: none;
 }
 
-/* Keep the controls in the tab order; focusing one reveals its whole group. */
-.sidebar .session-row:is(:hover, :has(:focus-visible), :has([data-state="open"])) .session-row-actions {
-  width: auto;
-  overflow: visible;
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/* On precise pointers the revealed menu fits beside the metadata without
-   moving the title. Touch layouts reserve a trailing target within the row. */
+/* Reserve the menu column even while hidden so revealing it never covers the title. */
 @media (hover: hover) and (pointer: fine) and (min-width: 601px) {
-  .sidebar .session-row-actions {
-    position: absolute;
-    z-index: 2;
-    grid-column: auto;
-    grid-row: auto;
-    inset-inline-end: 2px;
-    inset-block-end: 0;
-    top: auto;
-    width: auto;
-    overflow: visible;
-    padding: 0;
-    border-radius: var(--ui-radius-row);
-    background: transparent;
+  .sidebar .session-row:not(:hover, :focus-within, :has([data-state="open"])) .session-row-actions {
+    opacity: 0;
+    pointer-events: none;
   }
-  .sidebar .session-row.selected .session-row-actions { background: transparent; }
-  .sidebar .session-row .session-row-meta { min-height: 26px; padding-inline-end: 32px; }
 }
 
 .sidebar .session-row-actions > button {
@@ -263,52 +143,16 @@
   flex: none;
 }
 
-.sidebar .session-row .session-row-actions .session-menu-trigger { opacity: 1; }
-.sidebar .session-row-actions > button[aria-pressed="true"] { color: var(--ui-primary); }
-/* The current conversation keeps one unmistakable cue: style.css owns the
-   selection fill, so this accent and weight carry it without colour alone and
-   survive focus, which otherwise repaints the row as a hovered one. */
-.sidebar .session-row.selected > a[href]::before {
-  content: "";
-  position: absolute;
-  inset-inline-start: 0;
-  top: 10px;
-  bottom: 10px;
-  width: 2px;
-  border-radius: var(--ui-radius-action);
-  background: var(--ui-primary);
-}
+.sidebar .session-row svg { flex: none; }
+.sidebar .session-row:is(:hover, :focus-within) { background: var(--ui-secondary); }
+.sidebar .session-row.selected { background: var(--ui-selection); }
 .sidebar .session-row.selected .session-title { font-weight: 550; }
-.sidebar .session-row:focus-within:not(.selected) { background: var(--ui-secondary); color: var(--ui-foreground); }
-.sidebar .session-row button:focus-visible {
-  outline: 2px solid var(--ui-primary);
-  outline-offset: -2px;
-}
-
-.sidebar .session-row-meta {
-  grid-column: 1 / -1;
-  grid-row: 2;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 2px 0;
-  min-width: 0;
-  padding: 0 6px;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--ui-muted);
-}
-
-.sidebar .session-meta-item { display: inline-flex; align-items: center; min-width: 0; gap: 8px; }
-.sidebar .session-meta-separator { color: var(--ui-muted); }
-.sidebar .session-meta-item + .session-meta-item .session-meta-separator { margin-inline-start: 8px; }
 /* Status text stays secondary; the row dot and the selected row's accent carry
    state, while warnings and failures keep their own colour. */
-.sidebar .session-meta-status { color: var(--ui-muted); }
+.sidebar .session-meta-status { color: var(--ui-muted); white-space: normal; overflow-wrap: anywhere; }
 .sidebar .session-meta-status.needs-input { color: var(--ui-warning); }
-.sidebar .session-meta-status.failed, .sidebar .session-indicator.failed { color: var(--ui-danger); }
+.sidebar .session-meta-status.failed { color: var(--ui-danger); }
 .sidebar .session-indicator.failed { background: var(--ui-danger); }
-.sidebar .session-indicator.quiet { visibility: hidden; }
 .sidebar .session-slack-logo { display: block; flex: none; width: 14px; height: 14px; }
 .sidebar .session-pr-indicator,
 .sidebar .session-pr-content {
@@ -321,23 +165,21 @@
   min-width: 0;
   max-width: 100%;
   height: auto;
-  min-height: 20px;
-  min-block-size: 20px;
+  min-height: 24px;
+  min-block-size: 24px;
   padding: 0 2px;
-  font-size: 12px;
-  line-height: 18px;
+  font-size: var(--ui-text-meta);
+  line-height: 1.5;
   font-weight: 400;
   white-space: normal;
   text-align: start;
 }
 
 .sidebar .session-pr-indicator svg { width: 13px; height: 13px; }
-.sidebar .session-pr-count { font-variant-numeric: tabular-nums; }
-.sidebar .session-pr-ready { color: var(--ui-success); --session-pr-fill: var(--ui-success-bg); }
-.sidebar .session-pr-merged { color: var(--ui-merged); --session-pr-fill: var(--ui-merged-bg); }
-.sidebar .session-pr-closed { color: var(--ui-danger); --session-pr-fill: var(--ui-danger-bg); }
-.sidebar .session-pr-draft { color: var(--ui-foreground); --session-pr-fill: var(--ui-secondary); }
-.sidebar .session-pr-content { background: transparent; }
+.sidebar .session-pr-ready { color: var(--ui-success); }
+.sidebar .session-pr-merged { color: var(--ui-merged); }
+.sidebar .session-pr-closed { color: var(--ui-danger); }
+.sidebar .session-pr-draft { color: var(--ui-foreground); }
 
 /* Popovers are portaled outside the sidebar, so use a dedicated class. */
 .native-session-menu.sidebar-pr-menu > p { padding: 6px 8px; color: var(--ui-muted); font-size: 12px; }
@@ -358,31 +200,9 @@
 .native-session-menu.sidebar-pr-menu button:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
 
 @media (hover: none), (pointer: coarse), (max-width: 600px) {
-  .sidebar .session-children-toggle { width: 44px; height: 44px; min-height: 44px; top: 2px; inset-inline-start: 4px; }
-  .sidebar .session-children { padding-inline-start: 44px; }
-  .sidebar .session-row.session-parent > a { padding-inline-start: 46px; }
-  .sidebar .rail-caption button,
-  .sidebar > .rail-caption > div button,
-  .sidebar .session-group-heading > button:not(.session-group-toggle) { width: 44px; height: 44px; min-height: 44px; }
-  .sidebar .session-row { grid-template-columns: minmax(0, 1fr) auto 44px; }
-  .sidebar .session-row > a { grid-column: 1; min-height: 44px; align-items: center; }
-  .sidebar .session-row .session-indicator { grid-column: 2; margin-block: 0; }
-  .sidebar .session-row-meta { grid-column: 1 / 3; }
-  .sidebar .session-parent > .session-row-meta { padding-inline-start: 46px; }
-  .sidebar .session-row-actions {
-    grid-column: 3;
-    grid-row: 1 / 3;
-    width: 44px;
-    overflow: visible;
-    opacity: 1;
-    pointer-events: auto;
-  }
   .sidebar .session-row-actions > button { width: 44px; height: 44px; min-height: 44px; }
-  .sidebar button.session-pr-indicator { min-height: 44px; }
-  .sidebar .session-group-toggle,
-  .sidebar .session-group-heading > button,
-  .sidebar .rail-caption button { min-height: 44px; height: 44px; }
-  .sidebar .session-empty button { min-height: 44px; }
+  .sidebar button.session-pr-indicator { min-width: 44px; min-height: 44px; }
+  .sidebar .sidebar-history-status button { min-height: var(--ui-utility-size); }
   .native-session-menu.sidebar-pr-menu > button { min-height: 44px; }
 }
 
@@ -390,29 +210,29 @@
   .sidebar .rail-palette-trigger { min-width: 44px; min-height: 44px; }
 }
 
-/* Hierarchy pass: one leading slot, one title line, and the status/time line
-   inside the link. The section caption is an eyebrow; groups are disclosures. */
 .sidebar > .rail-caption {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
   min-height: 28px;
   margin: 8px 0 2px;
   padding: 6px 2px 2px 6px;
+  border-top: 1px solid var(--ui-border);
 }
 .sidebar .rail-caption-title {
-  font-size: 11px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--ui-text-meta);
   font-weight: 600;
-  letter-spacing: .08em;
-  text-transform: uppercase;
   color: var(--ui-muted);
 }
 .sidebar .rail-caption-count {
-  font-size: 11px;
+  font-size: var(--ui-text-meta);
   color: var(--ui-muted);
   font-variant-numeric: tabular-nums;
 }
-.sidebar .rail-caption-actions { margin-inline-start: auto; display: flex; align-items: center; }
+.sidebar .rail-caption-actions { margin-inline-start: auto; display: flex; flex: none; }
 .sidebar .rail-caption-actions .session-menu-trigger {
   width: 28px;
   height: 28px;
@@ -422,37 +242,49 @@
 }
 
 .sidebar .session-group-toggle {
+  flex: 1;
+  min-width: 0;
   display: grid;
-  grid-template-columns: 12px minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
-  height: 28px;
+  height: auto;
   min-height: 28px;
   padding: 2px 6px;
   color: var(--ui-muted);
-  font-size: 12px;
+  font-size: var(--ui-text-meta);
   font-weight: 550;
 }
-.sidebar .session-group-label { text-align: start; }
-.sidebar .session-group-count { font-size: 11px; font-weight: 400; color: var(--ui-muted); font-variant-numeric: tabular-nums; }
-.sidebar .session-group-toggle svg { opacity: .8; }
+.sidebar .rail-caption-actions .session-menu-trigger:is(:hover, :focus-visible),
+.sidebar .session-group-toggle:is(:hover, :focus-visible) { color: var(--ui-foreground); }
+.sidebar .session-group-label { text-align: start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar .session-group-count { font-size: var(--ui-text-meta); font-weight: 400; color: var(--ui-muted); font-variant-numeric: tabular-nums; }
 
 .sidebar .session-row {
-  grid-template-columns: 18px minmax(0, 1fr) auto;
+  position: relative;
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr) auto;
+  align-items: center;
+  min-width: 0;
   column-gap: 4px;
+  row-gap: 1px;
   min-height: 44px;
-  padding: 3px 6px;
+  padding: 3px 4px;
   margin-block: 1px;
+  color: var(--ui-foreground);
+  border-radius: var(--ui-radius-row);
 }
+.sidebar .session-parent { grid-template-columns: 24px minmax(0, 1fr) auto; }
 .sidebar .session-row > a {
   grid-column: 2;
+  grid-row: 1;
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: 1px;
-  padding: 2px 8px 2px 2px;
-  min-height: 0;
-  line-height: 18px;
+  padding: 2px;
+  min-width: 0;
+  border-radius: inherit;
 }
 .sidebar .session-lead {
   grid-column: 1;
@@ -462,26 +294,25 @@
   min-width: 0;
 }
 .sidebar .session-children-toggle {
-  position: static;
-  inset: auto;
-  width: 18px;
-  height: 18px;
-  min-inline-size: 18px;
-  min-block-size: 18px;
+  z-index: 1;
+  width: 24px;
+  height: 24px;
+  min-inline-size: 24px;
+  min-block-size: 24px;
   padding: 0;
 }
-.sidebar .session-row.session-parent > a { padding-inline-start: 2px; }
+.sidebar :is(.session-children-toggle, .session-group-toggle) .closed { transform: rotate(-90deg); }
 .sidebar .session-title {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  max-height: 36px;
+  max-height: 2lh;
   overflow: hidden;
   overflow-wrap: anywhere;
   white-space: normal;
   text-overflow: clip;
-  font-size: 13px;
-  line-height: 18px;
+  font-size: var(--ui-text-control);
+  line-height: 1.43;
 }
 .sidebar .session-title-distinct { display: grid; }
 .sidebar .session-title-distinct > span {
@@ -493,34 +324,39 @@
 .sidebar .session-row-meta {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 5px;
   min-width: 0;
   min-height: 0;
   padding: 0;
-  font-size: 12px;
-  line-height: 16px;
+  font-size: var(--ui-text-meta);
+  line-height: 1.4;
   color: var(--ui-muted);
-  overflow: hidden;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
-.sidebar .session-row-meta .session-meta-item { gap: 5px; white-space: nowrap; }
-.sidebar .session-row-meta .session-meta-item + .session-meta-item .session-meta-separator { margin-inline-start: 5px; }
+/* MR actions have their own row below the link and menu. */
+.sidebar .session-row > .session-row-meta {
+  grid-column: 2 / -1;
+  grid-row: 2;
+  padding-inline-start: 2px;
+}
 .sidebar .session-indicator {
   width: 6px;
   height: 6px;
   margin: 0;
   flex: none;
+  border-radius: 50%;
   background: var(--ui-control-border);
 }
 .sidebar .session-indicator.unread { background: var(--ui-primary); }
+.sidebar .session-indicator.working { background: var(--ui-success); }
+.sidebar .session-indicator.waiting { background: var(--ui-warning); }
 .sidebar .session-step-marker {
   width: 4px;
   height: 4px;
   border-radius: 50%;
   background: var(--ui-border);
 }
-.sidebar .session-row.selected > a[href]::before { content: none; }
 .sidebar .session-row.selected::before {
   content: "";
   position: absolute;
@@ -534,9 +370,8 @@
 
 .sidebar .session-children {
   position: relative;
-  margin-inline-start: 17px;
-  padding-inline-start: 10px;
-  border-inline-start: 0;
+  /* Always budget for the title and both controls, also with enlarged text. */
+  margin-inline-start: clamp(0px, 100% - 2 * var(--ui-utility-size) - 16px - 6.5rem, 16px);
 }
 .sidebar .session-children::before {
   content: "";
@@ -548,55 +383,29 @@
   background: var(--ui-border);
 }
 .sidebar .session-child {
-  grid-template-columns: 10px minmax(0, 1fr) auto;
   min-height: 30px;
   margin-block: 0;
   padding: 2px 4px;
 }
-.sidebar .session-child > a {
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-  padding: 2px 4px;
-}
-.sidebar .session-child .session-title {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  max-height: 30px;
-  overflow: hidden;
-  overflow-wrap: anywhere;
-  white-space: normal;
-  text-overflow: clip;
-  font-size: 12px;
-  line-height: 15px;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.sidebar .session-child .session-row-meta {
-  flex: 0 0 auto;
-  margin-inline-start: auto;
-  font-size: 11px;
-  line-height: 14px;
-}
 .sidebar .session-child .session-indicator { width: 5px; height: 5px; }
 .sidebar .session-child .session-step-marker { width: 3px; height: 3px; }
 
-@media (hover: hover) and (pointer: fine) and (min-width: 601px) {
-  .sidebar .session-row > a { padding-inline-end: 8px; }
-  .sidebar .session-row .session-row-meta { min-height: 0; padding-inline-end: 8px; }
-  .sidebar .session-child .session-row-meta { padding-inline-end: 0; }
-  .sidebar .session-row:is(:hover, :focus-within) .session-row-actions {
-    background: var(--ui-secondary);
-    border-radius: var(--ui-radius-row);
-  }
-  .sidebar .session-row.selected .session-row-actions { background: var(--ui-selection); }
-}
 @media (hover: none), (pointer: coarse), (max-width: 600px) {
-  .sidebar .session-row { grid-template-columns: 18px minmax(0, 1fr) 44px; padding-block: 4px; }
-  .sidebar .session-child { grid-template-columns: 10px minmax(0, 1fr) 44px; }
-  .sidebar .session-row > a { grid-column: 2; padding-inline-end: 2px; min-height: 36px; justify-content: center; }
-  .sidebar .session-children-toggle { width: 44px; height: 44px; min-inline-size: 44px; min-block-size: 44px; }
-  .sidebar .session-children { margin-inline-start: 22px; padding-inline-start: 8px; }
-  .sidebar .session-row-actions { grid-column: 3; grid-row: 1; }
+  .app:not(.sidebar-collapsed) > .sidebar > .account { margin-inline: -4px; }
+  .sidebar .rail-caption-actions .session-menu-trigger,
+  .sidebar .session-group-heading > button:not(.session-group-toggle) {
+    width: var(--ui-utility-size);
+    min-width: var(--ui-utility-size);
+    height: var(--ui-utility-size);
+    min-height: var(--ui-utility-size);
+  }
+  .sidebar .session-group-toggle { min-height: var(--ui-utility-size); }
+  .sidebar .session-row { padding-block: 4px; }
+  .sidebar .session-row > .session-row-meta { margin-block: -2px; }
+  .sidebar .session-parent { grid-template-columns: var(--ui-utility-size) minmax(0, 1fr) auto; }
+  .sidebar .session-row > a { min-height: var(--ui-utility-size); justify-content: center; }
+  .sidebar .session-children-toggle { width: var(--ui-utility-size); height: var(--ui-utility-size); flex: none; }
+}
+@media (forced-colors: active) {
+  .sidebar .session-row.selected::before { border-inline-start: 2px solid Highlight; }
 }

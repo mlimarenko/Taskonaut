@@ -998,7 +998,7 @@
                 }
               ]
             },
-            "maxItems": 128,
+            "maxItems": 4096,
             "title": "Tools",
             "type": "array"
           }
@@ -1141,7 +1141,7 @@
                 }
               ]
             },
-            "maxItems": 128,
+            "maxItems": 4096,
             "title": "Tools",
             "type": "array"
           }
@@ -8621,6 +8621,14 @@
       },
       "ConnectionView": {
         "properties": {
+          "agent_operations": {
+            "items": {
+              "type": "string"
+            },
+            "readOnly": true,
+            "title": "Agent Operations",
+            "type": "array"
+          },
           "available_operations": {
             "description": "Account choices for graph authoring; dispatch checks the current grant again.",
             "items": {
@@ -8645,6 +8653,18 @@
           "kind": {
             "title": "Kind",
             "type": "string"
+          },
+          "mcp_operation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "readOnly": true,
+            "title": "Mcp Operation"
           },
           "name": {
             "title": "Name",
@@ -8700,7 +8720,9 @@
           "policy",
           "source",
           "supports_youtrack_issue_scope",
-          "available_operations"
+          "available_operations",
+          "agent_operations",
+          "mcp_operation"
         ],
         "title": "ConnectionView",
         "type": "object"
@@ -8785,6 +8807,17 @@
             "title": "Kind",
             "type": "string"
           },
+          "mcp_tools": {
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 2048,
+            "minItems": 1,
+            "title": "Mcp Tools",
+            "type": "array"
+          },
           "operation": {
             "maxLength": 150,
             "minLength": 1,
@@ -8825,6 +8858,17 @@
             "default": "connector",
             "title": "Kind",
             "type": "string"
+          },
+          "mcp_tools": {
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 2048,
+            "minItems": 1,
+            "title": "Mcp Tools",
+            "type": "array"
           },
           "operation": {
             "maxLength": 150,
@@ -14801,16 +14845,16 @@
         },
         "required": [
           "id",
-          "session_id",
-          "actor_id",
           "model",
           "status",
+          "usage",
+          "session_id",
+          "actor_id",
           "mode",
           "parent_turn",
           "enqueue_id",
           "connections",
           "accepted_at",
-          "usage",
           "error",
           "created_at",
           "finished_at",
@@ -15402,6 +15446,11 @@
       "GraphImport": {
         "additionalProperties": false,
         "properties": {
+          "as_copy": {
+            "default": false,
+            "title": "As Copy",
+            "type": "boolean"
+          },
           "document": {
             "$ref": "#/components/schemas/GraphPortable"
           },
@@ -16363,6 +16412,13 @@
       "GraphRunStatus": {
         "additionalProperties": false,
         "properties": {
+          "active_visits": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Active Visits",
+            "type": "array"
+          },
           "capabilities": {
             "default": [],
             "items": {
@@ -16499,6 +16555,13 @@
             "title": "Turn Id",
             "type": "string"
           },
+          "turns": {
+            "items": {
+              "$ref": "#/components/schemas/GraphRunTurn"
+            },
+            "title": "Turns",
+            "type": "array"
+          },
           "visit": {
             "title": "Visit",
             "type": "integer"
@@ -16507,6 +16570,8 @@
         "required": [
           "turn_id",
           "run_id",
+          "turns",
+          "active_visits",
           "graph",
           "manifest_digest",
           "node_id",
@@ -16526,6 +16591,43 @@
           "result"
         ],
         "title": "GraphRunStatus",
+        "type": "object"
+      },
+      "GraphRunTurn": {
+        "additionalProperties": false,
+        "description": "A turn in the requested conversation, not a delegated session.",
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "created_at",
+          "finished_at"
+        ],
+        "title": "GraphRunTurn",
         "type": "object"
       },
       "GraphSave": {
@@ -16777,6 +16879,31 @@
             ],
             "title": "Error"
           },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "handoffs": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Handoffs",
+            "type": "object"
+          },
           "inference_requests": {
             "title": "Inference Requests",
             "type": "integer"
@@ -16922,6 +17049,17 @@
             "title": "Recorded Models",
             "type": "array"
           },
+          "registered_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Registered At"
+          },
           "response_models": {
             "default": [],
             "items": {
@@ -16946,8 +17084,15 @@
             ]
           },
           "started_at": {
-            "title": "Started At",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
           },
           "summary": {
             "anyOf": [
@@ -16996,7 +17141,9 @@
           "response_models",
           "reasoning_tokens",
           "plan",
+          "registered_at",
           "started_at",
+          "finished_at",
           "output_digest",
           "conversation_ref",
           "next_visit",
@@ -17015,6 +17162,7 @@
           "outcome",
           "summary",
           "output_data",
+          "handoffs",
           "artifacts",
           "error",
           "wait",
@@ -18146,6 +18294,9 @@
           "content": {
             "title": "Content",
             "type": "string"
+          },
+          "content_paging": {
+            "$ref": "#/components/schemas/MessagePaging"
           },
           "content_truncated": {
             "title": "Content Truncated",
@@ -19931,6 +20082,27 @@
           "preview_error"
         ],
         "title": "MessageAttachmentStatus",
+        "type": "object"
+      },
+      "MessagePaging": {
+        "properties": {
+          "parts": {
+            "maximum": 32768.0,
+            "minimum": 2.0,
+            "title": "Parts",
+            "type": "integer"
+          },
+          "revision": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "parts"
+        ],
+        "title": "MessagePaging",
         "type": "object"
       },
       "Migration": {
@@ -22090,6 +22262,70 @@
           "offset"
         ],
         "title": "PerformanceProcesses",
+        "type": "object"
+      },
+      "PersonalMcpTokenCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "pattern": "^[^\\p{Cc}]+$",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "PersonalMcpTokenCreate",
+        "type": "object"
+      },
+      "PersonalMcpTokenInfo": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "created_at",
+          "expires_at"
+        ],
+        "title": "PersonalMcpTokenInfo",
+        "type": "object"
+      },
+      "PersonalMcpTokenIssued": {
+        "properties": {
+          "credential": {
+            "$ref": "#/components/schemas/PersonalMcpTokenInfo"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "credential",
+          "token"
+        ],
+        "title": "PersonalMcpTokenIssued",
         "type": "object"
       },
       "PersonalSlackCatalog": {
@@ -24607,6 +24843,43 @@
         "title": "ProductMessagePage",
         "type": "object"
       },
+      "ProductMessagePart": {
+        "properties": {
+          "content": {
+            "maxLength": 32768,
+            "minLength": 1,
+            "title": "Content",
+            "type": "string"
+          },
+          "message_id": {
+            "title": "Message Id",
+            "type": "integer"
+          },
+          "part": {
+            "maximum": 32768.0,
+            "minimum": 1.0,
+            "title": "Part",
+            "type": "integer"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "message_id",
+          "revision",
+          "part",
+          "content"
+        ],
+        "title": "ProductMessagePart",
+        "type": "object"
+      },
       "ProductRoleActivity": {
         "properties": {
           "actor": {
@@ -25345,6 +25618,21 @@
             "title": "Description",
             "type": "string"
           },
+          "files": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Relative paths to UTF-8 text. Omit for a skill without supporting files.",
+            "title": "Files"
+          },
           "instructions": {
             "maxLength": 65536,
             "minLength": 1,
@@ -25498,6 +25786,29 @@
           "sha256"
         ],
         "title": "ProductSkillFile",
+        "type": "object"
+      },
+      "ProductSkillFileChanges": {
+        "additionalProperties": false,
+        "properties": {
+          "added": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "New or replacement relative paths to UTF-8 text.",
+            "title": "Added",
+            "type": "object"
+          },
+          "removed": {
+            "description": "Current relative paths to remove.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Removed",
+            "type": "array"
+          }
+        },
+        "title": "ProductSkillFileChanges",
         "type": "object"
       },
       "ProductSkillLibrary": {
@@ -25669,6 +25980,17 @@
             "minimum": 1.0,
             "title": "Expected Revision",
             "type": "integer"
+          },
+          "file_changes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProductSkillFileChanges"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Omit to retain existing files; remove the last path to store an empty set."
           },
           "instructions": {
             "maxLength": 65536,
@@ -29668,6 +29990,52 @@
         "title": "SelfManagement",
         "type": "object"
       },
+      "SessionActivity": {
+        "properties": {
+          "events": {
+            "items": {
+              "discriminator": {
+                "mapping": {
+                  "tool_call": "#/components/schemas/ToolCallActivity",
+                  "tool_result": "#/components/schemas/ToolResultActivity"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/ToolCallActivity"
+                },
+                {
+                  "$ref": "#/components/schemas/ToolResultActivity"
+                }
+              ]
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "turn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "session_id",
+          "turn",
+          "events"
+        ],
+        "title": "SessionActivity",
+        "type": "object"
+      },
       "SessionDeleteResult": {
         "properties": {
           "deleted": {
@@ -29739,30 +30107,12 @@
           "activity": {
             "anyOf": [
               {
-                "items": {
-                  "discriminator": {
-                    "mapping": {
-                      "tool_call": "#/components/schemas/ToolCallActivity",
-                      "tool_result": "#/components/schemas/ToolResultActivity"
-                    },
-                    "propertyName": "type"
-                  },
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/ToolCallActivity"
-                    },
-                    {
-                      "$ref": "#/components/schemas/ToolResultActivity"
-                    }
-                  ]
-                },
-                "type": "array"
+                "$ref": "#/components/schemas/SessionActivity"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Activity"
+            ]
           },
           "can_answer": {
             "anyOf": [
@@ -31178,16 +31528,16 @@
         },
         "required": [
           "id",
-          "session_id",
-          "actor_id",
           "model",
           "status",
+          "usage",
+          "session_id",
+          "actor_id",
           "mode",
           "parent_turn",
           "enqueue_id",
           "connections",
           "accepted_at",
-          "usage",
           "error",
           "created_at",
           "finished_at",
@@ -31212,6 +31562,10 @@
       },
       "SessionWorkspace": {
         "properties": {
+          "can_upload": {
+            "title": "Can Upload",
+            "type": "boolean"
+          },
           "files": {
             "items": {
               "$ref": "#/components/schemas/WorkspaceFile"
@@ -31250,7 +31604,8 @@
           "files",
           "sources",
           "subagents",
-          "subagents_limited"
+          "subagents_limited",
+          "can_upload"
         ],
         "title": "SessionWorkspace",
         "type": "object"
@@ -32546,6 +32901,20 @@
             "title": "Output",
             "type": "string"
           },
+          "output_paging": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubagentOutputPaging"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
           "source_node_id": {
             "anyOf": [
               {
@@ -32590,19 +32959,37 @@
             ],
             "title": "Source Turn Id"
           },
+          "status": {
+            "enum": [
+              "completed",
+              "failed",
+              "running",
+              "waiting",
+              "interrupted"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
           "steps": {
             "items": {
               "$ref": "#/components/schemas/SubagentStep"
             },
             "title": "Steps",
             "type": "array"
+          },
+          "steps_paging": {
+            "$ref": "#/components/schemas/SubagentStepsPaging"
           }
         },
         "required": [
+          "session_id",
           "id",
           "name",
+          "status",
           "output",
+          "output_paging",
           "steps",
+          "steps_paging",
           "source_turn_id",
           "source_step_ordinal",
           "source_node_id",
@@ -32611,11 +32998,49 @@
         "title": "SubagentDetail",
         "type": "object"
       },
+      "SubagentOutputPaging": {
+        "properties": {
+          "part": {
+            "title": "Part",
+            "type": "integer"
+          },
+          "parts": {
+            "title": "Parts",
+            "type": "integer"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "part",
+          "parts"
+        ],
+        "title": "SubagentOutputPaging",
+        "type": "object"
+      },
       "SubagentStep": {
         "properties": {
           "kind": {
+            "enum": [
+              "run_started",
+              "run_completed",
+              "run_failed",
+              "model_request_started",
+              "model_request_completed",
+              "model_request_failed",
+              "tool_call_started",
+              "tool_call_completed",
+              "tool_call_failed"
+            ],
             "title": "Kind",
             "type": "string"
+          },
+          "ordinal": {
+            "title": "Ordinal",
+            "type": "integer"
           },
           "timestamp": {
             "title": "Timestamp",
@@ -32634,11 +33059,35 @@
           }
         },
         "required": [
+          "ordinal",
           "kind",
           "tool",
           "timestamp"
         ],
         "title": "SubagentStep",
+        "type": "object"
+      },
+      "SubagentStepsPaging": {
+        "properties": {
+          "limit": {
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "title": "Offset",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "offset",
+          "limit"
+        ],
+        "title": "SubagentStepsPaging",
         "type": "object"
       },
       "SubworkflowFanOut-Input": {
@@ -34225,6 +34674,37 @@
         "title": "TurnAcceptance",
         "type": "object"
       },
+      "TurnEvidence": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "usage": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Usage",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "model",
+          "status",
+          "usage"
+        ],
+        "title": "TurnEvidence",
+        "type": "object"
+      },
       "TurnExecution": {
         "description": "Whether the turn ran, independent of acceptance and delivery.",
         "properties": {
@@ -34448,16 +34928,16 @@
         },
         "required": [
           "id",
-          "session_id",
-          "actor_id",
           "model",
           "status",
+          "usage",
+          "session_id",
+          "actor_id",
           "mode",
           "parent_turn",
           "enqueue_id",
           "connections",
           "accepted_at",
-          "usage",
           "error",
           "created_at",
           "finished_at"
@@ -35299,6 +35779,28 @@
             "title": "Source Completeness",
             "type": "string"
           },
+          "source_step_ordinal": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Step Ordinal"
+          },
+          "source_turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Turn Id"
+          },
           "status": {
             "enum": [
               "running",
@@ -35316,6 +35818,8 @@
           "status",
           "created_at",
           "finished_at",
+          "source_turn_id",
+          "source_step_ordinal",
           "input",
           "output",
           "restricted",
@@ -35837,6 +36341,28 @@
             "title": "Name",
             "type": "string"
           },
+          "source_step_ordinal": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Step Ordinal"
+          },
+          "source_turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Turn Id"
+          },
           "status": {
             "enum": [
               "running",
@@ -35853,7 +36379,9 @@
           "name",
           "status",
           "created_at",
-          "finished_at"
+          "finished_at",
+          "source_turn_id",
+          "source_step_ordinal"
         ],
         "title": "WorkToolProgress",
         "type": "object"
@@ -36580,6 +37108,10 @@
             "title": "Name",
             "type": "string"
           },
+          "size": {
+            "title": "Size",
+            "type": "integer"
+          },
           "url": {
             "title": "Url",
             "type": "string"
@@ -36589,6 +37121,7 @@
           "id",
           "name",
           "media_type",
+          "size",
           "url"
         ],
         "title": "WorkspaceSource",
@@ -37454,6 +37987,49 @@
         "summary": "Published"
       }
     },
+    "/api/agent-graphs/connections/{grant_id}/mcp-tools": {
+      "get": {
+        "operationId": "listAgentGraphMcpTools",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "grant_id",
+            "required": true,
+            "schema": {
+              "title": "Grant Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Response Listagentgraphmcptools",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mcp Tools"
+      }
+    },
     "/api/agent-graphs/default": {
       "get": {
         "operationId": "getDefaultAgentGraph",
@@ -37742,6 +38318,16 @@
             "schema": {
               "default": false,
               "title": "Read Only",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "agent_catalog",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Agent Catalog",
               "type": "boolean"
             }
           }
@@ -38550,6 +39136,40 @@
               ],
               "title": "Cursor"
             }
+          },
+          {
+            "in": "query",
+            "name": "target",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "root_titles",
+                "personal_root_titles",
+                "automation_chats"
+              ],
+              "title": "Target",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 36,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session Id"
+            }
           }
         ],
         "responses": {
@@ -38968,7 +39588,8 @@
                 "unmigrated",
                 "active",
                 "paused",
-                "blocked"
+                "blocked",
+                "retired"
               ],
               "title": "State",
               "type": "string"
@@ -41375,6 +41996,77 @@
         "summary": "Messages"
       }
     },
+    "/api/product/sessions/{run_id}/messages/{message_id}": {
+      "get": {
+        "operationId": "getProductSessionMessagePart",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "title": "Message Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-f0-9]{64}$",
+              "title": "Revision",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "maximum": 32768,
+              "minimum": 1,
+              "title": "Part",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductMessagePart"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Message Part"
+      }
+    },
     "/api/product/sessions/{run_id}/workspace": {
       "get": {
         "operationId": "listProductSessionWorkspace",
@@ -41458,7 +42150,7 @@
             "required": false,
             "schema": {
               "default": 0,
-              "maximum": 10000,
+              "maximum": 9007199254740991,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
@@ -41562,6 +42254,46 @@
           }
         },
         "summary": "Create Skill"
+      }
+    },
+    "/api/product/skills/creations/{request_key}": {
+      "get": {
+        "operationId": "getCreatedProductSkill",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_key",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Request Key",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductSkillDetail"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Created Skill"
       }
     },
     "/api/product/skills/{skill_id}": {
@@ -42296,25 +43028,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "discriminator": {
-                      "mapping": {
-                        "tool_call": "#/components/schemas/ToolCallActivity",
-                        "tool_result": "#/components/schemas/ToolResultActivity"
-                      },
-                      "propertyName": "type"
-                    },
-                    "oneOf": [
-                      {
-                        "$ref": "#/components/schemas/ToolCallActivity"
-                      },
-                      {
-                        "$ref": "#/components/schemas/ToolResultActivity"
-                      }
-                    ]
-                  },
-                  "title": "Response Getsessionactivity",
-                  "type": "array"
+                  "$ref": "#/components/schemas/SessionActivity"
                 }
               }
             },
@@ -44148,6 +44862,45 @@
               "title": "Run Id",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "part",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Part",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "revision",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-f0-9]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Revision"
+            }
+          },
+          {
+            "in": "query",
+            "name": "step_offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Step Offset",
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -44286,6 +45039,65 @@
           }
         },
         "summary": "Turn Failure Details"
+      }
+    },
+    "/api/sessions/{session_id}/uploads": {
+      "post": {
+        "operationId": "uploadSessionFile",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadedFile"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Upload Session File"
       }
     },
     "/api/sessions/{session_id}/workspace": {
@@ -45476,6 +46288,97 @@
         ]
       }
     },
+    "/api/settings/mcp-tokens": {
+      "get": {
+        "operationId": "listPersonalMcpTokens",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/PersonalMcpTokenInfo"
+                  },
+                  "title": "Response Listpersonalmcptokens",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Listing"
+      },
+      "post": {
+        "operationId": "issuePersonalMcpToken",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonalMcpTokenCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalMcpTokenIssued"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Issue"
+      }
+    },
+    "/api/settings/mcp-tokens/{token_id}": {
+      "delete": {
+        "operationId": "revokePersonalMcpToken",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Token Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke"
+      }
+    },
     "/api/settings/overview": {
       "get": {
         "operationId": "getSettingsOverview",
@@ -46578,7 +47481,7 @@
             "required": false,
             "schema": {
               "default": 0,
-              "maximum": 10000,
+              "maximum": 9007199254740991,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
@@ -46594,6 +47497,17 @@
               "minimum": 1,
               "title": "Limit",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 200,
+              "title": "Q",
+              "type": "string"
             }
           },
           {

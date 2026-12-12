@@ -1,13 +1,17 @@
 import type {
-  GraphStep, GraphStepAttempt, ProductRunStatus, TurnWorkProgress, WorkToolProgress,
+  GraphRunStatus, GraphStep, GraphStepAttempt, TurnWorkProgress, WorkAgentProgress, WorkToolProgress,
 } from "./generated/api"
 
-/**
- * The admitted and finished boundaries carried by ProductRunStatus. A session
- * turn already exposes the same two fields, so the run panel reads no extra
- * endpoint for them.
- */
-export type ProductRunWindow = Pick<ProductRunStatus, "created_at" | "finished_at">
+export function graphRunWindow(run: Pick<GraphRunStatus, "run_id" | "turns">) {
+  const root = run.turns.find(turn => turn.id === run.run_id)
+  return {
+    created_at: root?.created_at ?? null,
+    finished_at: root ? run.turns.at(-1)?.finished_at ?? null : null,
+  }
+}
+
+export type ProductRunWindow = ReturnType<typeof graphRunWindow>
+export type RunWork = readonly { turnId: string; data: TurnWorkProgress }[]
 
 export type TimelineAttempt = {
   id: string
@@ -23,6 +27,7 @@ export type TimelineAttempt = {
 
 export type TimelineOperation = {
   id: string
+  turnId: string
   kind: "tool" | "agent"
   name: string
   status: string
@@ -40,6 +45,8 @@ export type TimelineVisit = {
   nodeId: string
   delegated: boolean
   start: number | null
+  end: number | null
+  inconsistent: boolean
   /**
    * GraphStep.updated_at is the latest recorded attempt boundary, not a visit
    * finish. It is shown only as a clearly labeled observation point.
@@ -63,27 +70,10 @@ export type RunTimeline = {
   unlinked: TimelineOperation[]
 }
 
-export type RunWindowTiming = {
-  startedAt: string | null
-  finishedAt: string | null
-  durationMs: number | null
-}
-
 function instant(value: string | null | undefined): number | null {
   if (!value) return null
   const parsed = Date.parse(value)
   return Number.isFinite(parsed) ? parsed : null
-}
-
-/** The summary interval is exactly the admitted and backend-finished bounds. */
-export function runWindowTiming(window: ProductRunWindow, open: boolean): RunWindowTiming {
-  const start = instant(window.created_at)
-  const finish = open ? null : instant(window.finished_at)
-  return {
-    startedAt: start === null ? null : new Date(start).toISOString(),
-    finishedAt: finish === null ? null : new Date(finish).toISOString(),
-    durationMs: start !== null && finish !== null && finish >= start ? finish - start : null,
-  }
 }
 
 function attemptRow(attempt: GraphStepAttempt): TimelineAttempt {
@@ -95,24 +85,48 @@ function attemptRow(attempt: GraphStepAttempt): TimelineAttempt {
   }
 }
 
-function toolRow(tool: WorkToolProgress): TimelineOperation {
+function toolRow(tool: VisitActivity["tools"][number], linked: boolean): TimelineOperation {
   const start = instant(tool.created_at)
   const end = instant(tool.finished_at)
   return {
-    id: tool.id, kind: "tool", name: tool.name, status: tool.status,
+    id: tool.id, turnId: tool.actionTurnId, kind: "tool", name: tool.name, status: tool.status,
     start, end, endKnown: end !== null, inconsistent: start !== null && end !== null && end < start,
-    linked: false,
+    linked,
   }
 }
 
-/**
- * One scale from admission to backend finish. Visits and subagents have no
- * projected finish. Attempts and subagents attach by explicit visit provenance;
- * tools carry no visit association.
- */
+export type VisitActivity = {
+  tools: (WorkToolProgress & { actionTurnId: string })[]
+  agents: (WorkAgentProgress & { actionTurnId: string })[]
+}
+
+/** Call IDs, node names and wall time cannot distinguish repeated or parallel visits. */
+export function visitActivity(steps: readonly GraphStep[], work: RunWork | undefined, runId: string) {
+  const visits = new Map<number, VisitActivity>()
+  for (const step of steps) visits.set(step.ordinal, { tools: [], agents: [] })
+  const unlinked: VisitActivity = { tools: [], agents: [] }
+  function group(item: WorkToolProgress | WorkAgentProgress) {
+    return item.source_turn_id === runId && item.source_step_ordinal != null
+      ? visits.get(item.source_step_ordinal) ?? unlinked : unlinked
+  }
+  for (const { turnId: actionTurnId, data } of work ?? []) {
+    for (const tool of data.tools ?? []) group(tool).tools.push({ ...tool, actionTurnId })
+    for (const agent of data.subagents ?? []) group(agent).agents.push({ ...agent, actionTurnId })
+  }
+  return { visits, unlinked }
+}
+
+export function visitTiming(step: Pick<GraphStep, "started_at" | "finished_at">) {
+  const start = instant(step.started_at), end = instant(step.finished_at)
+  return {
+    start, end, inconsistent: start !== null && end !== null && end < start,
+    durationMs: start !== null && end !== null && end >= start ? end - start : null,
+  }
+}
+
 export function buildRunTimeline({ steps, work, turnId, window, open }: {
   steps: readonly GraphStep[]
-  work?: TurnWorkProgress
+  work?: RunWork
   turnId: string
   window: ProductRunWindow
   open: boolean
@@ -123,31 +137,24 @@ export function buildRunTimeline({ steps, work, turnId, window, open }: {
   const nodeCounts = new Map<string, number>()
   for (const step of steps) nodeCounts.set(step.node_id, (nodeCounts.get(step.node_id) ?? 0) + 1)
   const nodeSeen = new Map<string, number>()
-  const ordinals = new Set(steps.map(step => step.ordinal))
-
-  const agentRows: { operation: TimelineOperation; ordinal: number | null }[] = []
-  for (const agent of work?.subagents ?? []) {
-    const start = instant(agent.created_at)
-    observe(start)
-    const linkedOrdinal = agent.source_step_ordinal !== null && ordinals.has(agent.source_step_ordinal)
-      && agent.source_turn_id === turnId
-      ? agent.source_step_ordinal : null
-    agentRows.push({
-      ordinal: linkedOrdinal,
-      operation: {
-        id: agent.id, kind: "agent", name: agent.name, status: agent.status,
-        start, end: null, endKnown: false, inconsistent: false,
-        linked: linkedOrdinal !== null,
-      },
+  const activity = visitActivity(steps, work, turnId)
+  function operations(group: VisitActivity, linked: boolean) {
+    const rows: TimelineOperation[] = group.tools.map(tool => toolRow(tool, linked))
+    for (const agent of group.agents) rows.push({
+      id: agent.id, turnId: agent.actionTurnId, kind: "agent", name: agent.name, status: agent.status,
+      start: instant(agent.created_at), end: null, endKnown: false, inconsistent: false, linked,
     })
+    for (const row of rows) { observe(row.start); observe(row.end) }
+    return rows.sort((a, b) => (a.start ?? Number.MAX_SAFE_INTEGER) - (b.start ?? Number.MAX_SAFE_INTEGER)
+      || a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
   }
 
   const visits: TimelineVisit[] = steps.map(step => {
-    const start = instant(step.started_at)
+    const { start, end, inconsistent } = visitTiming(step)
     let observedAt = instant(step.updated_at)
     // An observation before the visit start is not evidence for this visit.
     if (start !== null && observedAt !== null && observedAt < start) observedAt = null
-    observe(start); observe(observedAt)
+    observe(start); observe(observedAt); if (!inconsistent) observe(end)
     const attempts = step.attempts
       // A never-dispatched ledger row has no measured operation interval.
       .filter(attempt => attempt.status !== "not_dispatched")
@@ -157,23 +164,12 @@ export function buildRunTimeline({ steps, work, turnId, window, open }: {
     nodeSeen.set(step.node_id, nodeVisitIndex)
     return {
       ordinal: step.ordinal, nodeId: step.node_id, delegated: step.delegated,
-      start, observedAt, nodeVisitIndex, nodeVisitCount: nodeCounts.get(step.node_id) ?? 1,
-      attempts, operations: [],
+      start, end, inconsistent, observedAt, nodeVisitIndex, nodeVisitCount: nodeCounts.get(step.node_id) ?? 1,
+      attempts, operations: operations(activity.visits.get(step.ordinal)!, true),
     }
   })
 
-  for (const row of agentRows) {
-    if (row.ordinal === null) continue
-    visits.find(visit => visit.ordinal === row.ordinal)?.operations.push(row.operation)
-  }
-
-  const unlinked: TimelineOperation[] = [
-    ...(work?.tools ?? []).map(toolRow),
-    ...agentRows.filter(row => row.ordinal === null).map(row => row.operation),
-  ]
-  for (const operation of unlinked) { observe(operation.start); observe(operation.end) }
-  unlinked.sort((left, right) => (left.start ?? Number.MAX_SAFE_INTEGER) - (right.start ?? Number.MAX_SAFE_INTEGER)
-    || left.name.localeCompare(right.name) || left.id.localeCompare(right.id))
+  const unlinked = operations(activity.unlinked, false)
 
   const admittedAt = instant(window.created_at)
   const finishedAt = open ? null : instant(window.finished_at)

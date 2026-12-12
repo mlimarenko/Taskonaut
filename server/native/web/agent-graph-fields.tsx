@@ -2,12 +2,13 @@ import React, { useEffect, useId, useRef, useState } from "react"
 import { ChevronDown } from "lucide-react"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Button, Checkbox, Input, Textarea } from "@piping-space/ui"
+import { Button, Checkbox, Input, Textarea } from "@/components/ui"
 import type { AgentGraphDefinitionOutput, AgentNodeOutput, ConnectionView, GraphLimitsOutput, GraphPublication, ModelDescriptor } from "./generated/api"
 import { FallbackModelControl, ModelSelectionControl } from "./model-selection"
 import { useI18n } from "./i18n"
+import type { Resource } from "./settings-state"
 import { connectionProviderLabel } from "./connection-instances"
-import { compoundLiteralError, declaredTerminalMap, deliveryDraftValue, eligibleDeliveryRevision, graphToolLabel, graphToolRows, materializeConnectorTools, parseGraphNumber, renameGraphInput, setAgentPrimarySelection, setConnectorGrantTools, setConnectorToolsDefault, setNodeToolGrant, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model"
+import { compoundLiteralError, connectorInstances, declaredTerminalMap, deliveryDraftValue, eligibleDeliveryRevision, graphToolLabel, graphToolRows, parseGraphNumber, renameGraphInput, setAgentPrimarySelection, setConnectorSelection, setNodeToolGrant, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleConnectorRow, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model"
 import { authoredParameters, type GraphParameter } from "./agent-graph-parameters-model"
 import { setGateDeciders, setGateSubject } from "./agent-graph-node-wiring-model"
 import { externalEventWaitDraft, externalEventWaitIssues, waitReasonFieldId } from "./agent-graph-editor-state"
@@ -267,7 +268,30 @@ function AgentModelFields({ node, models, onChange }: { node: Agent; models: rea
   </>
 }
 
-export function GraphNodeFields({ node, nodes, definition, graphLimits, models, tools, grants, deliveryGrants = [], publications = [], onChange, onDefinitionChange, onPendingChange }: {
+function InstanceTools({ instance, node, onChange, refresh }: {
+  instance: ReturnType<typeof connectorInstances>[number]; node: Agent; onChange: (node: Agent) => void; refresh?: () => void
+}) {
+  const { t } = useI18n()
+  const [query, setQuery] = useState("")
+  const { grant, loading, failed, rows } = instance
+  if (!loading && !failed && !rows.length) return <span className="ns-muted">{t("graphFields.emptyTools")}</span>
+  const term = query.trim().toLowerCase()
+  const matches = term ? rows.filter(({ name, ref, library }) => `${name ?? graphToolLabel(ref)} ${library ?? ""}`.toLowerCase().includes(term)) : rows
+  return <>
+    {loading && <span role="status">{t("graphs.loading")}</span>}
+    {failed && <Button type="button" variant="outline" size="sm" onClick={refresh}>{t("graphs.tryAgain")}</Button>}
+    {grant.mcp_operation && rows.some(row => row.library) && <span className="ns-muted">{t("graphFields.mcpScope")}</span>}
+    {rows.length > 20 && <Input type="search" value={query} onChange={event => setQuery(event.target.value)}
+      aria-label={t("graphFields.searchTools", { name: grant.name })} placeholder={t("graphFields.searchTools", { name: grant.name })} />}
+    {term && !matches.length && <span role="status" className="ns-muted">{t("graphFields.noMatches")}</span>}
+    {matches.map(({ ref, name, checked, library }) => <label className="agent-graph-tool-option" key={name === undefined ? toolRefKey(ref) : `mcp:${name}`} title={name ?? graphToolLabel(ref)}>
+      <Checkbox checked={checked} disabled={node.connector_tools_default} onChange={event => onChange(toggleConnectorRow(node, ref, name, event.target.checked))} />
+      <span>{name ?? shortToolLabel(ref, grant.kind)}{library ? ` · ${library}` : ""}</span>
+    </label>)}
+  </>
+}
+
+export function GraphNodeFields({ node, nodes, definition, graphLimits, models, tools, grants, catalogs, deliveryGrants = [], publications = [], onChange, onDefinitionChange, onPendingChange }: {
   node: Node
   nodes: Node[]
   definition: AgentGraphDefinitionOutput
@@ -275,6 +299,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
   models: readonly ModelDescriptor[]
   tools: readonly Tool[]
   grants: readonly ConnectionView[]
+  catalogs?: Resource<ReadonlyMap<string, string[] | null>>
   deliveryGrants?: readonly ConnectionView[]
   publications?: readonly GraphPublication[]
   onChange: (node: Node) => void
@@ -410,28 +435,29 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
     </div>
   }
   const usedTools = node.kind === "agent" ? node.tools : []
-  // A visible process is preparation: it binds the read-only account of a
-  // connected instance. The full account belongs to the internal delivery
-  // process, so the picker must not show the same connection twice.
-  const toolGrantOptions = definition.internal ? grants : grants.filter(grant => grant.read_only)
-  const connectedGrants = toolGrantOptions.filter(grant => grant.enabled && grant.available_operations.length > 0)
-  const connectorCatalog = new Map(tools.flatMap(tool => tool.kind === "connector" ? [[tool.operation, tool] as const] : []))
-  const grantTools = (grant: ConnectionView): ConnectorTool[] => grant.available_operations
-    .map(operation => connectorCatalog.get(operation) ?? ({ kind: "connector", operation, required: false } as ConnectorTool))
-    .sort((left, right) => graphToolLabel(left).localeCompare(graphToolLabel(right)))
-  const connectorGroups = [...new Set(connectedGrants.map(grant => grant.kind))]
+  const connected = connectorInstances(grants, nodes, usedTools, catalogs?.data ?? new Map())
+  const connectorGroups = [...new Set(connected.map(({ grant }) => grant.kind))]
     .sort((left, right) => connectionProviderLabel(left).localeCompare(connectionProviderLabel(right)))
-    .map(kind => ({ kind, instances: connectedGrants.filter(grant => grant.kind === kind)
-      .sort((left, right) => left.name.localeCompare(right.name)) }))
-  const connectedKeys = new Set(connectedGrants.flatMap(grant => grantTools(grant).map(tool => toolRefKey({ ...tool, grant_id: grant.id }))))
-  const unavailableTools = usedTools.filter((tool): tool is ConnectorTool => tool.kind === "connector" && !connectedKeys.has(toolRefKey(tool)))
+    .map(kind => ({ kind, instances: connected.filter(({ grant }) => grant.kind === kind)
+      .sort((left, right) => left.grant.name.localeCompare(right.grant.name)) }))
+  const connectedKeys = new Set(connected.flatMap(instance => instance.tools.map(toolRefKey)))
+  const unavailableTools = usedTools.flatMap<{ tool: ConnectorTool; name?: string }>(tool => {
+    if (tool.kind !== "connector") return []
+    if (!tool.mcp_tools) return connectedKeys.has(toolRefKey(tool)) ? [] : [{ tool }]
+    const names = catalogs?.data?.get(tool.grant_id ?? "")
+    if (names === undefined && connected.some(instance => instance.loading && instance.grant.id === tool.grant_id)) return []
+    const available = new Set(names)
+    return tool.mcp_tools.filter(name => !available.has(name)).map(name => ({ tool, name }))
+  })
   const toolFocusRef = (key: string) => (control: HTMLButtonElement | null) => {
     if (control) toolControls.current.set(key, control)
     else toolControls.current.delete(key)
   }
   const builtinTools = graphToolRows(tools.filter(tool => tool.kind === "builtin"), usedTools.filter(tool => tool.kind === "builtin"))
-  const connectedToolCount = connectedGrants.reduce((count, grant) => count + grantTools(grant).length, 0)
-  const selectedConnectorCount = usedTools.filter(tool => tool.kind === "connector").length
+  const connectedRows = connected.flatMap(instance => instance.rows)
+  const connectedToolCount = connectedRows.length
+  const selectedConnectorCount = connectedRows.filter(row => row.checked).length
+  const incomplete = connected.some(instance => instance.failed || instance.loading)
   const toggleInstance = (key: string) => setExpandedInstances(previous => {
     const next = new Set(previous)
     if (next.has(key)) next.delete(key); else next.add(key)
@@ -454,62 +480,74 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
           <h3>{t("graphFields.tools")}</h3>
           <span className="agent-graph-tools-count">{node.connector_tools_default ? t("graphFields.allConnectedSelected") : t("graphFields.selectedToolsCount", { selected: selectedConnectorCount, total: connectedToolCount })}</span>
         </header>
-        <label className="agent-graph-check agent-graph-all-tools"><Checkbox checked={node.connector_tools_default === true} onChange={event => onChange(setConnectorToolsDefault(node, event.target.checked))} /><span>{t("graphFields.allConnectorTools")}<small>{t("graphFields.allConnectorToolsHelp")}</small></span></label>
-        {node.connector_tools_default === true && <div className="agent-graph-tools-notice">
-          <p>{t("graphFields.connectorToolsLocked")}</p>
-          <Button type="button" variant="outline" size="sm" onClick={() => onChange(materializeConnectorTools(node, connectedGrants.flatMap(grant => grantTools(grant).map(tool => ({ ...tool, grant_id: grant.id })))))}>{t("graphFields.customizeTools")}</Button>
-        </div>}
+        {node.connector_tools_default ? <div className="agent-graph-tools-notice">
+          <p>{t(node.connector_reads_only ? "graphs.stepReadTools" : "graphs.stepConnectionTools")}</p>
+          <Button type="button" variant="outline" size="sm" onClick={() => onChange(setConnectorSelection(node, [], false))}>{t("graphFields.customizeTools")}</Button>
+        </div> : connectedToolCount > 0 && <label className="agent-graph-check agent-graph-all-tools">
+          <TriStateCheckbox checked={selectedConnectorCount === connectedToolCount} mixed={selectedConnectorCount > 0 && selectedConnectorCount < connectedToolCount}
+            disabled={incomplete} label={t("graphFields.selectConnected")} onChange={checked => onChange(setConnectorSelection(node, connected.flatMap(instance => instance.tools), checked))} />
+          <span>{t("graphFields.selectConnected")}</span>
+        </label>}
         {connectorGroups.length ? <div className="agent-graph-connector-groups">{connectorGroups.map(({ kind, instances }) => {
-          const kindTools = instances.flatMap(grant => grantTools(grant).map(tool => ({ ...tool, grant_id: grant.id })))
-          const kindSelected = kindTools.filter(tool => node.tools.some(item => toolRefKey(item) === toolRefKey(tool))).length
-          const kindAll = node.connector_tools_default || kindSelected === kindTools.length
-          const kindMixed = !node.connector_tools_default && kindSelected > 0 && !kindAll
+          const provider = connectionProviderLabel(kind)
+          const kindRows = instances.flatMap(instance => instance.rows)
+          const kindSelected = kindRows.filter(row => row.checked).length
+          const kindAll = kindRows.length > 0 && kindSelected === kindRows.length
           return <section className="agent-graph-connector-group" key={kind}>
             <div className="agent-graph-connector-kind">
-              {instances.length > 1 && <TriStateCheckbox checked={kindAll} mixed={kindMixed} disabled={node.connector_tools_default} label={t("graphFields.selectAllConnectorTools", { name: connectionProviderLabel(kind) })} onChange={checked => {
-                let next = node
-                for (const grant of instances) next = setConnectorGrantTools(next, grant.id, grantTools(grant), checked)
-                onChange(next)
-              }} />}
-              <span>{connectionProviderLabel(kind)}</span>
+              {instances.length > 1 ? <label className="agent-graph-connector-label">
+                <TriStateCheckbox checked={kindAll} mixed={kindSelected > 0 && !kindAll}
+                  disabled={node.connector_tools_default || !kindRows.length || instances.some(item => item.loading || item.failed)}
+                  label={t("graphFields.selectAllConnectorTools", { name: provider })}
+                  onChange={checked => onChange(setConnectorSelection(node, instances.flatMap(instance => instance.tools), checked))} />
+                <span>{provider}</span>
+              </label> : <span>{provider}</span>}
             </div>
-            {instances.map(grant => {
-              const toolsForGrant = grantTools(grant)
-              const selected = toolsForGrant.filter(tool => node.connector_tools_default || node.tools.some(item => toolRefKey(item) === toolRefKey({ ...tool, grant_id: grant.id }))).length
-              const all = toolsForGrant.length > 0 && selected === toolsForGrant.length
+            {instances.map(instance => {
+              const { grant, tools: toolsForGrant, rows, wholeToken, loading, failed } = instance
+              const selected = rows.filter(row => row.checked).length
+              const all = rows.length > 0 && selected === rows.length
               const mixed = selected > 0 && !all
               const key = `${kind}:${grant.id}`
               const expanded = expandedInstances.has(key)
               const panelId = `instance-tools-${encodeURIComponent(key)}`
               return <div className="agent-graph-instance" key={grant.id}>
                 <div className="agent-graph-instance-head">
-                  <TriStateCheckbox checked={node.connector_tools_default || all} mixed={!node.connector_tools_default && mixed} disabled={node.connector_tools_default} label={t("graphFields.selectAllInstanceTools", { name: grant.name })} onChange={checked => onChange(setConnectorGrantTools(node, grant.id, toolsForGrant, checked))} />
+                  <label className="agent-graph-instance-check">
+                    <TriStateCheckbox checked={all} mixed={mixed}
+                      disabled={node.connector_tools_default || !rows.length || loading || failed} label={t("graphFields.selectAllInstanceTools", { name: grant.name })}
+                      onChange={checked => onChange(setConnectorSelection(node, toolsForGrant, checked))} />
+                  </label>
                   <button ref={toolFocusRef(`instance:${grant.id}`)} type="button" className="agent-graph-instance-toggle" aria-expanded={expanded} aria-controls={panelId} onClick={() => toggleInstance(key)}>
                     <span className="agent-graph-instance-name">{grant.name}</span>
-                    <small>{t("graphFields.toolCount", { count: toolsForGrant.length })}{selected > 0 && selected < toolsForGrant.length ? ` · ${t("graphFields.selectedToolsShort", { count: selected })}` : ""}</small>
+                    <small>{loading ? t("graphs.loading") : failed ? t("graphFields.loadToolsFailed") : t("graphFields.toolCount", { count: rows.length })}{mixed ? ` · ${t("graphFields.selectedToolsShort", { count: selected })}` : ""}</small>
                     <ChevronDown className={expanded ? "" : "closed"} size={14} aria-hidden="true" />
                   </button>
                 </div>
-                {expanded && <div id={panelId} className="agent-graph-instance-tools">{toolsForGrant.map(tool => {
-                  const ref = { ...tool, grant_id: grant.id }
-                  const refKey = toolRefKey(ref)
-                  const checked = node.connector_tools_default || node.tools.some(item => toolRefKey(item) === refKey)
-                  return <label className="agent-graph-tool-option" key={refKey} title={graphToolLabel(tool)}>
-                    <Checkbox checked={checked} disabled={node.connector_tools_default} onChange={event => onChange(toggleNodeTool(node, ref, event.target.checked))} />
-                    <span>{shortToolLabel(tool, grant.kind)}</span>
-                  </label>
-                })}</div>}
+                {wholeToken && <div className="agent-graph-tools-notice">
+                  <p>{t("graphFields.wholeToken")}</p>
+                  <Button type="button" variant="outline" size="sm" aria-label={`${t("graphFields.pinCatalog")} · ${grant.name}`}
+                    onClick={() => onChange(toggleNodeTool(node, wholeToken, true))}>{t("graphFields.pinCatalog")}</Button>
+                </div>}
+                {expanded && <div id={panelId} className="agent-graph-instance-tools">
+                  <InstanceTools instance={instance} node={node} onChange={onChange} refresh={catalogs?.refresh} />
+                </div>}
               </div>
             })}
           </section>
         })}</div> : <p className="agent-graph-wiring-empty">{t("graphFields.noConnectedTools")} <a className="ns-link" href="#settings/connections">{t("settings.connections")}</a></p>}
         {unavailableTools.length > 0 && <details className="agent-graph-builtin-tools agent-graph-unavailable-tools">
           <summary>{t("graphFields.unavailableTools", { count: unavailableTools.length })}</summary>
-          <div className="agent-graph-builtin-list">{unavailableTools.map(tool => {
+          <div className="agent-graph-builtin-list">{unavailableTools.map(({ tool, name }) => {
             const key = toolRefKey(tool)
+            if (name !== undefined) return <label className="agent-graph-check" key={`${key}:${name}`}>
+              <Checkbox checked onChange={() => onChange(toggleConnectorRow(node, tool, name, false))} />
+              <span>{t("graphFields.toolUnavailable", { name })}</span>
+            </label>
+            const canRebind = grants.some(grant => grant.mcp_operation !== tool.operation && grant.agent_operations.includes(tool.operation))
             return <div className="agent-graph-tool" key={key}>
               <label className="agent-graph-check"><Checkbox checked onChange={event => onChange(toggleNodeTool(node, tool, event.target.checked))} /><span>{t("graphFields.toolUnavailable", { name: graphToolLabel(tool) })}</span></label>
-              <GrantSelect grants={grants} operation={tool.operation} value={tool.grant_id ?? null} triggerRef={toolFocusRef(key)}
+              {canRebind && <GrantSelect grants={grants} operation={tool.operation} value={tool.grant_id ?? null} triggerRef={toolFocusRef(key)}
                 onChange={grant_id => {
                   const next = setNodeToolGrant(node, tool, grant_id)
                   if (next === node) return
@@ -527,7 +565,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
                     event.preventDefault()
                     control.focus()
                   }
-                }} allowAny label={t("graphFields.grantAccount")} ariaLabel={`${t("graphFields.grantAccount")} · ${tool.operation}`} />
+                }} allowAny={false} label={t("graphFields.grantAccount")} ariaLabel={`${t("graphFields.grantAccount")} · ${tool.operation}`} />}
             </div>
           })}</div>
         </details>}

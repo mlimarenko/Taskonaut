@@ -377,7 +377,7 @@ class VerifyOnlyApplyUpgradeTests(unittest.IsolatedAsyncioTestCase):
         verify.side_effect = verify_inside_fence
         stack = (
             patch.object(deployment_guard, "recorded_upgrade_pause",
-                         lambda state, values: type("Pin", (), {"generation": 1, "fingerprint": "a" * 64})()),
+                         lambda state, values, **kwargs: type("Pin", (), {"generation": 1, "fingerprint": "a" * 64})()),
             patch.object(deployment_guard, "split_guard", guard),
             patch.object(deployment_bootstrap, "installation_lock", unlocked),
             patch.object(deployment_bootstrap, "source_upgrade_state", lambda values: source_state),
@@ -407,6 +407,20 @@ class VerifyOnlyApplyUpgradeTests(unittest.IsolatedAsyncioTestCase):
         written.assert_not_called()
         self.assertEqual(state["upgrade"]["phase"], "drained")
         self.assertEqual(state["revision"], self.SOURCE)
+
+    async def test_verify_only_refuses_the_mcp_transition_without_modifying_state(self):
+        from taskonaut import deployment
+        from taskonaut.product_schema import MCP_UPGRADE_SOURCE
+
+        state = self.state()
+        state["schemas"]["native"]["app_schema"] = MCP_UPGRADE_SOURCE
+        with patch.object(deployment, "write_state") as written, \
+                patch.object(deployment, "upgrade_mcp_storage") as migrate, \
+                self.assertRaisesRegex(deployment.InstallationError, "--verify-only"):
+            await deployment.apply_upgrade({}, state, {"TASKONAUT_BUILD_SHA": self.TARGET}, verify_only=True)
+        written.assert_not_called()
+        migrate.assert_not_awaited()
+        self.assertEqual(state["upgrade"]["phase"], "drained")
 
     async def test_current_source_records_the_receipt_inside_the_verify_fence(self):
         from taskonaut import deployment

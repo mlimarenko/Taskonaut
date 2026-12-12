@@ -1,24 +1,28 @@
-"""A root-only UI projection carried by the SDK's native Workflow Streams."""
+"""Project live events for the UI and replay completed model streams in the workflow."""
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, is_dataclass
+from dataclasses import dataclass, is_dataclass, replace
 
 from pydantic_ai import CapabilityEvent, RunContext
-from pydantic_ai.durable_exec.temporal import workflow_stream_event_handler
+from pydantic_ai.durable_exec._utils import StreamedActivityResult
+from pydantic_ai.durable_exec.temporal import TemporalDurability, workflow_stream_event_handler
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelResponsePart,
+    ModelResponseStreamEvent,
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    ThinkingPartDelta,
 )
+from pydantic_ai.models import ModelRequestParameters
 from temporalio.contrib.workflow_streams import WorkflowStream
 
 from .commentary import public_text_phase
@@ -28,6 +32,44 @@ PUBLIC_TOPIC = "taskonaut-public"
 PUBLIC_STREAM_VERSION = "taskonaut-workflow-public-events-v1"
 PUBLIC_UPDATE_PREFIXES = ("Plan", "Delegation", "AskUser", "EnqueuedMessages")
 _public_stream: ContextVar[WorkflowStream | None] = ContextVar("taskonaut_public_stream", default=None)
+
+
+class StreamReplayDurability(TemporalDurability[RunScope]):
+    """Reduce only metadata-free thinking deltas after the live activity has completed."""
+
+    async def _load_streamed_activity_result(
+        self, result: object, model_request_parameters: ModelRequestParameters,
+    ) -> StreamedActivityResult:
+        loaded = await super()._load_streamed_activity_result(result, model_request_parameters)
+        events: list[ModelResponseStreamEvent] = []
+        pending: PartDeltaEvent | None = None
+        chunks: list[str] = []
+
+        def flush() -> None:
+            nonlocal pending
+            if pending is not None:
+                if len(chunks) > 1:
+                    pending = replace(pending, delta=replace(pending.delta, content_delta="".join(chunks)))
+                events.append(pending)
+                pending = None
+                chunks.clear()
+
+        for event in loaded.events:
+            if (
+                type(event) is PartDeltaEvent and type(delta := event.delta) is ThinkingPartDelta
+                and delta.content_delta is not None
+                and delta.signature_delta is None and delta.provider_name is None and delta.provider_details is None
+            ):
+                if pending is not None and pending.index != event.index:
+                    flush()
+                if pending is None:
+                    pending = event
+                chunks.append(delta.content_delta)
+            else:
+                flush()
+                events.append(event)
+        flush()
+        return replace(loaded, events=events)
 
 
 @asynccontextmanager

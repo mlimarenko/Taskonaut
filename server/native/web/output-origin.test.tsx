@@ -41,5 +41,5 @@ test("OutputOriginBar distinguishes step-opened, user attachment, and unknown or
   const unknown = renderToStaticMarkup(
     <OutputOriginBar resource={{ kind: "artifact" }} />,
   )
-  assert.ok(unknown.includes(t("graphRun.fileOriginUnknown")))
+  assert.ok(unknown.includes(t("graphRun.stepNotRecorded")))
 })

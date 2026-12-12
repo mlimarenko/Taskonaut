@@ -1,4 +1,9 @@
 import type { GraphRunStatus, GraphStep } from "./generated/api"
+import { ApiError } from "./api"
+
+export function isRetryableVisitError(error: unknown): boolean {
+  return !(error instanceof ApiError) || error.kind === "network" || error.status >= 500 || [408, 429].includes(error.status)
+}
 
 /** Deep links carry the turn and the visit ordinal, never a node label or list index. */
 export type GraphStepSelection = { turnId: string; ordinal: number }

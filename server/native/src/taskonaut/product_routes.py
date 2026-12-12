@@ -24,10 +24,10 @@ from sqlalchemy import and_, case, column, false, func, or_, select, table
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased
 
-from .database import SESSION_METADATA
+from .database import SESSION_METADATA, conversation_entry
 from .delegation_models import DelegatedSession
 from .goal_models import Goal
-from .models import Event, Message, Session, SessionPreference, SessionRead, Turn, User
+from .models import Message, Session, SessionPreference, SessionRead, Turn, User
 from .product_files import routes as file_routes
 from .product_history import (
     MAX_MESSAGE_CHARS,
@@ -43,6 +43,7 @@ from .product_history import (
 )
 from .product_history import routes as legacy_routes
 from .product_identity import ProductAuthorityBusy
+from .product_machine import MachineOutputDenied, live_sessions
 from .swarm_models import SwarmMember
 from .telemetry import HISTORY_LIST_OPERATION_ID, history_phase
 
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
 Source = Literal["native", "legacy"]
 Sources = Literal["all", "native", "legacy"]
 NavigationScope = Literal["all", "mine"]
+SearchTarget = Literal["all", "root_titles", "personal_root_titles", "automation_chats"]
 SEARCH_ROWS = 1000
 SEARCH_BYTES = 4 * 1024 * 1024
 CIPHER_CHARS = 180_000
@@ -181,14 +183,12 @@ class ProductReadService:
             or not session_ids or self.runtime.product_identity is None
         ):
             return session_ids
-        from .product_machine import live_sessions
-
         async with self.runtime.database.sessions() as db:
             return await live_sessions(db, reader.user.id, sorted(session_ids))
 
     async def require_machine_read(self, reader: Reader, session_id: str) -> None:
         if session_id not in await self.machine_readable(reader, {session_id}):
-            raise HTTPException(403, "The admitted execution authority no longer permits this output.")
+            raise MachineOutputDenied()
 
     def private_candidate(self, reader: Reader, session=Session):
         """SQL candidates only; native_recheck validates the live identity link/audience."""
@@ -209,21 +209,22 @@ class ProductReadService:
         child = select(delegation.session_id).where(delegation.session_id == session.id).exists()
         return or_(ownership if private else false(), and_(child, or_(ownership, linked)))
 
-    def visible(self, reader: Reader, *, deleted: bool = False):
-        from .agent_graph_evidence_session import EVENT_KIND as EVIDENCE_SESSION_EVENT
-
+    def visible(
+        self, reader: Reader, *, deleted: bool = False, direct_read: bool = False, target: SearchTarget = "all",
+    ):
         access = or_(self.private_candidate(reader), Session.visibility == "shared")
-        # A graph evidence visit is an isolated execution detail, not a
-        # conversation. Its child session exists for durable authority and
-        # lifecycle, but it has no chat transcript and must not appear in the
-        # session list, search, or a direct conversation link.
-        evidence = select(Event.id).where(
-            Event.session_id == Session.id, Event.kind == EVIDENCE_SESSION_EVENT,
-        ).exists()
-        clauses = [Session.deleted.is_(deleted), access, ~evidence]
+        clauses = [Session.deleted.is_(deleted), access, conversation_entry(direct_read=direct_read)]
         if not deleted:
             root = aliased(Session)
             membership = select(SwarmMember.session_id).where(SwarmMember.session_id == Session.id)
+            if target == "automation_chats":
+                existing = self.identity is not None
+                clauses.extend((
+                    Session.owner_id == reader.user.id, Session.surface == "web", Session.archived.is_(False),
+                    Session.visibility == ("shared" if existing else "private"),
+                ))
+                if existing:
+                    return and_(*clauses, DelegatedSession.session_id.is_(None), ~membership.exists())
             parent_access = or_(
                 self.private_candidate(reader, root), root.visibility == "shared",
             )
@@ -338,7 +339,10 @@ class ProductReadService:
         })
         return sourced(view, "native")
 
-    async def native_recheck(self, reader: Reader, ids: list[str], *, deleted: bool = False) -> set[str]:
+    async def native_recheck(
+        self, reader: Reader, ids: list[str], *, deleted: bool = False, direct_read: bool = False,
+        target: SearchTarget = "all",
+    ) -> set[str]:
         await self.current(reader)
         await self.runtime.database.prefetch_session_audiences(reader.user, ids, deleted=deleted)
         mapped: dict[str, str] = {}
@@ -352,7 +356,8 @@ class ProductReadService:
                 DelegatedSession, DelegatedSession.session_id == Session.id,
             ).outerjoin(
                 member, member.session_id == Session.id,
-            ).where(self.visible(reader, deleted=deleted), Session.id.in_(ids)))).mappings().all()
+            ).where(self.visible(reader, deleted=deleted, direct_read=direct_read, target=target),
+                    Session.id.in_(ids)))).mappings().all()
             valid = {row["id"] for row in rows}
             for row in rows:
                 # Ordinary web sessions have no inherited/provider audience.
@@ -371,7 +376,7 @@ class ProductReadService:
                     else:
                         await self.runtime.database.allowed_session(db, session_id, reader.user, metadata_only=True)
                 except HTTPException as error:
-                    if error.status_code != 404:
+                    if error.status_code != 404 and (direct_read or not isinstance(error, MachineOutputDenied)):
                         raise
                     valid.discard(session_id)
             if self.continuations and self.history and reader.principal and not deleted:
@@ -391,11 +396,21 @@ class ProductReadService:
 
     async def native_list(
         self, reader: Reader, *, limit: int, offset: int, archived: bool = False, deleted: bool = False,
-        scope: NavigationScope = "all",
+        scope: NavigationScope = "all", target: SearchTarget = "all", title: str = "", session_id: str | None = None,
     ) -> dict[str, Any]:
         async with self.runtime.database.sessions() as db:
             await prepare_history_query(db)
-            query = self.native_query(reader).where(self.visible(reader, deleted=deleted))
+            query = self.native_query(reader).where(self.visible(reader, deleted=deleted, target=target))
+            if session_id is not None:
+                query = query.where(Session.id == session_id)
+            if title:
+                query = query.where(func.lower(Session.title).contains(title.lower(), autoescape=True))
+            if target in ("root_titles", "personal_root_titles"):
+                query = query.where(
+                    DelegatedSession.session_id.is_(None), query.selected_columns.parent_session_id.is_(None),
+                )
+            if target == "personal_root_titles":
+                query = query.where(Session.owner_id == reader.user.id)
             if not deleted:
                 query = query.where(
                     Session.archived.is_(archived),
@@ -412,7 +427,7 @@ class ProductReadService:
             rows = list((await db.execute(query.order_by(Session.updated_at.desc(), Session.id.desc())
                                           .offset(offset).limit(limit + 1))).mappings())
         with history_phase(None, "recheck", owned_tracer=self.tracer):
-            valid = await self.native_recheck(reader, [r["id"] for r in rows], deleted=deleted)
+            valid = await self.native_recheck(reader, [r["id"] for r in rows], deleted=deleted, target=target)
         return {"sessions": [self.native_view(r) for r in rows[:limit] if r["id"] in valid],
                 "has_more": len(rows) > limit, "next_offset": offset + limit if len(rows) > limit else None}
 
@@ -518,7 +533,7 @@ class ProductReadService:
         seen = {row["id"] for row in rows if row["source"] == "native"}
         pending = {
             row["parent_session_id"] for row in rows
-            if row["source"] == "native" and row.get("parent_session_id") and not row["pinned"] and not row["folder"]
+            if row["source"] == "native" and row.get("parent_session_id")
         } - seen
         ancestors: list[dict[str, Any]] = []
         # Native delegation admits children and grandchildren, never an unbounded tree.
@@ -539,19 +554,18 @@ class ProductReadService:
                 found = [self.native_view(row) for row in (await db.execute(query)).mappings()]
             seen.update(pending)
             ancestors.extend(found)
-            pending = {
-                row["parent_session_id"] for row in found
-                if row.get("parent_session_id") and not row["pinned"] and not row["folder"]
-            } - seen
+            pending = {row["parent_session_id"] for row in found if row.get("parent_session_id")} - seen
         valid = await self.native_recheck(reader, [row["id"] for row in ancestors]) if ancestors else set()
+        valid &= await self.machine_readable(reader, valid)
         return [row for row in ancestors if row["id"] in valid]
 
     @staticmethod
     def cursor_scope(
         reader: Reader, source: Sources, query: str, archived: bool, deleted: bool,
-        scope: NavigationScope = "all",
+        scope: NavigationScope = "all", target: SearchTarget = "all",
     ) -> str:
-        return hashlib.sha256(json.dumps([reader.user.id, source, query, archived, deleted, scope]).encode()).hexdigest()
+        term = query if target == "all" else {target: query}
+        return hashlib.sha256(json.dumps([reader.user.id, source, term, archived, deleted, scope]).encode()).hexdigest()
 
     @staticmethod
     def offsets(cursor: str | None, scope: str) -> dict[str, int]:
@@ -573,15 +587,24 @@ class ProductReadService:
     async def listing(
         self, reader: Reader, *, source: Sources = "all", query: str = "", limit: int = 50,
         cursor: str | None = None, archived: bool = False, deleted: bool = False,
-        scope: NavigationScope = "all", request_scope: Mapping[str, Any] | None = None,
+        scope: NavigationScope = "all", target: SearchTarget = "all", session_id: str | None = None,
+        request_scope: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         bounded(limit)
         query = query.strip()
         if len(query) > 200:
             raise HTTPException(422, "Search text must contain at most 200 characters.")
+        if target == "automation_chats":
+            if source == "legacy" or archived or deleted:
+                raise HTTPException(422, "Choose an active native conversation for an automation.")
+            source = "native"
+        if session_id is not None and (target != "automation_chats" or query or cursor is not None):
+            raise HTTPException(422, "Look up a single automation chat without a search term or cursor.")
         await self.current(reader, request_scope)
-        cursor_scope = self.cursor_scope(reader, source, query, archived, deleted, scope)
+        cursor_scope = self.cursor_scope(reader, source, query, archived, deleted, scope, target)
         offsets = self.offsets(cursor, cursor_scope)
+        # A session picker narrows the active list before paging. It must not read message matches.
+        search_messages = bool(query) and target == "all"
         pages: dict[str, dict[str, Any]] = {}
         notices, states = [], {}
         async def read_source(selected: Source) -> None:
@@ -594,22 +617,30 @@ class ProductReadService:
                 with history_phase(request_scope, selected, owned_tracer=self.tracer):
                     async with asyncio.timeout(10):
                         if selected == "native":
-                            page = await self.native_search(reader, query, limit=limit, offset=offsets[selected]) if query else \
-                                await self.native_list(reader, limit=limit, offset=offsets[selected],
-                                                       archived=archived, deleted=deleted, scope=scope)
+                            if search_messages:
+                                page = await self.native_search(reader, query, limit=limit, offset=offsets[selected])
+                            else:
+                                page = await self.native_list(
+                                    reader, limit=limit, offset=offsets[selected], archived=archived, deleted=deleted,
+                                    scope=scope, target=target, title=query, session_id=session_id,
+                                )
                         else:
                             if reader.principal is None:
                                 raise HTTPException(401, "Current product authorization is required.")
                             if self.history is None:
                                 raise HTTPException(503, "Existing product history is not configured.")
-                            page = await self.history.search(
-                                reader.principal, query, limit=limit, offset=offsets[selected],
-                                **({"exclude_continued": True} if source == "all" and self.continuations else {}),
-                            ) \
-                                if query else await self.history.sessions(
+                            exclude_continued = source == "all" and self.continuations is not None
+                            if search_messages:
+                                page = await self.history.search(
+                                    reader.principal, query, limit=limit, offset=offsets[selected],
+                                    exclude_continued=exclude_continued,
+                                )
+                            else:
+                                page = await self.history.sessions(
                                     reader.principal, limit=limit, offset=offsets[selected],
                                     archived=archived, deleted=deleted, personal=scope == "mine",
-                                    **({"exclude_continued": True} if source == "all" and self.continuations else {}),
+                                    root_title=query, exclude_continued=exclude_continued,
+                                    personal_credential=target == "personal_root_titles",
                                 )
                 pages[selected], states[selected] = page, "available"
                 if page.get("notice"):
@@ -639,7 +670,7 @@ class ProductReadService:
         with history_phase(request_scope, "recheck", owned_tracer=self.tracer):
             if "native" in pages:
                 page = pages["native"]
-                valid = await self.native_recheck(reader, [r["id"] for r in page["sessions"]], deleted=deleted)
+                valid = await self.native_recheck(reader, [r["id"] for r in page["sessions"]], deleted=deleted, target=target)
                 valid &= await self.machine_readable(reader, valid)
                 page["sessions"] = [row for row in page["sessions"] if row["id"] in valid]
             if "legacy" in pages:
@@ -667,7 +698,7 @@ class ProductReadService:
             {"v": 1, "scope": cursor_scope, **offsets}, separators=(",", ":"),
         ).encode()).decode().rstrip("=") if has_more else None
         ancestors: list[dict[str, Any]] = []
-        if not query and not deleted and any(
+        if target == "all" and not query and not deleted and any(
             row["source"] == "native" and row.get("parent_session_id") for row in chosen
         ):
             with history_phase(request_scope, "recheck", owned_tracer=self.tracer):
@@ -694,7 +725,7 @@ class ProductReadService:
                 "search_limits": {
                     "native_messages": SEARCH_ROWS, "native_ciphertext_bytes": SEARCH_BYTES,
                     "legacy_message_prefix_chars": pages.get("legacy", {}).get("searched_message_prefix_chars"),
-                } if query else None}
+                } if search_messages else None}
 
     async def detail(self, reader: Reader, run_id: str, source: Source) -> dict[str, Any]:
         await self.current(reader)
@@ -715,9 +746,9 @@ class ProductReadService:
             async with self.runtime.database.sessions() as db:
                 await prepare_history_query(db)
                 row = (await db.execute(self.native_query(reader).where(
-                    self.visible(reader), Session.id == run_id,
+                    self.visible(reader, direct_read=True), Session.id == run_id,
                 ))).mappings().first()
-            if row is None or run_id not in await self.native_recheck(reader, [run_id]):
+            if row is None or run_id not in await self.native_recheck(reader, [run_id], direct_read=True):
                 raise HTTPException(404, "Conversation not found.")
             result = {"session": self.native_view(row)}
             async with self.runtime.database.sessions() as db:
@@ -793,9 +824,11 @@ def routes(runtime: Runtime, actor) -> APIRouter:
     @router.get("/api/history/search", operation_id="searchHistory", response_model=HistorySessionList)
     async def search(
         q: str = Query("", max_length=200), source: Sources = "all", limit: int = Query(20, ge=1, le=MAX_PAGE),
-        cursor: str | None = Query(None, max_length=512), current: Reader = Depends(bound_reader),
+        cursor: str | None = Query(None, max_length=512), target: SearchTarget = "all",
+        session_id: str | None = Query(None, min_length=1, max_length=36), current: Reader = Depends(bound_reader),
     ):
-        return await service.listing(current, source=source, query=q, limit=limit, cursor=cursor)
+        return await service.listing(current, source=source, query=q, target=target, limit=limit, cursor=cursor,
+                                     session_id=session_id)
 
     @router.get("/api/history/sessions/{run_id}", operation_id="getHistorySession", response_model=HistorySessionDetail)
     async def detail(run_id: str, source: Source, current: Reader = Depends(reader)):

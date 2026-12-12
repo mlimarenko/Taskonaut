@@ -33,3 +33,30 @@ test("a read-only parent does not expose its native child as a root", () => {
   assert.deepEqual(tree.roots.map(item => item.id), ["parent"])
   assert.deepEqual(tree.orphans.map(item => item.id), ["child"])
 })
+
+test("pinning or filing a child moves its branch exactly once and clearing the preference nests it again", () => {
+  const parent = row("parent"), grandchild = row("grandchild", "child")
+  for (const preference of [{ pinned: true }, { folder: "Review" }, { pinned: true, folder: "Review" }]) {
+    const child = row("child", "parent", preference)
+    const tree = sessionTree([grandchild, parent, child])
+    assert.deepEqual(tree.roots, [child, parent])
+    assert.deepEqual(tree.children.get("native:child"), [grandchild])
+    assert.equal(tree.children.has("native:parent"), false)
+    assert.equal(tree.orphans.length, 0)
+    assert.equal(child.parent_session_id, "parent")
+    const restored = sessionTree([grandchild, parent, { ...child, pinned: false, folder: "" }])
+    assert.deepEqual(restored.roots, [parent])
+    assert.equal(restored.parents.get("native:child"), parent)
+  }
+})
+
+test("personal placement cannot expose a branch with a broken, unreadable or cyclic ancestry", () => {
+  for (const ancestor of [[], [row("root", undefined, { deleted: true })], [row("root", undefined, { read_only: true })],
+    [row("root", "child")], [row("root", undefined, { source: "legacy" })]]) {
+    const child = row("child", "parent", { pinned: true, folder: "Review" })
+    const tree = sessionTree([...ancestor, row("parent", "root"), child])
+    assert.ok(tree.orphans.includes(child))
+    assert.ok(!tree.roots.includes(child))
+    assert.equal(tree.parents.has("native:child"), false)
+  }
+})

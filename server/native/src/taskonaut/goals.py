@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 
-from app.piping_mcp import MCP_OPERATION
+from app.mcp_tools import MCP_OPERATIONS
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 from pydantic import TypeAdapter
@@ -242,10 +242,10 @@ class Goals:
                 raise PermissionError("Deleting repository files also requires the engineering delete allowance.")
             if name == "gitlab_api_write" and not {"write", "publish", "deploy", "delete"} <= set(terms.allowed_effects):
                 raise PermissionError("General GitLab API mutations require all engineering mutation allowances.")
-            if name == MCP_OPERATION and effect != "read" and not {
+            if name in MCP_OPERATIONS.values() and effect != "read" and not {
                 "read", "write", "publish", "deploy", "delete",
             } <= set(terms.allowed_effects):
-                raise PermissionError("An opaque Piping call requires all engineering effect allowances.")
+                raise PermissionError("An opaque MCP call requires all engineering effect allowances.")
             required = INFRASTRUCTURE_WRITE_ALLOWANCES.get(name)
             if required is not None and not required <= set(terms.allowed_effects):
                 raise PermissionError("Infrastructure mutations require the engineering allowances they can produce.")

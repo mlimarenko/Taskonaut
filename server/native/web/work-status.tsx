@@ -1,14 +1,16 @@
 import { useState, type ReactNode } from "react"
 import { AlertCircle, CircleHelp, RefreshCw } from "lucide-react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
 import { ApiError } from "./api"
 import { reconcileEffect, type EffectReconcileResult, type SessionDetail } from "./generated/api"
-import { useI18n } from "./i18n"
+import { formatNumber, useI18n } from "./i18n"
 import { closeDetailsOnEscape } from "./disclosure"
+import { toolLabel } from "./tool-labels"
+import { numberRuns, type RunTurn } from "./work-timeline"
 import {
   classifyActionFailure, currentPlanStep, laneLabelKey, laneTone, workStatus,
-  type FailureReason, type PlanStepView, type WorkLane, type WorkStatusInput,
+  type FailureReason, type PlanStepView, type WorkLane, type WorkStatus, type WorkStatusInput,
 } from "./work-status-model"
 import "./work-status.css"
 
@@ -19,9 +21,9 @@ function primaryLane(lanes: readonly WorkLane[]): WorkLane {
 }
 
 export type StatusView = {
-  session: Pick<SessionDetail["session"], "status" | "active_turn"> &
+  session: WorkStatusInput["session"] &
     Partial<Pick<SessionDetail["session"], "can_manage" | "save_warning">>
-  turns: readonly { id: string; status: string; created_at: string }[]
+  turns: readonly RunTurn[]
   goal?: SessionDetail["goal"] | null
   pending?: SessionDetail["pending"] | null
   effects?: SessionDetail["effects"] | null
@@ -55,19 +57,18 @@ export function WorkStatusStrip({ view, plan, onRequests, onEditBudget, onResume
   const status = workStatus(input)
   const requesterOnly = Boolean(view.pending) && !onRequests && !requestsSubmitted
   const quiet = status.lanes.every(lane => laneTone(lane) === "idle")
-  const hasSignal = status.reasons.length > 0 || status.actions.length > 0 || Boolean(view.effects?.length)
-    || status.stopAcknowledged || requesterOnly
+  const hasSignal = status.reasons.length > 0 || status.actions.length > 0 || status.stopAcknowledged || requesterOnly
   if (quiet && !hasSignal && !status.completedTurnNotAccepted) return null
   const primary = primaryLane(status.lanes.filter(lane => lane.key !== "task"))
   const failureSummaryOwned = Boolean(failureOwned && primary.key === "turn" && laneTone(primary) === "failed")
   const settled = laneTone(primary) === "done" && !view.goal && !view.session.active_turn && !hasSignal
-  const laneLabel = t(laneLabelKey(primary))
+  const laneLabel = status.stopAcknowledged && laneTone(primary) === "idle" ? t("status.lane.turn.stopped") : t(laneLabelKey(primary))
   const completedSteps = plan?.filter(step => step.status === "completed").length ?? 0
   const progress = plan?.length ? t("status.steps", { done: completedSteps, total: plan.length }) : null
   const step = currentPlanStep(plan)
   const stepText = step?.status === "in_progress" ? step.active_form || step.content
     : step?.status === "pending" || step?.status === "blocked" ? step.content : undefined
-  const detail = runDetail || stepText
+  const detail = runDetail || (status.awaitingEffect ? t("status.effect.waiting") : stepText)
   // A stop is only offered where the advertised actions scope it; its own guards stay unchanged.
   const stop = stopControl && status.actions.some(action => action.kind === "cancel_run") ? stopControl : undefined
   // Effect observation is presented by its own row; the action list never renders an empty holder.
@@ -80,7 +81,7 @@ export function WorkStatusStrip({ view, plan, onRequests, onEditBudget, onResume
   const completionNote = status.completedTurnNotAccepted
     ? <p className="work-status-note">{t("status.completedNotAccepted")}</p>
     : null
-  const summary = !settled && !failureSummaryOwned && laneTone(primary) !== "idle"
+  const summary = !settled && !failureSummaryOwned && (laneTone(primary) !== "idle" || status.stopAcknowledged)
     && (!view.goal || laneTone(primary) !== "done")
   return <div className="work-status">
     <div className="work-status-main">
@@ -94,13 +95,18 @@ export function WorkStatusStrip({ view, plan, onRequests, onEditBudget, onResume
         {stop && <span className="work-status-stop">{stop}</span>}
       </div>
     </div>
-    {status.stopAcknowledged && <p className="work-status-note" role="status">{t("status.stopAcknowledged")}</p>}
     {requesterOnly && <p className="work-status-note">{t("status.requesterOnly")}</p>}
     {status.reasons.map(reason => <ReasonCard key={reason} reason={reason}
+      deferred={reason === "unknown_effect" && Boolean(view.session.active_turn)}
       onRefresh={reason === "stale_approval" ? onChanged : undefined} />)}
-    {view.effects?.length ? <EffectChecks effects={view.effects} onChanged={onChanged} /> : null}
-    <details className="work-status-details" onKeyDown={closeDetailsOnEscape}>
+    {status.unresolvedEffects.length > 0 && <EffectChecks status={status} turns={view.turns} onChanged={onChanged} />}
+    <details className="work-status-details" onKeyDown={closeDetailsOnEscape} onToggle={event => {
+      const details = event.currentTarget
+      const summary = details.querySelector("summary")
+      if (summary && summary === document.activeElement) summary.scrollIntoView({ block: details.open ? "start" : "nearest" })
+    }}>
       <summary>{t("status.title")}</summary>
+      {status.stopAcknowledged && <p className="work-status-note">{t("status.stopAcknowledged")}</p>}
       {detail && <p className="work-status-note">{detail}</p>}
       {progress && <p className="work-status-note">{progress}</p>}
       <dl className="work-status-lanes">
@@ -120,14 +126,14 @@ export function WorkStatusStrip({ view, plan, onRequests, onEditBudget, onResume
   </div>
 }
 
-function ReasonCard({ reason, onRefresh }: {
-  reason: FailureReason; onRefresh?: () => void
+function ReasonCard({ reason, deferred, onRefresh }: {
+  reason: FailureReason; deferred: boolean; onRefresh?: () => void
 }) {
   const { t } = useI18n()
   return <Alert className="work-status-reason" variant={reason === "stale_approval" ? "default" : "destructive"}>
     <AlertCircle aria-hidden="true" />
     <AlertTitle>{t(`status.reason.${reason}.title`)}</AlertTitle>
-    <AlertDescription>{t(`status.reason.${reason}.body`)}
+    <AlertDescription>{deferred ? t("status.effect.deferred") : t(`status.reason.${reason}.body`)}
       {onRefresh && reason === "stale_approval" && <Button type="button" size="sm" variant="outline" onClick={onRefresh}><RefreshCw size={13} aria-hidden="true" />{t("status.action.refresh")}</Button>}
     </AlertDescription>
   </Alert>
@@ -135,14 +141,16 @@ function ReasonCard({ reason, onRefresh }: {
 
 type Check = { outcome: EffectReconcileResult["observation"]["outcome"] } | { failure: FailureReason | null }
 
-function EffectChecks({ effects, onChanged }: {
-  effects: NonNullable<StatusView["effects"]>; onChanged?: () => void
+function EffectChecks({ status, turns, onChanged }: {
+  status: WorkStatus; turns: StatusView["turns"]; onChanged?: () => void
 }) {
   const { t } = useI18n()
+  const runs = numberRuns(turns)
+  const available = new Set(status.actions.filter(action => action.kind === "reconcile_effect").map(action => action.effectId))
   const [checks, setChecks] = useState<Record<string, Check>>({})
   const [busy, setBusy] = useState<string | null>(null)
   async function check(effectId: string) {
-    if (busy) return
+    if (busy || !available.has(effectId)) return
     setBusy(effectId)
     try {
       const { data } = await reconcileEffect({ path: { effect_id: effectId } })
@@ -150,19 +158,25 @@ function EffectChecks({ effects, onChanged }: {
       onChanged?.()
     } catch (error) {
       setChecks(previous => ({ ...previous, [effectId]: { failure: classifyActionFailure(error, "reconcile") } }))
-      if (error instanceof ApiError && [401, 403].includes(error.status)) onChanged?.()
+      if (error instanceof ApiError && [401, 403, 409].includes(error.status)) onChanged?.()
     } finally {
       setBusy(null)
     }
   }
   return <div className="work-status-effects">
-    {effects.map(effect => {
-      const result = checks[effect.id]
+    {status.unresolvedEffects.map(effect => {
+      const canCheck = available.has(effect.id)
+      const result = canCheck && busy !== effect.id && checks[effect.id]
+      const disabled = Boolean(busy || (result && "outcome" in result))
+      const tool = toolLabel(effect.tool_name)
+      const run = runs.get(effect.turn_id)
+      const turn = run ? t("workspace.runNumber", { number: formatNumber(run) }) : t("status.effect.turn", { turn: effect.turn_id })
+      const action = busy === effect.id ? t("status.effect.checking") : t("status.action.reconcile")
       return <div className="work-status-effect" key={effect.id}>
-        <span className="work-status-effect-name"><CircleHelp size={13} aria-hidden="true" />{effect.tool_name}</span>
-        <small>{t("status.effect.turn", { turn: effect.turn_id })}</small>
-        <Button type="button" size="sm" variant="outline" disabled={busy === effect.id || Boolean(result && "outcome" in result)}
-          onClick={() => void check(effect.id)}>{busy === effect.id ? t("status.effect.checking") : t("status.action.reconcile")}</Button>
+        <span className="work-status-effect-name"><CircleHelp size={13} aria-hidden="true" />{tool}</span>
+        <small>{turn}</small>
+        {canCheck && <Button type="button" size="sm" variant="outline" aria-disabled={disabled}
+          aria-label={`${action}: ${tool}, ${turn}`} onClick={disabled ? undefined : () => void check(effect.id)}>{action}</Button>}
         {result && ("outcome" in result
           ? <p role="status">{t(`status.effect.outcome.${result.outcome}`)}</p>
           : <p role="alert">{result.failure ? t(`status.reason.${result.failure}.body`) : t("status.effect.checkFailed")}</p>)}

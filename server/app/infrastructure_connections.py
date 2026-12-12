@@ -27,6 +27,7 @@ MAX_WRITE_PATHS = 50
 MAX_UNITS = 50
 # Each grant is narrowed to exactly one target of this kind.
 REFERENCE_KEYS = {"ssh": "ssh_host", "kubernetes": "kubernetes_namespace", "api": "api_path"}
+VICTORIALOGS_QUERY_PATH = "/select/logsql/query"
 
 HOST = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*"
@@ -371,6 +372,8 @@ def api_connection(credentials: object) -> APIConnection:
     paths = tuple(_absolute_path(item, provider=provider, maximum=1024) for item in raw_paths)
     if len(set(paths)) != len(paths):
         raise ConnectorError("Select each API path prefix only once.", dispatched=False)
+    if VICTORIALOGS_QUERY_PATH in paths and len(paths) != 1:
+        raise ConnectorError("VictoriaLogs requires a dedicated API connection.", dispatched=False)
     return APIConnection(base_url, token, paths)
 
 

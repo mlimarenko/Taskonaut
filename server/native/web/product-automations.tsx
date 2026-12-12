@@ -1,26 +1,31 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
-import { CalendarClock, ChevronLeft, History, Plus, RefreshCw, Search, Trash2 } from "lucide-react"
-import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow, Textarea } from "@piping-space/ui"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { CalendarClock, ChevronLeft, History, Plus, RefreshCw, Trash2 } from "lucide-react"
+import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow, Textarea } from "@/components/ui"
+import { Card } from "@/components/ui/card"
+import { Choice, keepSessionSearchOpen, SessionChoice, useSessionChoices } from "./settings-choice"
 import { automationDefaultSchedule, automationEventFields, automationFieldLabel, automationFieldPlaceholder, automationSetupNote, automationSourceLabel, automationTriggers } from "./automation-helpers.js"
 import { automationHistoryMerge, automationRunStatus, automationTiming } from "./automation-helpers.js"
 import { ApiError, csrfToken } from "./api"
 import { formatDate, formatNumber, InterfaceError, localizedError, t, useI18n } from "./i18n"
 import { AgentGraphSelectionControl, AgentGraphSelectionNotice, useAgentGraphSelection } from "./agent-graph-selection"
-import { sameGraph } from "./agent-graph-selection-state"
+import { sameGraph, type GraphChoice } from "./agent-graph-selection-state"
 import { LaunchParameterFields } from "./process-launch"
 import { parseLaunchParameters } from "./process-launch-state"
-import { ProductList, ProductListCount, ProductListEmpty, ProductListRow, ProductRunHistory, automationRunTone } from "./product-list"
+import { ProductList, ProductListCount, ProductListEmpty, ProductListPages, ProductListRow, ProductListSearch, ProductRunHistory, automationRunTone, useRemoteListSearch, type ListActionRef } from "./product-list"
 import { WorkflowErrors } from "./workflow-errors"
+import type { RebaseChoice } from "./draft-rebase"
+import { DraftRebaseReview } from "./draft-rebase-review"
+import { IssuedSecret } from "./settings-copy"
 import {
   configureProductAutomationWebhook, createProductAutomation, getMe, getProductAutomationPreview, getProductAutomationWebhook,
   listProductAutomationHistory, listProductAutomations, migrateProductAutomation, previewProductAutomationLaunchFields, runProductAutomation, setProductAutomationState,
-  testProductAutomationEvent, updateProductAutomation, listSessions, type AutomationLaunchFields, type AutomationLaunchFieldsQuery, type SessionListItem,
+  testProductAutomationEvent, updateProductAutomation, type AutomationLaunchFields, type AutomationLaunchFieldsQuery, type ListProductAutomationsData,
 } from "./generated/api"
 import {
-  AutomationRequestKeys, automationActions, automationBlocker, automationEditRevision, automationEditorKey, automationGraphSeed, automationLaunchParameters, automationLaunchTriggers, automationReadFailureData, automationMetadata, automationSamplePayload, automationStatus, beginAutomationLaunchGraph, calendarFrequencies, changeAutomationEvent, changeAutomationEventField, changeAutomationRepository, eventFieldVisible, historySessionHash, initialAutomationLaunchDraft, initialWebhookMapping, isAutomationProvider, setAutomationLaunchValue,
-  onceUtcInput, onceUtcInstant, validateAutomation,
+  AutomationRequestKeys, automationActions, automationBlocker, automationEditRevision, automationGraphSeed, automationLaunchParameters, automationLaunchSeed, automationLaunchTriggers, automationReadFailureData, automationMetadata, automationNativeError, automationRebase, automationRebaseFieldLabel, automationSamplePayload, automationSharingNotice, automationStatus, beginAutomationLaunchGraph, calendarFrequencies, changeAutomationEvent, changeAutomationEventField, changeAutomationRepository, eventFieldVisible, historySessionHash, initialAutomationLaunchDraft, initialWebhookMapping, isAutomationProvider, setAutomationLaunchValue,
+  automationRevisionConflict, onceUtcInput, onceUtcInstant, validateAutomation,
   type AutomationDefinition, type AutomationHistoryPage, type AutomationInventory, type AutomationPreview,
+  type AutomationRebase,
   type AutomationSchedule, type AutomationTiming, type AutomationTrigger, type AutomationEvent, type ProductAutomation, type AutomationRunResult,
   type AutomationWebhookResult, type AutomationEnvironment, type AutomationConnection,
 } from "./product-automation-data"
@@ -29,6 +34,12 @@ import { connectionProviderLabel } from "./connection-instances"
 import "./product-automations.css"
 
 const base = "/product/automations"
+type AutomationFilter = NonNullable<NonNullable<ListProductAutomationsData["query"]>["state"]>
+const filterLabels = {
+  all: "automation.workingList", unmigrated: "automation.notMigrated", active: "automation.enabled",
+  paused: "automation.paused", blocked: "automation.blocked", retired: "automation.retired",
+} as const satisfies Record<AutomationFilter, string>
+const filters = Object.keys(filterLabels) as AutomationFilter[]
 const timeLabel = (value: string) => Number.isFinite(Date.parse(value)) ? formatDate(value, { dateStyle: "short", timeStyle: "medium" }) : t("automation.notRecorded")
 const errorLabel = (reason: unknown) => reason instanceof ApiError && reason.status === 404
   ? t("automation.serviceUnavailable")
@@ -49,15 +60,11 @@ function useRead<T>(path: string | null, load: (signal: AbortSignal) => Promise<
     }, error => { if (!controller.signal.aborted && csrfToken() === requestAuth) setState(previous => ({ path, data: automationReadFailureData(path, previous, error, retainOnFailure), loading: false, error })) })
     return () => controller.abort()
   }, [path, version, retainOnFailure, refreshKey])
-  const refresh = useCallback(() => setVersion(value => value + 1), [])
+  const refresh = useCallback(() => {
+    setState(previous => ({ ...previous, loading: true, error: null }))
+    setVersion(value => value + 1)
+  }, [])
   return { ...(state.path === path ? state : { path, loading: Boolean(path), error: null, data: undefined }), reason: state.path === path ? state.error : null, error: state.path === path && state.error ? errorLabel(state.error) : "", refresh }
-}
-function Choice({ value, onChange, label, options, disabled, id }: {
-  value: string; onChange: (value: string) => void; label: string; options: { value: string; label: string }[]; disabled?: boolean; id?: string
-}) {
-  return <Select value={value} onValueChange={onChange} disabled={disabled}><SelectTrigger id={id} aria-label={label}><SelectValue /></SelectTrigger>
-    <SelectContent className="native-settings-select">{options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
-  </Select>
 }
 function TriggerSummary({ trigger }: { trigger: AutomationTrigger }) {
   const { t } = useI18n()
@@ -65,25 +72,26 @@ function TriggerSummary({ trigger }: { trigger: AutomationTrigger }) {
   if (!trigger.schedule) return <span>{t("automation.scheduleUnavailable")}</span>
   return <span>{automationTiming(trigger.schedule)}{trigger.schedule.frequency === "once" ? ` · ${Intl.DateTimeFormat().resolvedOptions().timeZone || t("automation.localTime")}` : ""}</span>
 }
-export function ProductAutomationList({ rows, onReview }: { rows: ProductAutomation[]; onReview: (id: string) => void }) {
+export function ProductAutomationList({ rows, onReview, actionRef }: { rows: ProductAutomation[]; onReview: (id: string) => void; actionRef: ListActionRef }) {
   const { t } = useI18n()
   return <ProductList label={t("settings.navAutomations")}>{rows.map(row => <ProductListRow key={row.id} icon={CalendarClock} title={row.name}
     status={automationStatus(row)}
-    actions={<Button variant="ghost" size="sm" onClick={() => onReview(row.id)}>{t("automation.review")}<span className="visually-hidden"> {row.name}</span></Button>}>
+    actions={<Button ref={actionRef(row.id)} variant="ghost" size="sm" onClick={() => onReview(row.id)}>{t("automation.review")}<span className="visually-hidden"> {row.name}</span></Button>}>
     <ul className="pa-triggers">{row.triggers.map(trigger => <li key={trigger.id}><TriggerSummary trigger={trigger} /></li>)}</ul>
     {!row.native && <p>{t("automation.reviewMigration")}</p>}
     {row.owned === false && <p className="ns-muted">{t("automation.ownerManaged")}</p>}
-    {row.native?.last_error && <p className="pa-warning" role="status">{row.native.last_error}</p>}
+    {row.native?.last_error && <p className="pa-warning" role="status">{automationNativeError(row.native.last_error)}</p>}
   </ProductListRow>)}</ProductList>
 }
 
 /** This page reads canonical product definitions. Temporal owns all scheduling. */
 export function ProductAutomationsPage({ userId }: { userId: string }) {
   const { t } = useI18n()
-  const searchInput = useRef<HTMLInputElement>(null)
+  const search = useRemoteListSearch()
+  const query = search.query
+  const debouncedSearch = query.kind === "ready" ? query.term : ""
   const [version, setVersion] = useState(0)
-  const [search, setSearch] = useState(""), [debouncedSearch, setDebouncedSearch] = useState("")
-  const [filter, setFilter] = useState<"all" | "unmigrated" | "active" | "paused" | "blocked">("all")
+  const [filter, setFilter] = useState<AutomationFilter>("all")
   const [state, setState] = useState<{
     queryKey: string; data?: AutomationInventory; loading: boolean; loadingMore: boolean; error: unknown; loadMoreError: unknown
   }>({ queryKey: "", loading: true, loadingMore: false, error: null, loadMoreError: null })
@@ -92,12 +100,11 @@ export function ProductAutomationsPage({ userId }: { userId: string }) {
   const generation = useRef(0)
   const loadMoreController = useRef<AbortController | null>(null)
   const refresh = useCallback(() => setVersion(value => value + 1), [])
-  useEffect(() => {
-    const trimmed = search.trim()
-    if (!trimmed) { setDebouncedSearch(""); return }
-    const timer = setTimeout(() => setDebouncedSearch(trimmed), 200)
-    return () => clearTimeout(timer)
-  }, [search])
+  const refreshAfterWrite = useCallback(() => {
+    // The old button can still be mounted when a changed row no longer matches the filter.
+    opener.current = null
+    refresh()
+  }, [refresh])
   useEffect(() => {
     const revoked = () => {
       loadMoreController.current?.abort()
@@ -108,11 +115,15 @@ export function ProductAutomationsPage({ userId }: { userId: string }) {
     window.addEventListener("taskonaut:access-changed", revoked)
     return () => window.removeEventListener("taskonaut:access-changed", revoked)
   }, [refresh])
-  const queryKey = JSON.stringify([userId, debouncedSearch, filter])
+  const queryKey = JSON.stringify([userId, filter, query])
   useEffect(() => {
     loadMoreController.current?.abort()
     loadMoreController.current = null
     const versionNum = ++generation.current
+    if (query.kind !== "ready") {
+      setState({ queryKey, data: undefined, loading: query.kind === "pending", loadingMore: false, error: null, loadMoreError: null })
+      return
+    }
     const controller = new AbortController()
     const requestAuth = csrfToken()
     setState(previous => ({
@@ -189,42 +200,47 @@ export function ProductAutomationsPage({ userId }: { userId: string }) {
   const loadError = state.queryKey === queryKey ? state.error : null
   const rows = activeData?.automations ?? []
   const filtered = Boolean(debouncedSearch) || filter !== "all"
+  const emptyRetired = !debouncedSearch && filter === "retired"
   return <section className="product-automations" aria-label={t("automation.savedLabel")}>
     <p className="ns-help">{t("automation.sharedHelp")}</p>
     <div className="ns-toolbar">
-      <div className="ns-search"><Search size={16} aria-hidden="true" /><Input ref={searchInput} type="search" aria-label={t("automation.search")} placeholder={t("automation.searchPlaceholder")} value={search} onChange={event => setSearch(event.target.value)} /></div>
-      <Choice label={t("automation.state")} value={filter} onChange={value => { if (value === "all" || value === "unmigrated" || value === "active" || value === "paused" || value === "blocked") setFilter(value) }} options={[{ value: "all", label: t("automation.allStates") }, { value: "unmigrated", label: t("automation.notMigrated") }, { value: "active", label: t("automation.enabled") }, { value: "paused", label: t("automation.paused") }, { value: "blocked", label: t("automation.blocked") }]} />
-      <Button variant="ghost" disabled={loading} onClick={refresh}><RefreshCw size={16} />{t("automation.refresh")}</Button>
+      <ProductListSearch label={t("automation.search")} placeholder={t("automation.searchTrigger")} search={search} />
+      <Choice label={t("automation.state")} value={filter} onChange={value => { if (isAutomationFilter(value)) setFilter(value) }}
+        options={filters.map(value => ({ value, label: t(filterLabels[value]) }))} />
+      <Button variant="ghost" disabled={loading || query.kind === "blocked"} onClick={refresh}><RefreshCw size={16} />{t("automation.refresh")}</Button>
       {activeData?.capabilities?.create === true && <Button onClick={() => open("new")}><Plus size={16} />{t("automation.create")}</Button>}
     </div>
     {loading && <p className="ns-muted" role="status">{debouncedSearch ? t("automation.searching") : t("automation.loading")}</p>}
     {loadError ? <ProductListEmpty kind="unavailable" title={t("automation.listUnavailable")} description={errorLabel(loadError)} action={<Button variant="outline" onClick={refresh}>{t("automation.retry")}</Button>} /> : null}
     {activeData && <><ProductListCount shown={rows.length} note={activeData.next_offset !== null ? t("automation.moreAvailable") : undefined} />
-      {rows.length ? <ProductAutomationList rows={rows} onReview={id => open("review", id)} /> : !loading && <ProductListEmpty kind={filtered ? "filter" : "records"}
-        title={filtered ? t("automation.noMatches") : t("automation.noSaved")}
-        description={filtered ? t("automation.tryAnotherSearch") : activeData.capabilities?.create === true ? t("automation.createHelp") : t("automation.createUnavailableHelp")}
+      {rows.length ? <ProductListPages rows={rows} hasMore={activeData.next_offset !== null} loading={loading} loadingMore={state.loadingMore}
+        label={t("automation.loadMore")} loadingLabel={t("automation.loadingMore")} onMore={loadMore}
+        error={state.loadMoreError ? t("automation.loadMoreFailed") : undefined}>
+        {actionRef => <ProductAutomationList rows={rows} actionRef={actionRef} onReview={id => open("review", id)} />}
+      </ProductListPages> : !loading && <ProductListEmpty kind={filtered ? "filter" : "records"}
+        title={emptyRetired ? t("automation.noRetired") : filtered ? t("automation.noMatches") : t("automation.noSaved")}
+        description={emptyRetired ? undefined : filtered ? t("automation.tryAnotherSearch") : activeData.capabilities?.create === true ? t("automation.createHelp") : t("automation.createUnavailableHelp")}
          action={filtered ? <Button variant="ghost" onClick={() => {
-           setSearch(""); setDebouncedSearch(""); setFilter("all"); searchInput.current?.focus()
+           search.clear(); setFilter("all")
          }}>{t("automation.clearFilters")}</Button> : undefined} />}
-      {activeData.next_offset !== null && <>
-        {Boolean(state.loadMoreError) && <p className="ns-error" role="alert">{t("automation.loadMoreFailed")}</p>}
-        <Button className="pa-load-more" variant="outline" disabled={loading || state.loadingMore} onClick={() => void loadMore()}>
-          {state.loadingMore ? t("automation.loadingMore") : t("automation.loadMore")}
-        </Button>
-      </>}
     </>}
       {dialog && <AutomationDialog key={dialog.id ?? "new"} mode={dialog.mode} id={dialog.id} canCreate={activeData?.capabilities?.create === true} eventChoices={activeData?.event_choices ?? {}}
-      onMode={mode => setDialog(current => current ? { ...current, mode } : null)} onSaved={refresh} onClose={() => setDialog(null)} opener={opener} />}
+      onMode={mode => setDialog(current => current ? { ...current, mode } : null)} onSaved={refreshAfterWrite} onClose={() => setDialog(null)}
+      restoreFocus={() => (opener.current?.isConnected ? opener.current : search.input.current)?.focus({ preventScroll: true })} />}
   </section>
+}
+
+function isAutomationFilter(value: string): value is AutomationFilter {
+  return Object.hasOwn(filterLabels, value)
 }
 
 export function AutomationReadiness({ preview }: { preview: AutomationPreview }) {
   const { t } = useI18n()
   return <div className="pa-readiness">
     <div className="ns-record-title"><h3>{t("automation.migrationReadiness")}</h3><span className="ns-badge">{preview.supported && !preview.blockers.length ? t("automation.supportedDefinition") : t("automation.blocked")}</span></div>
-    <p>{preview.sharing_notice || t("automation.sharedResources")}</p>
+    <p>{automationSharingNotice()}</p>
     {preview.blockers.length > 0 && <ul className="pa-blockers">{preview.blockers.map(code => <li key={code}>{automationBlocker(code)}</li>)}</ul>}
-    {preview.native?.last_error && <p className="pa-warning" role="status">{preview.native.last_error}</p>}
+    {preview.native?.last_error && <p className="pa-warning" role="status">{automationNativeError(preview.native.last_error)}</p>}
     {preview.native && <p>{automationStatus(preview).label}{preview.native.sync_state !== "ready" ? ` · ${t("automation.refreshScheduler")}` : ""}</p>}
     <p>{t("automation.readinessHelp")}</p>
   </div>
@@ -269,7 +285,8 @@ function AutomationSchedulePanel({ preview, onClose }: { preview: AutomationPrev
   const triggerNumber = new Map(preview.definition.triggers.map((trigger, index) => [trigger.id, index + 1]))
   const manyTriggers = preview.definition.triggers.filter(trigger => trigger.schedule).length > 1
   return <section className="pa-schedule" aria-label={t("automation.scheduleTitle")}>
-    <div className="ns-record-title"><h3>{t("automation.scheduleTitle")}</h3><span className="ns-badge">{desired[schedule.desired]}</span><span className="ns-badge">{sync[schedule.sync]}</span></div>
+    <div className="ns-record-title"><h3>{t("automation.scheduleTitle")}</h3><span className="ns-badge">{desired[schedule.desired]}</span>
+      {(schedule.desired !== "retired" || schedule.sync !== "ready") && <span className="ns-badge">{sync[schedule.sync]}</span>}</div>
     <p>{t("automation.scheduleLifecycle")}</p>
     {schedule.admission !== "accept" && <p className="pa-warning" role="status">{admission[schedule.admission]}</p>}
     {schedule.authority === "revoked" && <p className="pa-warning" role="status">{t("automation.authorityRevoked")}</p>}
@@ -342,10 +359,10 @@ function EventTools({ preview, busy, version, onSetup }: {
   const resource = useRead(`${base}/${encodeURIComponent(preview.id)}/webhook`,
     signal => getProductAutomationWebhook({ path: { identity: preview.id }, signal }).then(({ data }) => data), false, version)
   const [provider, setProvider] = useState(""), [secret, setSecret] = useState(""), [generated, setGenerated] = useState("")
-  const [setupNotice, setSetupNotice] = useState<"" | "saved" | "unconfirmed" | "copied" | "copyUnavailable">(""), [sampleIndex, setSampleIndex] = useState("0")
+  const [setupNotice, setSetupNotice] = useState<"" | "saved" | "unconfirmed">(""), [sampleIndex, setSampleIndex] = useState("0")
   const [payload, setPayload] = useState<string | null>(null), [eventHeader, setEventHeader] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<{ matches: boolean; count?: number } | null>(null), [testError, setTestError] = useState<unknown>(null), [testing, setTesting] = useState(false)
-  const request = useRef<AbortController | null>(null), secretOutput = useRef<HTMLInputElement>(null)
+  const request = useRef<AbortController | null>(null)
   const id = useId()
   useEffect(() => () => request.current?.abort(), [])
   useEffect(() => {
@@ -378,13 +395,9 @@ function EventTools({ preview, busy, version, onSetup }: {
         <div className="ns-field"><label htmlFor={`${id}-secret`}>{requiredSecret ? t("automation.signingSecret") : t("automation.signingSecretOptional")}</label><Input id={`${id}-secret`} type="password" autoComplete="new-password" required={requiredSecret} minLength={16} maxLength={512} disabled={busy} value={secret} onChange={event => setSecret(event.target.value)} /></div>
         <p className="ns-field-hint">{t("automation.receiverSaveHelp")}</p>
         <Button type="submit" variant="outline" disabled={busy}>{busy ? t("settings.saving") : t("automation.saveReceiverSecret")}</Button>
-        {setupNotice && <p className="ns-notice" role="status">{setupNotice === "saved" ? t("automation.receiverSaved") : setupNotice === "unconfirmed" ? t("automation.receiverUnconfirmed") : setupNotice === "copied" ? t("automation.secretCopied") : t("automation.copyUnavailable")}</p>}
-        {generated && <div className="ns-field"><label htmlFor={`${id}-generated`}>{t("automation.generatedSecret")}</label><Input ref={secretOutput} id={`${id}-generated`} type="password" autoComplete="off" readOnly value={generated} />
-          <Button type="button" variant="outline" onClick={async () => {
-            try { await navigator.clipboard.writeText(generated); setSetupNotice("copied") }
-            catch { secretOutput.current?.focus(); secretOutput.current?.select(); setSetupNotice("copyUnavailable") }
-          }}>{t("automation.copyGeneratedSecret")}</Button>
-        </div>}
+        {setupNotice && <p className="ns-notice" role="status">{t(setupNotice === "saved" ? "automation.receiverSaved" : "automation.receiverUnconfirmed")}</p>}
+        {generated && <IssuedSecret value={generated} fieldLabel={t("automation.generatedSecret")}
+          label={t("automation.copyGeneratedSecret")} copiedLabel={t("automation.secretCopied")} />}
       </form>
     </details>}
     {preview.capabilities?.test_event && sample && <details><summary>{t("automation.testEventFilters")}</summary>
@@ -424,6 +437,11 @@ function EventTools({ preview, busy, version, onSetup }: {
 type AutomationLaunchFieldsState = {
   requestKey: string; graphKey: string; data?: AutomationLaunchFields; loading: boolean; error: boolean
 }
+
+type MetadataRow = { id: string; key: string; value: string }
+const metadataRows = (value: Record<string, string>): MetadataRow[] => Object.entries(value).map(([key, item]) => ({
+  id: crypto.randomUUID(), key, value: item,
+}))
 
 /** Preview typed launch fields for the exact graph, selection, session and triggers. */
 function useAutomationLaunchParameters({ identity, authScope, graph, sessionId, triggers, seed, seedGraphKey }: {
@@ -471,6 +489,10 @@ function useAutomationLaunchParameters({ identity, authScope, graph, sessionId, 
     // requestKey carries auth scope, version and the exact body.
   }, [requestKey, graphKey])
   const retry = useCallback(() => setVersion(value => value + 1), [])
+  /** Replace the draft with one merged parameter map after an explicit rebase. */
+  const replaceParameters = useCallback((parameters: AutomationDefinition["parameters"], targetGraphKey: string) => {
+    setDraft({ graphKey: targetGraphKey, values: automationLaunchSeed(parameters) })
+  }, [])
   // Only the exact current trigger/session/graph answer is interactive; older
   // fields stay out of view while a different preview is pending.
   const current = requestKey && state.graphKey === graphKey && state.requestKey === requestKey ? state : null
@@ -479,11 +501,11 @@ function useAutomationLaunchParameters({ identity, authScope, graph, sessionId, 
   const raw = draft.graphKey === graphKey ? draft.values : {}
   const parsed = parseLaunchParameters(fields, raw)
   return {
-    graphKey, fields, incompatible, raw, issues: parsed.issues, valid: parsed.valid,
+    graphKey, fields, incompatible, draft, raw, issues: parsed.issues, valid: parsed.valid,
     requestable: Boolean(requestKey), ready: Boolean(current && current.data && !current.loading && !current.error),
     loading: Boolean(requestKey && (state.requestKey !== requestKey || state.loading)),
     error: Boolean(current?.error),
-    retry,
+    retry, replaceParameters,
     setValue: (key: string, value: string | undefined) => setDraft(previous => setAutomationLaunchValue(previous, graphKey, key, value)),
   }
 }
@@ -510,40 +532,102 @@ function AutomationLaunchParameterFields({ launch, disabled }: {
   </section>
 }
 
-function AutomationDialog({ id, mode, canCreate, eventChoices, onMode, onSaved, onClose, opener }: {
+type RebaseLabels = {
+  graphs: GraphChoice[]
+  chats: { value: string; label: string }[]
+  environments: { value: string; label: string }[]
+  connections: AutomationConnection[]
+}
+
+function rebaseText(draft: AutomationDefinition, field: string, labels: RebaseLabels): string {
+  const missing = t("automation.rebaseMissing")
+  const text = (value: unknown): string => {
+    if (value == null) return missing
+    if (value === "") return t("automation.rebaseEmpty")
+    if (typeof value === "boolean") return t(value ? "settings.enabled" : "settings.disabled")
+    if (typeof value === "object") return JSON.stringify(value)
+    return String(value)
+  }
+  const entries = (map: Record<string, unknown>) => Object.entries(map).map(([key, value]) => `${key}: ${text(value)}`).join("\n")
+  switch (field) {
+    case "process": {
+      const { graph, selection, parameters } = draft
+      const name = labels.graphs.find(item => sameGraph(item.graph, graph))?.name
+      return [
+        graph ? t("automation.graphRevision", { id: name || graph.id, revision: graph.revision }) : missing,
+        `${t("automation.rebaseModel")}: ${selection ? [selection.model, selection.effort].filter(Boolean).join(" · ") : t("automation.rebaseGraphModel")}`,
+        parameters ? entries(parameters) || t("automation.rebaseEmpty") : `${t("parameters.title")}: ${missing}`,
+      ].join("\n")
+    }
+    case "destination":
+      return ["session_id", "repository", "environment_id", "connection_ids"]
+        .map(key => `${automationRebaseFieldLabel(key)}: ${rebaseText(draft, key, labels)}`).join("\n")
+    case "session_id": return draft.session_id
+      ? labels.chats.find(option => option.value === draft.session_id)?.label ?? draft.session_id
+      : t("automation.newChatEachRun")
+    case "repository": return [draft.repo_url, draft.github_repository_id].filter(Boolean).join(" · ") || missing
+    case "environment_id": return labels.environments.find(option => option.value === draft.environment_id)?.label ?? draft.environment_id
+    case "connection_ids": return draft.connection_ids.map(id => labels.connections.find(item => item.id === id)?.name ?? `${t("automation.connectionUnavailable")} · ${id}`).join(", ") || missing
+    case "metadata": return entries(draft.metadata) || missing
+    case "self_management": return entries({
+      [t("automation.mayReviseInstructions")]: draft.self_management.instructions,
+      [t("automation.mayAdjustSchedules")]: draft.self_management.schedule,
+    })
+    case "triggers": return draft.triggers.map(({ schedule, event }) => {
+      if (schedule) return automationTiming(schedule)
+      if (!event) return t("automation.scheduleUnavailable")
+      const { provider, event: name, ...filters } = event
+      return [automationSourceLabel(provider), name, entries(filters)].filter(Boolean).join(" · ")
+    }).join("\n")
+    case "max_runs_per_hour": return draft.max_runs_per_hour == null ? t("automation.noCap") : formatNumber(draft.max_runs_per_hour)
+    default: return text(draft[field as keyof AutomationDefinition])
+  }
+}
+
+function automationChanges(rebase: AutomationRebase, labels: RebaseLabels) {
+  return rebase.changes.map(change => ({
+    ...change, label: automationRebaseFieldLabel(change.field),
+    local: rebaseText(rebase.local, change.field, labels), saved: rebaseText(rebase.saved, change.field, labels),
+  }))
+}
+
+function AutomationDialog({ id, mode, canCreate, eventChoices, onMode, onSaved, onClose, restoreFocus }: {
   id?: string; mode: "new" | "review" | "edit"; canCreate: boolean; onMode: (mode: "new" | "review" | "edit") => void
   eventChoices: Record<string, [string, string][]>
-  onSaved: () => void; onClose: () => void; opener: React.MutableRefObject<HTMLElement | null>
+  onSaved: () => void; onClose: () => void; restoreFocus: () => void
 }) {
   const { t } = useI18n()
   const preview = useRead(id ? `${base}/${encodeURIComponent(id)}/preview` : null,
     signal => getProductAutomationPreview({ path: { identity: id! }, signal }).then(({ data }) => data), mode === "edit")
   const models = useRead("/me", signal => getMe({ signal }).then(({ data }) => data))
-  const chats = useRead(mode !== "review" ? "/sessions" : null, signal => listSessions({ signal }).then(({ data }) => data))
   const environments = useRead(mode !== "review" ? "/product/environments" : null, signal => listProductEnvironments({ signal }).then(({ data }) => data))
   const connections = useRead<AutomationConnection[]>(mode !== "review" ? "/api/connections?shared=true" : null, signal => listConnections({ query: { shared: true }, signal }).then(({ data }) => data))
   const [busy, setBusy] = useState(false), [error, setError] = useState<unknown>(null), [historyVersion, setHistoryVersion] = useState(0)
-  const [editConflict, setEditConflict] = useState(false), [editorVersion, setEditorVersion] = useState(0)
+  const [editConflict, setEditConflict] = useState(false)
   const editRevision = useRef<number | null>(null)
-  const [fetchingConflict, setFetchingConflict] = useState(false), [conflictFetched, setConflictFetched] = useState(false)
-  const sawConflictLoading = useRef(false)
   const [confirm, setConfirm] = useState<"migrate" | "enable" | "pause" | "run" | "retire" | null>(null)
   const [runResult, setRunResult] = useState<AutomationRunResult | null>(null)
   const pending = useRef(false), alive = useRef(true), keys = useRef(new AutomationRequestKeys())
   const title = useRef<HTMLHeadingElement>(null)
+  const confirmOpener = useRef<HTMLButtonElement | null>(null)
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
   useEffect(() => {
     const reason = preview.reason instanceof ApiError && [401, 403, 404].includes(preview.reason.status) ? preview.reason
       : models.reason instanceof ApiError && [401, 403, 404].includes(models.reason.status) ? models.reason : null
-    if (!reason) return
+    if (!reason && !(mode === "edit" && preview.data && !preview.data.capabilities.update)) return
     onClose(); onSaved()
-  }, [preview.reason, models.reason, onClose, onSaved])
-  useEffect(() => {
-    if (!fetchingConflict) return
-    if (preview.loading) sawConflictLoading.current = true
-    else if (sawConflictLoading.current) { setFetchingConflict(false); setConflictFetched(!preview.error); sawConflictLoading.current = false }
-  }, [fetchingConflict, preview.loading, preview.error])
+  }, [mode, preview.data, preview.reason, models.reason, onClose, onSaved])
   useEffect(() => { if (mode === "review") title.current?.focus() }, [mode])
+  function beginConfirmation(action: NonNullable<typeof confirm>, trigger: HTMLButtonElement) {
+    confirmOpener.current = trigger
+    setError(null)
+    setConfirm(action)
+  }
+  function cancelConfirmation() {
+    setConfirm(null)
+    setError(null)
+    confirmOpener.current?.focus()
+  }
   /** `intent` names the change; a retry of the same intent and body reuses its request key. */
   async function write<B extends object, T>(intent: string, body: B, send: (body: B & { request_key: string }) => Promise<{ data: T }>, close: boolean, done?: (result: T) => void) {
     if (pending.current) return
@@ -556,27 +640,33 @@ function AutomationDialog({ id, mode, canCreate, eventChoices, onMode, onSaved, 
       done?.(result)
       onSaved()
       if (close) onClose()
-      else { setConfirm(null); preview.refresh(); setHistoryVersion(value => value + 1) }
+      else { setConfirm(null); title.current?.focus(); preview.refresh(); setHistoryVersion(value => value + 1) }
     } catch (reason) {
       if (!alive.current || csrfToken() !== requestAuth) return
       if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) {
         onClose(); onSaved()
         return
       }
-      setError(reason)
-      if (mode === "edit" && reason instanceof ApiError && reason.status === 409) { setConflictFetched(false); setEditConflict(true) }
+      if (mode === "edit" && automationRevisionConflict(reason)) {
+        setEditConflict(true)
+        preview.refresh()
+      } else setError(reason)
     } finally { pending.current = false; if (alive.current && csrfToken() === requestAuth) setBusy(false) }
   }
   const ready = preview.data, actions = ready ? automationActions(ready) : null
   const caps = ready?.capabilities
+  const retired = ready?.native?.state === "deleted"
   return <Dialog open onOpenChange={open => { if (!open && !pending.current) onClose() }}><DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="native-settings-dialog pa-dialog"
-    onEscapeKeyDown={event => { if (pending.current) event.preventDefault() }}
-    onCloseAutoFocus={event => { event.preventDefault(); if (opener.current?.isConnected) opener.current.focus({ preventScroll: true }) }}>
+    onEscapeKeyDown={event => {
+      if (pending.current || confirm) { event.preventDefault(); if (!pending.current) cancelConfirmation() }
+      else keepSessionSearchOpen(event)
+    }}
+    onCloseAutoFocus={event => { event.preventDefault(); restoreFocus() }}>
     <DialogHeader><DialogTitle ref={title} tabIndex={-1}>{mode === "new" ? t("automation.create") : mode === "edit" ? t("automation.editAutomation") : ready?.definition.name || t("automation.reviewAutomation")}</DialogTitle>
       <DialogDescription>{mode === "review" ? t("automation.reviewDescription") : t("automation.savePausedDescription")}</DialogDescription></DialogHeader>
-    {(preview.error || models.error) && <p className="ns-error" role="alert">{preview.error || models.error}<Button variant="outline" onClick={() => { if (preview.error) preview.refresh(); if (models.error) models.refresh() }}>{t("automation.retry")}</Button></p>}
+    {((preview.error && !editConflict) || models.error) && <p className="ns-error" role="alert">{models.error || preview.error}<Button variant="outline" onClick={() => { if (preview.error) preview.refresh(); if (models.error) models.refresh() }}>{t("automation.retry")}</Button></p>}
     {id && !ready && preview.loading && <p role="status">{t("automation.loadingDefinition")}</p>}
-    {Boolean(error) && <><WorkflowErrors error={error} /><p className="ns-error">{error instanceof ApiError && error.status === 409 ? t("automation.revisionConflictHelp") : t("automation.retryIdentityHelp")}</p></>}
+    {Boolean(error) && <><WorkflowErrors error={error} /><p className="ns-error">{automationRevisionConflict(error) ? t("automation.revisionConflictHelp") : t("automation.retryIdentityHelp")}</p></>}
     {mode === "review" && ready && <>
       <AutomationReadiness preview={ready} />
       <ul className="pa-triggers">{automationTriggers(ready.definition).map(trigger => <li key={trigger.id}><TriggerSummary trigger={trigger} /></li>)}</ul>
@@ -585,28 +675,28 @@ function AutomationDialog({ id, mode, canCreate, eventChoices, onMode, onSaved, 
       <p>{ready.definition.session_id ? <><a className="ns-link" href={`#${encodeURIComponent(ready.definition.session_id)}`} onClick={onClose}>{t("automation.continueExistingChat")}</a> · {t("automation.existingChatSummary")}</> : t("automation.newChatSummary")}</p>
       <UnsupportedSettings definition={ready.definition} />
       <div className="ns-row-actions pa-actions">
-        {actions?.edit && <Button variant="outline" disabled={busy || preview.loading} onClick={() => { setError(null); setEditConflict(false); editRevision.current = ready.revision; onMode("edit") }}>{t("automation.editDefinition")}</Button>}
+        {actions?.edit && <Button variant="outline" disabled={busy || preview.loading} onClick={() => { setError(null); editRevision.current = ready.revision; onMode("edit") }}>{t("automation.editDefinition")}</Button>}
         <Button variant="ghost" disabled={busy || preview.loading} onClick={() => { setConfirm(null); setError(null); preview.refresh(); setHistoryVersion(value => value + 1) }}><RefreshCw size={16} />{t("automation.refreshReadiness")}</Button>
-        {caps?.migrate && <Button disabled={busy || preview.loading || !actions?.migrate} onClick={() => setConfirm("migrate")}>{ready.native ? t("automation.retryMigrationPaused") : t("automation.migratePaused")}</Button>}
-        {ready.native?.state === "paused" && caps?.enable && <Button disabled={busy || preview.loading || !actions?.enable} onClick={() => setConfirm("enable")}>{t("automation.resumeAutomation")}</Button>}
-        {actions?.pause && <Button variant="outline" disabled={busy || preview.loading} onClick={() => setConfirm("pause")}>{t("automation.pause")}</Button>}
-        {caps?.run && <Button variant="outline" disabled={busy || preview.loading || !actions?.run} onClick={() => setConfirm("run")}>{t("automation.runNow")}</Button>}
-        {actions?.retire && <Button variant="outline" disabled={busy || preview.loading} onClick={() => setConfirm("retire")}>{t("automation.retireAutomation")}</Button>}
+        {caps?.migrate && <Button disabled={busy || preview.loading || !actions?.migrate} onClick={event => beginConfirmation("migrate", event.currentTarget)}>{retired ? t("automation.restorePaused") : ready.native ? t("automation.retryMigrationPaused") : t("automation.migratePaused")}</Button>}
+        {ready.native?.state === "paused" && caps?.enable && <Button disabled={busy || preview.loading || !actions?.enable} onClick={event => beginConfirmation("enable", event.currentTarget)}>{t("automation.resumeAutomation")}</Button>}
+        {actions?.pause && <Button variant="outline" disabled={busy || preview.loading} onClick={event => beginConfirmation("pause", event.currentTarget)}>{t("automation.pause")}</Button>}
+        {caps?.run && <Button variant="outline" disabled={busy || preview.loading || !actions?.run} onClick={event => beginConfirmation("run", event.currentTarget)}>{t("automation.runNow")}</Button>}
+        {actions?.retire && <Button variant="outline" disabled={busy || preview.loading} onClick={event => beginConfirmation("retire", event.currentTarget)}>{t("automation.retireAutomation")}</Button>}
       </div>
       {confirm && <div className="pa-confirm" role="group" aria-label={t("automation.confirmChange")}>
-        <h3>{{ migrate: t("automation.confirmMigrate"), enable: t("automation.confirmEnable"), pause: t("automation.confirmPause"), run: t("automation.confirmRun"), retire: t("automation.confirmRetire") }[confirm]}</h3>
-        <p>{confirm === "migrate" ? t("automation.confirmMigrateHelp")
+        <h3>{{ migrate: t(retired ? "automation.confirmRestore" : "automation.confirmMigrate"), enable: t("automation.confirmEnable"), pause: t("automation.confirmPause"), run: t("automation.confirmRun"), retire: t("automation.confirmRetire") }[confirm]}</h3>
+        <p>{confirm === "migrate" ? t(retired ? "automation.confirmRestoreHelp" : "automation.confirmMigrateHelp")
           : confirm === "enable" ? t("automation.confirmEnableHelp")
             : confirm === "run" ? t("automation.confirmRunHelp")
               : confirm === "retire" ? t("automation.confirmRetireHelp")
                 : t("automation.confirmPauseHelp")}</p>
-        <div className="ns-dialog-actions"><Button autoFocus variant="outline" disabled={busy} onClick={() => setConfirm(null)}>{t("settings.cancel")}</Button><Button disabled={busy || preview.loading || !actions?.[confirm]} onClick={() => {
+        <div className="ns-dialog-actions"><Button autoFocus variant="outline" disabled={busy} onClick={cancelConfirmation}>{t("settings.cancel")}</Button><Button disabled={busy || preview.loading || !actions?.[confirm]} onClick={() => {
           if (!actions?.[confirm]) return
           const path = { identity: id! }, intent = `${base}/${encodeURIComponent(id!)}/${confirm}`
           if (confirm === "run") void write(intent, { revision: ready.revision }, body => runProductAutomation({ path, body }), false, setRunResult)
           else if (confirm === "migrate") void write(intent, { revision: ready.revision, activate: false }, body => migrateProductAutomation({ path, body }), false)
           else void write(intent, { revision: ready.revision }, body => setProductAutomationState({ path: { ...path, action: confirm }, body }), false)
-        }}>{busy ? t("settings.saving") : { migrate: t("automation.migrateKeepPaused"), enable: t("automation.enableAutomation"), pause: t("automation.pauseAutomation"), run: t("automation.runOnce"), retire: t("automation.retireAutomation") }[confirm]}</Button></div>
+        }}>{busy ? t("settings.saving") : { migrate: t(retired ? "automation.restorePaused" : "automation.migrateKeepPaused"), enable: t("automation.enableAutomation"), pause: t("automation.pauseAutomation"), run: t("automation.runOnce"), retire: t("automation.retireAutomation") }[confirm]}</Button></div>
       </div>}
       {runResult && <p className="ns-notice" role="status">{t("automation.runStatus", { status: automationRunStatus({ status: runResult.status, outcome: runResult.status }) })} {runResult.session_id && <a className="ns-link" href={`#${encodeURIComponent(runResult.session_id)}`} onClick={onClose}>{t("automation.openSession")}</a>}</p>}
       {ready.definition.triggers.some(trigger => trigger.event) && (caps?.webhook || caps?.test_event) && <EventTools preview={ready} busy={busy || preview.loading} version={historyVersion}
@@ -614,21 +704,18 @@ function AutomationDialog({ id, mode, canCreate, eventChoices, onMode, onSaved, 
       <HistoryRows key={historyVersion} id={id!} />
     </>}
     {mode !== "review" && models.data && (mode === "new" ? canCreate : ready && caps?.update) && <DefinitionEditor
-      key={mode === "new" ? "new" : automationEditorKey(ready!.id, editorVersion)} existing={mode === "new" ? undefined : ready!.definition} identity={mode === "new" ? null : id ?? null} pinnedGraph={mode === "new" ? null : ready!.pinned_graph} authScope={`${models.data.user.id}:${models.data.user.role}:${csrfToken()}`} admin={models.data.user.role === "admin"} eventChoices={eventChoices}
-      chats={(chats.data ?? []).filter(chat => chat.owner_id === models.data!.user.id && chat.visibility === "shared" && chat.surface === "web" && !chat.archived && !chat.deleted)} chatError={chats.error} chatLoading={chats.loading} onRefreshChats={chats.refresh}
-      environments={environments.data ?? []} environmentError={environments.error} environmentLoading={environments.loading} onRefreshEnvironments={environments.refresh} busy={busy} saveDisabled={editConflict}
+      key={mode === "new" ? "new" : ready!.id} existing={mode === "new" ? undefined : ready!.definition} identity={mode === "new" ? null : id ?? null} pinnedGraph={mode === "new" ? null : ready!.pinned_graph} authScope={`${models.data.user.id}:${models.data.user.role}:${csrfToken()}`} admin={models.data.user.role === "admin"} eventChoices={eventChoices}
+      environments={environments.data ?? []} environmentError={environments.error} environmentLoading={environments.loading} onRefreshEnvironments={environments.refresh} busy={busy}
       connections={connections.data ?? []} connectionError={connections.error} connectionLoading={connections.loading} onRefreshConnections={connections.refresh}
+      conflict={editConflict} conflictRemote={editConflict && !preview.loading && !preview.error ? ready : null}
+      conflictLoading={preview.loading} onConflictRetry={preview.refresh}
+      onReconciled={revision => { editRevision.current = revision; setEditConflict(false) }}
       onCancel={mode === "new" ? onClose : () => { setError(""); setEditConflict(false); onMode("review") }}
       onSave={definition => {
         if (!id) return write(base, { revision: 0, definition }, body => createProductAutomation({ body }), true)
         const revision = automationEditRevision(editRevision.current, editConflict)
         return revision === null ? Promise.resolve() : write(`${base}/${encodeURIComponent(id)}`, { revision, definition }, body => updateProductAutomation({ path: { identity: id }, body }), true)
       }} />}
-    {mode === "edit" && editConflict && <div role="alert"><p>{t("automation.conflictDraftHeld")}</p><div className="ns-row-actions">
-      <Button type="button" variant="outline" disabled={preview.loading || fetchingConflict} onClick={() => { setConflictFetched(false); setFetchingConflict(true); preview.refresh() }}>{t("automation.conflictFetch")}</Button>
-      <Button type="button" variant="outline" disabled={!conflictFetched || fetchingConflict || preview.loading || !ready} onClick={() => { editRevision.current = ready!.revision; setEditorVersion(value => value + 1); setEditConflict(false); setError(null) }}>{t("automation.conflictDiscardReload")}</Button>
-      </div>
-    </div>}
     {mode !== "review" && !models.data && models.loading && <p role="status">{t("automation.loadingAccountAccess")}</p>}
   </DialogContent></Dialog>
 }
@@ -778,45 +865,100 @@ export function EventFields({ event, choices, disabled, requireWebhookMapping = 
   </div>
 }
 
-export function DefinitionEditor({ existing, identity = null, pinnedGraph = null, authScope, admin = false, chats = [], chatError = "", chatLoading = false, onRefreshChats, eventChoices = {}, environments = [], environmentError = "", environmentLoading = false, onRefreshEnvironments, connections = [], connectionError = "", connectionLoading = false, onRefreshConnections, busy, saveDisabled = false, onCancel, onSave }: {
-  existing?: AutomationDefinition; identity?: string | null; pinnedGraph?: AutomationPreview["pinned_graph"]; authScope: string; admin?: boolean; busy: boolean; saveDisabled?: boolean
-  chats?: SessionListItem[]; chatError?: string; chatLoading?: boolean; onRefreshChats?: () => void
+export function DefinitionEditor({ existing, identity = null, pinnedGraph = null, authScope, admin = false, eventChoices = {}, environments = [], environmentError = "", environmentLoading = false, onRefreshEnvironments, connections = [], connectionError = "", connectionLoading = false, onRefreshConnections, busy, conflict = false, conflictRemote = null, conflictLoading = false, onConflictRetry, onReconciled, onCancel, onSave }: {
+  existing?: AutomationDefinition; identity?: string | null; pinnedGraph?: AutomationPreview["pinned_graph"]; authScope: string; admin?: boolean; busy: boolean
   eventChoices?: Record<string, [string, string][]>
   environments?: AutomationEnvironment[]; environmentError?: string; environmentLoading?: boolean; onRefreshEnvironments?: () => void
   connections?: AutomationConnection[]; connectionError?: string; connectionLoading?: boolean; onRefreshConnections?: () => void
+  conflict?: boolean; conflictRemote?: { definition: AutomationDefinition; revision: number } | null
+  conflictLoading?: boolean
+  onConflictRetry?: () => void; onReconciled?: (revision: number) => void
   onCancel: () => void; onSave: (definition: AutomationDefinition) => Promise<void>
 }) {
   const { t } = useI18n()
-  const [definition, setDefinition] = useState<AutomationDefinition>(() => existing ? structuredClone(existing) : {
+  const [definition, setDefinition] = useState<AutomationDefinition>(() => existing ?? {
     name: "", prompt: "", session_id: null, model: "", graph: null, selection: null, mode: "modal", harness: "pydantic-v1", repo_url: "", github_repository_id: null,
     environment_id: "auto", connection_ids: [], metadata: {}, queue_events: false, overlap: "allow_all", max_runs_per_hour: 50,
     self_management: { instructions: false, schedule: false },
     triggers: [{ id: crypto.randomUUID(), schedule: { ...automationDefaultSchedule(), cron: "", run_at: null } }],
   })
+  // Only an explicit transfer moves this base, never a preview refresh.
+  const baseRef = useRef(definition)
+  const [rebaseChoices, setRebaseChoices] = useState<Record<string, RebaseChoice>>({})
+  const [rebaseHidden, setRebaseHidden] = useState(false)
   const [useGraphModel, setUseGraphModel] = useState(false)
-  const savedGraph = automationGraphSeed(existing, useGraphModel)
+  const savedGraph = automationGraphSeed(definition, useGraphModel)
   const graph = useAgentGraphSelection(authScope, undefined, true, savedGraph, undefined, pinnedGraph)
   const resetSavedModel = savedGraph?.selection && graph.override && !graph.catalog.loading && sameGraph(graph.reference, savedGraph.graph)
-    ? () => setUseGraphModel(true) : undefined
+    ? () => { graph.consumeDraft(); setUseGraphModel(true) } : undefined
   const launch = useAutomationLaunchParameters({
     identity, authScope, graph, sessionId: definition.session_id, triggers: definition.triggers,
     seed: definition.parameters, seedGraphKey: definition.graph ? `${definition.graph.id}:${definition.graph.revision}` : "",
   })
   const [error, setError] = useState<unknown>(null), nameRef = useRef<HTMLInputElement>(null)
-  const [metadata, setMetadata] = useState(() => Object.entries(existing?.metadata ?? {}).map(([key, value]) => ({ id: crypto.randomUUID(), key, value })))
+  const [metadata, setMetadata] = useState(() => metadataRows(existing?.metadata ?? {}))
   const capEdited = useRef(Boolean(existing))
   const id = useId()
+  const pendingFocus = useRef<string | null>(null)
+  const launchReady = graph.ready && launch.ready && !launch.incompatible.length && launch.valid
+  function readDraft(): AutomationDefinition {
+    const saved = { ...definition, model: "", ...graph.admission(), metadata: automationMetadata(metadata) }
+    const parsed = automationLaunchParameters(saved, launch.fields, launch.raw)
+    if (!parsed.valid) throw new InterfaceError("automation.launchParametersIncomplete")
+    if (parsed.parameters === undefined) delete saved.parameters
+    else saved.parameters = parsed.parameters
+    return saved
+  }
+  let rebase: AutomationRebase | null = null, draftIssue = ""
+  if (conflictRemote && !rebaseHidden) {
+    if (!launchReady) draftIssue = t(launch.loading ? "automation.launchParametersLoading" : "automation.rebaseCheckLaunch")
+    else {
+      try { rebase = automationRebase(baseRef.current, readDraft(), conflictRemote.definition, rebaseChoices) }
+      catch (reason) { draftIssue = errorLabel(reason) }
+    }
+  }
+  useEffect(() => {
+    setRebaseChoices(previous => Object.keys(previous).length ? {} : previous)
+  }, [conflictRemote, rebaseHidden, definition, metadata, launch.draft, graph.reference?.id, graph.reference?.revision, graph.override?.model, graph.override?.effort])
+  function applyRebase() {
+    if (!rebase || !conflictRemote || busy || conflictLoading) return
+    if (rebase.conflicts.some(item => !rebaseChoices[item.field])) return
+    const merged = rebase.definition
+    baseRef.current = conflictRemote.definition
+    setDefinition(merged)
+    setMetadata(metadataRows(merged.metadata))
+    graph.consumeDraft()
+    setUseGraphModel(false)
+    launch.replaceParameters(merged.parameters, merged.graph ? `${merged.graph.id}:${merged.graph.revision}` : "")
+    pendingFocus.current = `${id}-name`
+    setError(null)
+    onReconciled?.(conflictRemote.revision)
+  }
   useEffect(() => { nameRef.current?.focus() }, [])
+  useLayoutEffect(() => {
+    if (!pendingFocus.current) return
+    const target = document.getElementById(pendingFocus.current)
+    pendingFocus.current = null
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView({ block: "center", inline: "nearest" })
+  }, [definition.triggers, metadata])
+  function focusRow(field: "source" | "key", rows: { id: string }[], index: number) {
+    const target = rows[index] ?? rows.at(-1)
+    pendingFocus.current = target ? `${id}-${field}-${target.id}` : `${id}-add-metadata`
+  }
   const change = (patch: Partial<AutomationDefinition>) => setDefinition(previous => ({ ...previous, ...patch }))
-  const changeTriggers = (triggers: AutomationTrigger[]) => change({ triggers, ...(!capEdited.current ? { max_runs_per_hour: triggers.some(trigger => trigger.event?.provider === "slack" && trigger.event.event === "message.posted") ? 150 : 50 } : {}) })
+  const changeTriggers = (triggers: AutomationTrigger[], focusIndex?: number) => {
+    if (focusIndex !== undefined) focusRow("source", triggers, focusIndex)
+    change({ triggers, ...(!capEdited.current ? { max_runs_per_hour: triggers.some(trigger => trigger.event?.provider === "slack" && trigger.event.event === "message.posted") ? 150 : 50 } : {}) })
+  }
   const changeTrigger = (id: string, trigger: AutomationTrigger) => changeTriggers(definition.triggers.map(item => item.id === id ? trigger : item))
+  const editMetadata = (rows: typeof metadata, index: number) => {
+    focusRow("key", rows, index)
+    setMetadata(rows)
+  }
   const sourceOptions = [{ value: "schedule", label: t("automation.sourceSchedule") }, ...Object.keys(eventChoices).filter(provider => Object.hasOwn(automationEventFields, provider)).map(value => ({ value, label: automationSourceLabel(value) }))]
-  const chatOptions = [
-    { value: "__new__", label: t("automation.newChatEachRun") },
-    ...chats.map(chat => ({ value: chat.id, label: chat.title })),
-    ...(definition.session_id && !chats.some(chat => chat.id === definition.session_id)
-      ? [{ value: definition.session_id, label: t("automation.savedChatUnavailable") }] : []),
-  ]
+  const chats = useSessionChoices("automation_chats", definition.session_id ?? "",
+    conflictRemote ? [baseRef.current.session_id, conflictRemote.definition.session_id] : [])
   const environmentOptions = [
     { value: "auto", label: t("automation.environmentAuto") },
     { value: "none", label: t("automation.environmentNone") },
@@ -827,26 +969,26 @@ export function DefinitionEditor({ existing, identity = null, pinnedGraph = null
   const unavailableConnections = definition.connection_ids.filter(id => !connections.some(connection => connection.id === id))
   return <form className="pa-editor" onSubmit={async event => {
     event.preventDefault(); setError(null)
+    if (conflict || busy || !launchReady) return
     try {
-      if (!launch.ready || launch.incompatible.length > 0 || !launch.valid) return
-      const saved = { ...definition, model: "", ...graph.admission(), metadata: automationMetadata(metadata) }
-      const parameters = automationLaunchParameters(saved, launch.fields, launch.raw)
-      if (parameters.parameters === undefined) delete saved.parameters
-      else saved.parameters = parameters.parameters
+      const saved = readDraft()
       validateAutomation(saved, Date.now(), !existing)
       await onSave(saved)
     }
     catch (reason) { setError(reason) }
   }}>
     <p className="ns-help">{t("automation.editorSharedHelp")}</p>
+    {conflict && <DraftRebaseReview choices={rebaseChoices} busy={busy} paused={rebaseHidden} onPause={setRebaseHidden}
+      changes={rebase ? automationChanges(rebase, { graphs: graph.choices, chats: chats.labels, environments: environmentOptions, connections }) : undefined}
+      loading={conflictLoading} unavailable={!conflictRemote} issue={draftIssue}
+      onChoose={(field, choice) => setRebaseChoices(previous => ({ ...previous, [field]: choice }))}
+      onApply={applyRebase} onRetry={() => onConflictRetry?.()} />}
     <div className="ns-fields">
       <div className="ns-field"><label htmlFor={`${id}-name`}>{t("automation.name")}</label><Input id={`${id}-name`} ref={nameRef} value={definition.name} required minLength={2} maxLength={100} disabled={busy} onChange={event => change({ name: event.target.value })} /></div>
       <div className="ns-field"><label htmlFor={`${id}-prompt`}>{t("settings.instructions")}</label><Textarea id={`${id}-prompt`} rows={6} required minLength={3} maxLength={500000} disabled={busy} value={definition.prompt} onChange={event => change({ prompt: event.target.value })} /></div>
-      <div className="ns-field"><label htmlFor={`${id}-destination`}>{t("automation.runIn")}</label><Choice id={`${id}-destination`} label={t("automation.runIn")} value={definition.session_id || "__new__"} options={chatOptions} disabled={busy || chatLoading} onChange={value => change({ session_id: value === "__new__" ? null : value })} />
-        <p className="ns-field-hint">{definition.session_id ? t("automation.existingChatHelp") : t("automation.newChatHelp")}</p>
-        {chatLoading && <p role="status" className="ns-field-hint">{t("automation.loadingChats")}</p>}
-        {chatError && <p className="ns-error" role="alert">{chatError}{onRefreshChats && <Button type="button" variant="outline" onClick={onRefreshChats}>{t("automation.retryChats")}</Button>}</p>}
-      </div>
+      <SessionChoice sessions={chats} label={t("automation.runIn")} allowNew value={definition.session_id ?? ""}
+        disabled={busy} onChange={value => change({ session_id: value || null })}
+        emptyMessage={t("automation.noSharedChats")} help={t(definition.session_id ? "automation.existingChatHelp" : "automation.newChatHelp")} />
       <div className="ns-field"><AgentGraphSelectionNotice state={graph} admin={admin} /><AgentGraphSelectionControl state={graph} disabled={busy} onResetSavedModel={resetSavedModel} /><p className="ns-field-hint">{t("automation.graphRevisionHelp")}</p></div>
       <AutomationLaunchParameterFields launch={launch} disabled={busy} />
       {!definition.session_id && <><div className="ns-field"><label htmlFor={`${id}-repository`}>{t("automation.repository")}</label><Input id={`${id}-repository`} type="url" maxLength={500} placeholder="https://github.com/owner/repository" value={definition.repo_url} disabled={busy} onChange={event => setDefinition(previous => changeAutomationRepository(previous, event.target.value))} /><p className="ns-field-hint">{t("automation.repositoryHelp")}</p></div>
@@ -858,8 +1000,8 @@ export function DefinitionEditor({ existing, identity = null, pinnedGraph = null
     <fieldset className="pa-trigger-editor"><legend>{t("automation.anyTriggerMatches")}</legend>
       {definition.triggers.map((trigger, index) => {
         const source = trigger.event?.provider || "schedule", known = sourceOptions.some(option => option.value === source)
-        return <section className="pa-trigger-card" key={trigger.id}>
-          <header><h3>{t("automation.triggerNumber", { number: formatNumber(index + 1) })}</h3><Button type="button" size="icon-sm" variant="ghost" aria-label={t("automation.removeTrigger", { number: formatNumber(index + 1) })} disabled={busy || definition.triggers.length === 1} onClick={() => changeTriggers(definition.triggers.filter(item => item.id !== trigger.id))}><Trash2 size={16} /></Button></header>
+        return <Card asChild inset key={trigger.id}><section className="pa-trigger-card">
+          <header><h3>{t("automation.triggerNumber", { number: formatNumber(index + 1) })}</h3><Button type="button" size="icon-sm" variant="ghost" aria-label={t("automation.removeTrigger", { number: formatNumber(index + 1) })} disabled={busy || definition.triggers.length === 1} onClick={() => changeTriggers(definition.triggers.filter(item => item.id !== trigger.id), index)}><Trash2 size={16} /></Button></header>
           <div className="ns-field"><label htmlFor={`${id}-source-${trigger.id}`}>{t("automation.source")}</label><Choice id={`${id}-source-${trigger.id}`} label={t("automation.triggerSource", { number: formatNumber(index + 1) })} value={source} disabled={busy} options={known ? sourceOptions : [...sourceOptions, { value: source, label: t("automation.savedSource", { name: automationSourceLabel(source) }) }]} onChange={value => {
             changeTrigger(trigger.id, value === "schedule"
               ? { id: trigger.id, schedule: { ...automationDefaultSchedule(), cron: "", run_at: null } }
@@ -868,9 +1010,9 @@ export function DefinitionEditor({ existing, identity = null, pinnedGraph = null
           {trigger.schedule ? <TimingFields label={t("automation.triggerNumber", { number: formatNumber(index + 1) })} disabled={busy} timing={trigger.schedule} onChange={schedule => changeTrigger(trigger.id, { ...trigger, schedule })} />
             : trigger.event && known ? <EventFields event={trigger.event} choices={eventChoices[source] || []} disabled={busy} onChange={event => changeTrigger(trigger.id, { ...trigger, event })} />
               : <><p className="pa-warning">{t("automation.savedSourceUnsupported")}</p><pre>{JSON.stringify(trigger.event, null, 2)}</pre></>}
-        </section>
+        </section></Card>
       })}
-      <Button type="button" variant="outline" disabled={busy || definition.triggers.length >= 16} onClick={() => changeTriggers([...definition.triggers, { id: crypto.randomUUID(), schedule: { ...automationDefaultSchedule(), cron: "", run_at: null } }])}><Plus size={16} />{t("automation.addTrigger")}</Button>
+      <Button type="button" variant="outline" disabled={busy || definition.triggers.length >= 16} onClick={() => changeTriggers([...definition.triggers, { id: crypto.randomUUID(), schedule: { ...automationDefaultSchedule(), cron: "", run_at: null } }], definition.triggers.length)}><Plus size={16} />{t("automation.addTrigger")}</Button>
     </fieldset>
     {!definition.session_id && <section className="pa-editor-section"><h3>{t("automation.connectionsTools")}</h3><p className="ns-field-hint">{t("automation.connectionsHelp")}</p>
       {connectionLoading && <p role="status" className="ns-muted">{t("automation.loadingApps")}</p>}
@@ -896,9 +1038,9 @@ export function DefinitionEditor({ existing, identity = null, pinnedGraph = null
       {metadata.map((entry, index) => <div className="pa-metadata" key={entry.id}>
         <div className="ns-field"><label htmlFor={`${id}-key-${entry.id}`}>{t("automation.metadataKeyNumber", { number: formatNumber(index + 1) })}</label><Input id={`${id}-key-${entry.id}`} required value={entry.key} disabled={busy} onChange={event => setMetadata(rows => rows.map(row => row.id === entry.id ? { ...row, key: event.target.value } : row))} /></div>
         <div className="ns-field"><label htmlFor={`${id}-value-${entry.id}`}>{t("automation.metadataValueNumber", { number: formatNumber(index + 1) })}</label><Textarea id={`${id}-value-${entry.id}`} rows={2} value={entry.value} disabled={busy} onChange={event => setMetadata(rows => rows.map(row => row.id === entry.id ? { ...row, value: event.target.value } : row))} /></div>
-        <Button type="button" variant="ghost" size="icon-sm" aria-label={t("automation.removeMetadata", { number: formatNumber(index + 1) })} disabled={busy} onClick={() => setMetadata(rows => rows.filter(row => row.id !== entry.id))}><Trash2 size={16} /></Button>
+        <Button type="button" variant="ghost" size="icon-sm" aria-label={t("automation.removeMetadata", { number: formatNumber(index + 1) })} disabled={busy} onClick={() => editMetadata(metadata.filter(row => row.id !== entry.id), index)}><Trash2 size={16} /></Button>
       </div>)}
-      <Button type="button" variant="outline" disabled={busy} onClick={() => setMetadata(rows => [...rows, { id: crypto.randomUUID(), key: "", value: "" }])}><Plus size={16} />{t("automation.addMetadata")}</Button>
+      <Button type="button" id={`${id}-add-metadata`} variant="outline" disabled={busy} onClick={() => editMetadata([...metadata, { id: crypto.randomUUID(), key: "", value: "" }], metadata.length)}><Plus size={16} />{t("automation.addMetadata")}</Button>
     </section>
     <section className="pa-editor-section"><h3>{t("automation.limitsQueueing")}</h3>
       <div className="ns-field"><label htmlFor={`${id}-limit`}>{t("automation.maxRunsHourly")}</label><Input id={`${id}-limit`} type="number" min={1} step={1} disabled={busy} value={definition.max_runs_per_hour ?? ""} placeholder={t("automation.noHourlyCap")} onChange={event => { capEdited.current = true; change({ max_runs_per_hour: event.target.value === "" ? null : Number(event.target.value) }) }} /><p className="ns-field-hint">{t("automation.hourlyCapHelp")}</p></div>
@@ -907,6 +1049,6 @@ export function DefinitionEditor({ existing, identity = null, pinnedGraph = null
     {definition.mode !== "modal" && <p className="pa-warning">{t("automation.unsupportedExecutionMode", { mode: definition.mode })}</p>}
     {!existing?.graph && <p className="pa-warning">{t("automation.graphPinHelp")}</p>}
     <WorkflowErrors error={error} />
-    <div className="ns-dialog-actions"><Button type="button" variant="outline" disabled={busy} onClick={onCancel}>{existing ? <><ChevronLeft size={16} />{t("automation.backToReview")}</> : t("settings.cancel")}</Button><Button type="submit" disabled={busy || saveDisabled || !graph.ready || !launch.ready || launch.incompatible.length > 0 || !launch.valid}>{busy ? t("settings.saving") : t("automation.savePaused")}</Button></div>
+    <div className="ns-dialog-actions"><Button type="button" variant="outline" disabled={busy} onClick={onCancel}>{existing ? <><ChevronLeft size={16} />{t("automation.backToReview")}</> : t("settings.cancel")}</Button><Button type="submit" disabled={busy || conflict || !launchReady}>{busy ? t("settings.saving") : t("automation.savePaused")}</Button></div>
   </form>
 }

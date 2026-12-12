@@ -6,15 +6,15 @@
 .file-preview > a, .file-preview > div { display: block; padding: 12px; color: var(--ui-foreground); text-decoration: none; }
 .file-preview svg { color: var(--ui-muted); }
 .file-preview span { padding: 8px 0 0; font-size: 12px; color: var(--ui-foreground); }
-.file-preview small { display: block; margin-top: 4px; color: var(--ui-muted); font-size: 11px; }
+.file-preview small { display: block; margin-top: 4px; color: var(--ui-muted); font-size: var(--ui-text-meta); }
 .image-preview > a:focus-visible { display: block; outline: 2px solid var(--ui-primary); outline-offset: -2px; }
-.image-preview .attachment-upload-status { display: flex; align-items: center; gap: 6px; padding: 4px 10px 10px; color: var(--ui-foreground); font-size: 11px; }
+.image-preview .attachment-upload-status { display: flex; align-items: center; gap: 6px; padding: 4px 10px 10px; color: var(--ui-foreground); font-size: var(--ui-text-meta); }
 .image-preview .attachment-upload-error { padding: 4px 10px 10px; color: var(--ui-danger); }
-.image-preview .attachment-upload-error > span { padding: 0; font-size: 11px; color: inherit; white-space: normal; overflow-wrap: anywhere; }
+.image-preview .attachment-upload-error > span { padding: 0; font-size: var(--ui-text-meta); color: inherit; white-space: normal; overflow-wrap: anywhere; }
 .image-preview.upload-failed { border-color: var(--ui-danger-border); }
 /* Match the composer's own target; the token is 44px on narrow and coarse
    pointers, so the attachment actions do not restate those conditions. */
-.image-preview .pui-button { min-block-size: var(--composer-target); min-inline-size: var(--composer-target); }
+.image-preview .ta-button { min-block-size: var(--composer-target); min-inline-size: var(--composer-target); }
 .upload-spinner { flex: none; animation: upload-spin 1s linear infinite; }
 @keyframes upload-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .upload-spinner { animation: none; } }

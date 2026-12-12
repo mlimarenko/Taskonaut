@@ -9,7 +9,7 @@ FROM node:22-bookworm-slim@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472
 ARG VERSION=""
 ENV VITE_APP_VERSION=${VERSION}
 WORKDIR /build/server
-COPY server/package.json server/package-lock.json server/.npmrc ./
+COPY server/package.json server/package-lock.json ./
 RUN npm ci
 COPY server/tsconfig.json ./
 COPY server/frontend ./frontend

@@ -1,6 +1,6 @@
 import type { GraphPublication, GraphRunStatus, GraphStep } from "./generated/api"
 import { formatNumber } from "./i18n"
-import { isPendingWait } from "./agent-graph-step-state"
+import { isPendingWait, isUnsettledVisit, withStepSelection } from "./agent-graph-step-state"
 
 /** The one available follow-up from the run summary, never a new execution. */
 export type RunNextAction =
@@ -11,7 +11,22 @@ export type RunNextAction =
   | { kind: "diagnostics" }
 
 export function currentRunStep(run: GraphRunStatus, steps: readonly GraphStep[]): GraphStep | undefined {
-  return steps.find(step => step.ordinal === run.visit && step.node_id === run.node_id)
+  if (run.state !== "active" || !run.active_visits.includes(run.visit)) return
+  return steps.find(step => step.ordinal === run.visit && step.node_id === run.node_id && isUnsettledVisit(step))
+}
+
+/** Only explicit transitions identify the supplying repeat. Parallel branches have no such chain. */
+export function inputSources(steps: readonly GraphStep[], visit: GraphStep) {
+  const sources = new Map<string, GraphStep>()
+  if (visit.delegated) return sources
+  let ordinal = visit.ordinal
+  for (let index = steps.length - 1; index >= 0; index--) {
+    const step = steps[index]
+    if (step.delegated || step.ordinal >= ordinal || step.next_visit !== ordinal) continue
+    if (!sources.has(step.node_id)) sources.set(step.node_id, step)
+    ordinal = step.ordinal
+  }
+  return sources
 }
 
 /** One compact localized duration; native subsecond measurements stay visible. */
@@ -88,9 +103,21 @@ export function parentVisitHref(
   parentSessionId: string,
   parentTurnId?: string | null,
   parentStepOrdinal?: number | null,
+  search = "",
 ): string {
   if (parentTurnId && typeof parentStepOrdinal === "number" && Number.isSafeInteger(parentStepOrdinal) && parentStepOrdinal > 0) {
-    return `?step=${encodeURIComponent(`${parentTurnId}.${parentStepOrdinal}`)}#${parentSessionId}`
+    return `${withStepSelection(search, { turnId: parentTurnId, ordinal: parentStepOrdinal })}#${parentSessionId}`
   }
   return `#${parentSessionId}`
+}
+
+export function outputPages(json: string): string[] {
+  const pages: string[] = []
+  for (let start = 0; start < json.length;) {
+    let end = Math.min(start + 20_000, json.length)
+    if (json.codePointAt(end - 1)! > 0xffff) end--
+    pages.push(json.slice(start, end))
+    start = end
+  }
+  return pages
 }

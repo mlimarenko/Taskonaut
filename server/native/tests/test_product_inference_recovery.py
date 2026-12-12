@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
 from app.spend_recovery import ReceiptError
 from cryptography.fernet import Fernet
 from sqlalchemy import func, select, text
@@ -19,9 +20,33 @@ from taskonaut.inference_usage import InferenceUsage
 from taskonaut.models import ComputerOperation, Effect, Event, Turn
 from taskonaut.product_drain import ProductDrainError, ProductDrainService
 from taskonaut.product_drain_models import ProductDrainReceipt, ProductDrainState, ProductDrainWorker
-from taskonaut.product_inference import ProductInferenceRequest
+from taskonaut.product_inference import ProductInferenceRequest, ProductInferenceService
 from taskonaut.product_inference_recovery import ProductInferenceRecovery, read_failure_evidence
 from taskonaut.security import Security
+
+
+class RecoveryStartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_standalone_starts_recovery_during_inference_startup(self):
+        for role in ("standalone", "broker", "worker"):
+            with self.subTest(role=role):
+                settings = SimpleNamespace(
+                    taskonaut_runtime_role=role, taskonaut_separate_broker=role != "standalone",
+                    max_concurrent_model_requests=1,
+                )
+                db = SimpleNamespace(settings=SimpleNamespace(postgres_url="configured"), product_identity=object())
+                inference = ProductInferenceService(db, settings, SimpleNamespace(database=object()))
+                with (
+                    patch("app.model_slots.PostgresModelSlots") as slots,
+                    patch.object(ProductInferenceRecovery, "start") as start,
+                ):
+                    slots.return_value.capacity = 1
+                    self.addAsyncCleanup(inference.close)
+                    await inference.start()
+                    if role == "standalone":
+                        start.assert_called_once()
+                    else:
+                        start.assert_not_called()
+                    self.assertEqual(inference.recovery is not None, role != "worker")
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -38,7 +63,12 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.enterContext(patch("taskonaut.financial_carry.read_state", return_value={"activation_pending": False}))
         self.recovery = ProductInferenceRecovery(SimpleNamespace(
-            database=database, settings=SimpleNamespace(litellm_spend_recovery_enabled=True),
+            database=database, settings=SimpleNamespace(
+                litellm_spend_recovery_enabled=True,
+                litellm_spend_recovery_base="http://litellm-admin.llm.svc:9444",
+                litellm_api_base="https://generation.example.test/v1",
+                litellm_api_key="test-key",
+            ),
             scope=lambda: ("scope", "key")))
         self.recovery.carried_ids = AsyncMock(return_value=frozenset())
         self.evidence = {
@@ -98,6 +128,82 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             usage = await db.get(InferenceUsage, "usage")
             count = await db.scalar(select(func.count()).select_from(Event))
             return row.status, usage.status, row.cost_usd, usage.cost_usd, row.finished_at, usage.finished_at, count
+
+    async def pending_receipt(self):
+        async with self.sessions.begin() as db:
+            row = await db.get(ProductInferenceRequest, "request")
+            usage = await db.get(InferenceUsage, "usage")
+            row.cost_usd = usage.cost_usd = None
+            row.cost_source = usage.cost_source = None
+            usage.cost_status = "missing"
+            row.next_attempt_at = row.created_at
+            return row
+
+    async def test_private_receipt_recovers_cost_once_without_promoting_delivery(self):
+        row = await self.pending_receipt()
+        requests = []
+        record = {**self.evidence["record"], "request_id": "gateway-spend-row"}
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            self.assertEqual((request.method, request.url.host, request.url.port, request.url.path),
+                             ("GET", "litellm-admin.llm.svc", 9444, "/spend/logs/v2"))
+            self.assertEqual(request.headers["Authorization"], "Bearer test-key")
+            self.assertEqual(request.url.params["api_key"], row.key_hash)
+            self.assertEqual(request.url.params["request_id"], row.id)
+            self.assertEqual(request.url.params["page_size"], "2")
+            return httpx.Response(200, json={
+                "data": [record], "total": 1, "page": 1, "page_size": 2,
+                "total_pages": 1, "total_is_capped": False,
+            })
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            await self.recovery.process(client, row)
+            async with self.sessions() as db:
+                settled = await db.get(ProductInferenceRequest, row.id)
+                usage = await db.get(InferenceUsage, row.request_key)
+            await self.recovery.process(client, settled)
+        self.assertEqual(len(requests), 1)
+        self.assertFalse(await self.recovery.settle(row, "gateway-spend-row", "0.5"))
+        self.assertEqual((settled.status, usage.status), ("unknown", "interrupted"))
+        self.assertEqual((settled.cost_usd, usage.cost_usd), ("0.25", "0.25"))
+        self.assertEqual(settled.cost_receipt_id, "gateway-spend-row")
+        self.assertEqual(settled.receipt_key, usage.receipt_key)
+        self.assertEqual(settled.gateway_scope, row.gateway_scope)
+
+    async def test_private_lookup_refuses_foreign_and_ambiguous_receipts(self):
+        row = await self.pending_receipt()
+        record = {**self.evidence["record"], "request_id": "gateway-spend-row"}
+        for records, failure in (
+            ([{**record, "api_key": "foreign"}], "scope_mismatch"),
+            ([record, {**record, "request_id": "another-spend-row"}], "ambiguous_receipts"),
+        ):
+            with self.subTest(failure=failure):
+                def respond(_request: httpx.Request) -> httpx.Response:
+                    return httpx.Response(200, json={
+                        "data": records, "total": len(records), "page": 1, "page_size": 2,
+                        "total_pages": 1, "total_is_capped": False,
+                    })
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                    await self.recovery.process(client, row)
+                async with self.sessions() as db:
+                    saved = await db.get(ProductInferenceRequest, row.id)
+                    usage = await db.get(InferenceUsage, row.request_key)
+                self.assertEqual(saved.recovery_error, failure)
+                self.assertIsNone(saved.cost_usd)
+                self.assertIsNone(usage.cost_usd)
+                self.assertEqual((saved.status, usage.status), ("unknown", "interrupted"))
+
+    async def test_missing_receipt_origin_does_not_poll_the_generation_origin(self):
+        await self.pending_receipt()
+        self.recovery.service.settings.litellm_spend_recovery_base = ""
+        before = await self.state()
+        with patch.object(self.recovery, "recover_orphans", AsyncMock(return_value=0)), \
+             patch.object(self.recovery, "_lookup", AsyncMock()) as lookup:
+            self.assertEqual(await self.recovery.poll(client=object()), 0)
+        lookup.assert_not_awaited()
+        self.assertEqual(await self.state(), before)
 
     async def test_resume_ignores_terminal_unknown_but_blocks_pending(self):
         async with self.engine.begin() as conn:

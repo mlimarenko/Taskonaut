@@ -1,7 +1,6 @@
-import React, { forwardRef, useEffect, useSyncExternalStore } from "react"
-import { Dialog as DialogPrimitive } from "radix-ui"
+import React, { forwardRef, useEffect, useState, useSyncExternalStore } from "react"
 import { FolderCode } from "lucide-react"
-import { Button, Dialog, DialogTitle, DialogTrigger } from "@piping-space/ui"
+import { Button, Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui"
 import { cn } from "@/lib/utils"
 import "./workspace-overlay.css"
 import { useI18n } from "./i18n"
@@ -64,31 +63,22 @@ export const WorkspaceKey = forwardRef<HTMLButtonElement, React.ComponentProps<t
   },
 )
 
-type ContentProps = Omit<React.ComponentProps<typeof DialogPrimitive.Content>, "asChild" | "forceMount"> & {
-  label?: string
-}
+type ContentProps = Pick<React.ComponentProps<typeof DialogContent>,
+  "children" | "onOpenAutoFocus" | "onCloseAutoFocus" | "onFocusCapture" | "onBlurCapture">
 
-/**
- * Place in chat-layout alongside chat-content. The host reserves a resource track.
- * Keep this component mounted while closed so Radix can finish its exit motion.
- *
- * The shared DialogContent adds a viewport overlay/centered portal. Using its
- * underlying Content inline retains Radix focus, dismissal and Presence while
- * keeping motion and scrolling inside the separate resource track.
- */
-export function WorkspaceOverlayContent({
-  children, className, label, ...props
-}: ContentProps) {
+/** Portal into the chat grid so the non-modal dialog reserves its own track. */
+export function WorkspaceOverlayContent({ children, ...props }: ContentProps) {
   const { t } = useI18n()
-  return <div className="workspace-overlay-host">
-    <DialogPrimitive.Content
+  const [host, setHost] = useState<HTMLDivElement | null>(null)
+  return <div ref={setHost} className="workspace-overlay-host">
+    {host && <DialogContent
       {...props}
-      data-slot="workspace-overlay-content"
-      className={cn("workspace-overlay-content", className)}
+      container={host}
+      className="workspace-overlay-content"
       aria-describedby={undefined}
     >
-      <DialogTitle className="workspace-overlay-label">{label ?? t("common.workspaceResources")}</DialogTitle>
+      <DialogTitle className="workspace-overlay-label">{t("common.workspaceResources")}</DialogTitle>
       {children}
-    </DialogPrimitive.Content>
+    </DialogContent>}
   </div>
 }

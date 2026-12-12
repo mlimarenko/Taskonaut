@@ -17,7 +17,7 @@ import logging
 import re
 import time
 from collections import defaultdict
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -40,13 +40,13 @@ from .product_billing import (
     BillingCharge,
     BillingReader,
     BillingReadError,
-    GatewayKeyScope,
     IdentityMappings,
     LegacyBillingRules,
     NativeBinding,
     ObservationLink,
     RecoveryPolicy,
     SourceRef,
+    broker_recovery_policy,
     exact_sum,
     read_product_billing,
 )
@@ -381,7 +381,7 @@ class ProductBillingService:
         self, identity: Identity, source_engine: AsyncEngine, native_engine: AsyncEngine, *,
         schema: str | None = None, native_schema: str | None = None,
         mappings: IdentityMappings | None = None,
-        recovery_policy: RecoveryPolicy | Callable[[], RecoveryPolicy] | None = None,
+        recovery_policy: RecoveryPolicy | Callable[[BillingReader], Awaitable[RecoveryPolicy]] | None = None,
         native_bindings: Mapping[SourceRef, NativeBinding] | None = None,
         observation_links: tuple[ObservationLink, ...] = (),
         rules: LegacyBillingRules | None = None,
@@ -420,14 +420,17 @@ class ProductBillingService:
             raise ValueError("Product billing requires configured product settings, source engine and identity.")
         rules = LegacyBillingRules.from_product()
 
-        def recovery() -> RecoveryPolicy:
-            # Hash only inside this trusted boundary. No credential or hash is
-            # included in public report DTOs, diagnostics, or logs.
-            key_hash = hashlib.sha256(settings.litellm_api_key.encode()).hexdigest() if settings.litellm_api_key else ""
-            return RecoveryPolicy(
-                settings.litellm_spend_recovery_enabled,
-                GatewayKeyScope(rules.gateway_scope(settings.litellm_api_base), key_hash),
-            )
+        async def recovery(reader: BillingReader) -> RecoveryPolicy:
+            if settings.taskonaut_separate_broker:
+                return await broker_recovery_policy(reader)
+            from app.security import digest
+            from app.spend_recovery import receipt_recovery_configured, receipt_scope_fingerprint
+
+            if not receipt_recovery_configured(settings) or not settings.litellm_api_key:
+                return RecoveryPolicy()
+            return RecoveryPolicy(receipt_scope_fingerprint(
+                rules.gateway_scope(settings.litellm_api_base), digest(settings.litellm_api_key),
+            ))
 
         reporter = None
         if store is not None:
@@ -619,7 +622,7 @@ class ProductBillingService:
         async with self._report_read() as timing:
             async with self._reader(self.source_engine, self.schema) as old:
                 async with self._reader(self.native_engine, self.native_schema) as new:
-                    policy = self.recovery_policy() if callable(self.recovery_policy) else self.recovery_policy
+                    policy = await self.recovery_policy(old) if callable(self.recovery_policy) else self.recovery_policy
                     timing.mark("accounting")
                     projection = await read_product_billing(
                         old, new, period, rules=self.rules, mappings=mappings, policy=policy,

@@ -146,6 +146,7 @@ class ProductRoleLifecycle:
     async def start_broker(self) -> None:
         from app.broker_ownership import BrokerMaintenance, BrokerRequests, BrokerWork
         from app.spend import Spend
+        from app.spend_recovery import RECEIPT_OWNER_PREFIX, receipt_recovery_configured, receipt_scope_fingerprint
 
         from .product_connections import CommittedSourceWrites
 
@@ -159,8 +160,12 @@ class ProductRoleLifecycle:
         spend = await source_io(
             Spend, product.store, product.settings, product.security, CommittedSourceWrites(),
         )
+        scope_fingerprint = (
+            receipt_scope_fingerprint(*inference.scope()) if receipt_recovery_configured(product.settings) else ""
+        )
         maintenance = BrokerMaintenance(
             product.store, ReceiptMaintenance(spend.recovery, inference.recovery),
+            receipt_owner_label=RECEIPT_OWNER_PREFIX + scope_fingerprint,
         )
         self.broker = BrokerRequests(work, inference.slots, maintenance)
         await self.broker.start()

@@ -82,6 +82,49 @@ def json_body(model: type[BaseModel], *, required: bool = True) -> dict[str, Any
     }}}}
 
 
+REGISTRATION_STYLE = """
+:root{color-scheme:light dark;--bg:#151b25;--surface:#1d2633;--fg:#edf2fa;--muted:#a7b5c9;--border:#334156;--primary:#8fb2ff;--primary-fg:#13203a;--focus:#8fb2ff;font-family:"Medeo Sans","Geist",ui-sans-serif,system-ui,sans-serif}
+@media (prefers-color-scheme: light){:root{--bg:#f7f9fc;--surface:#fff;--fg:#1b2638;--muted:#5b6b82;--border:#e0e6ef;--primary:#315bcb;--primary-fg:#fff;--focus:#315bcb}}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--fg)}
+body{min-height:100dvh;padding:clamp(16px,4vw,32px)}
+main{width:min(720px,100%);margin:clamp(8px,6vw,56px) auto;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:clamp(18px,4vw,32px);box-shadow:0 16px 48px #0003}
+h1{font-size:clamp(1.5rem,1.2rem + .9vw,1.875rem);line-height:1.2;margin:0 0 16px;font-weight:600}
+p{max-width:70ch;margin:0 0 16px;line-height:1.55;overflow-wrap:anywhere}
+code{font-family:"Medeo Mono","Geist Mono",ui-monospace,monospace;font-size:.875em;background:color-mix(in srgb,var(--fg) 8%,transparent);padding:.1em .3em;border-radius:4px;overflow-wrap:anywhere}
+form{margin:24px 0 0}
+button{min-height:44px;max-width:100%;padding:10px 18px;border:1px solid transparent;border-radius:8px;background:var(--primary);color:var(--primary-fg);font:inherit;font-weight:600;line-height:1.35;overflow-wrap:anywhere;cursor:pointer}
+button:hover{background:color-mix(in srgb,var(--primary) 88%,var(--fg))}
+button:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
+@media (max-width:480px){main{padding:16px}button{width:100%}}
+@media (prefers-reduced-motion: reduce){*{transition:none !important;animation:none !important}}
+"""
+
+
+def registration_page(owner: str, action: str, manifest: dict[str, Any]) -> str:
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="light dark">'
+        '<title>Connect GitHub · Taskonaut</title>'
+        '<style>' + REGISTRATION_STYLE + '</style></head><body><main>'
+        '<h1>Connect GitHub for your organization</h1><p>Organization: <strong>' + html.escape(owner) + '</strong>. Select repositories on GitHub; manage the selection in Taskonaut afterward.</p>'
+        '<p>Taskonaut can read code, create normal pull requests, and update or comment on Taskonaut PRs created by any chat in this workspace under the current GitHub connection without an administrator approval step. It cannot approve or merge pull requests, '
+        'enable auto-merge, or change credential and access-control files.</p>'
+        '<p>Publishing changes to <code>.github/workflows/</code> requires Workflows write permission. '
+        'For an existing app, an organization owner can enable this in GitHub → Organization settings → Developer settings → GitHub Apps → your app → Permissions &amp; events, '
+        'then approve the updated installation permissions. Ordinary code and composite actions use Contents access.</p>'
+        '<p>CI tools read check results, workflow runs, jobs and complete paginated job logs. They require Checks, Commit statuses and Actions read access; '
+        'they cannot rerun, cancel or modify workflows.</p>'
+        '<p>Taskonaut can inspect repository rulesets and change their required reviewing teams and file patterns when requested. '
+        'Ruleset edits preserve approval counts, code owner review, status checks and other settings. '
+        'This requires Administration write access in addition to Contents and Pull requests write permissions. The credential stays on the server; '
+        'Taskonaut agents receive only the specific operations listed above. No personal GitHub sign-in is needed for teammates.</p>'
+        '<form method="post" action="' + html.escape(action, quote=True) + '"><input type="hidden" name="manifest" value="'
+        + html.escape(json.dumps(manifest), quote=True) + '"><button type="submit">Continue to GitHub</button></form></main></body></html>'
+    )
+
+
 def routes(connectors, security, store, settings):
     router = APIRouter()
     if store.schema_updates:
@@ -321,22 +364,7 @@ def routes(connectors, security, store, settings):
                     'public': False, 'request_oauth_on_install': False, 'default_events': [],
                     'default_permissions': MANIFEST_PERMISSIONS}
         action = 'https://github.com/organizations/' + owner + '/settings/apps/new?' + urlencode({'state': state})
-        return HTMLResponse('<!doctype html><html><head><meta charset="utf-8"><title>Connect GitHub · Taskonaut</title>'
-            '<link rel="stylesheet" href="/static/style.css"></head><body><main style="max-width:720px;margin:60px auto;padding:24px">'
-            '<h1>Connect GitHub for your organization</h1><p>Organization: <strong>' + html.escape(owner) + '</strong>. Select repositories on GitHub; manage the selection in Taskonaut afterward.</p>'
-            '<p>Taskonaut can read code, create normal pull requests, and update or comment on Taskonaut PRs created by any chat in this workspace under the current GitHub connection without an administrator approval step. It cannot approve or merge pull requests, '
-            'enable auto-merge, or change credential and access-control files.</p>'
-            '<p>Publishing changes to <code>.github/workflows/</code> requires Workflows write permission. '
-            'For an existing app, an organization owner can enable this in GitHub → Organization settings → Developer settings → GitHub Apps → your app → Permissions &amp; events, '
-            'then approve the updated installation permissions. Ordinary code and composite actions use Contents access.</p>'
-            '<p>CI tools read check results, workflow runs, jobs and complete paginated job logs. They require Checks, Commit statuses and Actions read access; '
-            'they cannot rerun, cancel or modify workflows.</p>'
-            '<p>Taskonaut can inspect repository rulesets and change their required reviewing teams and file patterns when requested. '
-            'Ruleset edits preserve approval counts, code owner review, status checks and other settings. '
-            'This requires Administration write access in addition to Contents and Pull requests write permissions. The credential stays on the server; '
-            'Taskonaut agents receive only the specific operations listed above. No personal GitHub sign-in is needed for teammates.</p>'
-            '<form method="post" action="' + html.escape(action, quote=True) + '"><input type="hidden" name="manifest" value="'
-            + html.escape(json.dumps(manifest), quote=True) + '"><button type="submit">Continue to GitHub</button></form></main></body></html>')
+        return HTMLResponse(registration_page(owner, action, manifest))
 
     @router.get('/oauth/github/app-callback')
     async def app_callback(request: Request, state: str = '', code: str = ''):

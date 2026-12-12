@@ -1,12 +1,14 @@
-import React, { useMemo, useRef, useState } from "react"
+import React, { useEffect, useMemo, useRef, useState } from "react"
 import parse, { Element } from "html-react-parser"
 import { CalendarDays, Check, ChevronDown } from "lucide-react"
-import { Button, Input, Popover, PopoverContent, PopoverTrigger, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow } from "@piping-space/ui"
+import { Button, Input, Popover, PopoverContent, PopoverTrigger, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow } from "@/components/ui"
 import { analyticsChart, analyticsLegend, analyticsMetrics } from "./analytics-render.js"
 import type { ChartOptions, ChartRow, ChartSeries } from "./analytics-render.js"
 import { analyticsPresets, customAnalyticsRange, presetAnalyticsRange, rangeDates, rangeLabel } from "./analytics-dates"
 import type { AnalyticsRange } from "./analytics-dates"
 import { dollars, finiteValue, spendCount } from "./analytics-format"
+import { availableOffset, pageBounds } from "./analytics-paging"
+import { PageControls } from "./page-controls"
 import { localizedError, t, useI18n } from "./i18n"
 import "./analytics-shared.css"
 
@@ -49,6 +51,25 @@ export function AnalyticsMetrics({ items }: { items: [string, string, string?][]
   return <>{parse(analyticsMetrics(items))}</>
 }
 
+export function ReportPager({ label, offset, limit, total, shown, onOffset, loading }: {
+  label: "usage.chargePage" | "usage.turnPage" | "usage.processPage"
+  offset: number; limit: number; total: number; shown: number
+  onOffset: (offset: number) => void; loading: boolean
+}) {
+  const { t } = useI18n()
+  const page = pageBounds(offset, limit, total, shown)
+  const available = availableOffset(offset, limit, total)
+  useEffect(() => {
+    if (!loading && available !== offset) onOffset(available)
+  }, [loading, available, offset, onOffset])
+  const pending = loading || available !== offset
+  const status = pending ? t("usage.loading") : page.start
+    ? t(label, { start: spendCount(page.start), end: spendCount(page.end), total: spendCount(total) })
+    : t(label === "usage.turnPage" ? "usage.noTurns" : label === "usage.processPage" ? "usage.processNoRuns" : "usage.chargeNoRows")
+  return <PageControls status={status} loading={pending} onChange={onOffset}
+    previous={page.previous ? Math.max(0, offset - limit) : null} next={page.next ? offset + limit : null} />
+}
+
 export function ReportTable({ label, columns, children }: { label: string; columns: React.ReactNode[]; children: React.ReactNode }) {
   return <TableRegion className="analytics-table-frame" aria-label={label}><Table>
     <TableHeader><TableRow>{columns.map((column, index) => <TableHead scope="col" key={index}>{column}</TableHead>)}</TableRow></TableHeader><TableBody>{children}</TableBody>
@@ -85,7 +106,7 @@ export function renderAnalyticsChart(rows: ChartRow[], series: ChartSeries[], op
     return next
   })
   let bar = 0, point = 0
-  return parse(analyticsChart(normalized, series, options), {
+  const markup = parse(analyticsChart(normalized, series, options), {
     replace(node) {
       if (!(node instanceof Element)) return
       const classes = node.attribs.class ?? ""
@@ -110,6 +131,8 @@ export function renderAnalyticsChart(rows: ChartRow[], series: ChartSeries[], op
       }
     },
   })
+  const missing = known.some((row, index) => row.includes(false) || (options.line && !finiteValue(rows[index][options.line.key])))
+  return <>{markup}{missing && <p className="analytics-footnote">{t("billing.omittedObservations")}</p>}</>
 }
 
 export function AnalyticsChart({ rows, series, title, money = false, area = false, cumulative = false, line, cumulativeKey }: ChartOptions & {
@@ -118,11 +141,9 @@ export function AnalyticsChart({ rows, series, title, money = false, area = fals
   const { t, locale } = useI18n()
   const markup = useMemo(() => renderAnalyticsChart(rows, series, { title, money, area, cumulative, line }), [rows, series, title, money, area, cumulative, line, locale])
   const cells = [...series, ...(line ? [line] : [])]
-  const missing = rows.some(row => cells.some(item => !finiteValue(row[item.key])))
   const format = money ? dollars : spendCount
   return <div className="native-analytics-chart">
     {markup}
-    {missing && <p className="analytics-footnote">{t("billing.omittedObservations")}</p>}
     {money && cumulative && <p className="analytics-footnote">{t("billing.cumulativeHelp")}</p>}
     <details className="analytics-breakdown"><summary>{t("billing.viewDailyValues")}</summary><TableRegion className="analytics-table-frame" aria-label={t("billing.dailyValuesFor", { title })}><Table>
       <TableHeader><TableRow><TableHead scope="col">{t("billing.dateUtc")}</TableHead>{cells.map(item => <TableHead scope="col" key={item.key}>{item.label}</TableHead>)}{cumulativeKey && <TableHead scope="col">{t("billing.cumulativeCost")}</TableHead>}</TableRow></TableHeader>

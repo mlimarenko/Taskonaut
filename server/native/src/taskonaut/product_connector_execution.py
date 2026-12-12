@@ -8,6 +8,7 @@ import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
@@ -17,19 +18,26 @@ from app.connectors import (
     CONTEXT_OPERATIONS,
     SCOPED_ADAPTERS,
     TOOLS,
+    VICTORIALOGS_INFERENCE_STREAM,
     dispatch_authorization,
     fenced_transport,
 )
 from app.db import database as source_database
+from app.gitlab import PREPARE_COMMIT_OPERATION, prepare_commit
 from app.infrastructure_connections import INFRASTRUCTURE_WRITE_OPERATIONS, redacted_input
+from app.mcp_tools import MCP_OPERATIONS, is_catalog_request
 from app.personal_slack import Selection
-from app.piping_mcp import MCP_OPERATION
 from app.planfix import COMMENT_OPERATION
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ToolFailed
 
 from .connection_policy import ConnectionPolicy
-from .connections import scoped_operation_name
+from .connections import (
+    PINNED_CONNECTOR_OPERATIONS,
+    agent_connector_operation,
+    explicit_connector_selection,
+    scoped_operation_name,
+)
 from .connector_effects import OPERATIONS, ConnectorBinding, ConnectorEffect, ConnectorEvidence
 from .contracts import Grant, RunScope, native_receipt_payload
 from .input_identity import input_identity
@@ -37,6 +45,30 @@ from .input_identity import input_identity
 if TYPE_CHECKING:
     from .product_connections import ProductConnections
     from .remediation_admission import RemediationPublication, SonarRead
+
+
+_HOST_READ_REFUSALS = {
+    "gitlab_merge_request": "invalid_repair_branch",
+    "sonarqube_project_status": "source_changed",
+    "youtrack_article_read": "article_lines_unavailable",
+}
+
+# VictoriaLogs keeps only the transport-safe code and, when the provider
+# answered, its numeric status. Response bodies, provider messages and
+# credentials never enter the deterministic receipt.
+_VICTORIALOGS_READ_FAILURES = frozenset({
+    "provider_http_error", "response_unavailable", "connection_unavailable",
+    "outcome_unknown", "output_limit",
+})
+
+
+class HostReadRefusal(ToolFailed):
+    """A known host-read failure without any provider message or payload."""
+
+    def __init__(self, reason: str, *, status_code: int | None = None):
+        super().__init__("Operation failed.")
+        self.reason = reason
+        self.status_code = status_code
 
 
 @dataclass(frozen=True)
@@ -127,7 +159,7 @@ class _Invocation:
             if not fenced:
                 await self.check()
             method = args[0] if args else kwargs.get("method")
-            if (self.effect is not None and self.effect.binding.operation != MCP_OPERATION
+            if (self.effect is not None and self.effect.binding.operation not in MCP_OPERATIONS.values()
                     and method in {"POST", "PUT", "PATCH", "DELETE"}):
                 path = args[1] if len(args) > 1 else kwargs["path"]
                 payload, params = kwargs.get("json") or {}, kwargs.get("params")
@@ -912,8 +944,8 @@ class CanonicalConnectorExecution:
             else:
                 raise PermissionError("Terminal delivery permits only its typed commit and merge request.")
         confirmed_issue = None
-        if name == MCP_OPERATION and (host is not None or scope.graph is None or scope.authority_id is None):
-            raise PermissionError("Piping MCP requires an explicitly admitted agent-node connection.")
+        if name in MCP_OPERATIONS.values() and (host is not None or scope.graph is None or scope.authority_id is None):
+            raise PermissionError("MCP requires an explicitly admitted agent-node connection.")
         await service.check(scope, grant)
         if (name == "youtrack_issue_comment" and grant.kind == "youtrack"
                 and (grant.policy.get("product") or {}).get("account_scope") != "full"):
@@ -1210,7 +1242,9 @@ class CanonicalConnectorExecution:
         from app.capabilities import descriptor_for
 
         descriptor = descriptor_for(name)
-        if descriptor is None or descriptor.remote_inference:
+        if descriptor is None or (descriptor.remote_inference and (
+            ctx is None or scope.graph is None or scope.authority_id is None or agent_connector_operation(name) is None
+        )):
             raise ToolFailed("This operation is not confirmed mechanical and cannot run without inference accounting.")
         from .remediation_admission import requires_host_only
 
@@ -1278,17 +1312,34 @@ class CanonicalConnectorExecution:
         )
         write = descriptor.write
         effect = None
+        # An MCP session can open its GET stream alongside a POST. Both renew
+        # the same target claim, so serialize this call's checks, not its I/O.
+        authorization_lock = asyncio.Lock() if write else nullcontext()
 
         async def authorize(claim: bool = True) -> None:
-            if publication is not None and finding_digest is not None:
-                await service.database.target_claims.verify_finding_reservation(
-                    scope, target=publication.target, intent=ADMISSION_OPERATION, digest=finding_digest,
+            async with authorization_lock:
+                if publication is not None and finding_digest is not None:
+                    await service.database.target_claims.verify_finding_reservation(
+                        scope, target=publication.target, intent=ADMISSION_OPERATION, digest=finding_digest,
+                    )
+                await self._authorize(
+                    scope, grant, name, args, current_input, host_invocation, effect, ctx, claim=claim,
                 )
-            await self._authorize(
-                scope, grant, name, args, current_input, host_invocation, effect, ctx, claim=claim,
-            )
 
         await authorize()
+        selected_names = None
+        if name in PINNED_CONNECTOR_OPERATIONS:
+            async with service.database.sessions() as db:
+                node = await service.database.graphs.authorize(db, scope)
+            selected_names = explicit_connector_selection(node, grant.id, name, args)
+        if name == PREPARE_COMMIT_OPERATION:
+            try:
+                prepared = prepare_commit(args)
+            except ConnectorError as error:
+                raise HostReadRefusal(error.code) from None
+            await self._check_reserved_output(scope, host_invocation, prepared, ctx)
+            await authorize()
+            return prepared
         if name == ADMISSION_OPERATION:
             from app.remediation import (
                 FINDINGS_FIELD,
@@ -1484,7 +1535,7 @@ class CanonicalConnectorExecution:
                 except ValueError:
                     raise ToolFailed("The connector call does not match its original request.") from None
             effect = ConnectorEffect(
-                service.database, eff_id, binding, full_name, args if name == MCP_OPERATION else arguments, authorize,
+                service.database, eff_id, binding, full_name, args if name in MCP_OPERATIONS.values() else arguments, authorize,
             )
             if name == "gitlab_create_merge_request" and host_invocation is not None:
                 effect.publication_source_sha = host_invocation.publication_source_sha
@@ -1628,6 +1679,17 @@ class CanonicalConnectorExecution:
                                              else "refused", None)
                     elif not retained.observations:
                         await effect.observe("unknown", "insufficient_evidence", None)
+                reason = _HOST_READ_REFUSALS.get(name)
+                if (host_invocation is not None and descriptor.effect == "read"
+                        and reason is not None and error.code == reason):
+                    raise HostReadRefusal(reason) from None
+                if (host_invocation is not None and descriptor.effect == "read"
+                        and name == VICTORIALOGS_INFERENCE_STREAM
+                        and error.code in _VICTORIALOGS_READ_FAILURES):
+                    status = error.status_code
+                    if type(status) is not int or not 100 <= status <= 599:
+                        status = None
+                    raise HostReadRefusal(error.code, status_code=status) from None
                 # Raising retains EffectReceipts' uncertain-write barrier.
                 raise ToolFailed(str(error)) from None
             if write and isinstance(result, dict) and (
@@ -1638,9 +1700,18 @@ class CanonicalConnectorExecution:
 
         invocation_started_at = datetime.now(UTC)
         with dispatch_authorization(invocation.check):
-            result = await source_database(invocation.run, operate)
-        if name == MCP_OPERATION:
+            try:
+                result = await source_database(invocation.run, operate)
+            except HostReadRefusal:
+                await authorize()
+                raise
+        if name in MCP_OPERATIONS.values():
             await authorize(claim=False)
+            if selected_names is not None and is_catalog_request(args):
+                result = {
+                    "tools": [tool for tool in result["tools"] if tool["name"] in selected_names],
+                    **({"nextCursor": result["nextCursor"]} if result.get("nextCursor") else {}),
+                }
         invocation_finished_at = datetime.now(UTC)
 
         await self._check_reserved_output(scope, host_invocation, result, ctx)

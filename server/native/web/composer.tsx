@@ -1,5 +1,5 @@
 import React from "react"
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
 import { Check, Send } from "lucide-react"
 import { useI18n } from "./i18n"
 import "./composer.css"

@@ -51,6 +51,11 @@ def descendants(definition: AgentGraphDefinition, source: str, *, needs_only: bo
 class ReworkHistory:
     attempts: tuple[ReworkAttempt, ...] = ()
 
+    def before(self, ordinal: int) -> ReworkHistory:
+        return ReworkHistory(tuple(
+            item for item in self.attempts if item.last_visit is not None and item.last_visit < ordinal
+        ))
+
     @property
     def applied(self) -> tuple[ReworkAttempt, ...]:
         return tuple(sorted(
@@ -112,10 +117,8 @@ async def history(
         except (InvalidToken, StopIteration, ValueError) as error:
             raise PermissionError("The rework attempt receipt is invalid.") from error
         attempts.append(item)
-    return ReworkHistory(tuple(
-        item for item in attempts
-        if before is None or (item.last_visit is not None and item.last_visit < before)
-    ))
+    retained = ReworkHistory(tuple(attempts))
+    return retained if before is None else retained.before(before)
 
 
 async def apply_ready(

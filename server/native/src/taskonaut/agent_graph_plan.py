@@ -176,9 +176,9 @@ def _tool_gaps(node: object) -> tuple[GraphPlanToolGap, ...]:
     ):
         return ()
     from app.capabilities import descriptor_for
+    from app.mcp_tools import MCP_OPERATIONS
 
     from .agent_graph_contracts import GraphPlanToolGap
-    from .connections import connection_is_deferred
 
     gaps = []
     for ref in refs:
@@ -186,7 +186,7 @@ def _tool_gaps(node: object) -> tuple[GraphPlanToolGap, ...]:
         if getattr(ref, "kind", None) != "connector" or not isinstance(operation, str):
             continue
         descriptor = descriptor_for(operation)
-        if descriptor is not None and connection_is_deferred(descriptor.provider):
+        if descriptor is not None and operation not in MCP_OPERATIONS.values():
             gaps.append(GraphPlanToolGap(operation=operation, requires="search_tools"))
     return tuple(gaps)
 

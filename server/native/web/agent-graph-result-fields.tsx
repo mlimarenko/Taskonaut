@@ -1,7 +1,7 @@
 import React, { useId } from "react"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Button, Checkbox, Input, Textarea } from "@piping-space/ui"
+import { Button, Checkbox, Input, Textarea } from "@/components/ui"
 import type {
   AgentGraphDefinitionOutput, ResultArtifactRequirementOutput, ResultContractOutput,
   ResultEvidenceRequirement, ResultInput, ResultOutput,

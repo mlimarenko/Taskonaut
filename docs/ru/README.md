@@ -6,6 +6,11 @@
 <p align="center">Самостоятельно размещаемое AI-рабочее место для кода и работы с подключенными сервисами.</p>
 
 <p align="center">
+  <a href="https://github.com/mlimarenko/taskonaut/releases"><img src="https://img.shields.io/github/v/release/mlimarenko/taskonaut?style=flat-square&amp;logo=github&amp;color=16855b" alt="Версия"></a>
+  <a href="https://hub.docker.com/r/pipingspace/taskonaut-server"><img src="https://img.shields.io/docker/pulls/pipingspace/taskonaut-server?style=flat-square&amp;logo=docker&amp;logoColor=white&amp;color=2496ed" alt="Загрузки pipingspace/taskonaut-server"></a>
+</p>
+
+<p align="center">
   <a href="../en/README.md">English</a> · <b>Русский</b>
 </p>
 
@@ -16,24 +21,15 @@ Taskonaut связывает модель с репозиториями, тре�
 Секреты не попадают в историю разговора. Внешние записи фиксируются;
 неизвестная запись ждет сверки и не повторяется.
 
-## Описать процесс шагами
-
-Конструктор процессов - основа Taskonaut. Опишите работу шагами, соедините каждый
-исход со следующим шагом или концом, опубликуйте неизменяемую ревизию и запускайте
-из чата, API, вебхука или расписания. Исполнением владеет Temporal, поэтому запуск
-доходит до результата, причины блокировки или ошибки даже при медленном провайдере
-и закрытом браузере.
-
-Примеры: шаг в чате с видимыми шагами; ночной разбор логов с одной задачей;
-наблюдатель за pipeline; вебхук-чеклист; проверка задержки очереди; отчет после
-релиза.
-
 ## С чего начать
 
 | Задача | Документ |
 | --- | --- |
 | Установить Taskonaut и отправить первое сообщение | [QUICKSTART.md](QUICKSTART.md) |
-| Пройти по workspace и подготовить демо | [UI-TOUR.md](UI-TOUR.md) |
+| Сбросить забытый пароль администратора в standalone | [Восстановление доступа](../../server/deploy/docker/README.md#lost-standalone-administrator-password) |
+| Подключить MCP-клиент к своей учетной записи | [Личный доступ по MCP](CONNECTORS.md#личный-доступ-по-mcp) |
+| Изучить интерфейс и подготовить демонстрацию | [UI-TOUR.md](UI-TOUR.md) |
+| Проверить расходы и разобраться в начислениях | [Настройки и отчеты](UI-TOUR.md#настройки-и-отчеты) |
 | Подключить GitLab, SonarQube, Slack, YouTrack или другой сервис | [CONNECTORS.md](CONNECTORS.md) |
 | Собрать поток: блоки, переходы и примеры | [FLOWS.md](FLOWS.md) |
 | Развернуть, обновить, забрать резервную копию и восстановить | [OPERATIONS.md](OPERATIONS.md) |

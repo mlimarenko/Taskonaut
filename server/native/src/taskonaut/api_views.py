@@ -154,19 +154,21 @@ class SessionDetailSession(SessionSummary):
     parent_node_name: str | None = None
 
 
-class TurnView(ApiView):
+class TurnEvidence(ApiView):
     id: str
-    session_id: str
-    actor_id: str
     model: str
     status: str
+    usage: dict[str, JsonValue]
+
+
+class TurnView(TurnEvidence):
+    session_id: str
+    actor_id: str
     mode: str
     parent_turn: str | None
     enqueue_id: str | None
     connections: list[str]
     accepted_at: str | None
-    # pydantic-ai RunUsage counters.
-    usage: dict[str, JsonValue]
     error: str | None
     created_at: str
     finished_at: str | None
@@ -356,6 +358,12 @@ class ToolResultActivity(ApiView):
 SavedActivity = Annotated[ToolCallActivity | ToolResultActivity, Field(discriminator="type")]
 
 
+class SessionActivity(ApiView):
+    session_id: str
+    turn: TurnEvidence | None
+    events: list[SavedActivity]
+
+
 class ResponseStartEvent(ApiView):
     type: Literal["response_start"]
     run_id: str
@@ -398,7 +406,7 @@ class SessionDetail(ApiView):
     transcript_version: str | None = None
     slack_delivery: SlackDeliveryStatus | None = None
     reference: SessionReference | None = None
-    activity: list[SavedActivity] | None = None
+    activity: SessionActivity | None = None
     can_answer: bool | None = None
     pending: PendingRequests | None = None
     can_reply_with_text: bool | None = None
@@ -427,6 +435,8 @@ class WorkToolProgress(ApiView):
     status: Literal["running", "completed", "failed", "interrupted"]
     created_at: str
     finished_at: str | None
+    source_turn_id: str | None
+    source_step_ordinal: int | None
 
 
 class WorkAgentProgress(ApiView):
@@ -626,6 +636,23 @@ class ConnectionView(ApiView):
             return []
         return [name for name, descriptor in TOOLS.items()
                 if self.policy.permits_connector(descriptor, kind=self.kind, read_only=self.read_only)]
+
+    @computed_field
+    @property
+    def agent_operations(self) -> list[str]:
+        from .connections import agent_connector_operation
+
+        if self.policy.browser_only:
+            return []
+        return [name for name in self.available_operations if agent_connector_operation(name) is not None]
+
+    @computed_field
+    @property
+    def mcp_operation(self) -> str | None:
+        from app.mcp_tools import MCP_OPERATIONS
+
+        operation = MCP_OPERATIONS.get(self.kind)
+        return operation if operation and operation in self.agent_operations else None
 
 
 class SessionFile(ApiView):

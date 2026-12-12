@@ -2,9 +2,9 @@ import { customAnalyticsRange, presetAnalyticsRange, type AnalyticsPreset, type 
 import { formatHashWithParams } from "./route-hash"
 
 export type AnalyticsReportKind = "usage" | "performance"
-export type AnalyticsReportView = "overall" | "users" | "history"
+export type AnalyticsReportView = "overall" | "users" | "history" | "charges"
 export type AnalyticsFilters = { model: string; status: string; user_id: string }
-export type AnalyticsExportKind = "daily" | "users" | "models" | "turns"
+export type AnalyticsExportKind = "daily" | "users" | "models" | "sessions" | "requests" | "turns"
 
 export interface AnalyticsUrlState {
   view: AnalyticsReportView
@@ -19,7 +19,7 @@ export const ANALYTICS_STATUSES = [
   "accepted", "included", "unconfirmed", "resumed", "completed", "failed", "stopped",
 ] as const
 
-const VALID_VIEWS = new Set<string>(["overall", "users", "history"])
+const VALID_VIEWS = new Set<string>(["overall", "users", "history", "charges"])
 const VALID_PRESETS = new Set<string>(["24h", "7d", "30d", "custom"])
 const VALID_STATUSES = new Set<string>(ANALYTICS_STATUSES)
 const MAX_RANGE_MS = 366 * 86400000
@@ -121,6 +121,10 @@ export function analyticsExportLabelKey(exportKind: AnalyticsExportKind) {
       return "usage.exportUsersCsv" as const
     case "models":
       return "usage.exportModelsCsv" as const
+    case "sessions":
+      return "usage.exportSessionsCsv" as const
+    case "requests":
+      return "usage.exportChargesCsv" as const
     case "turns":
       return "usage.exportTurnsCsv" as const
   }

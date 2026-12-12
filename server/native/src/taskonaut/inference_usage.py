@@ -656,6 +656,31 @@ class ObservedStream(httpx.AsyncByteStream):
         self.stream, self.capture = stream, capture
         self.output_size = 0
         self.output_digest = hashlib.sha256()
+        self._upstream_wait_ns = 0
+        self._chunk_processing_ns = 0
+        self._downstream_pause_ns = 0
+        self._yield_started_ns: int | None = None
+        self._chunks_received = 0
+        self._boundary_observed = False
+
+    def _end_downstream_pause(self) -> None:
+        if self._yield_started_ns is not None:
+            self._downstream_pause_ns += time.monotonic_ns() - self._yield_started_ns
+            self._yield_started_ns = None
+
+    def _observe_boundary(self, boundary: str) -> None:
+        admission = self.capture.admission
+        if admission is None or self._boundary_observed:
+            return
+        self._boundary_observed = True
+        self._end_downstream_pause()
+        log_event(
+            "inference.stream_boundary", "inference stream boundary",
+            turn_id=self.capture.activity.scope.turn_id, broker_request_id=admission.id,
+            boundary=boundary, boundary_at=now(), chunks_received=self._chunks_received,
+            upstream_wait_ns=self._upstream_wait_ns, chunk_processing_ns=self._chunk_processing_ns,
+            downstream_pause_ns=self._downstream_pause_ns,
+        )
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         exhausted = False
@@ -665,25 +690,41 @@ class ObservedStream(httpx.AsyncByteStream):
                 # Reattach only while executing provider/ledger work, never
                 # across a yield into an unrelated caller's context.
                 with trace.use_span(self.capture.span, record_exception=False, set_status_on_exception=False):
+                    requested_at = time.monotonic_ns()
                     try:
-                        chunk = await anext(iterator)
+                        try:
+                            chunk = await anext(iterator)
+                        finally:
+                            received_at = time.monotonic_ns()
+                            self._upstream_wait_ns += received_at - requested_at
                     except StopAsyncIteration:
+                        exhausted = True
+                        self._observe_boundary("eof")
                         break
-                    if self.capture.graph_output is not None:
-                        _, _, hold = self.capture.graph_output
-                        if self.output_size + len(chunk) > hold:
-                            from .agent_graph_service import GraphBudgetExceeded
+                    self._chunks_received += 1
+                    try:
+                        if self.capture.graph_output is not None:
+                            _, _, hold = self.capture.graph_output
+                            if self.output_size + len(chunk) > hold:
+                                from .agent_graph_service import GraphBudgetExceeded
 
-                            raise GraphBudgetExceeded("The model response exceeds its reserved output allowance.")
-                        await self.capture.activity.database.authorize_scope(self.capture.activity.scope)
-                        self.output_size += len(chunk)
-                        self.output_digest.update(chunk)
-                    self.capture.feed(chunk)
-                yield chunk
-            exhausted = True
+                                raise GraphBudgetExceeded("The model response exceeds its reserved output allowance.")
+                            await self.capture.activity.database.authorize_scope(self.capture.activity.scope)
+                            self.output_size += len(chunk)
+                            self.output_digest.update(chunk)
+                        self.capture.feed(chunk)
+                    finally:
+                        self._chunk_processing_ns += time.monotonic_ns() - received_at
+                self._yield_started_ns = time.monotonic_ns()
+                try:
+                    yield chunk
+                finally:
+                    self._end_downstream_pause()
         finally:
             try:
                 with trace.use_span(self.capture.span, record_exception=False, set_status_on_exception=False):
+                    if not exhausted:
+                        self._observe_boundary("interrupted")
                     await self.capture.finish(exhausted=exhausted)
                     # A failed or interrupted stream still consumed provider bytes;
                     # release its hold with exactly those bytes.
@@ -699,6 +740,7 @@ class ObservedStream(httpx.AsyncByteStream):
     async def aclose(self) -> None:
         try:
             with trace.use_span(self.capture.span, record_exception=False, set_status_on_exception=False):
+                self._observe_boundary("closed")
                 await self.stream.aclose()
         finally:
             try:

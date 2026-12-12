@@ -1,4 +1,4 @@
-"""YouTrack article creation: exact project scope, consent, readback and before-image."""
+"""YouTrack articles: scoped reads, edit receipts and guarded creation."""
 
 import json
 import unittest
@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.youtrack_tools import YouTrack, fingerprint
+from app.youtrack_tools import YouTrack, fingerprint, source_capture
+from pydantic import ValidationError
 
 INSTANCE = "11111111-1111-1111-1111-111111111111"
 
@@ -64,7 +65,7 @@ class Lifecycle:
         self.calls.append(("observe", outcome, basis, value))
 
 
-class ArticleCreateTests(unittest.IsolatedAsyncioTestCase):
+class ArticleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.transport = Transport()
         self.original = httpx.AsyncClient
@@ -88,6 +89,72 @@ class ArticleCreateTests(unittest.IsolatedAsyncioTestCase):
                                      allowed=lambda *_args, **_kwargs: allowed,
                                      guard=lambda *_args, **_kwargs: None)
         return YouTrack(connectors), credentials
+
+    async def test_range_returns_only_requested_lines_without_an_edit_receipt(self):
+        self.transport.article_state = article(content="Outside first\nSecond\n\nFourth\nOutside last")
+        adapter, _ = self.adapter(write=False)
+        result = await adapter_call(adapter, "youtrack_article_read",
+                                    {"article_id": "ABC-A-2", "start_line": 2, "end_line": 4})
+        self.assertEqual(self.transport.calls, [("GET", "articles/ABC-A-2")])
+        self.assertEqual(result["article"]["content"], "Second\n\nFourth")
+        self.assertEqual(result["article"]["idReadable"], "ABC-A-2")
+        self.assertEqual(result["article"]["updated"], 10)
+        self.assertFalse(result["complete"])
+        self.assertFalse(result["editable"])
+        self.assertNotIn("before_image", result)
+        _, metadata = source_capture("youtrack_article_read", result)
+        self.assertEqual(metadata["source_revision"], "10")
+        self.assertEqual(metadata["source_completeness"], "partial")
+        self.assertEqual(metadata["source_coordinates"], {
+            "url": "https://youtrack.example.test/articles/ABC-A-2",
+            "start_line": 2, "end_line": 4, "total_lines": 5,
+        })
+
+    async def test_an_explicit_range_is_never_an_edit_receipt_even_if_it_spans_the_article(self):
+        adapter, _ = self.adapter()
+        for line, expected in (("Second", "Second"), (TOKEN, "[REDACTED]")):
+            with self.subTest(redacted=line == TOKEN):
+                self.transport.article_state = article(content=f"Visible\n{line}")
+                result = await adapter_call(adapter, "youtrack_article_read",
+                                            {"article_id": "10-2", "start_line": 1, "end_line": 2})
+                self.assertEqual(result["content_total_lines"], 2)
+                self.assertEqual(result["article"]["content"], f"Visible\n{expected}")
+                self.assertFalse(result["complete"])
+                self.assertNotIn("before_image", result)
+
+    async def test_range_cannot_go_past_the_last_line_or_read_non_text(self):
+        adapter, _ = self.adapter()
+        for content in ("First\nSecond", None, ""):
+            with self.subTest(content=content):
+                self.transport.article_state = article(content=content)
+                with self.assertRaises(ConnectorError) as caught:
+                    await adapter_call(adapter, "youtrack_article_read",
+                                       {"article_id": "10-2", "start_line": 1, "end_line": 3})
+                self.assertEqual(caught.exception.code, "article_lines_unavailable")
+        self.assertEqual(self.transport.calls, [("GET", "articles/10-2")] * 3)
+
+    async def test_invalid_ranges_and_ranged_write_arguments_send_nothing(self):
+        adapter, _ = self.adapter()
+        for args in ({"start_line": 1}, {"end_line": 3}, {"start_line": 2, "end_line": 1},
+                     {"start_line": True, "end_line": 1}, {"start_line": 1, "end_line": 201},
+                     {"start_line": None}, {"end_line": None}, {"start_line": None, "end_line": None},
+                     {"start_line": 1, "end_line": None}):
+            with self.subTest(args=args), self.assertRaises(ValidationError):
+                await adapter_call(adapter, "youtrack_article_read", {"article_id": "10-2", **args})
+        with self.assertRaises(ValidationError):
+            await adapter_call(adapter, "youtrack_article_update", {
+                "article_id": "10-2", "summary": "Title", "content": "Body",
+                "before_image": "1" * 64, "start_line": 1, "end_line": 1,
+            })
+        self.assertEqual(self.transport.calls, [])
+
+    async def test_full_article_still_supplies_the_before_image(self):
+        adapter, _ = self.adapter()
+        result = await adapter_call(adapter, "youtrack_article_read", {"article_id": "10-2"})
+        self.assertEqual(set(result), {"article", "before_image", "editable", "complete"})
+        self.assertTrue(result["editable"])
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["before_image"], fingerprint(result["article"]))
 
     async def test_create_posts_the_exact_project_and_reads_the_article_back(self):
         adapter, _ = self.adapter()

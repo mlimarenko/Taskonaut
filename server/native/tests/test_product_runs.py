@@ -26,8 +26,10 @@ from psycopg import sql
 from sqlalchemy import func, select, text
 from test_graph_historical_integrity import OLD_GRAPH, historical_digest
 
+from taskonaut.acceptance_models import AcceptanceDispatch, AcceptanceSubmission
 from taskonaut.agent_graph_api import routes as graph_routes
 from taskonaut.agent_graph_contracts import GraphReference
+from taskonaut.agent_graph_delivery_return import CHILD
 from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
     AgentGraphDraft,
@@ -38,10 +40,25 @@ from taskonaut.contracts import NewMessage
 from taskonaut.database import Database
 from taskonaut.delegation_models import DelegatedSession
 from taskonaut.effects import confirm_effect
-from taskonaut.models import Artifact, Base, Effect, Event, Session, Turn, User
+from taskonaut.goal_models import Goal
+from taskonaut.models import (
+    Artifact,
+    Base,
+    Effect,
+    Event,
+    Message,
+    ProductTurnAuthority,
+    Session,
+    SessionPreference,
+    Turn,
+    User,
+)
+from taskonaut.product_identity import ProductPrincipal
+from taskonaut.product_routes import ProductReadService, Reader, SearchTarget
 from taskonaut.product_runs import routes
 from taskonaut.security import Security
 from taskonaut.settings import Settings
+from taskonaut.swarm_models import SwarmMember, SwarmMission
 
 
 def deadline(hours: int = 1) -> str:
@@ -521,6 +538,208 @@ class RunStatusTests(RunFixture):
     async def test_a_private_run_is_not_visible_to_another_person(self):
         response = await self.request(self.other, "GET", "/api/product/runs/run-b")
         self.assertEqual(response.status_code, 404)
+
+
+class SessionPlacementTests(RunFixture):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.service = ProductReadService(Mock(spec_set=["database", "product_identity"], database=self.database, product_identity=None))
+        await self.seed(
+            [Session(id="leaf", owner_id="owner", model="test", visibility="private", updated_at=deadline())],
+            [turn("leaf-turn", "leaf", "completed")],
+            [DelegatedSession(
+                session_id="leaf", parent_session_id="child-a", parent_turn_id="child-turn",
+                initial_turn_id="leaf-turn", actor_id="owner", tool_call_id="leaf-call",
+                fingerprint="f" * 64, grants="[]", depth=2, name="Leaf", avatar=0,
+            )],
+            [
+                SessionPreference(user_id="owner", session_id="leaf", pinned=True),
+                SessionPreference(user_id="owner", session_id="child-a", folder="Review"),
+            ],
+        )
+
+    async def test_personal_placement_keeps_authorized_ancestry_outside_the_page(self):
+        service = self.service
+        page = await service.listing(Reader(self.owner), source="native", limit=1)
+        self.assertEqual([row["id"] for row in page["sessions"]], ["leaf"])
+        self.assertEqual([row["id"] for row in page["ancestors"]], ["child-a", "session-a"])
+        self.assertTrue(page["has_more"])
+        other = await service.listing(Reader(self.other), source="native")
+        self.assertEqual([row["id"] for row in other["sessions"]], ["session-b"])
+        self.assertEqual(other["ancestors"], [])
+        async with self.database.sessions.begin() as db:
+            (await db.get(Session, "session-a")).deleted = True
+        page = await service.listing(Reader(self.owner), source="native", limit=1)
+        self.assertEqual([row["id"] for row in page["ancestors"]], ["child-a"])
+
+    async def test_root_title_search_pages_only_active_visible_roots(self):
+        service = self.service
+        reader = Reader(self.owner)
+        async with self.database.sessions.begin() as db:
+            for key in ("child-a", "leaf", "session-a", "session-b"):
+                session = await db.get(Session, key)
+                assert session is not None
+                session.title = "Scope 50%_A"
+            db.add_all([
+                Session(id=key, owner_id="owner", model="test", visibility="private", updated_at=deadline(1),
+                        title=title, archived=key == "archived")
+                for key, title in (("archived", "Scope 50%_A"), ("second", "Scope 50%_A"), ("other", "Scope 500BA"))
+            ])
+        await self.seed(
+            [turn("other-turn", "other", "completed")],
+            [Message(session_id="other", turn_id="other-turn", role="assistant", identity="only-in-message",
+                     content=self.security.seal("Scope 50%_A"))],
+        )
+        first = await service.listing(reader, source="native", query="50%_a", target="root_titles", limit=1)
+        self.assertEqual([row["id"] for row in first["sessions"]], ["second"])
+        self.assertIsNone(first["search_limits"])
+        self.assertTrue(first["has_more"])
+        cursor = first["next_cursor"]
+        second = await service.listing(reader, source="native", query="50%_a", target="root_titles", limit=1, cursor=cursor)
+        self.assertEqual([row["id"] for row in second["sessions"]], ["session-a"])
+        self.assertFalse(second["has_more"])
+        changes: list[tuple[str, SearchTarget]] = [("50%_a", "all"), ("50", "root_titles"), ("50%_a", "personal_root_titles")]
+        for query, target in changes:
+            with self.assertRaises(HTTPException) as invalid:
+                await service.listing(reader, source="native", query=query, target=target, cursor=cursor)
+            self.assertEqual(invalid.exception.status_code, 422)
+
+        async with self.database.sessions.begin() as db:
+            shared = await db.get(Session, "session-b")
+            assert shared is not None
+            shared.visibility = "shared"
+        broad = await service.listing(reader, source="native", query="50%_a", target="root_titles")
+        self.assertIn("session-b", [row["id"] for row in broad["sessions"]])
+        own = await service.listing(reader, source="native", query="50%_a", target="personal_root_titles", limit=2)
+        self.assertEqual([row["id"] for row in own["sessions"]], ["second", "session-a"])
+        self.assertFalse(own["has_more"])
+
+    async def test_automation_chat_search_paginates_eligible_destinations_and_resolves_saved_ids(self):
+        async with self.database.sessions.begin() as db:
+            for key in ("child-a", "leaf", "session-a", "session-b"):
+                row = await db.get(Session, key)
+                assert row is not None
+                row.title = "Plan 50%_A"
+                row.updated_at = deadline(2)
+                if key != "leaf":
+                    row.visibility = "shared"
+        await self.seed(
+            [Session(id=key, owner_id="owner", model="test", title="Plan 50%_A", updated_at=deadline(hours),
+                     visibility=visibility, archived=key == "archived", deleted=key == "deleted",
+                     surface="slack" if key == "slack" else "web")
+             for key, hours, visibility in (
+                 ("archived", 3, "shared"), ("deleted", 3, "shared"), ("slack", 3, "shared"),
+                 ("delivery", 3, "shared"), ("first", 1, "shared"), ("second", -1, "shared"),
+                 ("private", -1, "private"),
+             )],
+            [turn("delivery-turn", "delivery", "completed")],
+            [Event(session_id="delivery", turn_id="delivery-turn", kind=CHILD, identity="delivery", content="sealed"),
+             SwarmMission(id="session-a", owner_id="owner", auth_version=1, request_key="team", fingerprint="team",
+                          source_turn_id="run-a", goal="test", connections="[]", grants_key="test")],
+            [SwarmMember(session_id="session-a", mission_id="session-a", name="Leader", position=0, model="test")],
+        )
+        identity = SimpleNamespace(require_current=AsyncMock())
+        service = ProductReadService(SimpleNamespace(database=self.database, product_identity=identity))
+        reader = Reader(self.owner, ProductPrincipal(
+            id="owner", kind="google", method="oidc", email="", name="Owner", role="member",
+            enabled=True, authority_version="1",
+        ))
+        first = await service.listing(reader, target="automation_chats", query="50%_a", limit=1)
+        self.assertEqual([row["id"] for row in first["sessions"]], ["first"])
+        self.assertEqual(first["sources"], {"native": "available"})
+        self.assertIsNone(first["search_limits"])
+        self.assertTrue(first["has_more"])
+        cursor = first["next_cursor"]
+        second = await service.listing(reader, target="automation_chats", query="50%_a", limit=1, cursor=cursor)
+        self.assertEqual([row["id"] for row in second["sessions"]], ["second"])
+        self.assertFalse(second["has_more"])
+        saved = await service.listing(reader, target="automation_chats", session_id="second")
+        self.assertEqual([row["id"] for row in saved["sessions"]], ["second"])
+        for key in ("private", "session-b", "session-a", "child-a", "delivery", "deleted", "archived", "slack"):
+            page = await service.listing(reader, target="automation_chats", session_id=key)
+            self.assertEqual(page["sessions"], [], key)
+        with self.assertRaises(HTTPException) as invalid:
+            await service.listing(reader, source="native", target="personal_root_titles", query="50%_a", cursor=cursor)
+        self.assertEqual(invalid.exception.status_code, 422)
+        with self.assertRaises(HTTPException):
+            await service.listing(reader, target="automation_chats", session_id="second", cursor=cursor)
+        with self.assertRaises(HTTPException):
+            await service.listing(reader, target="automation_chats", source="legacy")
+
+        # A standalone schedule accepts an owned private web session, not just credential roots.
+        private = await self.service.listing(Reader(self.owner), target="automation_chats")
+        self.assertEqual([row["id"] for row in private["sessions"]], ["leaf", "private"])
+        self.assertFalse(private["has_more"])
+        self.assertEqual(private["ancestors"], [])
+
+    async def test_navigation_uses_provenance_before_paging_and_preserves_direct_links(self):
+        service = self.service
+        reader = Reader(self.owner)
+        async with self.database.sessions.begin() as db:
+            (await db.get(Session, "session-a")).title = "Approved delivery"
+            child = await db.get(Session, "child-a")
+            child.title = "Acceptance review"
+            child.updated_at = deadline(2)
+            (await db.get(Session, "leaf")).title = "Renamed review"
+        await self.seed(
+            [Session(id="delivery", owner_id="owner", model="test", visibility="private",
+                     title="Renamed delivery", updated_at=deadline(3))],
+            [turn("delivery-turn", "delivery", "completed")],
+            [
+                Event(session_id="delivery", turn_id="delivery-turn", kind=CHILD,
+                      identity="graph-terminal-delivery-child:delivery-turn", content="sealed"),
+                Goal(session_id="child-a", owner_id="owner", source_turn_id="child-turn", auth_version=1,
+                     objective="test", model="test", grants_key="test"),
+                Message(session_id="leaf", turn_id="leaf-turn", role="assistant", identity="private-review",
+                        content=self.security.seal("Only in the review message")),
+            ],
+            [AcceptanceSubmission(id="submission", session_id="child-a", turn_id="child-turn",
+                                  input_id="input", generation=1, object_id="object")],
+            [AcceptanceDispatch(submission_id="submission", reviewer_session_id="leaf", reviewer_turn_id="leaf-turn")],
+        )
+        page = await service.listing(reader, source="native", limit=1)
+        self.assertEqual([row["id"] for row in page["sessions"]], ["child-a"])
+        self.assertEqual([row["id"] for row in page["ancestors"]], ["session-a"])
+        last = await service.listing(reader, source="native", limit=1, cursor=page["next_cursor"])
+        self.assertEqual([row["id"] for row in last["sessions"]], ["session-a"])
+        self.assertFalse(last["has_more"])
+        self.assertEqual({row.id for row in await self.database.list_sessions(self.owner)}, {"session-a", "child-a"})
+        for term, expected in (("review", ["child-a"]), ("delivery", ["session-a"]), ("Only in the review message", [])):
+            hits = await service.listing(reader, source="native", query=term)
+            self.assertEqual([row["id"] for row in hits["sessions"]], expected)
+        for key in ("delivery", "leaf"):
+            self.assertEqual((await service.detail(reader, key, "native"))["session"]["id"], key)
+            with self.assertRaises(HTTPException) as denied:
+                await service.detail(Reader(self.other), key, "native")
+            self.assertEqual(denied.exception.status_code, 404)
+
+    async def test_expired_machine_parent_is_omitted_without_dropping_the_page(self):
+        await self.seed([
+            Session(id="other-chat", owner_id="owner", model="test", visibility="private", updated_at=deadline(2)),
+            ProductTurnAuthority(turn_id="child-turn", actor_id="owner", authority_version="a" * 64, deadline=deadline(-1)),
+        ])
+        async with self.database.sessions.begin() as db:
+            (await db.get(Session, "child-a")).updated_at = deadline(-2)
+        principal = SimpleNamespace(machine=True, individual=False, grant=object())
+        self.owner.product_principal = principal
+        reader = Reader(self.owner, principal)
+        identity = SimpleNamespace(require_current=AsyncMock())
+        service = ProductReadService(SimpleNamespace(database=self.database, product_identity=identity))
+        page = await service.listing(reader, source="native", limit=2)
+        self.assertEqual([row["id"] for row in page["sessions"]], ["other-chat", "leaf"])
+        self.assertNotIn("child-a", [row["id"] for row in page["ancestors"]])
+        with self.assertRaises(HTTPException) as denied:
+            await service.detail(reader, "child-a", "native")
+        self.assertEqual(denied.exception.status_code, 403)
+        # The deadline may pass after the first check but before the metadata read.
+        with patch.object(service, "machine_readable", AsyncMock(return_value={"child-a"})):
+            with self.assertRaises(HTTPException) as expired:
+                await service.detail(reader, "child-a", "native")
+            self.assertEqual(expired.exception.status_code, 403)
+        identity.require_current.side_effect = HTTPException(403, "Access changed.")
+        with self.assertRaises(HTTPException) as revoked:
+            await service.listing(reader, source="native", limit=2)
+        self.assertEqual(revoked.exception.status_code, 403)
 
 
 class RunReadTests(RunFixture):

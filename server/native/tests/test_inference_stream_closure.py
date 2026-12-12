@@ -15,6 +15,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from taskonaut.agent_graph_service import GraphBudgetExceeded
 from taskonaut.contracts import RunScope
 from taskonaut.inference_usage import (
     INFERENCE_ACTIVITY,
@@ -82,6 +83,61 @@ def _capture(database, status):
 
 
 class StreamClosureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admitted_stream_records_disjoint_intervals_before_finishing(self):
+        for boundary, upstream_ns in (("eof", 18), ("closed", 7), ("interrupted", 18)):
+            with self.subTest(boundary=boundary):
+                timestamp = "2026-01-01T00:00:00.010000+00:00"
+                clock = 0
+
+                def advance(ns):
+                    nonlocal clock
+                    clock += ns
+
+                class TimedStream(_Stream):
+                    async def __aiter__(self):
+                        advance(7)
+                        yield b"abc"
+                        advance(11)
+                        if boundary == "interrupted":
+                            raise RuntimeError("private upstream error")
+
+                    async def aclose(self):
+                        advance(100)
+
+                database = _Database()
+                capture = _capture(database, "pending")
+                capture.activity.scope.turn_id = "turn"
+                capture.admission = SimpleNamespace(id="broker-attempt", close=AsyncMock())
+                capture.feed = lambda _chunk: advance(3)
+                database.authorize_scope.side_effect = lambda _scope: advance(5)
+                stream = ObservedStream(TimedStream(), capture)
+
+                with patch("taskonaut.inference_usage.time.monotonic_ns", side_effect=lambda: clock), \
+                        patch("taskonaut.inference_usage.now", return_value=timestamp), \
+                        patch("taskonaut.inference_usage.log_event") as event:
+                    def finish(**_):
+                        event.assert_called_once()
+
+                    capture.finish.side_effect = finish
+                    iterator = aiter(stream)
+                    self.assertEqual(await anext(iterator), b"abc")
+                    advance(13)
+                    if boundary == "closed":
+                        await stream.aclose()
+                        await iterator.aclose()
+                    else:
+                        expected_error = StopAsyncIteration if boundary == "eof" else RuntimeError
+                        with self.assertRaises(expected_error):
+                            await anext(iterator)
+                        capture.finish.assert_awaited_once_with(exhausted=boundary == "eof")
+                        await stream.aclose()
+                    event.assert_called_once_with(
+                        "inference.stream_boundary", "inference stream boundary",
+                        turn_id="turn", broker_request_id="broker-attempt", boundary=boundary,
+                        boundary_at=timestamp, chunks_received=1, upstream_wait_ns=upstream_ns,
+                        chunk_processing_ns=8, downstream_pause_ns=13,
+                    )
+
     async def test_completed_stream_closed_before_exhaustion_settles_consumed_bytes(self):
         database = _Database()
         capture = _capture(database, "completed")
@@ -115,6 +171,19 @@ class StreamClosureTests(unittest.IsolatedAsyncioTestCase):
                 pass
         database.graphs.settle_output.assert_awaited_once()
         self.assertEqual(database.graphs.settle_output.await_args.kwargs["actual_bytes"], 3)
+
+    async def test_stream_over_its_hold_does_not_forward_the_excess_chunk(self):
+        database = _Database()
+        capture = _capture(database, "pending")
+        capture.graph_output = ("output", "fingerprint", 5)
+        consumer = ObservedStream(_Stream(), capture).__aiter__()
+        self.assertEqual(await anext(consumer), b"abc")
+        with self.assertRaises(GraphBudgetExceeded):
+            await anext(consumer)
+        database.authorize_scope.assert_awaited()
+        database.graphs.settle_output.assert_awaited_once()
+        self.assertEqual(database.graphs.settle_output.await_args.kwargs["actual_bytes"], 3)
+        self.assertEqual(database.graphs.settle_output.await_args.kwargs["result_digest"], hashlib.sha256(b"abc").hexdigest())
 
     async def test_stream_failed_before_its_body_releases_nothing(self):
         database = _Database()

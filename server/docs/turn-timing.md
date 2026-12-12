@@ -8,6 +8,12 @@ This report describes execution timing. The app's separate **Debug trace** expor
 describes conversation steps and tool inputs/results; it does not replace these
 Temporal, ingress, and delivery measurements.
 
+The generated `index.html` is a standalone operator debugging artifact from
+`server/scripts`. It is not part of the product UI, the shipped settings reports
+or the public snapshot. It keeps its own dark presentation and local file links
+(CSV, JSON, Chrome trace) and opens without a network connection or client-side
+stylesheet request.
+
 ## Capture and inspect
 
 From `server/`, use the project's installed Python environment and an
@@ -60,10 +66,25 @@ or Slack delivery. Join evidence by **turn ID**, **inference attempt ID**, and
 | `performance.v1.worker` | Entry to the successful preparation activity | Not the beginning of all coordinator work |
 | `performance.v1.dispatch` | Broker ingress and first foreground outbound request | Provider first token is not recorded here |
 | `performance.v1.computer` | Computer request and readiness | Can overlap preparation; do not add twice |
+| `inference.stream_boundary` | Broker body EOF, explicit close, or interruption before usage finalization | Match `turn_id` and `broker_request_id`; EOF is not the final provider event's timestamp |
 | `taskonaut_inference_usage` | Each HTTP attempt and response-stream completion | Later background requests can reuse the turn ID; match the dispatch attempt |
 | `taskonaut_turns.finished_at` | Backend answer completion boundary | Not browser paint, Slack delivery, or workflow cleanup completion |
 | `taskonaut_deliveries` | Queued and claimed delivery, status, encrypted provider receipt | No dedicated millisecond timestamp for delivery settlement |
 | Slack receipt `message.edited.ts` | Update time when present | May be rounded to seconds; top-level `ts` is the original message creation time |
+
+Read this event in the owning process's structured log (the broker in a split
+installation). Match `broker_request_id` to `taskonaut_product_inference_requests.id`
+and verify `turn_id` on that row. Its `request_key` matches
+`taskonaut_inference_usage.request_key`. The first observed boundary wins and
+its `boundary_at` is recorded before `UsageCapture.finish`. A `closed` boundary
+marks the request to close, not EOF.
+
+`upstream_wait_ns` measures waiting for the upstream iterator to return or stop,
+not gateway compute time. `chunk_processing_ns` covers local checks, usage
+capture and authorization when a graph output hold is active.
+`downstream_pause_ns` measures suspension after yielding bytes, not just
+network time. All three intervals are inside the inference activity. No
+response bytes or headers are recorded.
 
 Use authorized read-only queries for database evidence. Select only required
 metadata. If a receipt must be decrypted, retain only its status and timing

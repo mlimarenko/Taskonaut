@@ -23,7 +23,7 @@
 }
 .model-selection-option small {
   color: var(--ui-muted);
-  font-size: 11px;
+  font-size: var(--ui-text-meta);
 }
 .model-selection-compact .model-selection-field {
   flex: 0 1 auto;

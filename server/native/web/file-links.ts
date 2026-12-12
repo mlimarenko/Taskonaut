@@ -4,6 +4,30 @@ import type { OutputResource } from "./workspace-types"
 export type OpenFile = (resource: OutputResource, sessionId: string) => void
 export type FileReference = { kind: "artifact" | "upload"; id: string; sessionId: string; url: string }
 
+export function externalUrl(value?: string): string | undefined {
+  if (!value || /[\u0000-\u0020\u007f\\]/.test(value)) return
+  const authority = value.match(/^https?:\/\/([^/?#]*)/i)?.[1]
+  if (!authority || authority.includes("@")) return
+  try {
+    const url = new URL(value)
+    if (["https:", "http:"].includes(url.protocol) && !url.username && !url.password) return url.href
+  } catch { /* Invalid links remain inert. */ }
+}
+
+export function downloadBlob(content: Blob, filename: string): void {
+  const url = URL.createObjectURL(content)
+  const link = document.createElement("a")
+  link.href = url
+  link.download = filename
+  document.body.append(link)
+  try {
+    link.click()
+  } finally {
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 0)
+  }
+}
+
 /** Recognize Taskonaut file routes, never an external URL merely ending in .mp4/.md. */
 export function fileReference(href: string, sessionId: string, origin: string): FileReference | null {
   if (!href || /[\u0000-\u0020\u007f\\]/.test(href)) return null

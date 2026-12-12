@@ -50,10 +50,10 @@ from .agent_graph_delivery_return import (
     start_return,
 )
 from .agent_graph_instance import chat_instance
-from .agent_graph_models import AgentGraphAdmission, AgentGraphDraft, AgentGraphPublication
+from .agent_graph_models import AgentGraphAdmission, AgentGraphDraft
 from .agent_graph_plan import build_plan
 from .agent_graph_predicates import validate_json_value
-from .contracts import ExecutionContext
+from .contracts import ExecutionContext, Grant
 from .gateway_catalog import GatewayCatalogError
 from .model_catalog import ModelDescriptor, describe_model, validate_selection
 from .models import Session, Turn, User
@@ -148,6 +148,54 @@ def routes(runtime, actor) -> APIRouter:
             *(ConnectorToolRef(operation=name) for name in sorted(CANONICAL_TOOLS)),
         ]
 
+    @router.get(
+        "/api/agent-graphs/connections/{grant_id}/mcp-tools",
+        operation_id="listAgentGraphMcpTools",
+    )
+    async def mcp_tools(grant_id: str, user: User = Depends(actor)) -> list[str]:
+        from app.connector_errors import ConnectorError
+        from app.mcp_tools import MCP_OPERATIONS
+
+        from .connection_policy import ConnectionPolicy
+        from .connections import SelectedConnection, admitted_catalog_operation
+
+        admin(user)
+        product = getattr(runtime, "product_connections", None)
+        if product is None:
+            raise HTTPException(503, "MCP connections are not configured.")
+        if not grant_id or len(grant_id) > 128:
+            raise HTTPException(403, "Select the current shared MCP connection.")
+
+        async def current() -> Grant:
+            async with database.sessions() as db:
+                grants = await database.resolve_grants(
+                    db, user.id, [grant_id], shared_session=True, surface="web",
+                )
+            if len(grants) != 1 or grants[0].id != grant_id or grants[0].kind not in MCP_OPERATIONS:
+                raise PermissionError
+            selected = SelectedConnection(grants[0], ConnectionPolicy.model_validate(grants[0].policy))
+            reference = selected.policy.product
+            if (not reference or reference.get("personal_owner") is not None
+                    or reference.get("access") != "organization" or selected.policy.browser_only
+                    or admitted_catalog_operation(selected, MCP_OPERATIONS[selected.grant.kind]) is None):
+                raise PermissionError
+            return selected.grant
+
+        try:
+            grant = await current()
+
+            async def authorize() -> None:
+                if await current() != grant:
+                    raise PermissionError
+
+            names = await product.mcp_tool_names(grant, authorize=authorize)
+            await authorize()
+            return names
+        except PermissionError:
+            raise HTTPException(403, "Select the current shared MCP connection.") from None
+        except ConnectorError:
+            raise HTTPException(502, "The MCP connection did not return a complete tool catalog.") from None
+
     @router.get("/api/settings/agent-graphs", operation_id="listAgentGraphDrafts")
     async def drafts(user: User = Depends(actor)) -> list[GraphDraft]:
         admin(user)
@@ -171,7 +219,7 @@ def routes(runtime, actor) -> APIRouter:
         admin(user)
         with _authoring_validation():
             service.validate_execution_support(body)
-            service.validate(body, user)
+            service.validate(body, user, authoring=True)
         return GraphValidation(installation_model_steps=runtime.settings.model_request_limit)
 
     @router.post("/api/settings/agent-graphs/plan", operation_id="previewAgentGraphPlan")
@@ -219,7 +267,7 @@ def routes(runtime, actor) -> APIRouter:
         admin(user)
         try:
             with _authoring_validation():
-                return await service.import_document(body.document, body.expected_version, user)
+                return await service.import_document(body, user)
         except IntegrityError:
             raise HTTPException(409, "Graph already exists.") from None
 
@@ -290,30 +338,7 @@ def routes(runtime, actor) -> APIRouter:
     @router.get("/api/agent-graphs", operation_id="listPublishedAgentGraphs")
     async def published(user: User = Depends(actor)) -> list[GraphPublication]:
         async with database.sessions() as db:
-            result = []
-            current: dict[str, bool] = {}
-            await service.lock_selection(db)
-            for row, draft in await db.execute(
-                select(AgentGraphPublication, AgentGraphDraft).join(
-                    AgentGraphDraft, AgentGraphDraft.id == AgentGraphPublication.graph_id
-                ).where(
-                    AgentGraphPublication.published.is_(True), AgentGraphPublication.listed.is_(True),
-                ).order_by(AgentGraphPublication.graph_id)
-            ):
-                value = service.publication(row)
-                draft_definition = service.draft(draft).definition
-                if value.definition.internal or value.definition.retired or draft_definition.internal or draft_definition.retired:
-                    continue
-                try:
-                    if not await service.issue_scope_available(db, row, draft, current=current):
-                        continue
-                    service.validate(value.definition, user)
-                except HTTPException as error:
-                    if error.status_code not in {403, 422}:
-                        raise
-                    continue  # A graph with an unavailable route is not an admissible choice.
-                result.append(value)
-            return result
+            return await service.available_publications(db, user)
 
     @router.get("/api/agent-graphs/default", operation_id="getDefaultAgentGraph")
     async def default(user: User = Depends(actor)) -> GraphDefault:

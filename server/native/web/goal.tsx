@@ -1,18 +1,19 @@
 import React, { useEffect, useId, useRef, useState } from "react"
 import { Target, X } from "lucide-react"
-import { ActionGroup, Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Textarea } from "@piping-space/ui"
+import { ActionGroup, Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Textarea } from "@/components/ui"
 import { Badge } from "@/components/ui/badge"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ApiError, csrfToken } from "./api"
 import { getDeliveryReturnOptions, getGoalAcceptanceEvidence, startDeliveryReturn, type AcceptanceEvidence, type AcceptanceEvidenceItem, type DeliveryReturnOptions, type SessionDetail } from "./generated/api"
-import { useI18n, t, formatDate, formatNumber } from "./i18n"
+import { catalogs, useI18n, t, formatDate, formatNumber } from "./i18n"
 import { WorkflowErrors } from "./workflow-errors"
 import { GoalPolicyFields } from "./goal-policy-fields"
-import { goalPolicyDraft, goalPolicyTerms } from "./goal-policy"
+import { goalPolicyDraft, goalPolicyTerms, mergeGoalPolicy, mergeGoalText } from "./goal-policy"
+import { equal } from "./draft-rebase"
 import { WorkStatusStrip, type StatusView } from "./work-status"
-import type { PlanStepView } from "./work-status-model"
+import { goalReason, type PlanStepView } from "./work-status-model"
 import { closeDetailsOnEscape } from "./disclosure"
 import "./goal.css"
 
@@ -55,6 +56,33 @@ export function StopControl({ onStop, disabled }: { onStop: () => void; disabled
     </DialogContent></Dialog></>
 }
 
+function goalText(goal: Goal) {
+  return { objective: goal.objective, budget: goal.token_budget?.toString() ?? "" }
+}
+
+function goalExplanation(reason: Goal["reason"]) {
+  if (!reason || ["Goal updated.", "Goal updated. Resume when ready.", "Paused by you."].includes(reason)) return null
+  if (reason === "The engineering goal deadline expired. Owner reauthorization is required.") return t("goalPolicy.expired")
+  const known = goalReason(reason)
+  return known ? t(`status.reason.${known}.body`) : reason
+}
+
+const conflictLabels: Record<string, keyof typeof catalogs.en> = {
+  objective: "goals.objective", budget: "goals.tokenBudget", conditions: "goalPolicy.acceptanceGroup",
+  policy: "goalPolicy.acceptance", requirement: "goalPolicy.targetRequirement", results: "goalPolicy.deliverablesTitle",
+  deliveryIdentity: "goalPolicy.delivery", expectedTargetProtected: "goalPolicy.targetProtected",
+  "deployment.target": "goalPolicy.deploymentTarget", "deployment.source_sha": "goalPolicy.sha",
+  "deployment.manifest_digest": "goalPolicy.manifestDigest", "deployment.artifact_digest": "goalPolicy.artifactDigest",
+  "deployment.minimum_generation": "goalPolicy.minimumGeneration", "deployment.recovery_outcome": "goalPolicy.recoveryOutcome",
+  "operation.resource": "goalPolicy.operationResource", "operation.intent_digest": "goalPolicy.intentDigest",
+  "operation.observed_state_digest": "goalPolicy.observedStateDigest",
+}
+
+function conflictLabel(path: string) {
+  const key = conflictLabels[path] ?? `goalPolicy.${path}`
+  return t(Object.hasOwn(catalogs.en, key) ? key : "goalPolicy.title")
+}
+
 export function GoalEditor({ goal, canControl, busy, onSubmit, onCommand, sessionId, active = true, onDenied }: {
   goal: Goal; canControl: boolean; busy: boolean
   sessionId: string; active?: boolean; onDenied: () => void
@@ -66,30 +94,64 @@ export function GoalEditor({ goal, canControl, busy, onSubmit, onCommand, sessio
   const [saved, setSaved] = useState(goal)
   const [objective, setObjective] = useState(goal.objective), [budget, setBudget] = useState(goal.token_budget?.toString() ?? "")
   const [policy, setPolicy] = useState(() => goalPolicyDraft(goal.contract?.terms))
-  const [saving, setSaving] = useState(false), [error, setError] = useState<unknown>(null), [conflict, setConflict] = useState(false)
-  const changed = objective !== saved.objective || budget !== (saved.token_budget?.toString() ?? "") || JSON.stringify(policy) !== JSON.stringify(goalPolicyDraft(saved.contract?.terms))
+  const [saving, setSaving] = useState(false), [error, setError] = useState<unknown>(null)
+  const [compare, setCompare] = useState(false)
+  const toolbar = useRef<HTMLDivElement>(null)
+  const base = goalPolicyDraft(saved.contract?.terms)
+  const changed = !equal({ objective, budget }, goalText(saved)) || !equal(policy, base)
   const stale = saved.generation !== goal.generation || saved.status !== goal.status
-  function reset() { setSaved(goal); setObjective(goal.objective); setBudget(goal.token_budget?.toString() ?? ""); setPolicy(goalPolicyDraft(goal.contract?.terms)); setError(""); setConflict(false) }
-  useEffect(() => { if (!changed && stale) reset() }, [goal.generation, changed, stale])
+  function loadDraft(current: Goal, text = goalText(current), terms = goalPolicyDraft(current.contract?.terms)) {
+    setObjective(text.objective)
+    setBudget(text.budget)
+    setPolicy(terms)
+    setSaved(current)
+    setError("")
+    setCompare(false)
+  }
+  function merge(preferSaved: boolean) {
+    const mine = { objective, budget }, current = goalText(goal), latest = goalPolicyDraft(goal.contract?.terms)
+    const text = mergeGoalText(goalText(saved), preferSaved ? current : mine, preferSaved ? mine : current)
+    const terms = mergeGoalPolicy(base, preferSaved ? latest : policy, preferSaved ? policy : latest)
+    return { text: text.draft, terms: terms.draft, conflicts: [...text.conflicts, ...terms.conflicts] }
+  }
+  const review = canControl && changed && stale ? merge(false) : null
+  const overlapping = Boolean(review?.conflicts.length)
+  const explanation = goalExplanation(goal.reason)
+  function apply(result: ReturnType<typeof merge>) {
+    loadDraft(goal, result.text, result.terms)
+    toolbar.current?.focus()
+  }
+  useEffect(() => { if (!changed && stale) loadDraft(goal) }, [changed, stale, goal])
   return <form className="goal-editor" aria-label={t("goals.editGoal")} onSubmit={event => {
     event.preventDefault()
-    if (!canControl || busy || saving || stale || conflict) return
+    if (!canControl || busy || saving || stale || !changed || !objective.trim()) return
     let terms: EngineeringGoalTermsInput | null
     try { terms = goalPolicyTerms(policy, Date.now(), saved.contract?.terms) } catch (reason) { setError(reason); return }
     setSaving(true); setError("")
     const command = `/goal edit --budget ${budget || "none"} ${objective.trim()}`
-    void onSubmit(command, updated => {
-      setSaved(updated); setObjective(updated.objective); setBudget(updated.token_budget?.toString() ?? ""); setPolicy(goalPolicyDraft(updated.contract?.terms))
-    }, saved, terms)
-      .catch(reason => { setError(reason); if (reason instanceof ApiError && reason.status === 409) setConflict(true) }).finally(() => setSaving(false))
+    void onSubmit(command, updated => loadDraft(updated), saved, terms).catch(setError).finally(() => setSaving(false))
   }}>
-    <div className="goal-editor-toolbar"><span>{saving ? t("goals.saving") : changed ? t("goals.unsaved") : t("goals.saved")}</span>
-      {canControl && <div><Button type="button" variant="ghost" size="sm" disabled={busy || saving || (!changed && !stale)} onClick={reset}>{t("goals.reset")}</Button>
-        <Button type="submit" size="sm" disabled={busy || saving || stale || conflict || !changed || !objective.trim()}>{t("goals.save")}</Button></div>}
+    <div className="goal-editor-toolbar" ref={toolbar} tabIndex={-1}><span>{saving ? t("goals.saving") : changed ? t("goals.unsaved") : t("goals.saved")}</span>
+      {canControl && <ActionGroup align="end"><Button type="button" variant="ghost" size="sm" disabled={busy || saving || (!changed && !stale)} onClick={() => loadDraft(goal)}>{t("goals.reset")}</Button>
+        <Button type="submit" size="sm" disabled={busy || saving || stale || !changed || !objective.trim()}>{t("goals.save")}</Button></ActionGroup>}
     </div>
-    {stale && <p className="notice" role="alert">{t("goals.changed")} <Button type="button" variant="ghost" size="sm" onClick={reset}>{t("goals.loadCurrent")}</Button></p>}
-    {conflict && <p className="notice" role="alert">{t("goals.conflict")} {goal.objective} {t("goalPolicy.conflictHelp")}<Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => { if (JSON.stringify(policy) === JSON.stringify(goalPolicyDraft(saved.contract?.terms))) setPolicy(goalPolicyDraft(goal.contract?.terms)); setSaved(goal); setConflict(false); setError("") }}>{t("goals.retryBasis")}</Button></p>}
-    <WorkflowErrors error={error} />
+    {review ? <div className="goal-review">
+      <p role="alert">{t("goals.changed")} {overlapping
+        ? t("goalPolicy.conflictFields", { fields: review.conflicts.map(c => conflictLabel(c.path)).join("; ") })
+        : t("goalPolicy.conflictHelp")}</p>
+      <details onToggle={event => setCompare(event.currentTarget.open)} onKeyDown={closeDetailsOnEscape}>
+        <summary>{t("goalPolicy.reviewSaved")}</summary>
+        {compare && <>
+          <p>{goal.objective}</p>
+          <p>{t("goals.tokenBudget")}: {goal.token_budget ?? t("goals.noTokenLimit")}</p>
+          {goal.contract && <GoalPolicyFields disabled existing draft={goalPolicyDraft(goal.contract.terms)} />}
+        </>}
+      </details>
+      <ActionGroup align="start">
+        <Button type="button" variant="outline" disabled={busy || saving} onClick={() => apply(review)}>{t(overlapping ? "goalPolicy.keepMine" : "goals.retryBasis")}</Button>
+        {overlapping && <Button type="button" variant="outline" disabled={busy || saving} onClick={() => apply(merge(true))}>{t("goalPolicy.useCurrent")}</Button>}
+      </ActionGroup>
+    </div> : <WorkflowErrors error={error} />}
     <div className="goal-editor-fields">
       <label htmlFor={`${id}-objective`}>{t("goals.objective")}</label>
       <Textarea id={`${id}-objective`} className="goal-editor-objective" value={objective} onChange={event => setObjective(event.target.value)} maxLength={8000} required readOnly={!canControl} disabled={saving} placeholder={t("goals.objectivePlaceholder")} />
@@ -106,7 +168,7 @@ export function GoalEditor({ goal, canControl, busy, onSubmit, onCommand, sessio
           {" · "}{t("goals.turns", { count: goal.turns })}
         </dd></div>
       </dl>
-      {goal.reason && <p>{goal.reason}</p>}
+      {explanation && <p>{explanation}</p>}
       <GoalPolicyFields draft={policy} onChange={setPolicy} disabled={!canControl || saving} existing={Boolean(saved.contract)} />
     </details>
     <GoalEvidence key={`${sessionId}:${goal.generation}:${goal.acceptance?.submission_id ?? ""}:${csrfToken()}:${active}`} goal={goal} sessionId={sessionId} active={active} canControl={canControl} onDenied={onDenied} />

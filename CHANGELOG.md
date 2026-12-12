@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.0.8
+
+### Runs and chat
+
+- Inspect each graph step's execution path, parallel branches, file handoffs,
+  and live tool progress directly in the chat, with collapsible code blocks and
+  inline error details.
+- Upload files to a conversation before sending a message, preserve unsent
+  drafts when switching chats, and edit the deadline and acceptance criteria of
+  a paused goal directly in chat.
+- Reviewed delivery can apply an exact pre-built patch directly, and the model
+  catalog recovers automatically if the inference gateway starts late.
+
+### Processes, skills, and reports
+
+- Create steps and edges directly on the process canvas with undo and redo,
+  distinguish incoming and outgoing links on the selected step, and import a
+  process as a copy.
+- Add, replace, and remove skill files in Settings, resolve concurrent edits to
+  skills and automations without losing changes, and search conversations by
+  name when assigning automations or credentials.
+- View personal spend reports, charge breakdowns, and invoices; navigate
+  settings, catalogs, and tables cleanly on narrow and touch screens.
+
+### Integrations, MCP, and docs
+
+- Issue personal read-only MCP tokens that inherit the token owner's current
+  workspace permissions.
+- Added bounded read-only inspection receipts across GitLab CI (exact pipeline
+  and bridge jobs, RC promotion), Kubernetes (compact pod status, CronJob
+  outcomes, time-windowed logs, Service routing), YouTrack (compact issue
+  revisions, line-bounded articles), SonarQube (SHA-pinned gates), VictoriaLogs,
+  and dynamic IronRAG/Piping tool discovery.
+- Migrated the web UI to local `shadcn/ui` components, made the GitHub
+  connector setup page standalone and accessible, added administrator password
+  recovery, and consolidated the bilingual EN/RU installation and
+  standalone/split deployment guides.
+
 ## 0.0.7
 
 ### Install

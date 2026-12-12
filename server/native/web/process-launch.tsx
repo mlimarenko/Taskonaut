@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react"
-import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, Input } from "@piping-space/ui"
+import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, Input } from "@/components/ui"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Settings2 } from "lucide-react"
 import type { GraphParameterOutput } from "./generated/api"
 import { AgentGraphSelectionControl, type useAgentGraphSelection } from "./agent-graph-selection"
@@ -213,6 +214,7 @@ function ParameterField({ parameter, value, disabled, onChange }: {
 }) {
   const { t } = useI18n()
   const hintId = useId()
+  const fieldId = useId()
   const [touched, setTouched] = useState(false)
   const resolved = value === undefined || value === null ? parameter.default : value
   const text = resolved === null || resolved === undefined ? "" : String(resolved)
@@ -232,17 +234,20 @@ function ParameterField({ parameter, value, disabled, onChange }: {
     if (next instanceof Node && dialog?.contains(next)) setTouched(true)
     else if (!next) setTouched(true)
   }
-  return <label className="process-launch-field">
-    <span>{parameter.label}{parameter.required ? " *" : ""}</span>
-    {choices.length ? <select data-launch-field={`param:${parameter.key}`} value={resolved === undefined || resolved === null ? "__unset__" : JSON.stringify(choiceValue)} disabled={disabled} required={parameter.required}
-      aria-invalid={invalid || undefined} aria-describedby={invalid ? hintId : undefined} onBlur={blur}
-      onChange={event => onChange(event.target.value === "__unset__" ? undefined : String(JSON.parse(event.target.value)))}>
-      {parameter.default === null && <option value="__unset__">—</option>}
-      {choices.map(choice => <option key={JSON.stringify(choice)} value={JSON.stringify(choice)}>{typeof choice === "boolean" ? t(choice ? "graphs.valueTrue" : "graphs.valueFalse") : String(choice)}</option>)}
-    </select> : <Input data-launch-field={`param:${parameter.key}`} value={text} disabled={disabled} required={parameter.required}
+  return <div className="process-launch-field">
+    <label htmlFor={fieldId}>{parameter.label}{parameter.required ? " *" : ""}</label>
+    {choices.length ? <Select value={resolved === undefined || resolved === null ? "__unset__" : JSON.stringify(choiceValue)} disabled={disabled} required={parameter.required}
+      onValueChange={next => onChange(next === "__unset__" ? undefined : String(JSON.parse(next)))}>
+      <SelectTrigger id={fieldId} data-launch-field={`param:${parameter.key}`} aria-required={parameter.required || undefined}
+        aria-invalid={invalid || undefined} aria-describedby={invalid ? hintId : undefined} onBlur={blur}><SelectValue /></SelectTrigger>
+      <SelectContent>
+        {parameter.default === null && <SelectItem value="__unset__">{t("parameters.noValue")}</SelectItem>}
+        {choices.map(choice => <SelectItem key={JSON.stringify(choice)} value={JSON.stringify(choice)}>{typeof choice === "boolean" ? t(choice ? "graphs.valueTrue" : "graphs.valueFalse") : typeof choice === "string" ? choice === "" ? t("parameters.emptyString") : t("parameters.stringValue", { value: choice }) : String(choice)}</SelectItem>)}
+      </SelectContent>
+    </Select> : <Input id={fieldId} data-launch-field={`param:${parameter.key}`} value={text} disabled={disabled} required={parameter.required}
       inputMode={parameter.type === "integer" ? "numeric" : undefined}
       aria-invalid={invalid || undefined} aria-describedby={invalid ? hintId : undefined} onBlur={blur}
       onChange={event => onChange(event.target.value)} />}
     {invalid && <span id={hintId} className="error">{t(missing ? (choices.length ? "graphs.parameterRequired" : "graphs.parameterNonblank") : "parameters.invalidInteger")}</span>}
-  </label>
+  </div>
 }

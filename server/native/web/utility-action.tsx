@@ -1,5 +1,5 @@
 import React, { type ComponentProps } from "react"
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
 type UtilityActionProps = Omit<ComponentProps<typeof Button>, "size" | "variant" | "aria-label"> & {

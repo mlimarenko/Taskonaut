@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useLayoutEffect, useRef, useState } from "react"
 import { ChevronDown, Languages } from "lucide-react"
 import { UtilityAction } from "./utility-action"
-import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@piping-space/ui"
+import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@/components/ui"
 import { updateSettingsGeneral, type Me } from "./generated/api"
 import type { GeneralPreferences } from "./general-preferences"
 import { localizedError, setLocale, useI18n } from "./i18n"

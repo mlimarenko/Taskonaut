@@ -46,16 +46,35 @@ test("generated import submits original authored bytes once and preserves server
     return new Response(JSON.stringify({ detail: [{ loc: ["body", "document", "definition"], msg: "Ambiguous document", type: "value_error" }] }), { status: 422, headers: { "Content-Type": "application/json" } })
   }
   try {
-    await assert.rejects(importAgentGraph({ baseUrl: "http://preview.test", body: { expected_version: 7, document: parsePortableDocument(raw) },
-      bodySerializer: () => portableImportBody(raw, 7) }), (error: unknown) => {
+    const options = { expected_version: 7 }
+    await assert.rejects(importAgentGraph({ baseUrl: "http://preview.test", body: { ...options, document: parsePortableDocument(raw) },
+      bodySerializer: () => portableImportBody(raw, options) }), (error: unknown) => {
       assert.ok(error instanceof ApiError)
       assert.deepEqual(validationIssues(error)[0].loc, ["body", "document", "definition"])
       return true
     })
     assert.equal(requests.length, 1)
-    assert.equal(await requests[0].text(), portableImportBody(raw, 7))
+    assert.equal(await requests[0].text(), portableImportBody(raw, options))
     assert.equal(requests[0].method, "POST")
     assert.equal(new URL(requests[0].url).pathname, "/api/settings/agent-graphs/import")
+  } finally { globalThis.fetch = previous }
+})
+
+test("importing as a copy sends the creation option and original file with precise integers", async () => {
+  const previous = globalThis.fetch, requests: Request[] = []
+  const raw = '{"definition":{"id":"precise","nodes":[{"inputs":{"value":{"kind":"literal","value":9007199254740993}}}]},"digest":"' + "a".repeat(64) + '"}'
+  const options = { expected_version: 0, as_copy: true }
+  globalThis.fetch = async (input, init) => {
+    requests.push(new Request(input, init))
+    return Response.json({ version: 1, published_revision: null, definition: { id: "graph-copy" } })
+  }
+  try {
+    const { data } = await importAgentGraph({ baseUrl: "http://preview.test", body: { ...options, document: parsePortableDocument(raw) },
+      bodySerializer: () => portableImportBody(raw, options) })
+    assert.equal(data.definition.id, "graph-copy")
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].method, "POST")
+    assert.equal(await requests[0].text(), `{"expected_version":0,"as_copy":true,"document":${raw}}`)
   } finally { globalThis.fetch = previous }
 })
 

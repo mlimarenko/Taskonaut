@@ -3,8 +3,22 @@ import test from "node:test"
 import { catalogs, currentLocale, formatDate, formatNumber, formatRelativeTime, i18n, inferenceNonTextInputMessage, inferenceOverloadMessage, inferenceRateLimitMessage, InterfaceError, localizedError, localizedTurnError, setLocale, t } from "./i18n.ts"
 import { browserLocale, isLocale, localeStorageKey, readPublicLocale, resolveLocale, writePublicLocale } from "./locale-preference.ts"
 import { toolIdentity, toolLabel } from "./tool-labels.ts"
+import { activityEventLabel } from "./activity-events.ts"
 import { ApiError, SendFailure } from "./api.ts"
 import { reconcileAccountPreferences, type GeneralPreferences } from "./general-preferences.ts"
+
+test("activity labels require an exact event and distinguish explicit timeouts", () => {
+  const note = { kind: "note", id: "n", name: "AskUserAnsweredEvent", data: {} } as const
+  for (const locale of ["ru", "en"] as const) {
+    setLocale(locale)
+    assert.equal(activityEventLabel({ ...note, data: { timed_out: true } }), t("chat.activityQuestionTimedOut"))
+    assert.equal(activityEventLabel({ ...note, data: { timed_out: false } }), t("chat.activityQuestionWaitEnded"))
+    assert.equal(activityEventLabel({ ...note, name: "EnqueuedMessagesEvent" }), t("chat.activityMessagesAdded"))
+    for (const name of ["EnqueuedMessages", "PlanPausedEvent", "constructor"]) {
+      assert.equal(activityEventLabel({ ...note, name, data: { timed_out: true } }), undefined)
+    }
+  }
+})
 
 test("only supported literal preferences cross the boundary", () => {
   for (const value of ["ru", "en"]) assert.equal(isLocale(value), true)

@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Literal
 
-from app.piping_mcp import MCP_OPERATION, is_catalog_request
+from app.mcp_tools import MCP_OPERATIONS, is_catalog_request
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .acceptance_contracts import (
@@ -26,8 +26,8 @@ Target = Annotated[str, Field(min_length=1, max_length=550, pattern=r"^(?:grant|
 
 
 def connector_goal_effect(operation: str, arguments: Mapping[str, object], effect: GoalEffect) -> GoalEffect:
-    """The Piping catalog is read-only even when opaque tool calls are not."""
-    if operation == MCP_OPERATION and is_catalog_request(arguments):
+    """Listing an MCP catalog does not invoke any of its tools."""
+    if operation in MCP_OPERATIONS.values() and is_catalog_request(arguments):
         return "read"
     return effect
 

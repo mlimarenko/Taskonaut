@@ -35,7 +35,7 @@ def runtime_defaults() -> dict[str, str]:
 
     fields = {
         name.upper(): field for name, field in ProductSettings.model_fields.items()
-        if name.startswith(("oidc_", "organization_", "cloudflare_access_"))
+        if name.startswith(("oidc_", "organization_", "cloudflare_access_", "litellm_spend_recovery_"))
         or name == "workspace_member_password"
     }
     for name in ("model_routes", "inference_acceptance", "inference_budget",

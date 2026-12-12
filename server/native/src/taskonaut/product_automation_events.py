@@ -791,15 +791,20 @@ class ProductAutomationEvents:
         ), {"id": identity, "revision": revision, "stamp": now()})
         binding = await db.get(Binding, identity)
         if binding:
+            settled_retirement = binding.retirement_complete
             prior_generation = binding.generation
             binding.generation += 1
             binding.source_revision = revision
             binding.state = "deleted" if binding.state == "deleted" else "paused"
-            binding.sync_state, binding.last_error, binding.updated_at = "pending", "", now()
+            binding.updated_at = now()
             binding.definition_digest = definition_digest(definition)
-            await service._capture_context(
-                db, binding, definition, principal, capture=False, previous_generation=prior_generation,
-            )
+            if settled_retirement:
+                binding.acknowledge_retirement()
+            else:
+                binding.sync_state, binding.last_error = "pending", ""
+                await service._capture_context(
+                    db, binding, definition, principal, capture=False, previous_generation=prior_generation,
+                )
         return {"id": identity, "revision": revision, "provider": provider,
                 "paused": True, "configured": True, "registered_at_provider": False}
 

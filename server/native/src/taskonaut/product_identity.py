@@ -499,11 +499,37 @@ class ProductIdentityAdapter:
             delegation_id=delegation or None,
         )
 
-    async def authenticate(self, request: Request, *, mutation: bool = False, admin: bool = False) -> ProductPrincipal:
-        from dataclasses import replace
-
+    async def access_identity(self, request: Request) -> dict | None:
         from app.cloudflare_access import AccessUnavailable
         from jwt import PyJWTError
+
+        if not self.access.enabled:
+            return None
+        try:
+            return await self.access.check(
+                "/api/product/identity", "GET", request.headers.get("cf-access-jwt-assertion", ""),
+            )
+        except AccessUnavailable:
+            raise HTTPException(503, "Access verification is temporarily unavailable.") from None
+        except (PyJWTError, ValueError, TypeError):
+            raise HTTPException(401, "A valid product Access assertion is required.") from None
+
+    async def external_principal(self, identity: Mapping[str, str]) -> ProductPrincipal:
+        async with self._reader(self.source_engine) as db:
+            binding = (await db.execute(text(
+                f"SELECT user_id FROM {self._table('external_identities')} "
+                "WHERE issuer=:issuer AND subject=:subject AND email=:email"
+            ), {
+                "issuer": identity["issuer"], "subject": identity["sub"], "email": identity["email"],
+            })).mappings().first()
+            if binding is None:
+                raise HTTPException(401, "This external identity must be enrolled by the product first.")
+            user_id = binding["user_id"]
+            controls = await self._native_controls(user_id, db) if self.schema else await self._native_controls(user_id)
+            return await self._current(db, user_id, controls)
+
+    async def authenticate(self, request: Request, *, mutation: bool = False, admin: bool = False) -> ProductPrincipal:
+        from dataclasses import replace
 
         authorization = request.headers.get("authorization")
         if authorization is not None:
@@ -515,16 +541,7 @@ class ProductIdentityAdapter:
 
         # Ignore even prepopulated state: the assertion must be checked here.
         verified = Request({**request.scope, "state": {}})
-        access_identity = None
-        if self.access.enabled:
-            try:
-                access_identity = await self.access.check(
-                    "/api/product/identity", "GET", request.headers.get("cf-access-jwt-assertion", ""),
-                )
-            except AccessUnavailable:
-                raise HTTPException(503, "Access verification is temporarily unavailable.") from None
-            except (PyJWTError, ValueError, TypeError):
-                raise HTTPException(401, "A valid product Access assertion is required.") from None
+        access_identity = await self.access_identity(request)
         if self.settings.cloudflare_access_login:
             try:
                 info = self.legacy_security.signer.loads(
@@ -553,19 +570,7 @@ class ProductIdentityAdapter:
             identity = info['identity']
             if method == 'cloudflare' and access_identity is None:
                 raise HTTPException(401, "A verified Access identity is required.")
-            async with self._reader(self.source_engine) as db:
-                binding = (await db.execute(text(
-                    f"SELECT user_id FROM {self._table('external_identities')} "
-                    "WHERE issuer=:issuer AND subject=:subject AND email=:email"
-                ), {
-                    "issuer": identity["issuer"], "subject": identity["sub"],
-                    "email": identity["email"],
-                })).mappings().first()
-                if binding is None:
-                    raise HTTPException(401, "This external identity must be enrolled by the product first.")
-                user_id = binding["user_id"]
-                controls = await self._native_controls(user_id, db) if self.schema else await self._native_controls(user_id)
-                principal = await self._current(db, user_id, controls)
+            principal = await self.external_principal(identity)
         else:
             user_id = f"shared:{method}:{info['role']}"
             principal = await self.current(user_id)

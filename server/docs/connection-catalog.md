@@ -104,19 +104,46 @@ The default read-only graph also requires an explicit mechanical classification.
 An operation that may call a model cannot use this execution path until its
 inference is accounted for. A connected badge does not establish tool access.
 
+A deterministic read with a declared error outcome can carry `failure_reason`
+in its step receipt: `source_changed` for a mismatched SonarQube analysis
+revision, or `article_lines_unavailable` for a YouTrack article range outside
+the available body. These receipts contain no provider error text and do not
+change the outcome, authorize a retry or confirm an external action.
+
 `app/youtrack_tools.py` defines ten YouTrack operations: `youtrack_issue_search`,
 `youtrack_issue_read`, `youtrack_issue_create`, `youtrack_issue_update`,
 `youtrack_issue_comment`, `youtrack_issue_find_or_create`,
 `youtrack_article_search`, `youtrack_article_read`,
 `youtrack_article_create` and `youtrack_article_update`; `youtrack_context_read`
-collects bounded context facets. `ironrag_read_text_revision` reads a bounded
-Markdown excerpt from an explicitly pinned readable revision in the selected
+collects bounded context facets. `youtrack_article_read` accepts both
+`start_line` and `end_line` for an inclusive range of up to 200 LF-separated
+lines. It refuses an out-of-range request instead of truncating it. A range
+includes the article identity and line coordinates but no edit receipt; the
+adapter still fetches the provider's article body. `ironrag_read_text_revision`
+reads a bounded Markdown excerpt from an explicitly pinned readable revision in the selected
 library. It uses stored text, not MCP `read_document`, which can call a model.
-The MCP reads `ironrag_search_documents` and `ironrag_read_document` are not
-classified as mechanical. The IronRAG MCP catalog must advertise
-`list_libraries`, `search_documents` and `read_document` in a single page, and those
-tools must carry no output schema; otherwise the connection fails closed rather
-than exposing whatever else a server lists.
+An agent can explicitly select `ironrag_search_documents` and
+`ironrag_read_document` on a pinned library grant. IronRAG accounts for its
+own embedding and vision requests. Neither operation is a mechanical read
+for default-all, deterministic steps or waits. The library adapter requires
+`list_libraries`, `search_documents` and `read_document` on a single page
+without output schemas.
+
+The editor lists the server's own MCP tools under the same connection.
+These use a separate `ironrag_mcp` grant and require explicit `mcp_tools`
+names. The token can cover more than the configured libraries. Selecting
+an MCP tool never changes the scope of a library action.
+
+`youtrack_issue_read` returns `next_arguments` for comments only: issue ID,
+offset and page size. Following it rechecks the issue but does not read links
+or selected custom fields again. Keep the first receipt for their coverage;
+`complete` on a continuation applies only to that request.
+
+For comparisons, bind `issue_revision` instead of `issue`. It contains the
+provider's `id`, `idReadable`, `project_id` and `updated`, without the description
+or custom fields. If the readback's readable ID or revision differs, it is
+`null`. The full `issue` stays available. A matching receipt does not establish
+complete link or comment coverage, or an atomic snapshot.
 
 YouTrack writes are `youtrack_issue_create`, `youtrack_issue_update`,
 `youtrack_issue_comment`, `youtrack_issue_find_or_create`,
@@ -124,7 +151,7 @@ YouTrack writes are `youtrack_issue_create`, `youtrack_issue_update`,
 Each requires the exact canonical project in this connection's scope, an
 engineering contract that allows the effect, and the shared target claim; success
 requires exact readback of the supplied fields or comment. Article update
-additionally requires the exact `before_image` returned by
+additionally requires the exact `before_image` returned by a full, unredacted
 `youtrack_article_read`; article create returns the `before_image` for a later
 guarded update. The read/check/write sequences are not atomic compare-and-swap,
 so a concurrent writer can race them. Canonical
@@ -179,7 +206,7 @@ Planfix for that marker and does not send another creation request. If the
 comment cannot be confirmed, the action stays unknown. Taskonaut does not
 change the task status.
 
-### Piping MCP
+### Piping and IronRAG MCP
 
 Connect the HTTPS endpoint ending in `/api/v1/mcp` and a token issued in
 Piping. Taskonaut checks the connection with `tools/list`; it does not call
@@ -187,25 +214,26 @@ an inventory or playbook tool during enrollment. Reconnect an old
 inventory-only instance explicitly. Its previous consent does not grant MCP
 access.
 
-Select the connection in the session or flow. Use the current connection
-grant explicitly in the agent node's tools. A flow can name one Piping grant;
-default-all does not add Piping. For example:
+Select tools for each connection separately. The editor reads all
+pages of `tools/list` and saves the selected names on that grant. Selecting
+all captures the current names; default-all does not add either MCP grant.
 
 ```json
-{"kind": "connector", "operation": "piping_mcp", "grant_id": "<current grant ID>"}
+{"kind": "connector", "operation": "piping_mcp", "grant_id": "<current grant ID>", "mcp_tools": ["<exact tool name>"]}
 ```
 
 The agent calls the scoped tool with `{"method":"tools/list"}`.
-Piping returns the tool names and input schemas for that token. Continue
+Taskonaut returns only the selected names and input schemas. Continue
 with the returned `nextCursor` as `cursor` if present. Invoke a tool with
 `{"method":"tools/call","name":"<returned name>","arguments":{...}}`.
-Taskonaut does not keep a second list of allowed tools, targets or actions.
-Set and revoke those permissions in Piping. The token stays on the trusted
-worker.
+Taskonaut rejects an unselected name before dispatch. Earlier Piping revisions
+without `mcp_tools` retain whole-token access. Saving or publishing a new
+revision requires an explicit list of names. The server checks
+the token's permissions on each call. The token never reaches the browser or model.
 
 If the run has an engineering contract, the selected grant must be an allowed
-target. Listing tools needs `read`; a call that Piping interprets needs all
-effect allowances because Taskonaut does not classify Piping's tool names.
+target. Listing tools needs `read`; a call needs all effect allowances
+because Taskonaut does not classify remote tool names.
 
 Piping also owns the preview, approval and run status of its playbooks.
 Taskonaut does not repeat a dispatched MCP request after a lost response.
@@ -240,23 +268,31 @@ result is not proof that the project exists.
 SonarQube uses a dedicated user token with Browse permission. Explicit
 account-wide consent creates one account grant; the grant is read-only unless
 enrollment also carries explicit `write: true` consent. `sonarqube_projects`
-lists visible projects; `sonarqube_project_status` reads the quality gate metric
-and fixed measures for one exact key on the requested or default branch.
+lists visible projects. Without `revision`, `sonarqube_project_status` reads the
+quality gate and fixed measures for the requested or default branch without
+claiming a commit SHA. With `revision` and an explicit `branch`, it checks that
+the latest analysis matches that full SHA and reads the gate by analysis ID.
+This returns the verified analysis identity, not branch measures. An unconfirmed
+analysis or gate fails closed. The dashboard link still points to the branch.
 `sonarqube_project_findings` reads one bounded page of unresolved issues
 (OPEN, CONFIRMED or REOPENED) for one exact project, one explicit existing
 branch and the analysis of one required commit SHA. It confirms the project and
 branch, requires the latest analysis revision to equal the required SHA exactly,
 and re-reads the same analysis after the finding page; a changed, missing or
-foreign analysis fails closed. A non-main branch must also carry its exact label
-in the analysis receipt, while a confirmed main branch may omit it. A page after
+foreign analysis fails closed. The branch inventory and the scoped analysis
+request bind the branch; any returned branch label must match. A page after
 the first requires the `analysis_key` from `next_arguments`, which pins the same
 analysis. `coverage.complete` is true only when that first page already contains
 the whole total; `has_more` is reported separately, so a later page read on its
 own is never complete. `coverage.clean` is true only for a complete read with
-zero findings. Findings are untrusted metadata: the read returns only key, rule,
-type, severity, status, component, line and a link, never messages, comments,
-flows or code. `sonarqube_quality_gate_select` assigns one quality gate, named
-exactly as the provider reports it, to one exact project and
+zero findings and no exact issue filter. The retained read scope contains the
+status filter and, for an `issue_key` lookup, the exact key. The source link
+includes the requested key but does not pin the analysis. Completeness of an
+exact lookup does not describe all issues on the branch. Findings are untrusted
+metadata: the read returns only key, rule, type, severity, status, component,
+line, a link and a bounded message, never comments, flows or code.
+`sonarqube_quality_gate_select` assigns one quality
+gate, named exactly as the provider reports it, to one exact project and
 `sonarqube_project_exclusions_set` replaces one allowlisted exclusion setting
 (`sonar.exclusions`, `sonar.coverage.exclusions`, `sonar.test.exclusions`) on
 one exact project. Each write sends one POST to its fixed endpoint and confirms
@@ -276,6 +312,41 @@ operations. GitLab's actual permissions, Taskonaut's connection policy and appro
 requirements remain authoritative. Credentials stay on the trusted worker.
 The connected account is verified through `/api/v4/user`; Taskonaut never substitutes
 an operator credential, impersonates another user or enables an admin fallback.
+`gitlab_job` reads metadata only. `gitlab_promotion_receipt` reads one
+single-tag batch receipt under `.ci/promotions/` after confirming the successful
+job, exact pipeline, ref and source SHA. It verifies the requested release
+reference and returns the recorded OCI digest and artifact checksum. It does
+not check registry availability, overall CI acceptance or deployment.
+
+`gitlab_pipeline_ci` reads the latest job attempts and bridges of one exact
+pipeline. The job-only state excludes bridges; the required state includes
+required bridges but does not substitute downstream status for bridge status.
+Compare a bridge's observed child identity with a separately verified child
+receipt before attributing any child job. Missing pages or changed pipeline
+metadata refuse the read. The two inventories are not an atomic snapshot and
+neither authorizes a CI retry or delivery.
+
+The timing summary reports pipeline wall time, supplied duration and queue,
+observed individual job queues, and time to the last required result. Missing
+measurements stay unknown. `gitlab_pipeline_ci_compare` is a host-only read of
+two distinct pipelines in one project. It uses the same observer and renders
+the comparison and next measurement without a model or downstream checks.
+
+`gitlab_service_manifest` reads one named Service from static YAML at an exact
+commit. It returns the file identity and declared namespace, not rendered
+Kustomize output. `kubernetes_service_routing` reads the matching fields from
+one live Service and identifies its resource version. Both return only the
+type, selector and named ports; they do not prove endpoint or HTTP health.
+
+`kubernetes_cronjob_run_status` reads a named CronJob and an existing named Job
+in the same namespace grant. It confirms the Job's sole controller by kind,
+name and UID, and returns both resource versions without templates or
+annotations. CronJob schedule and suspension are separate from the Job's
+`Complete=True` or `Failed=True` condition. Other conditions, Job counters and
+the CronJob's last successful timestamp do not settle the selected Job. This
+does not identify the latest Job, prove who initiated it or check backup
+contents. The reads are not atomic and neither starts a Job. HTTP errors carry
+status and retry metadata, not diagnostic text from Kubernetes.
 
 There is one grant for the selected account revision, not one grant per project.
 Listing or creating projects does not change `RunScope.workspace_key` or require

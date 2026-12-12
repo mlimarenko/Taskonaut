@@ -424,6 +424,53 @@ class PortablePublicationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException):
                 await self.graphs.select(db, GraphReference(id="example", revision=1))
 
+    async def test_import_copy_preserves_authored_bytes_and_leaves_existing_graph_unchanged(self):
+        authored = copy.deepcopy(OLD_GRAPH)
+        authored["nodes"][0]["inputs"] = {"precise": {"kind": "literal", "value": 9007199254740993}}
+        exported = document(authored)
+        publication_bytes = json.dumps(authored)
+        async with self.sessions.begin() as db:
+            publication = await db.get(AgentGraphPublication, "example")
+            publication.definition = publication_bytes
+            publication.digest = exported["digest"]
+            await self.graphs.select(db, GraphReference(id="example", revision=1))
+        url = "/api/settings/agent-graphs/import"
+        same_id = await self.client.post(url, json={"expected_version": 0, "document": exported})
+        self.assertEqual(same_id.status_code, 409)
+        response = await self.client.post(url, json={"expected_version": 0, "as_copy": True, "document": exported})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        copy_id = result["definition"]["id"]
+        self.assertNotEqual(copy_id, "example")
+        self.assertEqual((result["version"], result["published_revision"]), (1, None))
+        async with self.sessions() as db:
+            added = await db.get(AgentGraphDraft, copy_id)
+            self.assertEqual(added.definition, json.dumps({**authored, "id": copy_id}, sort_keys=True, separators=(",", ":")))
+            draft = await db.get(AgentGraphDraft, "example")
+            self.assertEqual((draft.version, draft.definition, draft.published_revision), (1, json.dumps(OLD_GRAPH), 1))
+            publication = await db.get(AgentGraphPublication, "example")
+            self.assertEqual((publication.revision, publication.definition, publication.digest, publication.author_id),
+                             (1, publication_bytes, exported["digest"], "original"))
+            self.assertEqual(await self.graphs.selected(db), GraphReference(id="example", revision=1))
+            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphPublication)), 1)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphAdmission)), 1)
+
+    async def test_import_copy_rejects_replacement_versions_bad_digests_and_non_admins(self):
+        url = "/api/settings/agent-graphs/import"
+        payload = {"expected_version": 0, "as_copy": True, "document": document(OLD_GRAPH)}
+        invalid = (
+            {**payload, "expected_version": 1},
+            {**payload, "as_copy": "true"},
+            {**payload, "document": {**payload["document"], "digest": "0" * 64}},
+        )
+        for body in invalid:
+            self.assertEqual((await self.client.post(url, json=body)).status_code, 422)
+        self.actor.role = "user"
+        self.assertEqual((await self.client.post(url, json=payload)).status_code, 403)
+        async with self.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphDraft)), 1)
+            self.assertEqual((await db.get(AgentGraphDraft, "example")).version, 1)
+
     async def test_unpublish_removes_current_publication_and_blocks_new_selection(self):
         url = "/api/settings/agent-graphs/example/unpublish"
         ref = GraphReference(id="example", revision=1)

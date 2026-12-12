@@ -70,17 +70,22 @@ class ToolProgress(TypedDict):
     status: Literal["running", "completed", "failed", "interrupted"]
     created_at: str
     finished_at: str | None
+    source_turn_id: str | None
+    source_step_ordinal: int | None
 
 
-class AgentProgress(TypedDict):
-    id: str
-    session_id: str | None
-    parent_id: str | None
-    parent_name: str | None
+class VisitProvenance(TypedDict):
     source_turn_id: str | None
     source_step_ordinal: int | None
     source_node_id: str | None
     source_node_name: str | None
+
+
+class AgentProgress(VisitProvenance):
+    id: str
+    session_id: str | None
+    parent_id: str | None
+    parent_name: str | None
     name: str
     avatar: int
     depth: int
@@ -134,7 +139,7 @@ def _node_label_from_definition(raw_definition: str | None, node_id: str) -> str
 
 async def resolve_visit_provenance(
     db, references: set[tuple[str, int]],
-) -> dict[tuple[str, int], dict[str, str | int | None]]:
+) -> dict[tuple[str, int], VisitProvenance]:
     """Resolve durable (turn_id, ordinal) references to recorded step provenance."""
     if not references:
         return {}
@@ -171,7 +176,7 @@ async def resolve_visit_provenance(
             closure = await db.get(AgentGraphClosure, (inv.root_turn_id, inv.graph_id, inv.revision))
             if closure is not None:
                 closures[(inv.root_turn_id, inv.graph_id, inv.revision)] = closure.definition
-    resolved: dict[tuple[str, int], dict[str, str | int | None]] = {}
+    resolved: dict[tuple[str, int], VisitProvenance] = {}
     for ref, admission, visit in matched:
         raw_def: str | None = None
         if visit.invocation_id:
@@ -191,7 +196,7 @@ async def resolve_visit_provenance(
     return resolved
 
 
-_EMPTY_PROVENANCE: dict[str, str | int | None] = {
+_EMPTY_PROVENANCE: VisitProvenance = {
     "source_turn_id": None,
     "source_step_ordinal": None,
     "source_node_id": None,
@@ -211,8 +216,13 @@ def stamp(value: datetime) -> str:
     return value.replace(tzinfo=value.tzinfo or UTC).astimezone(UTC).isoformat()
 
 
-def tools(events: list[StepEvent], *, terminal: bool, secrets: list[str]) -> tuple[list[ToolProgress], bool]:
+def tools(events: list[StepEvent], *, terminal: bool, secrets: list[str],
+          source_turn_id: str | None = None) -> tuple[list[ToolProgress], bool]:
+    from .source_captures import host_run_id
+
     calls: dict[str, ToolProgress] = {}
+    runs: dict[str, set[str]] = {}
+    names: dict[str, set[str]] = {}
     for event in events:
         if (
             event.kind not in {"tool_call_started", "tool_call_completed", "tool_call_failed"}
@@ -222,12 +232,20 @@ def tools(events: list[StepEvent], *, terminal: bool, secrets: list[str]) -> tup
         item = calls.setdefault(event.tool_call_id, {
             "id": event.tool_call_id, "name": str(redact(event.tool_name, secrets)),
             "status": "running", "created_at": stamp(event.timestamp), "finished_at": None,
+            "source_turn_id": None, "source_step_ordinal": None,
         })
+        runs.setdefault(event.tool_call_id, set()).add(event.run_id)
+        names.setdefault(event.tool_call_id, set()).add(event.tool_name)
         item["status"] = (
             "completed" if event.kind == "tool_call_completed"
             else "failed" if event.kind == "tool_call_failed" else "running"
         )
         item["finished_at"] = None if item["status"] == "running" else stamp(event.timestamp)
+    for call_id, item in calls.items():
+        run_ids = runs[call_id]
+        ref = parse_visit_run_id(next(iter(run_ids))) if len(run_ids) == 1 and len(names[call_id]) == 1 else None
+        if ref and ref[0] == source_turn_id and host_run_id(ref[0], call_id) is None:
+            item["source_turn_id"], item["source_step_ordinal"] = ref
     if terminal:
         for item in calls.values():
             if item["status"] == "running":
@@ -272,7 +290,33 @@ def deterministic_action(capture: dict) -> ToolProgress:
         "status": "completed",
         "created_at": stamp(datetime.fromisoformat(started)),
         "finished_at": stamp(datetime.fromisoformat(finished)),
+        "source_turn_id": None,
+        "source_step_ordinal": None,
     }
+
+
+async def confirm_tool_provenance(database, items: list[ToolProgress]) -> None:
+    """Confirm candidate run references in one bounded database query."""
+    refs = {(item["source_turn_id"], item["source_step_ordinal"]) for item in items
+            if item["source_turn_id"] is not None and item["source_step_ordinal"] is not None}
+    if not refs:
+        return
+    resolved = {}
+    if database is not None:
+        async with database.sessions() as db:
+            rows = await db.execute(
+                select(AgentGraphAdmission.turn_id, AgentGraphAdmission.root_turn_id, AgentGraphVisit.ordinal)
+                .join(AgentGraphVisit, AgentGraphVisit.turn_id == AgentGraphAdmission.root_turn_id)
+                .where(AgentGraphAdmission.turn_id.in_({ref[0] for ref in refs}),
+                       AgentGraphVisit.ordinal.in_({ref[1] for ref in refs}))
+            )
+            resolved = {(turn_id, ordinal): root_id for turn_id, root_id, ordinal in rows}
+    for item in items:
+        ref = (item["source_turn_id"], item["source_step_ordinal"])
+        root_id = resolved.get(ref)
+        item["source_turn_id"] = root_id
+        if root_id is None:
+            item["source_step_ordinal"] = None
 
 
 @dataclass
@@ -360,6 +404,8 @@ class WorkProgress:
             allowed &= await captures.list_authorized_grants(turn, reader, allowed)
         except (HTTPException, PermissionError, ValueError, KeyError, TypeError, InvalidToken):
             return []
+        from .source_captures import host_run_id
+
         return [{
             "id": reference.action_id,
             "name": str(redact(reference.name, secrets)),
@@ -367,6 +413,8 @@ class WorkProgress:
             # The index records the first retained observation, not the call's duration.
             "created_at": stamp(datetime.fromisoformat(saved[reference.action_id])),
             "finished_at": None,
+            "source_turn_id": ref[0] if (ref := parse_visit_run_id(host_run_id(turn.id, reference.action_id))) else None,
+            "source_step_ordinal": ref[1] if ref else None,
         } for reference in candidates if reference.grant_id in allowed and reference.action_id in saved]
 
     async def action(
@@ -404,7 +452,7 @@ class WorkProgress:
         secrets = progress_secrets(self.runtime, source)
         events = [event for event in await self._events(run_id)
                   if event.tool_call_id == call_id]
-        activity, _ = tools(events, terminal=terminal, secrets=secrets)
+        activity, _ = tools(events, terminal=terminal, secrets=secrets, source_turn_id=source.id)
         service = self.runtime.product_connections
         capture = None
         if activity:
@@ -419,8 +467,15 @@ class WorkProgress:
                 raise HTTPException(404, "Action not found.")
             run_id = capture["run_id"]
             item = deterministic_action(capture)
+            from .source_captures import host_run_id
+
+            ref = (parse_visit_run_id(capture["run_id"])
+                   if capture["run_id"] == host_run_id(source.id, action_id) else None)
+            if ref and ref[0] == source.id:
+                item["source_turn_id"], item["source_step_ordinal"] = ref
             if private_tool(item["name"]):
                 raise HTTPException(404, "Action not found.")
+        await confirm_tool_provenance(getattr(self.runtime, "database", None), [item])
         result = {**item, "id": action_id, "input": None, "output": None,
                    "restricted": private_tool(item["name"]), "input_truncated": False, "output_truncated": False}
         fallback = None
@@ -558,7 +613,7 @@ class WorkProgress:
                     events_by_turn[child.id] = events
                     child_tools, clipped = tools(
                         events, terminal=child.status in {"completed", "failed", "stopped", "resumed"},
-                        secrets=progress_secrets(self.runtime, child),
+                        secrets=progress_secrets(self.runtime, child), source_turn_id=child.id,
                     )
                     await self._settle(child_tools, events)
                     activity.extend({**item, "id": f"{child.id}:{item['id']}"} for item in child_tools)
@@ -622,8 +677,9 @@ class WorkProgress:
                 continue
             ref = visit_refs.get(item["id"])
             if ref and ref in resolved:
-                item = {**item, **resolved[ref]}
-            visible.append(item)
+                visible.append({**item, **resolved[ref]})
+            else:
+                visible.append(item)
         return visible, limited or bool(queue)
 
     async def _messages(
@@ -710,7 +766,7 @@ class WorkProgress:
             for record, _, _ in lineage
             if (ref := lineage_visit_ref(record)) is not None
         }
-        resolved_visits: dict[tuple[str, int], dict[str, str | int | None]] = {}
+        resolved_visits: dict[tuple[str, int], VisitProvenance] = {}
         database = getattr(self.runtime, "database", None)
         if child_visit_refs and database is not None:
             async with database.sessions() as db:
@@ -732,6 +788,7 @@ class WorkProgress:
                 public_messages, messages_limited = await self._messages(turn, record, events, secrets)
                 activity, tools_limited = tools(
                     events, terminal=status in {"completed", "failed", "interrupted"}, secrets=secrets,
+                    source_turn_id=turn.id,
                 )
                 await self._settle(activity, events)
             label = labels[record.run_id]
@@ -752,6 +809,7 @@ class WorkProgress:
         root_events = await self._events(turn.id)
         activity, tools_limited = tools(
             root_events, terminal=turn.status in {"completed", "failed", "stopped", "resumed"}, secrets=secrets,
+            source_turn_id=turn.id,
         )
         await self._settle(activity, root_events)
         children = list(await asyncio.gather(*(child(record, depth) for record, _, depth in lineage)))
@@ -766,11 +824,23 @@ class WorkProgress:
                 additions = await self._saved_actions(turn, secrets, reader)
         except (ProductAuthorityBusy, TimeoutError):
             additions = []
+        conflicts = {item["id"] for item in additions} & {
+            event.tool_call_id for event in root_events if event.tool_call_id
+        }
+        for item in activity:
+            if item["id"] in conflicts:
+                item["source_turn_id"] = item["source_step_ordinal"] = None
         saved = [item for item in additions if item["id"] not in listed]
+        for item in saved:
+            if item["id"] in conflicts:
+                item["source_turn_id"] = item["source_step_ordinal"] = None
         if saved:
             activity = sorted([*activity, *saved], key=lambda item: item["created_at"])
             if len(activity) > TOOL_LIMIT:
                 activity, tools_limited = activity[-TOOL_LIMIT:], True
+        await confirm_tool_provenance(database, [
+            *activity, *(tool for agent in children + delegated for tool in agent["tools"]),
+        ])
         return {
             "messages": messages, "tools": activity, "subagents": children + delegated,
             "tools_limited": tools_limited, "subagents_limited": limited or delegated_limited,

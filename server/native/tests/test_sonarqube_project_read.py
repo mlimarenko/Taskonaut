@@ -196,6 +196,7 @@ class ReadTests(SonarTest):
         self.assertEqual(result["project"], {"key": "taskonaut", "name": "Taskonaut", "qualifier": "TRK"})
         self.assertEqual(result["branch"], {"name": None, "scope": "default"})
         self.assertEqual(result["quality_gate"], {"metric": "alert_status", "status": "OK"})
+        self.assertNotIn("analysis", result)
         self.assertEqual(result["measures"], [
             {"metric": "bugs", "value": "3"}, {"metric": "coverage", "value": "81.5"},
         ])
@@ -321,10 +322,10 @@ class ReadTests(SonarTest):
         self.assertFalse(any(ALL_TOOLS[name].reconciliation for name in reads))
 
 
-class FindingsTests(SonarTest):
-    """Read-only findings bound to one exact project, branch and analyzed revision."""
+class AnalyzedReadTests(SonarTest):
+    """Read-only results bound to one exact project, branch and analysis."""
 
-    def route(self, *, component=None, branches=None, analyses=(), pages=(), requests=None):
+    def route(self, *, component=None, branches=None, analyses=(), pages=(), gate=None, requests=None):
         analysis_queue, page_queue = list(analyses), list(pages)
 
         def respond(request):
@@ -343,12 +344,72 @@ class FindingsTests(SonarTest):
                 if not page_queue:
                     raise AssertionError("unexpected finding read")
                 return httpx.Response(200, json=page_queue.pop(0))
+            if path == "/api/qualitygates/project_status" and gate is not None:
+                return httpx.Response(200, json=gate)
             raise AssertionError(path)
 
         return self.transport(respond)
 
     def arguments(self, **overrides):
         return {"project_key": "taskonaut", "branch": "release/1.0", "revision": SHA, **overrides}
+
+    async def test_exact_gate_reads_the_pinned_analysis_without_branch_measures(self):
+        for is_main in (False, True):
+            with self.subTest(is_main=is_main):
+                requests = []
+                gate = {"projectStatus": {"status": "ERROR", "conditions": [{"metricKey": "coverage"}]}}
+                with self.route(branches=branch_inventory(is_main=is_main),
+                                analyses=[analysis_body(branch=None)], gate=gate, requests=requests):
+                    result = await adapter_call(self.adapter(), "sonarqube_project_status", self.arguments())
+
+                self.assertEqual([(r.method, r.url.path) for r in requests], [
+                    ("GET", "/api/components/show"),
+                    ("GET", "/api/project_branches/list"),
+                    ("GET", "/api/project_analyses/search"),
+                    ("GET", "/api/qualitygates/project_status"),
+                ])
+                analysis_params = {"project": "taskonaut", "ps": "1", "p": "1"}
+                if not is_main:
+                    analysis_params["branch"] = "release/1.0"
+                self.assertEqual(dict(requests[2].url.params), analysis_params)
+                self.assertEqual(dict(requests[3].url.params), {"analysisId": "AYanalysis1"})
+                self.assertEqual(result["branch"], {"name": "release/1.0", "scope": "main" if is_main else "branch"})
+                self.assertEqual(result["analysis"], {"key": "AYanalysis1", "revision": SHA, "required_revision": SHA})
+                self.assertEqual(result["quality_gate"], {"metric": "alert_status", "status": "ERROR"})
+                self.assertEqual(result["measures"], [])
+                self.assertEqual(result["missing_measures"], [])
+                self.assertNotIn("conditions", result["quality_gate"])
+                _, metadata = source_capture("sonarqube_project_status", result)
+                self.assertEqual(metadata["source_revision"], SHA)
+                self.assertEqual(metadata["observed_scope"]["analysis_key"], "AYanalysis1")
+
+    async def test_exact_gate_does_not_read_through_an_unconfirmed_analysis(self):
+        for analysis, code in (
+            (analysis_body(revision=OTHER_SHA), "source_changed"),
+            (analysis_body(revision=None), "source_revision_unavailable"),
+            (analysis_body(revision="truncated"), "source_revision_unavailable"),
+            (analysis_body(total=0), "source_revision_unavailable"),
+            (analysis_body(branch="other"), "invalid_context_identity"),
+        ):
+            with self.subTest(analysis=analysis), self.route(analyses=[analysis]):
+                with self.assertRaises(ConnectorError) as caught:
+                    await adapter_call(self.adapter(), "sonarqube_project_status", self.arguments())
+                self.assertEqual(caught.exception.code, code)
+
+    async def test_exact_gate_refuses_an_absent_or_unrecognized_status(self):
+        for gate in ({}, {"projectStatus": {"status": "NONE"}}, {"projectStatus": {"status": []}}):
+            with self.subTest(gate=gate), self.route(analyses=[analysis_body()], gate=gate):
+                with self.assertRaises(ConnectorError):
+                    await adapter_call(self.adapter(), "sonarqube_project_status", self.arguments())
+
+    async def test_gate_revision_requires_a_full_sha_and_an_explicit_branch(self):
+        for arguments in (
+            {"project_key": "taskonaut", "revision": SHA},
+            self.arguments(revision="truncated"),
+        ):
+            with self.subTest(arguments=arguments), self.route():
+                with self.assertRaises(ValidationError):
+                    await adapter_call(self.adapter(), "sonarqube_project_status", arguments)
 
     async def test_open_findings_are_pinned_to_the_required_revision(self):
         requests = []
@@ -402,6 +463,7 @@ class FindingsTests(SonarTest):
         self.assertEqual(metadata["observed_scope"], {
             "key": "taskonaut", "name": "Taskonaut", "qualifier": "TRK",
             "branch": "release/1.0", "branch_scope": "branch", "analysis_key": "AYanalysis1",
+            "issue_statuses": ["OPEN", "CONFIRMED", "REOPENED"],
         })
         self.assertEqual(metadata["source_coordinates"]["link"], result["source"]["link"])
 
@@ -602,10 +664,17 @@ class FindingsTests(SonarTest):
         })
         self.assertEqual([finding["key"] for finding in result["findings"]], ["AYissue1"])
         self.assertEqual(result["findings"][0]["type"], "CODE_SMELL")
+        _, metadata = source_capture("sonarqube_project_findings", result)
+        self.assertEqual(metadata["observed_scope"]["issue_key"], "AYissue1")
+        self.assertEqual(metadata["observed_scope"]["issue_statuses"], ["OPEN", "CONFIRMED", "REOPENED"])
+        self.assertEqual(metadata["source_completeness"], "complete")
+        self.assertEqual(metadata["source_revision"], SHA)
+        self.assertEqual(result["source"]["link"], result["findings"][0]["link"])
+        self.assertEqual(metadata["source_coordinates"]["link"], result["source"]["link"])
         self.assertEqual(result["coverage"], {
             "total": 1, "returned": 1, "page": 1, "page_size": 50, "has_more": False,
             "complete": True, "clean": False, "issue_key": "AYissue1",
-            "scope": "unresolved issues (OPEN, CONFIRMED, REOPENED) on the verified analysis",
+            "scope": "unresolved issue lookup by exact key (OPEN, CONFIRMED, REOPENED) on the verified analysis",
         })
         self.assertIsNone(result["next_arguments"])
 
@@ -623,22 +692,27 @@ class FindingsTests(SonarTest):
         self.assertEqual(result["coverage"], {
             "total": 0, "returned": 0, "page": 1, "page_size": 50, "has_more": False,
             "complete": True, "clean": False, "issue_key": "AYmissing",
-            "scope": "unresolved issues (OPEN, CONFIRMED, REOPENED) on the verified analysis",
+            "scope": "unresolved issue lookup by exact key (OPEN, CONFIRMED, REOPENED) on the verified analysis",
         })
+        _, metadata = source_capture("sonarqube_project_findings", result)
+        self.assertEqual(metadata["observed_scope"]["issue_key"], "AYmissing")
+        self.assertEqual(metadata["source_coordinates"]["link"],
+                         "https://sonar.example.test/project/issues?id=taskonaut&issues=AYmissing&branch=release%2F1.0")
         self.assertIsNone(result["next_arguments"])
 
-    async def test_a_foreign_or_extra_issue_refuses_an_exact_read(self):
-        for rows in (
-            [issue_row(1, key="AYissue2")],
-            [issue_row(1, key="AYissue1"), issue_row(2, key="AYissue2")],
+    async def test_an_exact_read_refuses_a_foreign_issue_or_a_total_above_one(self):
+        for rows, total, size in (
+            ([issue_row(1, key="AYissue2")], 1, 50),
+            ([issue_row(1, key="AYissue1"), issue_row(2, key="AYissue2")], 2, 50),
+            ([issue_row(1, key="AYissue1")], 2, 1),
         ):
-            with (self.subTest(keys=[row["key"] for row in rows]),
-                  self.route(analyses=[analysis_body(), analysis_body()],
-                             pages=[finding_page(rows, total=len(rows))]),
-                  self.assertRaises(ConnectorError) as caught):
-                await adapter_call(self.adapter(), "sonarqube_project_findings",
-                                   self.arguments(issue_key="AYissue1"))
-            self.assertEqual(caught.exception.code, "invalid_context_identity")
+            with self.subTest(keys=[row["key"] for row in rows], total=total, size=size):
+                with (self.route(analyses=[analysis_body(), analysis_body()],
+                                 pages=[finding_page(rows, total=total, size=size)]),
+                      self.assertRaises(ConnectorError) as caught):
+                    await adapter_call(self.adapter(), "sonarqube_project_findings",
+                                       self.arguments(issue_key="AYissue1", page_size=size))
+                self.assertEqual(caught.exception.code, "invalid_context_identity")
 
     async def test_an_exact_issue_read_still_refuses_a_changed_analysis(self):
         with (self.route(analyses=[analysis_body(), analysis_body(key="AYanalysis2")],

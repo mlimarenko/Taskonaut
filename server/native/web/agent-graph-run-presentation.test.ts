@@ -1,15 +1,26 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { GraphRunStatus, GraphStep } from "./generated/api"
-import { formatDuration, currentRunStep, nextRunAction, nodeVisitSelection, parentVisitHref, readableStepLabel, stepAction } from "./agent-graph-run-presentation.ts"
+import { formatDuration, currentRunStep, inputSources, nextRunAction, nodeVisitSelection, outputPages, parentVisitHref, readableStepLabel, stepAction } from "./agent-graph-run-presentation.ts"
 import { formatNumber, setLocale } from "./i18n.ts"
 
+test("output pages retain Unicode and reach the end without exceeding the preview limit", () => {
+  const json = JSON.stringify({ result: "a".repeat(19984) + "😀" + "я".repeat(30000) + "QA-END" }, null, 2)
+  const pages = outputPages(json)
+  assert.equal(pages.length, 3)
+  assert.equal(pages.join(""), json)
+  assert.ok(pages.every(page => page.length <= 20000 && !/[\uD800-\uDBFF]$/.test(page)))
+  assert.ok(pages.at(-1)?.includes("QA-END"))
+  assert.deepEqual(outputPages("a".repeat(19999) + "😀"), ["a".repeat(19999), "😀"])
+  assert.equal(outputPages("a".repeat(19998) + "😀").length, 1)
+})
+
 function step(ordinal: number, startedAt: string, updatedAt: string | null = null): GraphStep {
-  return { ordinal, started_at: startedAt, updated_at: updatedAt } as unknown as GraphStep
+  return { ordinal, started_at: startedAt, updated_at: updatedAt, outcome: null } as unknown as GraphStep
 }
 
 function run(overrides: Partial<GraphRunStatus>): GraphRunStatus {
-  return { state: "active", visit: 0, result: null, ...overrides } as unknown as GraphRunStatus
+  return { state: "active", visit: 0, active_visits: overrides.visit ? [overrides.visit] : [], result: null, ...overrides } as unknown as GraphRunStatus
 }
 
 test("the current step requires the recorded visit and node, never an earlier visit", () => {
@@ -18,6 +29,22 @@ test("the current step requires the recorded visit and node, never an earlier vi
   assert.equal(currentRunStep(run({ visit: 2, node_id: "current" }), [previous, current]), current)
   assert.equal(currentRunStep(run({ visit: 2, node_id: "current" }), [previous]), undefined)
   assert.equal(currentRunStep(run({ visit: 2, node_id: "different" }), [previous, current]), undefined)
+  assert.equal(currentRunStep(run({ visit: 2, node_id: "current", active_visits: [] }), [current]), undefined)
+  assert.equal(currentRunStep(run({ visit: 2, node_id: "current" }), [{ ...current, outcome: "done" }]), undefined)
+  assert.deepEqual(nextRunAction(run({ visit: 1, node_id: "previous" }), [previous, { ...current, outcome: "done" }]),
+    { kind: "current", ordinal: 1 })
+})
+
+test("step inputs follow recorded transitions, not a similarly named parallel or delegated visit", () => {
+  const first = { ...step(1, ""), node_id: "read", next_visit: 2, output_data: { value: 1 } }
+  const second = { ...first, ordinal: 2, next_visit: 5, output_data: { value: 2 } }
+  const parallel = { ...first, ordinal: 3, next_visit: null }
+  const nested = { ...first, ordinal: 4, delegated: true, next_visit: 5 }
+  const last = { ...step(5, ""), node_id: "finish" }
+  const visits = [first, second, parallel, nested, last]
+  assert.equal(inputSources(visits, last).get("read"), second)
+  assert.equal(inputSources(visits, nested).size, 0)
+  assert.equal(inputSources([first, parallel, last], last).size, 0)
 })
 
 test("an active run opens its current visit, then the latest recorded visit", () => {
@@ -108,6 +135,7 @@ test("nodeVisitSelection distinguishes unvisited, single visit, and repeated vis
 
 test("parentVisitHref deep-links to recorded parent visit and falls back cleanly", () => {
   assert.equal(parentVisitHref("parent-sess", "turn-1", 3), "?step=turn-1.3#parent-sess")
+  assert.equal(parentVisitHref("parent-sess", "turn-1", 3, "?view=details&step=child.1"), "?view=details&step=turn-1.3#parent-sess")
   assert.equal(parentVisitHref("parent-sess", null, null), "#parent-sess")
   assert.equal(parentVisitHref("parent-sess", "turn-1", 0), "#parent-sess")
 })

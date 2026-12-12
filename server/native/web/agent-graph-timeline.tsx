@@ -1,11 +1,11 @@
 import React from "react"
-import { Button } from "@piping-space/ui"
-import type { GraphStep, TurnWorkProgress } from "./generated/api"
+import { Button } from "@/components/ui"
+import type { GraphStep } from "./generated/api"
 import { formatDate, formatNumber, useI18n } from "./i18n"
 import { formatDuration } from "./agent-graph-run-presentation"
 import {
   buildRunTimeline, timelinePoint, timelinePosition, type ProductRunWindow, type RunTimeline,
-  type TimelineAttempt, type TimelineOperation, type TimelineVisit,
+  type RunWork, type TimelineAttempt, type TimelineOperation, type TimelineVisit,
 } from "./agent-graph-timeline-model"
 import { toolLabel } from "./tool-labels"
 
@@ -110,6 +110,7 @@ function VisitRow({ visit, timeline, label, selected, onSelect }: {
   const { t } = useI18n()
   const startPoint = timelinePoint(visit.start, timeline.domainStart, timeline.domainEnd)
   const observationPoint = timelinePoint(visit.observedAt, timeline.domainStart, timeline.domainEnd)
+  const interval = intervalStyle(timeline, visit.start, visit.end)
   return <li className="agent-graph-timeline-visit" data-ordinal={visit.ordinal}
     data-observed-at={visit.observedAt === null ? undefined : new Date(visit.observedAt).toISOString()}>
     <Button type="button" variant={selected ? "secondary" : "ghost"} className="agent-graph-timeline-row"
@@ -120,10 +121,11 @@ function VisitRow({ visit, timeline, label, selected, onSelect }: {
         {visit.nodeVisitCount > 1 && <span className="agent-graph-timeline-repeat">
           {t("graphRun.timelineVisitOf", { index: formatNumber(visit.nodeVisitIndex), count: formatNumber(visit.nodeVisitCount) })}
         </span>}
-        <span className="agent-graph-timeline-span is-unknown">{t("graphRun.timelineEndUnknown")}</span>
+        <span className="agent-graph-timeline-span">{visit.inconsistent ? t("graphRun.timelineEndBeforeStart") : spanText(t, visit.start, visit.end)}</span>
       </span>
       <span className="agent-graph-timeline-track" aria-hidden="true">
-        {startPoint !== null && <span className="agent-graph-timeline-point is-start" style={{ left: `${startPoint}%` }} />}
+        {interval ? <span className="agent-graph-timeline-bar" style={interval} />
+          : startPoint !== null && <span className="agent-graph-timeline-point is-start" style={{ left: `${startPoint}%` }} />}
         {observationPoint !== null && <span className="agent-graph-timeline-point is-observation" style={{ left: `${observationPoint}%` }} />}
       </span>
       {visit.observedAt !== null && <span className="agent-graph-timeline-observation">
@@ -132,15 +134,15 @@ function VisitRow({ visit, timeline, label, selected, onSelect }: {
     </Button>
     {(visit.attempts.length > 0 || visit.operations.length > 0) && <ul className="agent-graph-timeline-intervals">
       {visit.attempts.map(attempt => <ModelInterval key={attempt.id} attempt={attempt} timeline={timeline} />)}
-      {visit.operations.map(operation => <OperationInterval key={operation.id} operation={operation}
-        timeline={timeline} label={operation.name} />)}
+      {visit.operations.map(operation => <OperationInterval key={`${operation.turnId}:${operation.kind}:${operation.id}`} operation={operation}
+        timeline={timeline} label={operation.kind === "tool" ? toolLabel(operation.name) : operation.name} />)}
     </ul>}
   </li>
 }
 
 export function AgentGraphTimeline({ steps, work, turnId, runWindow, open, selectedOrdinal, labelFor, onSelect }: {
   steps: readonly GraphStep[]
-  work?: TurnWorkProgress
+  work?: RunWork
   turnId: string
   runWindow: ProductRunWindow
   open: boolean
@@ -174,7 +176,7 @@ export function AgentGraphTimeline({ steps, work, turnId, runWindow, open, selec
       <time dateTime={new Date(middle).toISOString()}>{clockText(t, middle)}</time>
       <span>{rightLabel}</span>
     </div>}
-    {(work?.tools_limited || work?.subagents_limited || steps.some(step => step.attempts_limited))
+    {(work?.some(({ data }) => data.tools_limited || data.subagents_limited) || steps.some(step => step.attempts_limited))
       && <p className="muted">{t("graphRun.timelinePartial")}</p>}
     {timeline.visits.length === 0
       ? <p className="muted">{t("graphRun.timelineNoVisits")}</p>
@@ -185,7 +187,7 @@ export function AgentGraphTimeline({ steps, work, turnId, runWindow, open, selec
       <h5>{t("graphRun.timelineUnlinked")}</h5>
       <p className="muted">{t("graphRun.timelineUnlinkedNote")}</p>
       <ul className="agent-graph-timeline-intervals">
-        {timeline.unlinked.map(operation => <OperationInterval key={`${operation.kind}:${operation.id}`}
+        {timeline.unlinked.map(operation => <OperationInterval key={`${operation.turnId}:${operation.kind}:${operation.id}`}
           operation={operation} timeline={timeline}
           label={operation.kind === "tool" ? toolLabel(operation.name) : operation.name} />)}
       </ul>

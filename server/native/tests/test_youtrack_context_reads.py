@@ -29,8 +29,10 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
                                      guard=lambda *_args, **_kwargs: None)
         self.adapter = YouTrack(connectors)
         self.calls = []
+        self.comments = []
         self.foreign = False
         self.drift = False
+        self.rename_after = None
         self.root_reads = 0
         original = httpx.AsyncClient
 
@@ -46,11 +48,15 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
             skip = int(request.url.params.get('$skip', 0))
             if path == 'issues/ABC-2' or path == 'issues/1-2':
                 self.root_reads += 1
-                return httpx.Response(200, json=issue('1-2', updated=11 if self.drift and self.root_reads > 1 else 10))
+                row = issue('1-2', updated=11 if self.drift and self.root_reads > 1 else 10)
+                if self.rename_after is not None and self.root_reads > self.rename_after:
+                    row['idReadable'] = 'ABC-4'
+                return httpx.Response(200, json=row)
             if path == 'issues/1-3':
                 return httpx.Response(200, json=issue('1-3'))
             if path == 'issues/1-2/comments':
-                return httpx.Response(200, json=[])
+                limit = int(request.url.params['$top'])
+                return httpx.Response(200, json=self.comments[skip:skip + limit])
             if path == 'issues/1-2/links':
                 return httpx.Response(200, json=[] if skip else [{'id': '9-1', 'direction': 'OUTWARD',
                                                                   'linkType': {'id': '7-1', 'name': 'relates'}}])
@@ -68,6 +74,10 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
                                                                 'link_depth': 1, 'page_size': 5})
         validate_json_value(result)
         self.assertTrue(result['complete'])
+        self.assertEqual(result['issue_revision'], {
+            'id': '1-2', 'idReadable': 'ABC-2', 'project_id': '0-1', 'updated': 10,
+        })
+        self.assertTrue(result['issue']['description'].startswith('Body '))
         self.assertEqual(result['issue']['customFields'][0]['name'], 'Owner')
         self.assertEqual(result['links'][0]['issue']['id'], '1-3')
         self.assertNotIn('synthetic-secret', str(result))
@@ -75,16 +85,63 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item[1]['$skip'] for item in subresource], ['0', '1'])
         self.assertEqual([item[1]['$top'] for item in subresource], ['5', '5'])
 
+    async def test_returned_comment_continuation_does_not_read_links_or_custom_fields_again(self):
+        self.comments = [{'id': '4-1', 'text': 'First'}, {'id': '4-2', 'text': 'Second'}]
+        result = await adapter_call(self.adapter, 'youtrack_issue_read', {
+            'issue_id': 'ABC-2', 'custom_fields': ['Owner'], 'link_depth': 1, 'page_size': 1,
+        })
+        self.assertEqual([row['id'] for row in result['comments']], ['4-1'])
+        self.assertEqual(result['issue']['customFields'][0]['name'], 'Owner')
+        self.assertEqual(result['links'][0]['issue']['id'], '1-3')
+        self.assertFalse(result['complete'])
+        self.assertTrue(any('/links/' in path for path, _ in self.calls))
+
+        for offset, comments, done in ((1, ['4-2'], False), (2, [], True)):
+            self.calls.clear()
+            result = await adapter_call(self.adapter, 'youtrack_issue_read', result['next_arguments'])
+            self.assertEqual([row['id'] for row in result['comments']], comments)
+            self.assertEqual([path for path, _ in self.calls], [
+                'issues/ABC-2', 'issues/1-2/comments', 'issues/1-2',
+            ])
+            self.assertEqual(self.calls[1][1]['$skip'], str(offset))
+            self.assertEqual(self.calls[1][1]['$top'], '1')
+            self.assertNotIn('customFields', self.calls[0][1]['fields'])
+            self.assertNotIn('customFields', result['issue'])
+            self.assertEqual(result['links'], [])
+            self.assertIs(result['complete'], done)
+        self.assertIsNone(result['next_arguments'])
+
     async def test_revision_change_and_page_limit_are_incomplete(self):
         self.drift = True
         result = await adapter_call(self.adapter, 'youtrack_issue_read', {'issue_id': 'ABC-2', 'link_depth': 1})
         self.assertFalse(result['complete'])
         self.assertEqual(result['link_gap'], 'source_changed')
+        self.assertIsNone(result['issue_revision'])
         self.drift = False
         self.root_reads = 0
         result = await adapter_call(self.adapter, 'youtrack_issue_read', {'issue_id': 'ABC-2', 'link_depth': 1, 'link_pages': 1})
         self.assertFalse(result['complete'])
         self.assertEqual(result['link_gap'], 'limit_pages')
+        self.assertEqual(result['issue_revision']['updated'], 10)
+
+    async def test_issue_revision_is_not_confirmed_if_readable_identity_changes_during_read(self):
+        self.rename_after = 1
+        result = await adapter_call(self.adapter, 'youtrack_issue_read', {'issue_id': 'ABC-2'})
+        self.assertEqual(result['issue']['idReadable'], 'ABC-2')
+        self.assertTrue(result['source_changed'])
+        self.assertFalse(result['complete'])
+        self.assertIsNone(result['issue_revision'])
+
+    async def test_comment_pages_report_distinct_receipts_after_a_revision_change_between_reads(self):
+        self.comments = [{'id': '4-1', 'text': 'First'}]
+        first = await adapter_call(self.adapter, 'youtrack_issue_read', {'issue_id': 'ABC-2'})
+        self.drift = True
+        last = await adapter_call(self.adapter, 'youtrack_issue_read', first['next_arguments'])
+        self.assertFalse(first['source_changed'])
+        self.assertFalse(last['source_changed'])
+        self.assertTrue(last['complete'])
+        self.assertEqual(first['issue_revision']['updated'], 10)
+        self.assertEqual(last['issue_revision'], first['issue_revision'] | {'updated': 11})
 
     async def test_missing_requested_field_does_not_claim_completeness(self):
         result = await adapter_call(self.adapter, 'youtrack_issue_read', {'issue_id': 'ABC-2', 'custom_fields': ['Unknown']})
@@ -128,6 +185,7 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
             'limits': limits, 'native_input_bytes': 100000})
 
     async def test_collector_returns_typed_actual_scoped_observation(self):
+        self.comments = [{'id': '4-1', 'text': 'First'}]
         authorize = AsyncMock(return_value=True)
         value = await self.adapter.collect_context(self.collection_requirements(), instance_id=INSTANCE, authorize_read=authorize)
         self.assertEqual(len(value.observations), 1)
@@ -137,6 +195,12 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observation.observed[0].parent_id, '0-1')
         self.assertEqual(observation.body['issue']['customFields'][0]['name'], 'Owner')
         self.assertEqual(observation.body['links'][0]['issue']['id'], '1-3')
+        self.assertEqual([row['id'] for row in observation.body['comments']], ['4-1'])
+        self.assertIsNone(observation.body['next_arguments'])
+        self.assertEqual([params['$skip'] for path, params in self.calls if path == 'issues/1-2/comments'],
+                         ['0', '1'])
+        self.assertEqual([params['$skip'] for path, params in self.calls if path == 'issues/1-2/links'],
+                         ['0', '1'])
         self.assertNotIn('synthetic-secret', value.model_dump_json())
         self.assertEqual(value.usage.requests, len(self.calls))
         self.assertGreater(value.usage.wire_bytes, 0)
@@ -186,6 +250,25 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(value.observations[0].coverage.state, 'partial')
         self.assertEqual(value.observations[0].gaps[0].reason, 'source_changed')
         self.assertFalse(value.observations[0].body['complete'])
+
+    async def test_collector_refuses_readable_identity_drift_between_pages(self):
+        self.comments = [{'id': '4-1', 'text': 'First'}]
+        self.rename_after = 2
+        request = self.collection_requirements().model_dump(mode='json')
+        request['facets'][0]['arguments'].update(issue_id='1-2', link_depth=0)
+        value = await self.adapter.collect_context(
+            ContextRequirements.model_validate(request),
+            instance_id=INSTANCE,
+            authorize_read=AsyncMock(return_value=True),
+        )
+        observation = value.observations[0]
+        self.assertEqual(observation.coverage.state, 'partial')
+        self.assertEqual(observation.gaps[0].reason, 'source_changed')
+        self.assertTrue(observation.body['source_changed'])
+        self.assertFalse(observation.body['complete'])
+        self.assertEqual(observation.body['issue_revision']['idReadable'], 'ABC-2')
+        self.assertEqual([params['$skip'] for path, params in self.calls if path == 'issues/1-2/comments'],
+                         ['0', '1'])
 
     async def test_collector_oversized_wire_stops_next_facet(self):
         value = self.collection_requirements().model_dump(mode='json')

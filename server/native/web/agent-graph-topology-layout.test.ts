@@ -83,6 +83,29 @@ test("cycles and branches settle once, with no repeated step", () => {
   assert.ok(!overlaps(first, "a", "b"))
 })
 
+test("selection distinguishes both ends of a route without moving the graph", () => {
+  const graph = {
+    nodes: ["entry", "check", "retry", "done"].map(node),
+    edges: [
+      outcome("entry", "check", "one"), outcome("entry", "check", "two"),
+      edge("check", "retry"), edge("retry", "check"), edge("check", "check"),
+      edge("check", null), edge("retry", "done"), edge("done", null),
+    ],
+    entry: "entry", available: 680, endLabel: "End",
+  }
+  const unselected = planGraphTopology(graph)
+  assert.ok(unselected.routes.every(route => !route.direction))
+  const check = planGraphTopology({ ...graph, selected: "check" })
+  assert.deepEqual(check.routes.map(route => route.path), unselected.routes.map(route => route.path))
+  assert.deepEqual(check.routes.map(route => [route.source, route.target, route.direction]), [
+    ["entry", "check", "incoming"], ["check", "retry", "outgoing"], ["retry", "check", "incoming"],
+    ["check", "check", "self"], ["check", null, "outgoing"], ["retry", "done", undefined], ["done", null, undefined],
+  ])
+  const retry = planGraphTopology({ ...graph, selected: "retry" })
+  assert.deepEqual(retry.routes.map(route => route.direction),
+    [undefined, "incoming", "outgoing", undefined, undefined, "outgoing", undefined])
+})
+
 test("duplicate identifiers render once and keep the first stored position", () => {
   const layout = layoutGraphTopology([node("entry"), node("step"), node("step")], [edge("entry", "step")], "entry", 720)
   assert.deepEqual(layout.order, ["entry", "step"])

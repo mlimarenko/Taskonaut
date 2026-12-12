@@ -156,13 +156,22 @@ class Runtime:
 
     async def visible_model_routes(self, role: str) -> list[InferenceRoute]:
         """Only offer models registered by this runtime and still visible to its gateway key."""
+        listed = None
         if self._catalog_unavailable:
-            raise GatewayCatalogError("This runtime could not provision its model catalog.")
+            # Only split roles without a local Temporal worker can finish registration late.
+            if self.product_config is None or self.product_config.role not in {"api", "coordinator"}:
+                raise GatewayCatalogError("This runtime could not provision its model catalog.")
+            listed = await self._gateway_model_ids()
+            # Another request may have finished registration during the gateway read.
+            if self._catalog_unavailable:
+                self.settings.provision_models(listed)
+                self.models.update(inference_models(self.settings))
+                self._catalog_unavailable = False
         routes = [self.settings.route_for(alias) for alias in self.settings.models]
         authorized = [route for route in routes if role in route.roles]
         if self._catalog_injected or not authorized:
             return authorized
-        current = set(await self._gateway_model_ids())
+        current = set(listed if listed is not None else await self._gateway_model_ids())
         return [route for route in authorized if route.model in current]
 
     async def start(
@@ -190,13 +199,7 @@ class Runtime:
                 from .product_drain import require_bootstrap_receipt
                 await require_bootstrap_receipt(self.database.sessions)
             if self.product_inference is not None:
-                await self.product_inference.start(
-                    # The service itself knows whether this process owns model
-                    # dispatch. Let the owning process run receipt and
-                    # stale-dispatch recovery; remote roles return before
-                    # starting the loop. Role labels are not a reliable gate.
-                    recovery=True,
-                )
+                await self.product_inference.start()
             self._catalog_injected = models is not None
             self._catalog_unavailable = False
             if models is None:

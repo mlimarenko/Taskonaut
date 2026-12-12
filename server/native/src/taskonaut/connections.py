@@ -6,7 +6,9 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, assert_never
 
 from app.connectors import CONTEXT_OPERATIONS, SCOPED_ADAPTERS
-from pydantic import BaseModel, ValidationError
+from app.ironrag import PROVIDER_METERED
+from app.mcp_tools import MCP_OPERATIONS, is_catalog_request
+from pydantic import MISSING, BaseModel, ValidationError
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import Toolset, durable_operation
 from pydantic_ai.exceptions import ApprovalRequired, ToolFailed
@@ -27,6 +29,7 @@ from .security import Security
 if TYPE_CHECKING:
     from app.capabilities import CapabilityDescriptor
 
+    from .agent_graph_contracts import GraphNode
     from .product_connections import ProductConnections
 
 SERVICES: dict[
@@ -35,20 +38,7 @@ SERVICES: dict[
     "github": GitHub, "linear": Linear, "notion": Notion, "slack": Slack,
 }
 PRODUCT_ONLY_SERVICES = frozenset(SCOPED_ADAPTERS)
-
-# ``piping`` owns one MCP conversation and stays directly callable. Every other
-# selected connection reveals its operations only through ``search_tools``.
-DIRECT_CONNECTION_KIND = "piping"
-
-
-def connection_is_deferred(kind: str) -> bool:
-    """One owner for whether a selected connection's tools need discovery."""
-    return kind != DIRECT_CONNECTION_KIND
-
-
-def mount_connection_toolset(toolset: AbstractToolset[RunScope], kind: str) -> AbstractToolset[RunScope]:
-    """Mount one selected connection where its runtime actually exposes it."""
-    return toolset.defer_loading() if connection_is_deferred(kind) else toolset
+PINNED_CONNECTOR_OPERATIONS = PROVIDER_METERED.union(MCP_OPERATIONS.values())
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,19 +98,56 @@ def resolve_scoped_name(scope: RunScope, name: str) -> tuple[SelectedConnection,
     return None
 
 
-def admitted_catalog_operation(
-    connection: SelectedConnection, operation: str, *, reads_only: bool = False,
-) -> CapabilityDescriptor | None:
-    """Return the descriptor when this selected account may expose the operation."""
+def _catalog_operation(operation: str) -> CapabilityDescriptor | None:
     from app.capabilities import descriptor_for
 
     from .remediation_admission import requires_host_only
 
     if operation in CONTEXT_OPERATIONS or requires_host_only(operation):
-        # Host-only operations do not belong to an agent node's executable catalog.
         return None
     descriptor = descriptor_for(operation)
-    if descriptor is None or descriptor.operation != operation:
+    return descriptor if descriptor and descriptor.operation == operation else None
+
+
+def agent_connector_operation(operation: str) -> CapabilityDescriptor | None:
+    """Canonical operations executable by an explicitly bound agent tool."""
+    from .connector_effects import OPERATIONS
+
+    descriptor = _catalog_operation(operation)
+    if descriptor is None or (descriptor.write and operation not in OPERATIONS):
+        return None
+    if descriptor.remote_inference and (
+        descriptor.inference_classification != "inference" or operation not in PROVIDER_METERED
+    ):
+        return None
+    return descriptor
+
+
+def explicit_connector_selection(
+    node: GraphNode, grant_id: str, operation: str, args: dict[str, Any],
+) -> frozenset[str] | None:
+    """Check the active node, not the union of grants retained by the run."""
+    from .agent_graph_contracts import AgentNode
+
+    if isinstance(node, AgentNode):
+        for ref in node.tools:
+            if ref.kind != "connector" or ref.operation != operation or ref.grant_id != grant_id:
+                continue
+            if ref.mcp_tools is MISSING:
+                return None
+            allowed = frozenset(ref.mcp_tools)
+            if not is_catalog_request(args) and args.get("name") not in allowed:
+                raise PermissionError("This MCP tool is not selected for the active step.")
+            return allowed
+    raise PermissionError("The active step must select this connection and operation explicitly.")
+
+
+def admitted_catalog_operation(
+    connection: SelectedConnection, operation: str, *, reads_only: bool = False,
+) -> CapabilityDescriptor | None:
+    """Return the descriptor when this selected account may expose the operation."""
+    descriptor = _catalog_operation(operation)
+    if descriptor is None:
         return None
     if not connection.policy.permits_connector(descriptor, kind=connection.grant.kind,
                                               read_only=reads_only or connection.grant.read_only):
@@ -246,15 +273,27 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
                 for tool in definitions
             ]
 
+        def allowed(_ctx: RunContext[RunScope], tool: ToolDefinition) -> bool:
+            # Product policy uses canonical names, not the SDK's local suffix
+            # (e.g. "mcp" on two different providers).
+            if policy.product is not None:
+                binding = (tool.metadata or {}).get("taskonaut_connection")
+                return (isinstance(binding, dict) and binding.get("grant_id") == grant.id
+                        and isinstance(binding.get("operation"), str) and policy.allows(binding["operation"]))
+            return policy.allows(tool.name)
+
         toolset = (
-            native.filtered(lambda _ctx, tool: policy.allows(tool.name))
+            native.filtered(allowed)
             .prepared(prepare_approval)
             .approval_required(lambda _ctx, tool, _args: policy.needs_approval(approval_requirement(tool)))
             .prefixed(connection.prefix)
         )
-        # The MCP tool owns a multi-request JSON-RPC conversation; the deferred
-        # search wrapper is unnecessary and obscures its single logical call.
-        return mount_connection_toolset(toolset, connection.grant.kind)
+        # A token grant already has its own discovery via tools/list. A library
+        # grant of the same provider still uses the deferred typed operations.
+        mcp = MCP_OPERATIONS.get(grant.kind)
+        if mcp and admitted_catalog_operation(connection, mcp) is not None:
+            return toolset
+        return toolset.defer_loading()
 
     def github(
         ctx: RunContext[RunScope], connections: tuple[SelectedConnection, ...], operation: str | None,
@@ -270,12 +309,12 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
         if operation == "checkout":
             if not checkout_grants:
                 return CombinedToolset([])
-            return mount_connection_toolset(checkout_toolset(product, ctx.deps, checkout_grants), "github")
-        routed = mount_connection_toolset(RoutedGitHubToolset(product, ctx.deps, grants, operation), "github")
+            return checkout_toolset(product, ctx.deps, checkout_grants).defer_loading()
+        routed = RoutedGitHubToolset(product, ctx.deps, grants, operation).defer_loading()
         if operation is not None or not checkout_grants:
             return routed
         return CombinedToolset([
-            routed, mount_connection_toolset(checkout_toolset(product, ctx.deps, checkout_grants), "github"),
+            routed, checkout_toolset(product, ctx.deps, checkout_grants).defer_loading(),
         ])
 
     def build(ctx: RunContext[RunScope], tool_name: str | None = None) -> AbstractToolset[RunScope]:
@@ -314,7 +353,7 @@ def connection_tools(security: Security) -> Toolset[RunScope]:
             return None
         from .product_github_routing import RoutedGitHubToolset
         grants = tuple(item.grant for item in selected_connections(ctx.deps) if item.shared_github)
-        return mount_connection_toolset(RoutedGitHubToolset(product_service(), ctx.deps, grants, tool), "github")
+        return RoutedGitHubToolset(product_service(), ctx.deps, grants, tool).defer_loading()
 
     # Per-run factories execute in workflow code in the durable SDK. Resolve
     # selected accounts inside its get-tools/call-tool activities instead:

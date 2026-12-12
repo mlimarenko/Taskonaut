@@ -1,20 +1,22 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
-import Markdown from "react-markdown"
-import remarkGfm from "remark-gfm"
-import { ArrowLeft, ArrowRight, Copy, Download, FileText, History, LockKeyhole, MessageSquare, Plus, RefreshCw } from "lucide-react"
-import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogTitle, Textarea } from "@piping-space/ui"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { DocumentMarkdown } from "./document-markdown"
+import { ArrowRight, Copy, Download, FileText, History, LockKeyhole, MessageSquare, Plus, RefreshCw } from "lucide-react"
+import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogTitle, Textarea } from "@/components/ui"
 import { Badge } from "@/components/ui/badge"
-import { Alert, AlertDescription } from "@/components/ui/alert"
+import { Notice } from "@/components/ui/alert"
 import { Label } from "@/components/ui/label"
 import { ApiError, csrfToken } from "./api"
 import { useI18n, t, formatDate, formatNumber, localizedError, InterfaceError } from "./i18n"
 import { closeDetailsOnEscape } from "./disclosure"
+import { PageControls, PagedText } from "./page-controls"
 import { appBrand, useDocumentTitle } from "./brand"
 import { AgentGraphSelectionControl, AgentGraphSelectionNotice, useAgentGraphSelection } from "./agent-graph-selection"
 import {
-  continueProductSession, getHistorySession, getMe, listConnections, getProductSessionFileContent, listProductContinuationFiles,
-  listProductSessionChildren, listProductSessionFiles, listProductSessionMessages, previewProductContinuation,
-  type ContinuationRecoveryFile, type HistoryAttachment, type ProductContinuationResult, type ProductFile,
+  continueProductSession, getHistorySession, getMe, listConnections, getProductSessionFileContent,
+  getProductSessionMessagePart, listProductContinuationFiles, listProductSessionChildren, listProductSessionFiles,
+  listProductSessionMessages, previewProductContinuation,
+  type ContinuationRecoveryFile, type HistoryAttachment, type HistoryMessage, type ProductContinuationResult,
+  type MessagePaging, type ProductFile,
 } from "./generated/api"
 import "./product-history.css"
 import slackLogo from "./assets/slack-logo.svg"
@@ -40,7 +42,8 @@ type Resource = Pick<HistoryAttachment | ProductFile | ContinuationRecoveryFile,
 type Load<T> = { key: string; data?: T; loading: boolean; error?: Error }
 
 /** `path` identifies the request (null disables it); `load` performs it. */
-function useJson<T>(path: string | null, enabled: boolean, revision: number, load: (signal: AbortSignal) => Promise<T>): Load<T> {
+function useJson<T>(path: string | null, enabled: boolean, revision: number, load: (signal: AbortSignal) => Promise<T>,
+  revalidate = 0): Load<T> {
   const key = `${path ?? ""}:${revision}`
   const [result, setResult] = useState<Load<T>>({ key: "", loading: false })
   const loader = useRef(load)
@@ -48,7 +51,8 @@ function useJson<T>(path: string | null, enabled: boolean, revision: number, loa
   useEffect(() => {
     if (!enabled || !path) { setResult({ key, loading: false }); return }
     const controller = new AbortController()
-    setResult({ key, loading: true })
+    // Keep the reader mounted during a periodic check, never across a change of request.
+    setResult(last => last.key === key && last.data ? last : { key, loading: true })
     void loader.current(controller.signal).then(data => {
       if (!controller.signal.aborted) setResult({ key, data, loading: false })
     }, reason => {
@@ -57,17 +61,12 @@ function useJson<T>(path: string | null, enabled: boolean, revision: number, loa
       })
     })
     return () => controller.abort()
-  }, [path, enabled, key])
+  }, [path, enabled, key, revalidate])
   return enabled && result.key === key ? result : { key, loading: Boolean(enabled && path) }
 }
 
 function denied(error?: Error) {
   return error instanceof ApiError && [401, 403, 404].includes(error.status)
-}
-function Notice({ children, error = false }: { children: ReactNode; error?: boolean }) {
-  return <Alert className="ph-notice" variant={error ? "destructive" : "default"} role={error ? "alert" : "note"}>
-    <AlertDescription>{children}</AlertDescription>
-  </Alert>
 }
 function timestamp(value?: string) {
   if (!value) return ""
@@ -105,30 +104,71 @@ export function productFileUrl(value: string | undefined, sessionId: string): st
     return url.pathname + url.search
   } catch { return }
 }
-function externalLink(value?: string) {
-  if (!value || /[\u0000-\u0020\u007f\\]/.test(value)) return
-  const authority = value.match(/^https?:\/\/([^/?#]*)/i)?.[1]
-  if (!authority || authority.includes("@")) return
-  try {
-    const url = new URL(value)
-    return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password ? url.href : undefined
-  } catch { return }
+
+type MessageProps = {
+  message: HistoryMessage
+  sessionId: string
+  onDenied: (error: Error) => void
 }
-function Prose({ text }: { text: string }) {
+
+export function MessageContent(props: MessageProps) {
+  const { message } = props
+  const paging = message.content_paging
+  if (paging) return <PagedMessage key={paging.revision} {...props} paging={paging} />
+  return message.role === "assistant" ? <DocumentMarkdown scope="history" text={message.content} />
+    : <div className="ph-user-text">{messageText(message, message.content)}</div>
+}
+
+function messageText(message: HistoryMessage, content: string) {
+  return message.source === "slack" ? <SlackMessage content={content} mentions={message.slack_mentions} /> : content
+}
+
+function PagedMessage({ message, sessionId, onDenied, paging }: MessageProps & { paging: MessagePaging }) {
   const { t } = useI18n()
-  return <div className="ph-prose"><Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
-    a: ({ href, children }) => {
-      const local = href && (
-        /^\/#run=[a-f0-9]{32}$/.test(href) ||
-        /^\/api\/runs\/[a-f0-9]{32}\/artifact(?:\?revision=[a-f0-9]{24,64})?$/.test(href)
-      )
-      if (local) return <a href={href}>{children}</a>
-      const url = externalLink(href)
-      return url ? <a href={url} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>
-    },
-    img: ({ alt }) => <span className="ph-muted">{t("workspace.markdownImage", { alt: alt || t("workspace.notEmbedded") })}</span>,
-    table: ({ children }) => <div className="ph-table" role="region" aria-label={t("workspace.historyMessageTable")} tabIndex={0}><table>{children}</table></div>,
-  }}>{text}</Markdown></div>
+  const [part, setPart] = useState<number | null>(null)
+  const [attempt, setAttempt] = useState(0)
+  const region = useRef<HTMLDivElement>(null)
+  const retry = useRef<HTMLButtonElement>(null)
+  const retryFocus = useRef(false)
+  const current = part ?? 1
+  const result = useJson(part === null ? null : `${sessionId}:${message.id}:${paging.revision}:${part}`,
+    part !== null, attempt, async signal => {
+      const { data } = await getProductSessionMessagePart({
+        path: { run_id: sessionId, message_id: message.id }, query: { revision: paging.revision, part: current }, signal,
+      })
+      if (!data || data.session_id !== sessionId || data.message_id !== message.id || data.part !== current ||
+          data.revision !== paging.revision || typeof data.content !== "string" || !data.content) {
+        throw new InterfaceError("workspace.messageChanged")
+      }
+      return data.content
+    })
+  useLayoutEffect(() => {
+    const error = result.error
+    if (error && denied(error)) onDenied(error)
+    else if ((error instanceof ApiError && error.status === 409) || error instanceof InterfaceError) {
+      onDenied(new InterfaceError("workspace.messageChanged"))
+    }
+    const text = region.current
+    if (text) text.scrollTop = 0
+    const article = text?.closest("article")
+    const reader = article?.closest(".product-history")
+    if (result.data && article && reader && article.contains(document.activeElement) &&
+        article.clientHeight <= reader.clientHeight) article.scrollIntoView({ block: "nearest" })
+    if (retryFocus.current && !result.loading) {
+      if (document.activeElement === document.body) (retry.current ?? region.current)?.focus()
+      retryFocus.current = false
+    }
+  }, [result.key, result.loading, result.error, result.data, onDenied])
+  // Later parts can begin in the middle of a link or code block.
+  const content = part === null ? message.content : result.data
+  return <PagedText ref={region} label={t("workspace.messageText")} part={current} parts={paging.parts}
+    onChange={setPart} loading={result.loading} pendingLabel={t("workspace.historyLoadingMessages")}
+    error={result.error ? <Notice error>
+      {localizedError(result.error)}
+      <Button ref={retry} variant="outline" onClick={() => { retryFocus.current = true; setAttempt(n => n + 1) }}>{t("workspace.retry")}</Button>
+    </Notice> : null}>
+    {current === 1 && content ? messageText(message, content) : content}
+  </PagedText>
 }
 
 export function ProductHistory(props: ProductHistoryProps) {
@@ -148,6 +188,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
   const [actionError, setActionError] = useState<unknown>(null), [copyState, setCopyState] = useState<"copied" | "failed" | "">("")
   const [starting, setStarting] = useState(false)
   const heading = useRef<HTMLHeadingElement>(null), focused = useRef(false), startPending = useRef(false)
+  const recoveryButton = useRef<HTMLButtonElement>(null)
   const messagesSection = useRef<HTMLElement>(null)
   const targetHandled = useRef(""), targetPagesChecked = useRef(0)
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null)
@@ -159,8 +200,8 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
   interactive.current = enabled
   const root = `/product/sessions/${encodeURIComponent(sessionId)}`
   const path = { run_id: sessionId }
-  const detail = useJson(`/history/sessions/${encodeURIComponent(sessionId)}?source=legacy`, enabled, revision + authorityRevision,
-    async signal => (await getHistorySession({ path, query: { source: "legacy" }, signal })).data)
+  const detail = useJson(`/history/sessions/${encodeURIComponent(sessionId)}?source=legacy`, enabled, revision,
+    async signal => (await getHistorySession({ path, query: { source: "legacy" }, signal })).data, authorityRevision)
   const messages = useJson(`${root}/messages?limit=40&offset=${messageOffset}`, enabled, revision,
     async signal => (await listProductSessionMessages({ path, query: { limit: 40, offset: messageOffset }, signal })).data)
   const children = useJson(`${root}/children?limit=20&offset=${childOffset}`, enabled, revision,
@@ -194,14 +235,21 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
     const interval = window.setInterval(() => setAuthorityRevision(value => value + 1), 30_000)
     return () => window.clearInterval(interval)
   }, [active, visible])
-  useEffect(() => {
-    if (fatal) { setSecurityError(fatal); setSelectedFile(null) }
+  useLayoutEffect(() => {
+    if (!fatal) return
+    setSecurityError(fatal)
+    setSelectedFile(null)
+    focused.current = false
+    recoveryButton.current?.focus()
   }, [fatal])
   useEffect(() => {
     if (!session || !enabled) return
     // An opened earlier-work disclosure mounts this view; focus its heading so the
     // pane is announced and the next Tab starts inside it instead of skipping it.
-    if (!focused.current && !targetMessageId) { heading.current?.focus({ preventScroll: historicalOnly }); focused.current = true }
+    if (!focused.current && (!targetMessageId || targetHandled.current)) {
+      heading.current?.focus({ preventScroll: historicalOnly })
+      focused.current = true
+    }
     if (session.read_marker_key && session.completion_marker) {
       try { localStorage.setItem(session.read_marker_key, session.completion_marker) } catch { /* Browser storage is optional. */ }
     }
@@ -213,6 +261,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
     const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(targetMessageId) : targetMessageId.replace(/["\\]/g, "\\$&")
     const node = messagesSection.current?.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
     if (node) {
+      focused.current = true
       targetHandled.current = key
       const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches
       node.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" })
@@ -298,8 +347,8 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
       </div>
     </header>
     <div className="ph-body">
-      {fatal ? <Notice error>{localizedError(fatal)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
-        : detail.error ? <Notice error>{localizedError(detail.error)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
+      {fatal ? <Notice error returnFocus={heading}>{localizedError(fatal)}<Button ref={recoveryButton} variant="outline" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
+        : detail.error ? <Notice error returnFocus={heading}>{localizedError(detail.error)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
         : !session ? <p className="ph-muted" role="status">{visible ? t("workspace.historyLoading") : t("workspace.historyRefreshOnReturn")}</p>
         : <>
           <p className="ph-explanation">{historicalOnly ? t("workspace.historyEarlierExplanation") : t("workspace.historyLegacyExplanation")}
@@ -320,14 +369,13 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
             {targetStatus === "jumped" && <p className="visually-hidden" role="status" aria-live="polite">{t("chat.jumpedToMessage")}</p>}
             {targetStatus === "missing" && <Notice>{t("chat.targetMessageUnavailable")}</Notice>}
             {messages.loading ? <p className="ph-muted" role="status">{t("workspace.historyLoadingMessages")}</p>
-              : messages.error ? <Notice error>{localizedError(messages.error)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
+              : messages.error ? <Notice error returnFocus={heading}>{localizedError(messages.error)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
               : messages.data?.messages.length ? messages.data.messages.map(message => <article className={`ph-message ph-${message.role}${highlightedMessageId === String(message.id) ? " message-target" : ""}`} data-message-id={String(message.id)} tabIndex={-1} key={message.id}>
                 <div className="ph-message-meta">{message.source === "slack" && <img src={slackLogo} width={14} height={14} alt="Slack" />}<strong>{message.role === "assistant" ? appBrand.name : message.is_self ? `${authorName(message.author_name) || ""}${message.author_name ? " · " : ""}${t("workspace.historyYou")}` : authorName(message.author_name) || t("workspace.historyUnknownSender")}</strong>
                   <time dateTime={message.created_at}>{timestamp(message.created_at)}</time>
                   {message.status && !["completed", "done"].includes(message.status) && <span>{historyStatus(message.status)}</span>}
                 </div>
-                {message.role === "assistant" ? <Prose text={message.content} /> : <div className="ph-user-text">{message.source === "slack" ? <SlackMessage content={message.content} mentions={message.slack_mentions} /> : message.content}</div>}
-                {message.content_truncated && <Notice>{t("workspace.historyMessageTruncated")}</Notice>}
+                <MessageContent message={message} sessionId={sessionId} onDenied={setSecurityError} />
                 {!!message.attachments?.length && <div className="ph-files">{resourceRows(message.attachments)}</div>}
               </article>) : <p className="ph-muted">{t("workspace.historyNoMessages")}</p>}
              <Pager offset={messageOffset} step={40} next={messages.data?.next_offset} loading={messages.loading} label={t("workspace.historyMessages")} change={setMessageOffset} />
@@ -359,7 +407,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
           </section>
           <section className="ph-section" aria-label={t("workspace.historySavedFiles")}>
             <h2>{t("workspace.files")}</h2>
-            {files.error ? <Notice error>{localizedError(files.error)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
+            {files.error ? <Notice error returnFocus={heading}>{localizedError(files.error)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
               : files.loading ? <p className="ph-muted" role="status">{t("workspace.loadingFiles")}</p>
               : files.data ? <>
                 {!files.data.files.length && !files.data.sources.length && <p className="ph-muted">{t("workspace.historyNoFiles")}</p>}
@@ -494,15 +542,13 @@ function Pager({ offset, step, next, loading, label, change }: {
   offset: number; step: number; next?: number | null; loading: boolean; label: string; change: (offset: number) => void
 }) {
   const { t } = useI18n()
-  if (offset === 0 && next == null) return null
-  return <nav className="ph-pagination" aria-label={t("workspace.historyPages", { label })}>
-    <Button variant="outline" size="sm" onClick={() => change(Math.max(0, offset - step))} disabled={loading || offset === 0}>
-      <ArrowLeft size={14} />{t("workspace.historyPrevious")}
-    </Button>
-    <span className="ph-muted">{t("workspace.historyPage", { number: formatNumber(Math.floor(offset / step) + 1) })}</span>
-    <Button variant="outline" size="sm" onClick={() => { if (next != null) change(next) }} disabled={loading || next == null}>
-      {t("workspace.historyNext")}<ArrowRight size={14} />
-    </Button>
+  const [paging, setPaging] = useState(false)
+  useEffect(() => { if (!loading) setPaging(false) }, [loading])
+  if (offset === 0 && next == null && !(paging && loading)) return null
+  return <nav aria-label={t("workspace.historyPages", { label })}>
+    <PageControls loading={loading} onChange={value => { setPaging(true); change(value) }}
+      previous={offset > 0 ? Math.max(0, offset - step) : null} next={next ?? null}
+      status={loading ? t("workspace.historyLoading") : t("workspace.historyPage", { number: formatNumber(Math.floor(offset / step) + 1) })} />
   </nav>
 }
 
@@ -530,7 +576,7 @@ function FilePreview({ sessionId, resource, active, onDenied, onDismiss }: {
       : preview.error ? <Notice error>{localizedError(preview.error)}</Notice>
       : preview.data ? <>
         {preview.data.truncated && <Notice>{t("workspace.historyPartialPreview")}</Notice>}
-        {preview.data.text != null ? preview.data.preview_kind === "markdown" ? <Prose text={preview.data.text} />
+        {preview.data.text != null ? preview.data.preview_kind === "markdown" ? <DocumentMarkdown scope="history" text={preview.data.text} />
           : <pre className="ph-source" tabIndex={0}><code>{preview.data.text}</code></pre>
           : <p className="ph-muted">{t("workspace.historyDownloadFile")}</p>}
       </> : <p className="ph-muted">{t("workspace.historyDownloadToView")}</p>}

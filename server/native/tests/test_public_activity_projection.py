@@ -1,11 +1,21 @@
-"""Retired private tools stay identifiable in saved activity without their payloads."""
+"""Public activity belongs to a single authorized conversation turn."""
 
+import secrets
+import tempfile
 import unittest
 from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import httpx
 from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 
+from taskonaut.api import COOKIE, create_app
+from taskonaut.models import Base, Session, Turn, User
 from taskonaut.presentation import saved_activity
+from taskonaut.runtime import Runtime
+from taskonaut.settings import Settings
 
 RUN = "turn-1"
 T0 = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
@@ -52,6 +62,85 @@ class SavedActivityPrivacyTests(unittest.TestCase):
         self.assertEqual(public_call["arguments"], {"path": "notes.txt"})
         self.assertEqual(public_result["content"], "public file body")
         self.assertNotIn("synthetic note", repr(activity))
+
+
+class SessionActivityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        settings = Settings.model_validate({
+            "_env_file": None, "data_dir": Path(directory.name), "database_url": "", "public_url": "http://localhost",
+            "encryption_key": secrets.token_urlsafe(48), "gateway_url": "", "default_model": "", "model_routes": [],
+        })
+        settings.provision_models(())
+        self.runtime = Runtime(settings)
+        self.addAsyncCleanup(self.runtime.close)
+        async with self.runtime.database.engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with self.runtime.database.sessions.begin() as db:
+            owner, other = (User(username=name, display_name=name, password="unused", role="member")
+                            for name in ("owner", "other"))
+            db.add_all([owner, other])
+            await db.flush()
+            db.add(Session(id="chat", owner_id=owner.id, visibility="private", title="Chat", model=""))
+            await db.flush()
+            self.owner, self.other = owner.id, other.id
+        app = create_app(self.runtime, run_dispatcher=False)
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=settings.public_url)
+        self.addAsyncCleanup(self.client.aclose)
+        self.path = "/api/sessions/chat"
+
+    def sign_in(self, actor):
+        cookie, _ = self.runtime.security.issue_session(actor, 1)
+        self.client.cookies.set(COOKIE, cookie)
+
+    async def add_queue(self):
+        async with self.runtime.database.sessions.begin() as db:
+            chat = await db.get(Session, "chat")
+            assert chat is not None
+            chat.active_turn = RUN
+            for index, status in enumerate(("waiting", "queued")):
+                db.add(Turn(
+                    id=RUN if index == 0 else "turn-2", session_id="chat", actor_id=self.owner,
+                    request_key=status, request_fingerprint=status, workflow_id=status, prompt="",
+                    model=f"model-{index}", status=status, created_at=T0.replace(second=index).isoformat(),
+                ))
+
+    async def test_embedded_and_separate_activity_select_the_same_turn_ahead_of_the_queue(self):
+        self.sign_in(self.owner)
+        response = await self.client.get(self.path + "/activity")
+        self.assertEqual(response.json(), {"session_id": "chat", "turn": None, "events": []})
+        await self.add_queue()
+        saved = SimpleNamespace(messages=[call("read_file", {"path": "one"}, "same"), result("read_file", "one", "same")])
+        with patch("taskonaut.progress.latest_turn_snapshot", return_value=saved) as read:
+            response = await self.client.get(self.path + "/activity")
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            journal = response.json()
+            self.assertEqual(journal["turn"], {"id": RUN, "model": "model-0", "status": "waiting", "usage": {}})
+            self.assertEqual(journal["events"][-1]["content"], "one")
+            embedded = await self.client.get(self.path)
+            self.assertEqual(embedded.json()["activity"], journal)
+            self.assertIsNone((await self.client.get(self.path + "?include_activity=false")).json()["activity"])
+            self.assertEqual([args.args[1] for args in read.await_args_list], [RUN, RUN])
+
+    async def test_session_and_reader_are_checked_before_and_after_the_snapshot(self):
+        self.assertEqual((await self.client.get(self.path + "/activity")).status_code, 401)
+        self.sign_in(self.other)
+        self.assertEqual((await self.client.get(self.path + "/activity")).status_code, 404)
+        self.sign_in(self.owner)
+        await self.add_queue()
+
+        async def revoke(*_):
+            async with self.runtime.database.sessions.begin() as db:
+                chat = await db.get(Session, "chat")
+                assert chat is not None
+                chat.owner_id = self.other
+            return SimpleNamespace(messages=[result("read_file", "no longer visible", "same")])
+
+        with patch("taskonaut.progress.latest_turn_snapshot", side_effect=revoke):
+            denied = await self.client.get(self.path + "/activity")
+        self.assertEqual(denied.status_code, 404)
+        self.assertNotIn("no longer visible", denied.text)
 
 
 if __name__ == "__main__":

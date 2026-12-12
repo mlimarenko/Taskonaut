@@ -76,8 +76,8 @@ failed model call is not replayed as success.
 
 ## Storage
 
-- PostgreSQL keeps product state and the native schema. Migrations use receipts and
-  verification; a fresh v1 install starts from dedicated schemas.
+- PostgreSQL stores application state in dedicated schemas. Each serving role
+  verifies the [schema receipts](../../server/docs/schema-migrations.md) at startup.
 - Object storage keeps immutable artifacts and evidence under the installation
   prefix. It is private and encrypted; the key belongs with the installation.
 - `installation.json` records source revision, schema receipts and installation

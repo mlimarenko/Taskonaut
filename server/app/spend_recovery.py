@@ -1,8 +1,10 @@
 """Recover orphaned costs from exact gateway receipts, outside inference."""
 import asyncio
+import base64
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import hashlib
 import json
 import logging
 from .database import INTEGRITY_ERRORS
@@ -14,6 +16,7 @@ from .db import database, now
 from .spend import money
 
 if TYPE_CHECKING:
+    from .config import Settings
     from .spend import Spend
 
 log = logging.getLogger(__name__)
@@ -22,10 +25,57 @@ POLL_SECONDS = 5
 REQUEST_TIMEOUT = 10
 MAX_RECEIPT_BYTES = 256 * 1024
 MAX_RECEIPT_ID_LENGTH = 4096
+# The prefix and full unpadded SHA-256 fit PostgreSQL's 63-byte application_name.
+RECEIPT_OWNER_PREFIX = "taskonaut-receipts:"
 
 
 class ReceiptError(ValueError):
     """A fixed, safe reason; upstream exception bodies may contain secrets."""
+
+
+def receipt_recovery_configured(settings: 'Settings') -> bool:
+    return bool(settings.litellm_spend_recovery_enabled and settings.litellm_spend_recovery_base)
+
+
+def receipt_scope_fingerprint(gateway_scope: str, key_hash: str) -> str:
+    if not gateway_scope or not key_hash:
+        return ""
+    digest = hashlib.sha256(f"{gateway_scope}\0{key_hash}".encode()).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def spend_receipt_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=REQUEST_TIMEOUT, limits=httpx.Limits(max_connections=1), trust_env=False)
+
+
+async def lookup_receipt(
+    client: httpx.AsyncClient, base: str, key: str, *, request_id: str, key_hash: str, created_at: str,
+) -> object:
+    if not base:
+        raise ReceiptError("receipt_origin_unconfigured")
+    created = datetime.fromisoformat(created_at)
+    if created.tzinfo is None:
+        raise ReceiptError("invalid_receipt")
+    # v2 requires a UTC date window even for an exact request ID.
+    start = (created.astimezone(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
+    end = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
+    async with asyncio.timeout(REQUEST_TIMEOUT):
+        async with client.stream(
+            "GET", base + "/spend/logs/v2",
+            params={"request_id": request_id, "api_key": key_hash, "start_date": start,
+                    "end_date": end, "page": 1, "page_size": 2},
+            headers={"Authorization": "Bearer " + key}, follow_redirects=False,
+        ) as response:
+            if response.status_code in {401, 403}:
+                raise ReceiptError("receipt_access_denied")
+            if response.status_code != 200:
+                raise ReceiptError("gateway_unavailable")
+            data = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(data) + len(chunk) > MAX_RECEIPT_BYTES:
+                    raise ReceiptError("oversized_receipt")
+                data.extend(chunk)
+    return json.loads(data, parse_float=Decimal)
 
 
 def receipt_record(value: object, row: Mapping[str, object]) -> dict:
@@ -102,7 +152,7 @@ class SpendRecovery:
         self.task: asyncio.Task[None] | None = None
 
     def scope_matches(self, row: Mapping[str, object]) -> bool:
-        return bool(self.spend.settings.litellm_spend_recovery_enabled
+        return bool(receipt_recovery_configured(self.spend.settings)
                     and self.spend.key_hash and self.spend.gateway_scope
                     and row['key_hash'] == self.spend.key_hash
                     and row['gateway_scope'] == self.spend.gateway_scope)
@@ -119,29 +169,17 @@ class SpendRecovery:
         if row['cost'] is not None or row['status'] == 'pending' or not self.scope_matches(row):
             return
         settings = self.spend.settings
-        base, key = settings.litellm_api_base.rstrip('/').removesuffix('/v1'), settings.litellm_api_key
+        base, key = settings.litellm_spend_recovery_base, settings.litellm_api_key
         try:
-            # v2 requires a UTC date window even for exact request-ID lookups.
-            created = datetime.fromisoformat(str(row['created_at']).replace('Z', '+00:00'))
-            start = (created.astimezone(timezone.utc) - timedelta(days=1)).strftime('%Y-%m-%d 00:00:00')
-            end = (datetime.now(timezone.utc) + timedelta(days=1)).strftime('%Y-%m-%d 00:00:00')
-            async with asyncio.timeout(REQUEST_TIMEOUT):
-                async with client.stream('GET', base + '/spend/logs/v2',
-                    params={'request_id': str(row['id']), 'api_key': str(row['key_hash']),
-                            'start_date': start, 'end_date': end, 'page': 1, 'page_size': 2},
-                    headers={'Authorization': 'Bearer ' + key}, follow_redirects=False) as response:
-                    if response.status_code in (401, 403):
-                        raise ReceiptError('receipt_access_denied')
-                    if response.status_code != 200:
-                        raise ReceiptError('gateway_unavailable')
-                    data = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(data) + len(chunk) > MAX_RECEIPT_BYTES:
-                            raise ReceiptError('oversized_receipt')
-                        data.extend(chunk)
-            identifier, cost = receipt(json.loads(data, parse_float=Decimal), row)
+            value = await lookup_receipt(
+                client, base, key, request_id=str(row['id']),
+                key_hash=str(row['key_hash']), created_at=str(row['created_at']),
+            )
+            identifier, cost = receipt(value, row)
             # Settings or response accounting may have changed while awaiting I/O.
-            if not self.scope_matches(row) or settings.litellm_api_key != key:
+            current = self.spend.settings
+            if (not self.scope_matches(row)
+                    or (current.litellm_spend_recovery_base, current.litellm_api_key) != (base, key)):
                 return
             await database(self.spend.settle_receipt, str(row['id']), str(row['key_hash']), str(row['gateway_scope']), identifier, cost)
         except asyncio.CancelledError:
@@ -156,8 +194,7 @@ class SpendRecovery:
             await database(self.defer, row, 'invalid_receipt')
 
     async def poll(self, client: httpx.AsyncClient) -> None:
-        if (not self.spend.settings.litellm_spend_recovery_enabled
-                or not self.spend.key_hash or not self.spend.gateway_scope):
+        if not receipt_recovery_configured(self.spend.settings) or not self.spend.key_hash or not self.spend.gateway_scope:
             return
         rows = await database(self.spend.store.rows, '''SELECT * FROM model_requests
             WHERE cost IS NULL AND status!='pending' AND key_hash=? AND gateway_scope=?
@@ -171,7 +208,7 @@ class SpendRecovery:
             await self.spend.checkpoints.flush()
 
     def start(self) -> None:
-        if self.task is None and self.spend.settings.litellm_spend_recovery_enabled:
+        if self.task is None and receipt_recovery_configured(self.spend.settings):
             self.task = asyncio.create_task(self.watch())
 
     async def close(self) -> None:
@@ -181,7 +218,7 @@ class SpendRecovery:
             self.task = None
 
     async def watch(self) -> None:
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, limits=httpx.Limits(max_connections=1)) as client:
+        async with spend_receipt_client() as client:
             while True:
                 try:
                     await self.poll(client)

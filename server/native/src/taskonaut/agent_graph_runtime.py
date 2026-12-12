@@ -6,7 +6,7 @@ from contextlib import suppress
 from dataclasses import replace
 from typing import Any, cast
 
-from app.piping_mcp import MCP_OPERATION
+from app.mcp_tools import MCP_OPERATIONS
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -40,7 +40,12 @@ from .agent_graph_contracts import (
     WaitDecision,
 )
 from .agent_graph_evidence import EVIDENCE_TOOL
-from .connections import admitted_catalog_operation, canonical_connection_operation, resolve_scoped_name
+from .connections import (
+    PINNED_CONNECTOR_OPERATIONS,
+    admitted_catalog_operation,
+    canonical_connection_operation,
+    resolve_scoped_name,
+)
 from .contracts import PreparedTurn, RunScope
 from .database import Database
 from .goal_contracts import connector_goal_effect
@@ -56,7 +61,7 @@ def connector_ref_grants(node: AgentNode, scope: RunScope, operation: str) -> se
     refs = [item for item in node.tools if item.kind == "connector" and item.operation == operation]
     if not refs:
         return set()
-    if operation == MCP_OPERATION and (len(refs) != 1 or refs[0].grant_id is None):
+    if operation in PINNED_CONNECTOR_OPERATIONS and any(ref.grant_id is None for ref in refs):
         return set()
     from .connection_policy import ConnectionPolicy
     from .connections import SelectedConnection
@@ -92,7 +97,7 @@ def permits(node: GraphNode, scope: RunScope, definition: ToolDefinition) -> boo
         return False
     if operation is not None:
         if node.connector_tools_default:
-            if operation[0] == MCP_OPERATION:
+            if operation[0] in MCP_OPERATIONS.values():
                 return False
             resolved = resolve_scoped_name(scope, definition.name)
             if resolved is None:
@@ -155,7 +160,7 @@ def permits_scoped_connector(
     if node.connector_tools_default:
         # A default-all node has no explicit ref; without retained authority the
         # admitted operation set is unknown, so the wire cannot advertise it.
-        if policy is None or descriptor.remote_inference or operation == MCP_OPERATION:
+        if policy is None or descriptor.remote_inference or operation in MCP_OPERATIONS.values():
             return False
     elif connection.grant.id not in connector_ref_grants(node, scope, operation):
         return False

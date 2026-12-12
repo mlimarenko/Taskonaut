@@ -1,5 +1,5 @@
 import React from "react"
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
 import { ApiError } from "./api"
 import { localizedError, useI18n } from "./i18n"
 

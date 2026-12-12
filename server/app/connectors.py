@@ -15,7 +15,7 @@ import httpx
 from pydantic import Field
 
 from . import notion_tools, slack_tools
-from .api_operations import API
+from .api_operations import API, VICTORIALOGS_INFERENCE_STREAM
 from .api_operations import TOOLS as API_TOOLS
 from .capabilities import CapabilityDescriptor, build_descriptor
 from .connection_authority import (
@@ -261,7 +261,8 @@ RETRY_SAFE_READS = frozenset({
     'linear_my_issues', 'linear_teams', 'linear_search', 'linear_issue',
     'slack_search', 'slack_thread', 'slack_channel', 'slack_me', 'notion_search', 'notion_page',
     'ssh_identity', 'ssh_service_status', 'ssh_journal',
-    'kubernetes_get', 'kubernetes_list', 'kubernetes_logs', 'api_read',
+    'kubernetes_get', 'kubernetes_service_routing', 'kubernetes_cronjob_run_status',
+    'kubernetes_list', 'kubernetes_logs', 'api_read', VICTORIALOGS_INFERENCE_STREAM,
 })
 
 

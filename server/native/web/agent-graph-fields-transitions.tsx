@@ -1,4 +1,4 @@
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
 import { useI18n } from "./i18n"
 import { incomingTransitions } from "./agent-graph-editor-state"
 import type { AgentGraphDefinitionOutput } from "./generated/api"

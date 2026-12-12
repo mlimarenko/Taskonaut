@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState } from "react"
 import { ExternalLink, ImageOff, Maximize2 } from "lucide-react"
-import { Button, Dialog, DialogContent, DialogTitle, DialogTrigger } from "@piping-space/ui"
+import { Button, Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui"
 import { useI18n } from "./i18n"
 import "./message-image.css"
 

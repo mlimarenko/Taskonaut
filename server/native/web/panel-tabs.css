@@ -24,9 +24,11 @@
 .session-title-trigger > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .session-title-input { min-block-size: 32px; height: 32px; padding: 0 4px; font: inherit; }
 .conversation .topbar .privacy-icon { display: inline-flex; align-items: center; color: var(--ui-muted); flex: none; }
-.conversation .header-controls { gap: 2px; }
+.conversation .header-controls { gap: 2px; max-width: 70%; }
+.parent-chat-link { min-height: var(--ui-utility-size); max-width: 18rem; }
+.parent-chat-link > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .conversation .header-controls > button,
-.conversation .header-controls .session-menu-trigger { width: 34px; height: 34px; padding: 0; }
+.conversation .header-controls .session-menu-trigger { flex: none; width: 34px; height: 34px; padding: 0; }
 .tabbed-panel.details-panel {
   grid-column: 3;
   grid-row: 1 / -1;
@@ -40,30 +42,28 @@
 }
 .tabbed-panel[hidden], .panel-tab-content[hidden], .panel-tab-content[data-state="inactive"] { display: none !important; }
 .panel-tabbar { display: flex; align-items: center; gap: 6px; min-height: var(--ui-toolbar-height); padding: 4px 8px; border-bottom: 1px solid var(--ui-border); background: var(--ui-background); }
-.panel-tabbar > .pui-tabs__strip { border-radius: 0; flex: 1; min-width: 0; }
-.panel-tabbar .pui-tabs__viewport { container-type: inline-size; }
+.panel-tabbar > .ta-tabs__strip { border-radius: 0; flex: 1; min-width: 0; }
 .panel-tablist { gap: 4px; align-items: center; padding: 0 4px; box-shadow: none; background: var(--ui-background); }
-.panel-tab { display: flex; flex: 0 0 auto; align-items: center; min-width: 0; max-width: min(220px, 100cqi); border: 1px solid transparent; border-radius: var(--ui-radius-row); }
+.panel-tab { min-height: var(--ui-utility-size); max-width: min(220px, 100cqi); border: 1px solid transparent; border-radius: var(--ui-radius-row); }
 .panel-tab.selected { background: var(--ui-selection); }
-.panel-tab > [role="tab"] { display: flex; align-items: center; gap: 7px; min-width: 0; min-height: 32px; padding: 6px 5px 6px 9px; font: 500 13px/18px var(--ui-font); text-align: left; cursor: pointer; color: var(--ui-foreground); }
-.panel-tab > [role="tab"][aria-selected="true"] { border-color: transparent; background: none; color: var(--ui-foreground); font-weight: 650; }
-.panel-tab > [role="tab"]::before, .panel-tab > [role="tab"]::after { display: none; }
+.panel-tab::before, .panel-tab::after { display: none; }
+.panel-tab > [role="tab"] { display: flex; align-items: center; gap: 7px; min-width: 0; min-height: var(--ui-utility-size); padding: 6px 5px 6px 9px; font: 500 13px/1.4 var(--ui-font); text-align: left; color: var(--ui-foreground); background: transparent; box-shadow: none; }
+.panel-tab > [role="tab"][aria-selected="true"] { font-weight: 650; }
 .panel-tab > [role="tab"] > svg { flex: none; }
 .panel-tab > [role="tab"] > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.panel-tab .panel-tab-close { width: 24px; height: 28px; min-height: 28px; flex: none; padding: 0; color: var(--ui-foreground); }
+.panel-tab .panel-tab-close { color: var(--ui-foreground); }
 .panel-tab-actions { display: flex; align-items: center; gap: 1px; flex: none; }
-.panel-tab-actions > button:not(.panel-back) { width: 28px; height: 30px; padding: 0; }
+.panel-tab-actions > button:focus-visible { outline-offset: -3px; }
 /* Below the split breakpoint the panel covers the conversation, so the visible
    way back is a labelled control instead of the icon that hides a split panel.
    It dispatches the same hide action: tabs, scroll and drafts stay mounted. */
-.panel-back { display: none; flex: none; gap: 2px; height: 30px; min-height: 30px; padding-inline: 4px 8px; font-size: 13px; color: var(--ui-foreground); }
+.panel-back { display: none; flex: none; gap: 2px; min-height: var(--ui-utility-size); padding-inline: 4px 8px; font-size: 13px; color: var(--ui-foreground); }
 .panel-back > svg { flex: none; margin-inline-start: -2px; }
 .panel-tab-content { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 0; border: 0; border-radius: 0; }
 .panel-tab-content.tab-computer { padding: 0; overflow: hidden; }
-.panel-tab-content.tab-activity, .panel-tab-content.tab-plan { padding: 12px 16px; }
+.panel-tab-content:is(.tab-activity, .tab-plan, .tab-subagent) { padding: 12px 16px; }
 .panel-tab-content.tab-side-chat { overflow: hidden; }
-.panel-tab-content:focus-visible, .panel-tab [role="tab"]:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: -2px; }
-.panel-add-menu { padding: 8px; width: min(280px, calc(100vw - 24px)); background: var(--ui-glass-elevated); color: var(--ui-foreground); border-color: var(--ui-border); }
+.panel-add-menu { padding: 8px; scroll-padding-block: 8px; width: min(280px, calc(100vw - 24px)); background: var(--ui-glass-elevated); color: var(--ui-foreground); border-color: var(--ui-border); }
 .panel-add-search {
   display: flex;
   align-items: center;
@@ -81,7 +81,7 @@
 .panel-add-menu [role="menuitem"] { display: flex; align-items: center; justify-content: flex-start; gap: 10px; width: 100%; min-height: 44px; height: auto; padding: 8px 10px; text-align: left; font-weight: 400; }
 .panel-add-menu [role="menuitem"] > svg { flex: none; }
 .panel-add-menu [role="menuitem"] > span { display: grid; font-size: 13px; }
-.panel-add-menu small { font-size: 11px; color: var(--ui-muted); white-space: normal; line-height: 1.4; }
+.panel-add-menu small { font-size: var(--ui-text-meta); color: var(--ui-muted); white-space: normal; line-height: 1.4; }
 .panel-add-menu > p { padding: 12px; font-size: 13px; color: var(--ui-muted); }
 .conversation > .workspace.panel-expanded { grid-template-columns: minmax(0, 1fr); }
 .conversation > .workspace.panel-expanded > .chat,
@@ -95,11 +95,12 @@
 .side-chat-picker .side-chat-search input { min-width: 0; flex: 1; }
 .side-chat-picker .side-chat-choice { width: 100%; height: auto; min-height: 48px; text-align: left; justify-content: flex-start; padding: 8px; gap: 10px; }
 .side-chat-choice span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
-.side-chat-choice small { color: var(--ui-muted); font-size: 11px; }
-.side-conversation .chat { --chat-gutter: 16px; }
-.side-conversation .side-chat-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 42px; padding: 8px 16px; border-bottom: 1px solid var(--ui-border); }
-.side-chat-heading h2 { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.side-chat-heading a { flex: none; color: var(--ui-foreground); }
+.side-chat-choice small { color: var(--ui-muted); font-size: var(--ui-text-meta); }
+.side-conversation .chat { flex: 1; --chat-gutter: 16px; }
+.side-chat-heading { display: flex; align-items: center; gap: 6px; min-height: var(--ui-toolbar-height); padding: 2px 8px 2px 16px; border-bottom: 1px solid var(--ui-border); }
+.side-chat-heading h2 { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-chat-heading .parent-chat-link { max-width: 55%; }
+.side-chat-heading a:focus-visible, .parent-chat-link:focus-visible { outline-offset: -3px; }
 .side-conversation .transcript { padding-block: 20px; }
 .side-conversation .message { margin-bottom: 24px; }
 .side-conversation .message-content { line-height: 1.65; }
@@ -111,7 +112,7 @@
 .conversation > .workspace.panel-split-compact { grid-template-columns: minmax(0, 1fr); }
 .workspace.panel-split-compact > .tabbed-panel.details-panel { position: absolute; inset: 0; grid-column: 1; z-index: 30; height: 100%; border-left: 0; }
 .workspace.panel-split-compact .panel-back { display: inline-flex; }
-.workspace.panel-split-compact .panel-tabbar .panel-hide { display: none; }
+.workspace.panel-split-compact .panel-tabbar :is(.panel-hide, .panel-expand) { display: none; }
 .workspace.panel-split-compact.with-panel > .topbar,
 .workspace.panel-split-compact.with-panel > .chat { visibility: hidden; pointer-events: none; }
 @media (max-width: 1000px) {
@@ -119,7 +120,7 @@
   .tabbed-panel.details-panel { position: absolute; inset: 0; grid-column: 1; z-index: 30; height: 100%; border-left: 0; }
   .panel-resize-handle { display: none; }
   .panel-back { display: inline-flex; }
-  .panel-tabbar .panel-hide { display: none; }
+  .panel-tabbar :is(.panel-hide, .panel-expand) { display: none; }
   .conversation > .workspace.with-panel > .topbar,
   .conversation > .workspace.with-panel > .chat { visibility: hidden; pointer-events: none; }
 }
@@ -127,7 +128,7 @@
   .session-title-input { font-size: 16px; }
   .conversation .topbar h1 { font-size: 14px; }
   .conversation .topbar .session-title-trigger { min-height: 44px; }
-  .conversation .topbar { min-height: 56px; height: 56px; padding: 5px 8px 5px 54px; align-items: center; gap: 4px; }
+  .conversation .topbar { min-height: 56px; height: 56px; padding: 5px 8px 5px var(--mobile-nav-reserve); align-items: center; gap: 4px; }
   .conversation > .workspace { grid-template-rows: 56px minmax(0, 1fr); }
   .conversation .topbar .session-heading { gap: 4px; }
   .conversation .topbar .header-controls > button, .conversation .topbar .header-controls .session-menu-trigger { min-height: 44px; height: 44px; width: 44px; }
@@ -135,12 +136,8 @@
   .main:has(.tabbed-panel:not([hidden])) > .mobile-menu { display: none; }
   .panel-tabbar { flex-direction: column; align-items: stretch; gap: 0; min-height: 44px; padding: 4px; }
   .panel-tab-actions { justify-content: space-between; }
-  .panel-tabbar > .pui-tabs__strip { flex: auto; }
-  .panel-back { height: auto; min-height: 44px; padding-inline: 4px 8px; white-space: normal; text-align: start; }
+  .panel-tabbar > .ta-tabs__strip { flex: auto; }
+  .panel-back { white-space: normal; text-align: start; }
   .panel-tab { max-width: min(200px, 85cqi); }
-  .panel-tab > [role="tab"], .panel-tab .panel-tab-close { min-height: 44px; }
-  .panel-tab .panel-tab-close { width: 44px; }
-  .panel-tab-actions > button:not(.panel-back) { height: 44px; width: 44px; }
-  .panel-tab-actions > .panel-expand { display: none; }
   .panel-add-search input, .side-chat-search input { font-size: 16px; }
 }

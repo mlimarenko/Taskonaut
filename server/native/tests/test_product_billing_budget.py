@@ -1,15 +1,24 @@
 """Synthetic billing reports exercise budget disclosure and personal isolation."""
 
+import asyncio
 import json
+import os
 import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 
 import httpx2 as httpx
+import psycopg
+from app.broker_ownership import BrokerMaintenance
+from app.security import digest
+from app.spend import gateway_scope
+from app.spend_recovery import RECEIPT_OWNER_PREFIX, receipt_scope_fingerprint
 from fastapi import FastAPI, HTTPException
+from psycopg import sql
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -17,7 +26,10 @@ from taskonaut.analytics import actual_cost
 from taskonaut.inference_budget import InferenceBudget
 from taskonaut.inference_routes import SUBSCRIPTION_GATEWAY_SCOPE
 from taskonaut.inference_usage import InferenceUsage
-from taskonaut.product_billing import IdentityMappings, ObservationLink, SourceRef
+from taskonaut.postgres import create_engine
+from taskonaut.product_billing import (
+    BillingReader, GatewayKeyScope, IdentityMappings, ObservationLink, SourceRef, broker_recovery_policy,
+)
 from taskonaut.product_billing_routes import ProductBillingService, routes
 from taskonaut.product_inference import ProductInferenceRequest, read_standing_budget
 
@@ -105,7 +117,10 @@ class BillingBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(organization["root_models"]), {"alice-model", "other-secret-model"})
 
     async def test_runtime_constructor_uses_the_same_native_standing_ledger(self):
-        settings = SimpleNamespace(litellm_api_key="", litellm_api_base="", litellm_spend_recovery_enabled=False)
+        settings = SimpleNamespace(
+            litellm_api_key="", litellm_api_base="", litellm_spend_recovery_enabled=False,
+            litellm_spend_recovery_base="", taskonaut_separate_broker=False,
+        )
         runtime = SimpleNamespace(
             product_settings=settings, product_engine=self.source, product_identity=self.identity,
             product_store=None, settings=SimpleNamespace(database_schema=""),
@@ -118,6 +133,33 @@ class BillingBudgetTests(unittest.IsolatedAsyncioTestCase):
             expected = await read_standing_budget(connection, self.policy)
         self.assertEqual(organization["standing_budget"], expected)
         self.assertIsNone(personal["standing_budget"])
+
+    async def test_report_does_not_count_an_unpriced_request_as_pending_without_an_origin(self):
+        settings = SimpleNamespace(
+            litellm_api_key="fixture-key", litellm_api_base="https://generation.example.invalid/v1",
+            litellm_spend_recovery_enabled=True, litellm_spend_recovery_base="", taskonaut_separate_broker=False,
+        )
+        stamp = datetime.now(UTC).isoformat()
+        gateway, key_hash = gateway_scope(settings.litellm_api_base), digest(settings.litellm_api_key)
+        async with self.native.begin() as conn:
+            await conn.execute(ProductInferenceRequest.__table__.update().values(
+                gateway_scope=gateway, key_hash=key_hash, next_attempt_at=stamp, status="unknown",
+            ))
+            await conn.execute(InferenceUsage.__table__.insert().values(
+                id="ledger", request_key="ledger", session_id="s", turn_id="t", actor_id="alice",
+                model="test", status="interrupted", created_at=stamp, cost_status="missing",
+                provider="litellm", provider_scope=gateway,
+            ))
+        service = ProductBillingService.from_runtime(SimpleNamespace(
+            product_settings=settings, product_engine=self.source, product_identity=self.identity,
+            product_store=None, settings=SimpleNamespace(database_schema=""),
+            database=SimpleNamespace(engine=self.native, settings=SimpleNamespace(inference_budget=None)),
+        ))
+        report = await service.report(viewer_id="alice")
+        self.assertEqual((report["total"]["pending_costs"], report["total"]["missing_costs"]), (0, 1))
+        settings.litellm_spend_recovery_base = "https://receipts.example.invalid"
+        report = await service.report(viewer_id="alice")
+        self.assertEqual((report["total"]["pending_costs"], report["total"]["missing_costs"]), (1, 0))
 
     async def test_http_personal_admin_denial_and_csv(self):
         with patch("taskonaut.product_billing_routes.read_standing_budget", wraps=read_standing_budget) as query:
@@ -188,3 +230,51 @@ class BillingBudgetTests(unittest.IsolatedAsyncioTestCase):
     async def test_blank_provenance_is_not_a_recorded_actual_cost(self):
         self.assertIsNone(actual_cost("0", "actual", " \t"))
         self.assertEqual(str(actual_cost("0", "actual", "gateway")), "0")
+
+
+@unittest.skipUnless(os.environ.get("TASKONAUT_TEST_POSTGRES"), "isolated PostgreSQL DSN not provided")
+class BrokerRecoveryPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_the_maintenance_holder_advertises_its_exact_recovery_scope(self):
+        url = os.environ["TASKONAUT_TEST_POSTGRES"]
+        schema = "test_receipts_" + uuid4().hex
+        engine = create_engine(url)
+        self.addAsyncCleanup(engine.dispose)
+        own, foreign = GatewayKeyScope("gateway", "own"), GatewayKeyScope("gateway", "foreign")
+        label = RECEIPT_OWNER_PREFIX + receipt_scope_fingerprint(own.gateway_scope, own.key_hash)
+        started = asyncio.Event()
+
+        def maint(conn, recovery, owner_label):
+            database = SimpleNamespace(owner=conn, schema=schema, check_owner=lambda: None)
+            return BrokerMaintenance(SimpleNamespace(database=database), recovery, receipt_owner_label=owner_label)
+
+        async def policy():
+            async with engine.connect() as conn:
+                await conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+                return await broker_recovery_policy(BillingReader(conn, schema=schema))
+
+        with (
+            psycopg.connect(url, autocommit=True) as incumbent,
+            psycopg.connect(url, autocommit=True, application_name=label) as replacement,
+        ):
+            incumbent.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+            active = maint(incumbent, SimpleNamespace(start=started.set, close=AsyncMock()), label)
+            standby_recovery = SimpleNamespace(start=Mock(), close=AsyncMock())
+            standby = maint(replacement, standby_recovery, RECEIPT_OWNER_PREFIX)
+            try:
+                self.assertFalse((await policy()).matches(own))
+                active.start()
+                await asyncio.wait_for(started.wait(), timeout=5)
+                self.assertFalse(standby.acquire())
+                current = await policy()
+                self.assertTrue(current.matches(own))
+                self.assertFalse(current.matches(foreign))
+
+                await active.close()
+                self.assertFalse((await policy()).matches(own))
+                self.assertTrue(standby.acquire())
+                self.assertFalse((await policy()).matches(own))
+                standby_recovery.start.assert_not_called()
+            finally:
+                await active.close()
+                replacement.close()
+                incumbent.execute(sql.SQL("DROP SCHEMA {}").format(sql.Identifier(schema)))

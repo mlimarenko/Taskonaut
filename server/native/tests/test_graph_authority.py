@@ -1,6 +1,7 @@
 """Retained graph authority narrows one existing graph accounting root."""
 
 import asyncio
+import hashlib
 import json
 import tempfile
 import unittest
@@ -785,6 +786,63 @@ class _DefaultAllWireAuthority(unittest.IsolatedAsyncioTestCase):
     async def assert_no_dispatch(self) -> None:
         async with self.database.sessions() as db:
             self.assertEqual((await db.scalars(select(AgentGraphReservation))).all(), [])
+
+
+class ResponsesStreamHoldTests(_ReadOnlyCatalogAuthority):
+    output_bytes = 5 * MAX_OUTPUT_HOLD
+
+    async def test_stream_above_tool_limit_settles_without_widening_retained_authority(self):
+        frame = b'data: {"type":"response.reasoning_summary_text.delta","delta":"example"}\n\n'
+        block = frame * 256
+        repeats = MAX_OUTPUT_HOLD // len(block) + 1
+        terminal = (
+            b'data: {"type":"response.completed","response":'
+            b'{"status":"completed","usage":{"input_tokens":19,"output_tokens":8192}}}\n\n'
+        )
+        content = block * repeats + terminal
+
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for _ in range(repeats):
+                    yield block
+                yield terminal
+
+        class Gateway(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=Stream())
+
+        settings = self.database.settings
+        route = settings.route_for(self.root.model)
+        body = {"model": route.model, "input": "Synthetic input", "stream": True, "max_output_tokens": 8192}
+        transport = InferenceUsageTransport(Gateway(), route=route, settings=settings)
+        activity = InferenceActivity(self.database, self.root, "stream", logical_identity="stream")
+        token = INFERENCE_ACTIVITY.set(activity)
+        try:
+            async with httpx.AsyncClient(transport=transport) as client:
+                response = await client.post("http://gateway.test/v1/responses", json=body)
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
+        self.assertEqual(response.content, content)
+
+        graphs = self.database.graphs
+        async with self.database.sessions.begin() as db:
+            receipt = await db.scalar(select(InferenceUsage))
+            self.assertEqual((receipt.status, receipt.output_tokens), ("completed", 8192))
+            reservation = await db.scalar(select(AgentGraphReservation).where(AgentGraphReservation.kind == "output"))
+            self.assertEqual(reservation.reserved_units, 4 * 1024 * 1024)
+            self.assertEqual(reservation.settled_units, len(content))
+            self.assertEqual(reservation.result_digest, hashlib.sha256(content).hexdigest())
+            self.assertEqual(await graphs.output_allowance(db, self.root), MAX_OUTPUT_HOLD)
+            plain = await graphs.admit_inference(
+                db, self.root, {**body, "stream": False}, {"request_key": "plain"},
+                product=False, logical_identity="plain", fingerprint="plain", responses=True,
+            )
+            self.assertEqual(plain[2], MAX_OUTPUT_HOLD)
+            bounded = await graphs.admit_inference(
+                db, self.root, body, {"request_key": "bounded"},
+                product=False, logical_identity="bounded", fingerprint="bounded", responses=True,
+            )
+            self.assertEqual(bounded[2], self.output_bytes - len(content) - MAX_OUTPUT_HOLD)
 
 
 class DefaultAllWireAuthorityTests(_DefaultAllWireAuthority):

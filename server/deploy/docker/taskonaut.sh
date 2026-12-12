@@ -13,7 +13,9 @@ usage() {
         '       sh taskonaut.sh initialize' \
         '       sh taskonaut.sh install-first-graph MODEL [--password-stdin]' \
         '       sh taskonaut.sh up [--timeout SECONDS]' \
+        '       sh taskonaut.sh stop  (standalone maintenance)' \
         '       sh taskonaut.sh status|validate|check|password|recover-setup' \
+        '       sh taskonaut.sh reset-administrator-password [--password-stdin]' \
         '       sh taskonaut.sh pause|resume|maintenance-status  (split installations)' \
         '       sh taskonaut.sh upgrade registry/image:version sha256:manifest-digest source-sha'
 }
@@ -89,6 +91,7 @@ if [ "$action" = configure ]; then
         --env OBJECT_STORAGE_ENDPOINT --env OBJECT_STORAGE_PREFIX --env TASKONAUT_NATIVE_OBJECT_PREFIX \
         --env OBJECT_STORAGE_ACCESS_KEY_ID --env OBJECT_STORAGE_SECRET_ACCESS_KEY --env OBJECT_STORAGE_SESSION_TOKEN \
         --env LITELLM_API_BASE --env LITELLM_API_KEY --env AGENT_MODEL \
+        --env LITELLM_SPEND_RECOVERY_BASE --env LITELLM_SPEND_RECOVERY_ENABLED \
         --env TASKONAUT_MODEL --env TASKONAUT_MODEL_ROUTES \
         --env TASKONAUT_INFERENCE_BUDGET --env TASKONAUT_INFERENCE_ACCEPTANCE \
         --env MODAL_TOKEN_ID --env MODAL_TOKEN_SECRET --env MODAL_APP_NAME --env TASKONAUT_MODAL_RUNTIME \
@@ -190,6 +193,13 @@ case "$action" in
         bash "$directory/runner-storage.sh" create "$TASKONAUT_RUNNER_STORAGE_ROOT" "$COMPOSE_PROJECT_NAME" "$1" "$2"
         compose run --rm --no-deps runner-prepare
         ;;
+    stop)
+        [ "$#" -eq 0 ] || { usage; exit 1; }
+        [ "$(value TASKONAUT_INSTALL_TOPOLOGY)" != split ] ||
+            fail 'The maintenance stop applies to the standalone installation.'
+        compose config --services | grep -qx app || fail 'The standalone application service is not configured.'
+        compose stop app
+        ;;
     up)
         timeout=600
         if [ "$#" -eq 2 ] && [ "$1" = --timeout ]; then timeout=$2; shift 2; fi
@@ -224,6 +234,22 @@ case "$action" in
         [ "$#" -eq 0 ] || { usage; exit 1; }
         if [ "$action" = status ]; then action=ready; fi
         command_in_image "$action"
+        ;;
+    reset-administrator-password)
+        [ "$(value TASKONAUT_INSTALL_TOPOLOGY)" != split ] ||
+            fail 'Local administrator recovery applies to the standalone installation; split sign-in uses its own workspace password.'
+        case "$#" in
+            0)
+                [ -t 0 ] && [ -t 1 ] || fail 'Use a private terminal, or provide the administrator password with --password-stdin.'
+                command_in_image reset-administrator-password
+                ;;
+            1)
+                [ "$1" = --password-stdin ] || { usage; exit 1; }
+                [ ! -t 0 ] || fail 'Pipe the new password on standard input; --password-stdin does not accept a terminal.'
+                compose run --rm --no-deps -T setup "$python" -m taskonaut.deployment reset-administrator-password --password-stdin
+                ;;
+            *) usage; exit 1 ;;
+        esac
         ;;
     pause|resume|maintenance-status)
         [ "$#" -eq 0 ] || { usage; exit 1; }

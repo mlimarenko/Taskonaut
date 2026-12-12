@@ -339,13 +339,16 @@ class LaunchParameterBindingTests(unittest.IsolatedAsyncioTestCase):
             )
         return result, webhook_inputs
 
-    async def test_root_binding_materializes_declared_data(self):
+    async def test_root_binding_reads_defaults_resolved_at_admission(self):
         definition = graph(
             [parameter("flag", "boolean", default=False), parameter("count", "integer", default=0)],
             {"flag": input_binding("flag"), "count": input_binding("count")},
         )
 
-        self.assertEqual(await self.resolve(definition, {}), ({"flag": False, "count": 0}, unittest.mock.ANY))
+        admitted = resolve_launch_parameters(definition)
+        self.assertEqual((await self.resolve(definition, admitted))[0], {"flag": False, "count": 0})
+        with self.assertRaises(PredicateMissing):
+            await self.resolve(definition, {})
         self.assertEqual(
             (await self.resolve(definition, {"flag": True, "count": 2}))[0],
             {"flag": True, "count": 2},
@@ -430,7 +433,7 @@ class LaunchParameterBindingTests(unittest.IsolatedAsyncioTestCase):
 
         # Keys outside this visit's bound declaration are unrelated admissions
         # (for example chat-only settings omitted by an external entry).
-        self.assertEqual((await self.resolve(definition, {"unknown": 1}))[0], {"count": 0})
+        self.assertEqual((await self.resolve(definition, {"count": 0, "unknown": 1}))[0], {"count": 0})
 
     async def test_parameter_and_webhook_collision_refuses_the_visit(self):
         definition = graph(

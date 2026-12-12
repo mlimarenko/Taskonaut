@@ -9,13 +9,34 @@ from urllib.parse import quote
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.gitlab import File, GitLab, redacted_evidence, repository_file, repository_file_text, source_capture
+from app.gitlab import (
+    File, GitLab, ServiceManifest, redacted_evidence, repository_file, repository_file_text,
+    repository_service_manifest, source_capture,
+)
 from pydantic import ValidationError
 
 from taskonaut.agent_graph_contracts import DeterministicNode
 from taskonaut.agent_graph_service import AgentGraphs
 
 INSTANCE = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+SERVICE_PATH = "apps/service.yaml"
+SERVICE_SHA = "a" * 40
+SERVICE_ARGS = {"project_id": "999", "ref": SERVICE_SHA, "file_path": SERVICE_PATH, "service_name": "api"}
+SERVICE_YAML = """\
+apiVersion: v1
+kind: Service
+metadata: {name: api}
+spec:
+  selector: {app: api}
+  ports:
+    - {name: metrics, port: 9090}
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: api}
+data: {marker: unrelated-payload}
+"""
 
 
 async def adapter_call(adapter, name, arguments):
@@ -103,8 +124,62 @@ class RepositoryFileTextTests(unittest.TestCase):
     def test_foreign_values_pass_through(self):
         self.assertEqual(repository_file_text('unchanged'), 'unchanged')
 
+    def test_service_manifest_refuses_inexact_inputs(self):
+        for overrides in ({'ref': 'main'}, {'file_path': '../service.yaml'}, {'start_line': 2}):
+            with self.subTest(overrides=overrides), self.assertRaises(ValidationError):
+                ServiceManifest.model_validate(SERVICE_ARGS | overrides)
+
+    def test_service_manifest_refuses_ambiguous_or_unconfirmed_content(self):
+        duplicate = SERVICE_YAML.split('---\n')[0]
+        for text, extra in (
+            (SERVICE_YAML + '---\n' + duplicate, {}),
+            (SERVICE_YAML.replace('selector: {app: api}', 'selector: {app: api, app: other}'), {}),
+            (SERVICE_YAML.replace('selector: {app: api}', 'selector: &labels {app: api}'), {}),
+            (SERVICE_YAML.replace('port: 80', 'port: 1:20'), {}),
+            (SERVICE_YAML + '#' + 'x' * 65536, {}),
+            (SERVICE_YAML, {'commit_id': 'b' * 40}),
+            (SERVICE_YAML, {'content_sha256': 'd' * 64}),
+            (SERVICE_YAML, {'project_id': 3}),
+            (SERVICE_YAML.replace('app: api', 'app: provider-credential'), {}),
+        ):
+            body = repository_file_response(text, file_path=SERVICE_PATH, ref=SERVICE_SHA, **extra)
+            with self.subTest(size=len(text), fields=tuple(extra)), self.assertRaises(ConnectorError):
+                repository_service_manifest(body, SERVICE_ARGS, 'provider-credential')
+
 
 class AccountClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_service_manifest_reads_one_pinned_file_and_retains_only_routing(self):
+        async def credentials(_):
+            return {'base_url': 'https://git.example', 'token': 'fixture-token', 'account_scope': 'full'}
+
+        calls = []
+        body = repository_file_response(SERVICE_YAML, file_path=SERVICE_PATH, ref=SERVICE_SHA)
+
+        def respond(request):
+            calls.append((request.method, request.url.path, dict(request.url.params)))
+            return httpx.Response(200, json=body)
+
+        original = httpx.AsyncClient
+        client = GitLab(SimpleNamespace(credentials=credentials))
+        with patch('app.gitlab.httpx.AsyncClient',
+                   side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw)):
+            result = await adapter_call(client, 'gitlab_service_manifest', SERVICE_ARGS)
+        self.assertEqual(calls, [('GET', '/api/v4/projects/999/repository/files/apps/service.yaml', {'ref': SERVICE_SHA})])
+        self.assertEqual(result, {
+            'project_id': 999, 'commit_id': SERVICE_SHA, 'file_path': SERVICE_PATH,
+            'content_sha256': body['content_sha256'], 'service_name': 'api', 'namespace': None,
+            'service_routing': {'type': 'ClusterIP', 'selector': {'app': 'api'}, 'ports': [
+                {'name': 'http', 'port': 80, 'protocol': 'TCP', 'targetPort': 'http'},
+                {'name': 'metrics', 'port': 9090, 'protocol': 'TCP', 'targetPort': 9090},
+            ]},
+        })
+        capture, metadata = source_capture('gitlab_service_manifest', result)
+        self.assertEqual(capture, result)
+        self.assertEqual(metadata['source_revision'], SERVICE_SHA)
+        self.assertEqual(metadata['source_coordinates']['content_sha256'], body['content_sha256'])
+        self.assertEqual(metadata['source_completeness'], 'partial')
+        self.assertEqual(metadata['field_coverage'], 'service_routing')
+
     async def test_read_retries_a_transport_failure(self):
         attempts = []
 

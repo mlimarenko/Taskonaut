@@ -5,7 +5,7 @@ Taskonaut has two independent PostgreSQL schema owners and one pinned SDK store:
 | Owner | Schema setting | Revision | Receipt |
 | --- | --- | --- | --- |
 | Source/product (`server/app`) | `TASKONAUT_DATABASE_SCHEMA` | `2` | `schema_state(id=1, revision=2, dirty=0)` |
-| Native execution (`server/native/src/taskonaut`) | `TASKONAUT_NATIVE_SCHEMA` | `taskonaut-baseline-v2` | `taskonaut_schema_versions(version, manifest)` |
+| Native execution (`server/native/src/taskonaut`) | `TASKONAUT_NATIVE_SCHEMA` | `taskonaut-baseline-v3` | `taskonaut_schema_versions(version, manifest)` |
 | Pinned Harness SDK | same native schema | SDK versions | `taskonaut_harness_schema` |
 
 The source schema digest is the single entry in `app/schema_versions.json`.
@@ -58,9 +58,28 @@ the source migrator first against two empty schemas: authentication readiness
 requires the native user table.
 
 The native step creates the native schema, the current ORM tables/indexes/constraints, the
-product-owned immutable triggers and the single `taskonaut-baseline-v2` receipt
+product-owned immutable triggers and the single `taskonaut-baseline-v3` receipt
 in one transaction. The SDK then provisions its lazy stores and writes its own
 receipt.
+
+## Offline upgrade from native v2
+
+Only the maintenance commands can replace a `taskonaut-baseline-v2` receipt.
+For split installations, `apply-upgrade` requires the recorded drain, stopped
+workers, the owner and writer locks, and the current source schema. For
+standalone, `standalone-upgrade` requires the stopped installation and no
+unsettled work. `--verify-only` refuses the transition.
+
+The protected installation state must identify v2. After checking its single
+receipt, manifest and structure, the installer records the target in
+`installation.json`. It creates `taskonaut_personal_mcp_tokens`, replaces the
+receipt and verifies v3 in one PostgreSQL transaction. It does not import any
+tokens, rewrite existing rows or change the source or SDK schema.
+
+If interrupted, keep the installation stopped and repeat the same maintenance
+command with the same source and target revisions. Only a matching migration
+intent allows recovery after the database commit. A partial table or mismatched
+receipt is not adopted. Do not start a v2 image against a v3 database.
 
 ## Financial carry
 
@@ -91,7 +110,5 @@ Every role runs with `TASKONAUT_SCHEMA_MODE=verify`. The source check requires
 exactly `schema_state = (2, 0)` and the material connection keys, uniqueness and
 references of this baseline, read from `pg_catalog` with validated references to
 the same schema; the native check requires the baseline receipt, a matching
-manifest digest and matching structure. There is no online migration registry,
-compatibility chain or cutover flow in this baseline. A different schema
-revision requires a new reviewed baseline and installation, not an in-place
-upgrade.
+manifest digest and matching structure. Runtime never upgrades a schema or
+accepts a previous revision.

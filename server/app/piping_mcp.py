@@ -8,19 +8,24 @@ import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Any, Literal, Self
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx2
-from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from .capabilities import CapabilityDescriptor
 from .connection_authority import AUTHORITY
 from .connector_errors import ConnectorError
-from .connector_schemas import Args
+from .mcp_tools import (
+    MAX_CURSOR_LENGTH,
+    MAX_TOOL_NAME_LENGTH,
+    MCP_OPERATIONS,
+    MCPToolArgs,
+    catalog_names,
+)
 
 PROVIDER = "piping"
-MCP_OPERATION = "piping_mcp"
+MCP_OPERATION = MCP_OPERATIONS[PROVIDER]
 PROTOCOL_VERSION = "2025-06-18"
 MAX_RESPONSE_BYTES = 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 20
@@ -59,35 +64,9 @@ def piping_mcp_connection(credentials: Mapping[str, object]) -> PipingMCPConnect
     return PipingMCPConnection(urlunsplit((url.scheme, url.netloc.lower(), path, "", "")), token)
 
 
-class PipingMCPArgs(Args):
-    method: Literal["tools/list", "tools/call"]
-    cursor: str | None = Field(default=None, max_length=4096)
-    name: str | None = Field(default=None, max_length=256)
-    arguments: dict[str, Any] | None = Field(default=None)
-
-    @model_validator(mode="after")
-    def validate_method(self) -> Self:
-        if not self.cursor:
-            self.cursor = None
-        if not self.name:
-            self.name = None
-        if self.method == "tools/call" and self.name is None:
-            raise ValueError("tools/call requires the exact Piping tool name.")
-        return self
-
-    @model_serializer(mode="wrap")
-    def canonical(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        # The flat SDK handler omits optional nulls before dispatch.
-        return {key: value for key, value in handler(self).items() if value is not None}
-
-
-def is_catalog_request(arguments: Mapping[str, object]) -> bool:
-    return arguments.get("method") == "tools/list"
-
-
 TOOLS = {
     MCP_OPERATION: CapabilityDescriptor(
-        PROVIDER, True, PipingMCPArgs,
+        PROVIDER, True, MCPToolArgs,
         "Use the selected Piping MCP connection. Call with method tools/list to get Piping's tool names and input "
         "schemas; if nextCursor is present, pass it as cursor for the next page. Call a tool with method tools/call, "
         "its exact name, and arguments matching its inputSchema. Piping authorizes every call with the selected "
@@ -175,6 +154,65 @@ class PipingMCP:
             raise _invalid("Piping MCP returned an invalid result.")
         return data["result"]
 
+    async def _initialize(
+        self, config: PipingMCPConnection, *,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        initialized = await self._rpc(config, "initialize", {
+            "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
+            "clientInfo": {"name": "taskonaut", "version": "1"},
+        }, before_send=before_send)
+        server = initialized.get("serverInfo")
+        capabilities = initialized.get("capabilities")
+        if (initialized.get("protocolVersion") != PROTOCOL_VERSION
+                or not isinstance(server, dict) or server.get("name") != PROVIDER
+                or not isinstance(capabilities, dict) or not isinstance(capabilities.get("tools"), dict)):
+            raise _invalid("The endpoint did not identify itself as the Piping MCP tool server.")
+        await self.request(
+            "POST", config.base_url, token=config.token, expected_status=202,
+            content=_encode({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            before_send=before_send,
+        )
+
+    @staticmethod
+    def _names_and_cursor(result: Mapping[str, Any]) -> tuple[list[str], str | None]:
+        tools, cursor = result.get("tools"), result.get("nextCursor")
+        if (not isinstance(tools, list)
+                or (cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_CURSOR_LENGTH))):
+            raise _invalid("Piping MCP returned an invalid tool catalog.")
+        names: list[str] = []
+        for tool in tools:
+            name = tool.get("name") if isinstance(tool, dict) else None
+            if (not isinstance(tool, dict) or not isinstance(name, str)
+                    or not isinstance(tool.get("inputSchema"), dict)
+                    or not 1 <= len(name) <= MAX_TOOL_NAME_LENGTH):
+                raise _invalid("Piping MCP returned an invalid tool catalog.")
+            names.append(name)
+        return names, cursor
+
+    async def tool_names(
+        self, credentials: Mapping[str, object], *,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+    ) -> list[str]:
+        """Every exact tool name the selected token may call, across bounded pages."""
+        config = piping_mcp_connection(credentials)
+        try:
+            async with asyncio.timeout(OPERATION_TIMEOUT_SECONDS):
+                await self._initialize(config, before_send=before_send)
+
+                async def page(cursor: str | None) -> tuple[list[str], str | None]:
+                    result = await self._rpc(
+                        config, "tools/list", {} if cursor is None else {"cursor": cursor},
+                        before_send=before_send,
+                    )
+                    return self._names_and_cursor(result)
+
+                return await catalog_names(page)
+        except TimeoutError:
+            raise ConnectorError(
+                "Piping MCP did not answer within the allotted time.", code="timeout", dispatched=False,
+            ) from None
+
     async def _run(self, config: PipingMCPConnection, method: str, params: dict, *,
                    before_send: Callable[[], Awaitable[None]] | None = None) -> dict:
         sent = False
@@ -187,29 +225,10 @@ class PipingMCP:
 
         try:
             async with asyncio.timeout(OPERATION_TIMEOUT_SECONDS):
-                initialized = await self._rpc(config, "initialize", {
-                    "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
-                    "clientInfo": {"name": "taskonaut", "version": "1"},
-                })
-                server = initialized.get("serverInfo")
-                capabilities = initialized.get("capabilities")
-                if (initialized.get("protocolVersion") != PROTOCOL_VERSION
-                        or not isinstance(server, dict) or server.get("name") != PROVIDER
-                        or not isinstance(capabilities, dict) or not isinstance(capabilities.get("tools"), dict)):
-                    raise _invalid("The endpoint did not identify itself as the Piping MCP tool server.")
-                await self.request(
-                    "POST", config.base_url, token=config.token, expected_status=202,
-                    content=_encode({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-                )
+                await self._initialize(config)
                 result = await self._rpc(config, method, params, before_send=claim)
                 if method == "tools/list":
-                    tools = result.get("tools")
-                    cursor = result.get("nextCursor")
-                    if (not isinstance(tools, list) or any(
-                        not isinstance(tool, dict) or not isinstance(tool.get("name"), str)
-                        or not isinstance(tool.get("inputSchema"), dict) for tool in tools
-                    ) or (cursor is not None and (not isinstance(cursor, str) or not cursor))):
-                        raise _invalid("Piping MCP returned an invalid tool catalog.")
+                    self._names_and_cursor(result)
                 elif result.get("isError") is True:
                     raise ConnectorError(
                         "Piping MCP did not confirm the action. Inspect its state in Piping before repeating it.",
@@ -234,7 +253,7 @@ class PipingMCP:
     async def call(self, name, arguments, *, instance_id: str, run=None) -> dict:
         if name != MCP_OPERATION or self.lifecycle is None:
             raise ConnectorError("Piping MCP requires an admitted tool call.", dispatched=False)
-        request = PipingMCPArgs.model_validate(arguments)
+        request = MCPToolArgs.model_validate(arguments)
         config = piping_mcp_connection(await self.connectors.credentials(instance_id))
         if request.method == "tools/list":
             params = {} if request.cursor is None else {"cursor": request.cursor}

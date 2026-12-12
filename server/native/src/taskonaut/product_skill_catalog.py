@@ -21,6 +21,40 @@ from .product_identity import ProductGrant, ProductIdentityAdapter, ProductPrinc
 
 NOTE = "Select a skill with / in chat. The original library, revisions and supporting files are retained."
 METADATA = ("id", "name", "description", "scope", "icon", "revision", "archived", "created_at", "updated_at")
+MAX_SUPPORTING_FILES = 50
+MAX_SUPPORTING_BYTES = 262_144
+# Pagination offsets must round-trip through the browser as exact integers.
+MAX_SKILL_OFFSET = 2**53 - 1
+MAX_SKILL_QUERY = 200
+
+
+def skill_search_term(q: str, offset: int, limit: int) -> str:
+    if not 1 <= limit <= 100 or not 0 <= offset <= MAX_SKILL_OFFSET:
+        raise HTTPException(422, "Use a bounded skill page.")
+    if len(q) > MAX_SKILL_QUERY:
+        raise HTTPException(422, f"Search text must contain at most {MAX_SKILL_QUERY} characters.")
+    return q.strip().lower()
+
+
+def validate_supporting_path(path: str) -> None:
+    if (
+        not isinstance(path, str) or len(path) > 200 or not re.fullmatch(r"[A-Za-z0-9_.\-/]+", path)
+        or any(not part or part.startswith(".") for part in path.split("/"))
+    ):
+        raise ValueError("Use safe relative supporting-file paths.")
+
+
+def validate_supporting_files(files: dict[str, str] | None) -> None:
+    if files is None:
+        return
+    size = 0
+    for path, value in files.items():
+        validate_supporting_path(path)
+        if not isinstance(value, str) or "\x00" in value:
+            raise ValueError("Supporting files must be text without null bytes.")
+        size += len(value.encode())
+        if len(files) > MAX_SUPPORTING_FILES or size > MAX_SUPPORTING_BYTES:
+            raise ValueError("Use at most 50 supporting files and 256 KiB of UTF-8 content.")
 
 
 class ProductSkillResponse(BaseModel):
@@ -91,10 +125,40 @@ class ProductSkillCreate(ProductSkillContent):
     name: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", max_length=64)
     scope: Literal["personal", "organization"]
     request_key: UUID
+    files: dict[str, str] | None = Field(
+        default=None, description="Relative paths to UTF-8 text. Omit for a skill without supporting files.",
+    )
+
+    @model_validator(mode="after")
+    def valid_files(self):
+        validate_supporting_files(self.files)
+        return self
+
+
+class ProductSkillFileChanges(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    added: dict[str, str] = Field(
+        default_factory=dict, description="New or replacement relative paths to UTF-8 text.",
+    )
+    removed: list[str] = Field(default_factory=list, description="Current relative paths to remove.")
+
+    @model_validator(mode="after")
+    def valid_changes(self):
+        validate_supporting_files(self.added)
+        if len(set(self.removed)) != len(self.removed):
+            raise ValueError("List each removed supporting file once.")
+        for path in self.removed:
+            validate_supporting_path(path)
+        if set(self.added) & set(self.removed):
+            raise ValueError("Add and remove different supporting files.")
+        return self
 
 
 class ProductSkillUpdate(ProductSkillContent):
     expected_revision: int = Field(strict=True, ge=1)
+    file_changes: ProductSkillFileChanges | None = Field(
+        default=None, description="Omit to retain existing files; remove the last path to store an empty set.",
+    )
 
 
 class ProductSkillArchive(BaseModel):
@@ -145,7 +209,7 @@ class ProductSkillCatalog:
         instructions: str | None = None, scope: str | None = None,
         archived: bool | None = None, client_id: str | None = None,
         files: dict[str, str] | None = None, audit_action: str | None = None,
-        chat_visibility: str | None = None,
+        chat_visibility: str | None = None, file_changes: ProductSkillFileChanges | None = None,
     ) -> dict[str, Any]:
         def permits_context(value: str) -> bool:
             return chat_visibility is None or chat_visibility == ("shared" if value == "organization" else "private")
@@ -178,6 +242,11 @@ class ProductSkillCatalog:
                 raise HTTPException(403, "You cannot manage this skill.")
             if row["revision"] != revision:
                 raise HTTPException(409, "The skill changed. Read its current revision before editing.")
+            if file_changes is not None and files is not None:
+                raise HTTPException(422, "Send supporting files as one change set.")
+            if file_changes is not None and (file_changes.added or file_changes.removed):
+                _, current = await self._stored_bundle(db, skill_id, row["revision"])
+                files = self._changed_files(current, file_changes)
             revision += 1
             if archived is None:
                 archived = bool(row["archived"])
@@ -245,6 +314,11 @@ class ProductSkillCatalog:
         if any(fresh[key] != original[key] for key in (*METADATA, "owner_id", "encrypted")):
             raise HTTPException(409, "The skill changed while it was being read. Refresh its revision.")
 
+    async def creation_id(self, db: AsyncSession, owner: str, client_id: str) -> str | None:
+        return (await db.execute(text(
+            f"SELECT id FROM {self._table('skills')} WHERE owner_id=:owner AND client_id=:client"
+        ), {"owner": owner, "client": client_id})).scalar_one_or_none()
+
     @staticmethod
     def _escape_like(value: str) -> str:
         return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -252,13 +326,9 @@ class ProductSkillCatalog:
     async def listing(
         self, grant: ProductGrant, *, archived: bool = False, offset: int = 0, limit: int = 100,
         shared: bool = False, name: str | None = None, q: str = "",
-        scope: Literal["all", "personal", "organization"] = "all",
+        scope: Literal["all", "personal", "organization"] = "all", order_by_name: bool = False,
     ) -> dict[str, Any]:
-        if not 1 <= limit <= 100 or not 0 <= offset <= 10000:
-            raise HTTPException(422, "Use a bounded skill page.")
-        term = q.strip()
-        if len(term) > 200:
-            raise HTTPException(422, "Search text must contain at most 200 characters.")
+        term = skill_search_term(q, offset, limit)
         principal = await self.identity.require_current(grant)
         active = "" if archived else "AND archived=0"
         effective_scope = "organization" if shared else scope
@@ -268,23 +338,38 @@ class ProductSkillCatalog:
             else ""
         )
         name_filter = " AND name=:name" if name else ""
-        search_filter = (
-            " AND (LOWER(name) LIKE :pattern ESCAPE '\\'"
-            " OR LOWER(COALESCE(description, '')) LIKE :pattern ESCAPE '\\'"
-            " OR LOWER((CASE WHEN scope='organization' THEN 'org:' ELSE 'personal:' END) || name) LIKE :pattern ESCAPE '\\')"
-            if term else ""
-        )
+        search_filter = ""
+        ordering = "name,scope,id" if order_by_name else "scope,name,id"
         params: dict[str, Any] = {
             "owner": principal.id, "limit": limit + 1, "offset": offset, "name": name,
         }
         if term:
-            params["pattern"] = f"%{self._escape_like(term.lower())}%"
+            # Fold the query's case pairs before locale-sensitive lower() (e.g. I in Turkish).
+            postgres = self.identity.source_engine.dialect.name == "postgresql"
+            if postgres:
+                pairs = {c.upper(): c for c in term if c.islower() and len(c.upper()) == 1 and c.upper().lower() == c}
+                params["upper_chars"] = "".join(pairs)
+                params["lower_chars"] = "".join(pairs.values())
+
+            def lower(expression: str) -> str:
+                if postgres:
+                    expression = f"translate({expression}, :upper_chars, :lower_chars)"
+                return f"LOWER({expression})"
+
+            skill_name = lower("name")
+            reference = lower("(CASE WHEN scope='organization' THEN 'org:' ELSE 'personal:' END) || name")
+            search_filter = " AND (" + " OR ".join(
+                f"{field} LIKE :pattern ESCAPE '\\'" for field in (skill_name, reference, lower("description"))
+            ) + ")"
+            ordering = f"CASE WHEN :exact IN ({skill_name},{reference}) THEN 0 ELSE 1 END, {ordering}"
+            params["pattern"] = f"%{self._escape_like(term)}%"
+            params["exact"] = term
         try:
             async with self.identity._reader(self.identity.source_engine) as db:
                 rows = [dict(row) for row in (await db.execute(text(
                     f"SELECT * FROM {self._table('skills')} WHERE "
                     "(scope='organization' OR (scope='personal' AND owner_id=:owner)) "
-                    f"{active}{scope_filter}{name_filter}{search_filter} ORDER BY scope,name,id LIMIT :limit OFFSET :offset"
+                    f"{active}{scope_filter}{name_filter}{search_filter} ORDER BY {ordering} LIMIT :limit OFFSET :offset"
                 ), params)).mappings()]
             principal = await self.identity.require_current(grant)
             # Scope/archive changes during an await must not release stale metadata.
@@ -337,15 +422,13 @@ class ProductSkillCatalog:
             # No native-codec fallback; source format is explicit.
             raise HTTPException(503, "This canonical skill could not be decoded with the configured source key.") from None
 
-    async def _bundle(self, row: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
-        try:
-            async with self.identity._reader(self.identity.source_engine) as db:
-                bundle = (await db.execute(text(
-                    f"SELECT * FROM {self._table('skill_bundles')} "
-                    "WHERE skill_id=:id AND revision<=:revision ORDER BY revision DESC LIMIT 1"
-                ), {"id": row["id"], "revision": row["revision"]})).mappings().first()
-        except SQLAlchemyError:
-            raise HTTPException(503, "The canonical supporting-file library is unavailable.") from None
+    async def _stored_bundle(
+        self, db: AsyncSession, skill_id: str, revision: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        bundle = (await db.execute(text(
+            f"SELECT * FROM {self._table('skill_bundles')} "
+            "WHERE skill_id=:id AND revision<=:revision ORDER BY revision DESC LIMIT 1"
+        ), {"id": skill_id, "revision": revision})).mappings().first()
         if bundle is None:
             return [], {}
         try:
@@ -355,7 +438,7 @@ class ProductSkillCatalog:
                 raise TypeError()
             expected = []
             for path, content in sorted(files.items()):
-                self._path(path)
+                validate_supporting_path(path)
                 if not isinstance(content, str) or "\x00" in content:
                     raise ValueError()
                 expected.append({
@@ -369,12 +452,26 @@ class ProductSkillCatalog:
         return manifest, files
 
     @staticmethod
-    def _path(path: str) -> None:
-        if (
-            not isinstance(path, str) or len(path) > 200 or not re.fullmatch(r"[A-Za-z0-9_.\-/]+", path)
-            or any(part in {"", ".", ".."} or part.startswith(".") for part in path.split("/"))
-        ):
-            raise HTTPException(404, "Supporting file not found.")
+    def _changed_files(current: dict[str, str], changes: ProductSkillFileChanges) -> dict[str, str]:
+        files = dict(current)
+        for path in changes.removed:
+            if path not in files:
+                raise HTTPException(422, "A supporting file to remove is not in the current revision.")
+            del files[path]
+        for path, value in changes.added.items():
+            files[path] = value
+        try:
+            validate_supporting_files(files)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+        return files
+
+    async def _bundle(self, row: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        try:
+            async with self.identity._reader(self.identity.source_engine) as db:
+                return await self._stored_bundle(db, row["id"], row["revision"])
+        except SQLAlchemyError:
+            raise HTTPException(503, "The canonical supporting-file library is unavailable.") from None
 
     async def detail(
         self, grant: ProductGrant, skill_id: str, *, revision: int | None = None,
@@ -394,7 +491,10 @@ class ProductSkillCatalog:
     async def file(
         self, grant: ProductGrant, skill_id: str, path: str, *, revision: int | None = None,
     ) -> str:
-        self._path(path)
+        try:
+            validate_supporting_path(path)
+        except ValueError:
+            raise HTTPException(404, "Supporting file not found.") from None
         _, row = await self._row(grant, skill_id)
         if revision is not None and revision != row["revision"]:
             raise HTTPException(409, "The skill revision changed.")
@@ -407,6 +507,9 @@ class ProductSkillCatalog:
 
 def routes(catalog: ProductSkillCatalog, database: Any) -> APIRouter:
     router = APIRouter(prefix="/api/product/skills")
+
+    def creation_key(request_key: UUID) -> str:
+        return f"settings:{request_key}"
 
     async def mutate(request: Request, body: ProductSkillCreate | ProductSkillUpdate | ProductSkillArchive,
                      skill_id: str | None = None) -> ProductSkillMutation:
@@ -423,27 +526,31 @@ def routes(catalog: ProductSkillCatalog, database: Any) -> APIRouter:
                 if isinstance(body, ProductSkillCreate):
                     if not catalog.can_create(body.scope, principal):
                         raise HTTPException(403, "You cannot create skills in this scope.")
-                    client_id = f"settings:{body.request_key}"
+                    client_id = creation_key(body.request_key)
+                    # Accepted requests without files keep their original fingerprint: the
+                    # files field is appended only when the request actually carries a set.
+                    fingerprint_source = body.model_dump_json(exclude={"files"})
+                    if body.files is not None:
+                        fingerprint_source += ":" + json.dumps(
+                            body.files, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
                     fingerprint = hmac.new(
                         catalog.identity.legacy_security.secret.encode(),
-                        body.model_dump_json().encode(), hashlib.sha256,
+                        fingerprint_source.encode(), hashlib.sha256,
                     ).hexdigest()
                     audit_action = f"settings_create:{fingerprint}"
-                    existing = (await db.execute(text(
-                        f"SELECT id FROM {catalog._table('skills')} WHERE owner_id=:owner AND client_id=:client"
-                    ), {"owner": principal.id, "client": client_id})).first()
+                    existing = await catalog.creation_id(db, principal.id, client_id)
                     if existing:
                         matched = await db.scalar(text(
                             f"SELECT 1 FROM {catalog._table('skill_audit')} "
                             "WHERE skill_id=:id AND actor_id=:owner AND action=:action"
-                        ), {"id": existing.id, "owner": principal.id, "action": audit_action})
+                        ), {"id": existing, "owner": principal.id, "action": audit_action})
                         if not matched:
                             raise HTTPException(409, "This request key was already used for different input.")
-                        return ProductSkillMutation(id=existing.id, revision=1, archived=False, source="canonical")
+                        return ProductSkillMutation(id=existing, revision=1, archived=False, source="canonical")
                     result = await catalog.write(
                         db, principal, action="skill_create", name=body.name, description=body.description,
                         instructions=body.instructions, scope=body.scope, client_id=client_id,
-                        audit_action=audit_action,
+                        files=body.files, audit_action=audit_action,
                     )
                 else:
                     if not skill_id or not re.fullmatch(r"[0-9a-f]{32}", skill_id):
@@ -456,6 +563,7 @@ def routes(catalog: ProductSkillCatalog, database: Any) -> APIRouter:
                         archived=body.archived if isinstance(body, ProductSkillArchive) else None,
                         description=body.description if isinstance(body, ProductSkillUpdate) else None,
                         instructions=body.instructions if isinstance(body, ProductSkillUpdate) else None,
+                        file_changes=body.file_changes if isinstance(body, ProductSkillUpdate) else None,
                     )
                 return ProductSkillMutation.model_validate(result)
         except IntegrityError:
@@ -466,6 +574,21 @@ def routes(catalog: ProductSkillCatalog, database: Any) -> APIRouter:
     @router.post("", operation_id="createProductSkill", status_code=201)
     async def create_skill(body: ProductSkillCreate, request: Request) -> ProductSkillMutation:
         return await mutate(request, body)
+
+    @router.get("/creations/{request_key}", operation_id="getCreatedProductSkill")
+    async def created_skill(request_key: UUID, request: Request, response: Response) -> ProductSkillDetail:
+        principal = await catalog.identity.authenticate(request)
+        if principal.machine:
+            raise HTTPException(403, "A user sign-in is required.")
+        try:
+            async with catalog.identity._reader(catalog.identity.source_engine) as db:
+                skill_id = await catalog.creation_id(db, principal.id, creation_key(request_key))
+        except SQLAlchemyError:
+            raise HTTPException(503, "The canonical skill library is unavailable.") from None
+        if skill_id is None:
+            raise HTTPException(404, "Skill not found.")
+        response.headers["Cache-Control"] = "no-store"
+        return ProductSkillDetail.model_validate(await catalog.detail(principal.grant, skill_id))
 
     @router.patch("/{skill_id}", operation_id="updateProductSkill")
     async def update_skill(skill_id: str, body: ProductSkillUpdate, request: Request) -> ProductSkillMutation:
@@ -478,8 +601,8 @@ def routes(catalog: ProductSkillCatalog, database: Any) -> APIRouter:
     @router.get("", operation_id="listProductSkills")
     async def listing(
         request: Request, archived: bool = False,
-        offset: int = Query(0, ge=0, le=10000), limit: int = Query(100, ge=1, le=100),
-        q: str = Query("", max_length=200),
+        offset: int = Query(0, ge=0, le=MAX_SKILL_OFFSET), limit: int = Query(100, ge=1, le=100),
+        q: str = Query("", max_length=MAX_SKILL_QUERY),
         scope: Literal["all", "personal", "organization"] = "all",
     ) -> ProductSkillLibrary:
         principal = await catalog.identity.authenticate(request)

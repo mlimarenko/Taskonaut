@@ -6,6 +6,11 @@
 <p align="center">A self-hosted AI workspace for coding and connected-service work.</p>
 
 <p align="center">
+  <a href="https://github.com/mlimarenko/taskonaut/releases"><img src="https://img.shields.io/github/v/release/mlimarenko/taskonaut?style=flat-square&amp;logo=github&amp;color=16855b" alt="Version"></a>
+  <a href="https://hub.docker.com/r/pipingspace/taskonaut-server"><img src="https://img.shields.io/docker/pulls/pipingspace/taskonaut-server?style=flat-square&amp;logo=docker&amp;logoColor=white&amp;color=2496ed" alt="Docker pulls for pipingspace/taskonaut-server"></a>
+</p>
+
+<p align="center">
   <b>English</b> · <a href="../ru/README.md">Русский</a>
 </p>
 
@@ -21,7 +26,10 @@ uncertain write is held for reconciliation, not retried.
 | I want to… | Read |
 | --- | --- |
 | Install Taskonaut and send a first message | [QUICKSTART.md](QUICKSTART.md) |
+| Reset a lost standalone administrator password | [Password recovery](../../server/deploy/docker/README.md#lost-standalone-administrator-password) |
+| Connect an MCP client to my account | [Personal MCP access](CONNECTORS.md#personal-mcp-access) |
 | Tour the workspace and prepare a demo | [UI-TOUR.md](UI-TOUR.md) |
+| Check spend and understand charges | [Settings and reports](UI-TOUR.md#settings-and-reports) |
 | Connect GitLab, SonarQube, Slack, YouTrack or another service | [CONNECTORS.md](CONNECTORS.md) |
 | Build a flow: blocks, transitions and examples | [FLOWS.md](FLOWS.md) |
 | Deploy, upgrade, back up and recover an installation | [OPERATIONS.md](OPERATIONS.md) |

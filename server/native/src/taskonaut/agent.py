@@ -75,7 +75,7 @@ from .inference_usage import InferenceUsageTransport
 from .inference_wire import wire_user_id
 from .input_attachments import attachment_capability
 from .input_identity import DELEGATED_INPUT, input_identity
-from .live_events import root_event_stream
+from .live_events import StreamReplayDurability, root_event_stream
 from .model_catalog import is_deepseek_flash_responses
 from .request_limits import UnlimitedModelRequests
 from .settings import Settings
@@ -486,9 +486,11 @@ class Authority(AbstractCapability[RunScope]):
         run_id: str, call_id: str, input_id: str,
     ) -> NativeToolInvocation:
         from app.capabilities import descriptor_for
+        from app.mcp_tools import MCP_OPERATIONS
         from sqlalchemy import select
 
         from .agent_graph_models import AgentGraphReservation
+        from .connections import explicit_connector_selection
 
         if scope.graph is None or scope.authority_id is None or not run_id or not call_id:
             raise PermissionError("The connector call has no retained invocation identity.")
@@ -521,6 +523,9 @@ class Authority(AbstractCapability[RunScope]):
             await self.database.graphs.authorize_authority(
                 db, scope, operation=operation, grant_id=grant_id, tool_definition=definition,
             )
+            if grant_id is not None and operation in MCP_OPERATIONS.values():
+                node = await self.database.graphs.authorize(db, scope)
+                explicit_connector_selection(node, grant_id, operation, normalized)
             identity = receipt.reservation_identity
             prior = await db.scalar(select(AgentGraphReservation).where(
                 AgentGraphReservation.turn_id == scope.graph.run_id, AgentGraphReservation.kind == "output",
@@ -830,7 +835,7 @@ def decision_model(settings: Settings, route: InferenceRoute) -> OpenAIDecisions
 
 
 def make_durability(settings: Settings, models: dict[str, Model], *, computer: bool) -> TemporalDurability[RunScope]:
-    durability_type: type[TemporalDurability[RunScope]] = OnDemandDurability if computer else TemporalDurability[RunScope]
+    durability_type: type[TemporalDurability[RunScope]] = OnDemandDurability if computer else StreamReplayDurability
     return durability_type(
         models=models, run_context_type=HarnessActivityContext,
         activity_config={

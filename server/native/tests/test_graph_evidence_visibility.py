@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session as OrmSession
 
+from taskonaut.acceptance_models import AcceptanceDispatch
 from taskonaut.agent_graph_evidence_session import EVENT_KIND
 from taskonaut.delegation_models import DelegatedSession
 from taskonaut.models import Event, Session
@@ -16,7 +17,8 @@ from taskonaut.swarm_models import SwarmMember
 class GraphEvidenceVisibilityTest(unittest.TestCase):
     def setUp(self):
         self.engine = create_engine("sqlite://")
-        for table in (Session.__table__, Event.__table__, SwarmMember.__table__, DelegatedSession.__table__):
+        for table in (Session.__table__, Event.__table__, SwarmMember.__table__, DelegatedSession.__table__,
+                      AcceptanceDispatch.__table__):
             table.create(self.engine)
         self.service = ProductReadService(SimpleNamespace(
             product_history=None, product_files=None, product_identity=None, product_continuations=None,
@@ -44,7 +46,7 @@ class GraphEvidenceVisibilityTest(unittest.TestCase):
             listed = {row[0] for row in db.execute(select(Session.id).where(self.service.visible(self.reader)))}
             self.assertEqual(listed, {"conversation"})
             detail = db.scalar(select(Session.id).where(
-                self.service.visible(self.reader), Session.id == "evidence",
+                self.service.visible(self.reader, direct_read=True), Session.id == "evidence",
             ))
             self.assertIsNone(detail)
 

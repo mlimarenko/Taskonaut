@@ -1,16 +1,17 @@
-import React, { createContext, forwardRef, useCallback, useContext, useEffect, useRef, useState } from "react"
-import Markdown from "react-markdown"
-import remarkGfm from "remark-gfm"
-import { ChevronRight, File, Flower2, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, Globe, Image, Orbit, PanelRightOpen, Plus, RefreshCw, Shapes, Sparkles, X } from "lucide-react"
-import { ActionGroup } from "@piping-space/ui"
-import { Button, Input, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@piping-space/ui"
+import React, { createContext, forwardRef, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { ChevronRight, File, Flower2, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, Globe, Image, ListTree, Orbit, PanelRightOpen, Plus, RefreshCw, Shapes, Sparkles, X } from "lucide-react"
+import { ActionGroup, Button, Input, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui"
 import { ApiError } from "./api"
-import { attachSessionLink, getSubagent, getWorkspace, removeSessionLink, type PullRequestStatus, type SessionWorkspace, type SubagentDetail, type WorkspaceLink, type WorkspaceSubagent } from "./generated/api"
+import { definitiveReadDenial } from "./conversation-read-state"
+import { attachSessionLink, getSubagent, getWorkspace, removeSessionLink, type GetSubagentData, type PullRequestStatus, type SessionWorkspace, type SubagentDetail, type SubagentStep, type WorkspaceLink, type WorkspaceSubagent } from "./generated/api"
 import type { SidebarSession } from "./session-actions"
 import type { OutputResource } from "./workspace-types"
-import { previewFileLink, type OpenFile } from "./file-links"
+import type { OpenFile } from "./file-links"
+import { DocumentMarkdown } from "./document-markdown"
+import { PageControls, PagedText } from "./page-controls"
 import { pollVisible } from "./polling"
 import { WorkspaceKey } from "./workspace-overlay"
+import { UtilityAction } from "./utility-action"
 import { useI18n, t, formatDate, formatNumber, localizedError, InterfaceError } from "./i18n"
 import { closeDetailsOnEscape } from "./disclosure"
 import "./workspace.css"
@@ -21,7 +22,7 @@ type Link = WorkspaceLink
 export type Subagent = WorkspaceSubagent
 type PanelAgent = Pick<Subagent, "id" | "name" | "status" | "avatar"> & Partial<Pick<Subagent, "can_inspect">>
 type WorkspaceData = SessionWorkspace
-type AgentDetail = SubagentDetail
+type SubagentQuery = NonNullable<GetSubagentData["query"]>
 type OverviewProps = {
   id: string; pullRequests: PullRequestStatus[]; onUpdated: () => void
   onPullRequest: (url: string, title: string) => void
@@ -32,12 +33,23 @@ function statusText(status: string) {
   const labels: Record<string, string> = { completed: t("workspace.statusCompleted"), idle: t("workspace.statusIdle"), running: t("workspace.statusWorking"), failed: t("workspace.statusFailed"), waiting: t("workspace.statusWaiting"), interrupted: t("workspace.statusInterrupted"), stopped: t("workspace.statusStopped"), starting: t("workspace.statusStarting"), queued: t("workspace.statusQueued") }
   return labels[status] ?? status
 }
-const isAccessError = (error: unknown) => error instanceof ApiError && [401, 403, 404].includes(error.status)
 const avatarIndex = (value: number) => Number.isFinite(value) ? Math.abs(Math.trunc(value)) % 4 : 0
 
 export function AgentAvatar({ avatar }: { avatar: number }) {
   const index = avatarIndex(avatar), Icon = [Sparkles, Flower2, Orbit, Shapes][index]
   return <span className={`workspace-agent-avatar avatar-${index}`}><Icon size={18} aria-hidden="true" /></span>
+}
+
+export function AgentPanelAction({ agent, opener, onOpen }: {
+  agent: Pick<Subagent, "name" | "session_id">; opener?: string; onOpen: () => void
+}) {
+  const { t } = useI18n()
+  const Icon = agent.session_id ? PanelRightOpen : ListTree
+  return <UtilityAction type="button" data-panel-opener={opener} onClick={onOpen}
+    label={t(agent.session_id ? "workspace.openNamedSideChat" : "workspace.openAgentDetails", { name: agent.name })}
+    tooltip={agent.session_id ? t("workspace.openSideChat") : undefined}>
+    <Icon aria-hidden="true" />
+  </UtilityAction>
 }
 
 function fileSize(size?: number) {
@@ -60,12 +72,12 @@ function attachmentUrl(value: string, kind: AttachmentKind) {
 }
 
 /** One scoped read supplies both the closed key's attention dot and the open menu. */
-function useWorkspaceResources(id: string, enabled = true, expanded = true) {
+function useWorkspaceResources(id: string, enabled = true, expanded = true, onDenied?: (error: unknown) => void) {
   const [value, setValue] = useState<{ id: string; data: WorkspaceData | null; error: unknown }>({ id, data: null, error: "" })
   const sequence = useRef(0), mounted = useRef(false)
   const read = useRef<AbortController | null>(null)
   const fail = useCallback((reason: unknown) => {
-    setValue(previous => ({ id, data: previous.id === id && !isAccessError(reason) ? previous.data : null, error: reason }))
+    setValue(previous => ({ id, data: previous.id === id && !definitiveReadDenial(reason) ? previous.data : null, error: reason }))
   }, [id])
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const version = ++sequence.current, controller = new AbortController()
@@ -77,9 +89,12 @@ function useWorkspaceResources(id: string, enabled = true, expanded = true) {
       const { data: next } = await getWorkspace({ path: { session_id: id }, signal: controller.signal })
       if (mounted.current && !controller.signal.aborted && version === sequence.current) setValue({ id, data: next, error: "" })
     } catch (error) {
-      if (mounted.current && !controller.signal.aborted && version === sequence.current) fail(error)
+      if (mounted.current && !controller.signal.aborted && version === sequence.current) {
+        fail(error)
+        if (definitiveReadDenial(error)) onDenied?.(error)
+      }
     } finally { signal?.removeEventListener("abort", abort) }
-  }, [id, fail])
+  }, [id, fail, onDenied])
   useEffect(() => {
     mounted.current = enabled
     setValue(previous => previous.id !== id || (!enabled && (previous.data || previous.error))
@@ -95,10 +110,10 @@ function useWorkspaceResources(id: string, enabled = true, expanded = true) {
 const WorkspaceResourceContext = createContext<ReturnType<typeof useWorkspaceResources> | null>(null)
 
 /** Resource refreshes update the key/menu, not the conversation or its editor. */
-export function WorkspaceResourceProvider({ id, visible, expanded, children }: {
-  id: string; visible: boolean; expanded: boolean; children: React.ReactNode
+export function WorkspaceResourceProvider({ id, visible, expanded, children, onDenied }: {
+  id: string; visible: boolean; expanded: boolean; children: React.ReactNode; onDenied: (error: unknown) => void
 }) {
-  const resource = useWorkspaceResources(id, visible, expanded)
+  const resource = useWorkspaceResources(id, visible, expanded, onDenied)
   return <WorkspaceResourceContext.Provider value={resource}>{children}</WorkspaceResourceContext.Provider>
 }
 
@@ -151,7 +166,7 @@ function WorkspaceContents({ id, pullRequests, onPullRequest, onSubagent, onSuba
       }
     } catch (error) {
       if (mounted.current && !controller.signal.aborted) {
-        if (isAccessError(error)) { fail(error); setLinkKind(null) }
+        if (definitiveReadDenial(error)) { fail(error); setLinkKind(null) }
         else if (method === "POST") setFormError(error)
         else fail(error)
       }
@@ -190,7 +205,8 @@ function WorkspaceContents({ id, pullRequests, onPullRequest, onSubagent, onSuba
       <section aria-label={t("workspace.subagents")}>{heading(t("workspace.subagents"), data.subagents.length)}
          {data.subagents.map(agent => <div className="workspace-picker-row" key={agent.id}><Button type="button" data-panel-opener={agent.session_id ? undefined : `subagent:${agent.id}`} className="workspace-resource-action workspace-agent-action" variant="ghost" disabled={!agent.can_inspect} title={agent.can_inspect ? agent.name : t("workspace.requesterOnlyNamed", { name: agent.name })} onClick={() => onSubagent(agent)}>
           <AgentAvatar avatar={agent.avatar} /><span><strong>{agent.name}</strong><small className={agent.status === "failed" ? "workspace-status-failed" : agent.status === "waiting" ? "workspace-status-input" : undefined}>{statusText(agent.status)}{agent.depth > 0 ? ` · ${t("workspace.nestedSubagent")}` : ""}{!agent.can_inspect ? ` · ${t("workspace.requesterOnly")}` : ""}</small></span><ChevronRight size={15} aria-hidden="true" />
-         </Button>{agent.can_inspect && agent.session_id && onSubagentSideChat && <Button type="button" data-panel-opener={`side-chat:${agent.session_id}`} size="icon-sm" variant="ghost" aria-label={t("workspace.openNamedSideChat", { name: agent.name })} title={t("workspace.openSideChat")} onClick={() => onSubagentSideChat(agent)}><PanelRightOpen size={16} /></Button>}</div>)}
+         </Button>{agent.can_inspect && agent.session_id && onSubagentSideChat &&
+           <AgentPanelAction agent={agent} opener={`side-chat:${agent.session_id}`} onOpen={() => onSubagentSideChat(agent)} />}</div>)}
         {!data.subagents.length && <p className="workspace-picker-empty">{t("workspace.noSubagents")}</p>}
         {data.subagents_limited && <p className="workspace-picker-empty">{t("workspace.recentSubagents")}</p>}
       </section>
@@ -216,7 +232,7 @@ function WorkspaceContents({ id, pullRequests, onPullRequest, onSubagent, onSuba
         try { const validated = attachmentUrl(url, linkKind); void mutate("POST", signal => attachSessionLink({ path: { session_id: id }, body: { kind: linkKind, url: validated, title: title.trim() }, signal })) }
         catch (error) { setFormError(error) }
       }}>
-        <label>URL<Input autoFocus required type="url" maxLength={2048} disabled={busy} value={url} onChange={event => setUrl(event.target.value)} placeholder={linkKind === "pull_request" ? "https://github.com/owner/repo/pull/123" : "https://…"} /></label>
+        <label>URL<Input required type="url" maxLength={2048} disabled={busy} value={url} onChange={event => setUrl(event.target.value)} placeholder={linkKind === "pull_request" ? "https://github.com/owner/repo/pull/123" : "https://…"} /></label>
         <label>{t("workspace.optionalLabel")}<Input value={title} disabled={busy} maxLength={200} onChange={event => setTitle(event.target.value)} /></label>
         {Boolean(formError) && <p className="workspace-picker-error" role="alert">{localizedError(formError)}</p>}
         <ActionGroup align="end">
@@ -232,57 +248,148 @@ export function SubagentPanel({ sessionId, agent, active = true, onOpenFile, onO
   return <SubagentContent key={`${sessionId}:${agent.id}:${agent.can_inspect !== false}`} sessionId={sessionId} agent={agent} active={active} onOpenFile={onOpenFile} onOpenStep={onOpenStep} />
 }
 
+const subagentEventKeys = {
+  run_started: "workspace.eventRunStarted",
+  run_completed: "workspace.eventRunCompleted",
+  run_failed: "workspace.eventRunFailed",
+  model_request_started: "workspace.eventModelRequestStarted",
+  model_request_completed: "workspace.eventModelRequestCompleted",
+  model_request_failed: "workspace.eventModelRequestFailed",
+  tool_call_started: "workspace.eventToolCallStarted",
+  tool_call_completed: "workspace.eventToolCallCompleted",
+  tool_call_failed: "workspace.eventToolCallFailed",
+} as const satisfies Record<SubagentStep["kind"], string>
+
+export function stepPage(total: number, offset: number, limit: number) {
+  const start = total === 0 ? 0 : Math.min(offset + 1, total)
+  return {
+    start, end: Math.min(offset + limit, total),
+    previous: offset > 0 ? Math.max(0, offset - limit) : null,
+    next: offset + limit < total ? offset + limit : null,
+  }
+}
+
+export function SubagentBody({ detail, loading, onChange, onOpenFile, onOpenStep }: {
+  detail: SubagentDetail; loading: boolean; onChange: (query: SubagentQuery) => void
+  onOpenFile?: OpenFile; onOpenStep?: (turnId: string, ordinal: number) => void
+}) {
+  const { t } = useI18n()
+  const text = useRef<HTMLDivElement>(null)
+  const paging = detail.output_paging
+  const { total, offset, limit } = detail.steps_paging
+  const page = stepPage(total, offset, limit)
+  useLayoutEffect(() => {
+    if (text.current) text.current.scrollTop = 0
+  }, [paging?.part, detail.output])
+  return <>
+    <div className="output-origin">
+      {detail.source_turn_id && detail.source_step_ordinal !== null && detail.source_step_ordinal !== undefined
+        ? <>
+          <span>{detail.source_node_name
+            ? t("graphRun.spawnedByStep", { number: formatNumber(detail.source_step_ordinal), node: detail.source_node_name })
+            : t("graphRun.spawnedByStepShort", { number: formatNumber(detail.source_step_ordinal) })}</span>
+          {onOpenStep && <Button type="button" variant="outline" size="xs"
+            onClick={() => onOpenStep(detail.source_turn_id!, detail.source_step_ordinal!)}>
+            {t("graphRun.openSpawningStep", { number: formatNumber(detail.source_step_ordinal) })}
+          </Button>}
+        </>
+        : <span className="muted">{t("graphRun.stepNotRecorded")}</span>}
+    </div>
+    {paging ? <PagedText ref={text} label={t("workspace.subagentResponse")} part={paging.part} parts={paging.parts}
+      loading={loading} pendingLabel={t("workspace.loadingResponse")}
+      onChange={part => onChange({ part, revision: paging.revision, step_offset: offset })}>{detail.output}</PagedText>
+      : detail.output ? <DocumentMarkdown text={detail.output} scope={{ sessionId: detail.session_id, onOpenFile }} />
+        : <p className="workspace-picker-empty">{t("workspace.noSavedResponse")}</p>}
+    <details open onKeyDown={closeDetailsOnEscape}>
+      <summary>{t("workspace.recordedSteps", { number: formatNumber(total) })}</summary>
+      {total > limit && <PageControls previous={page.previous} next={page.next} loading={loading}
+        status={loading ? t("workspace.loadingSteps") : t("workspace.stepsPage", {
+          start: formatNumber(page.start), end: formatNumber(page.end), total: formatNumber(total),
+        })}
+        onChange={step_offset => onChange({ part: paging?.part, revision: paging?.revision, step_offset })} />}
+      {detail.steps.length ? <ol className="subagent-steps" start={page.start}>
+        {detail.steps.map(step => <li key={step.ordinal}>
+          <span>{t(subagentEventKeys[step.kind])}{step.tool ? ` · ${toolLabel(step.tool)}` : ""}</span>
+          <time dateTime={step.timestamp}>{formatDate(step.timestamp, { timeStyle: "medium" })}</time>
+        </li>)}
+      </ol> : <p className="workspace-picker-empty">{t("workspace.noRecordedSteps")}</p>}
+    </details>
+  </>
+}
+
+function matchesPage(data: SubagentDetail, sessionId: string, runId: string, query: SubagentQuery) {
+  if (!data || data.session_id !== sessionId || data.id !== runId || typeof data.output !== "string") return false
+  const output = data.output_paging, page = data.steps_paging
+  if (output !== null && (!output || !/^[a-f0-9]{64}$/.test(output.revision) || !data.output ||
+      !Number.isSafeInteger(output.parts) || output.parts < Math.max(output.part, 2))) return false
+  if ((output?.part ?? 1) !== (query.part ?? 1) || (query.revision && query.revision !== output?.revision)) return false
+  return page?.offset === (query.step_offset ?? 0) && Number.isSafeInteger(page.total) && page.total >= 0 &&
+    Number.isSafeInteger(page.limit) && page.limit > 0 && Array.isArray(data.steps) &&
+    data.steps.length === Math.min(page.limit, page.total - page.offset) &&
+    data.steps.every((step, index) => step.ordinal === page.offset + index + 1 &&
+      Object.hasOwn(subagentEventKeys, step.kind) && Number.isFinite(Date.parse(step.timestamp)))
+}
+
 function SubagentContent({ sessionId, agent, active, onOpenFile, onOpenStep }: { sessionId: string; agent: PanelAgent; active: boolean; onOpenFile?: OpenFile; onOpenStep?: (turnId: string, ordinal: number) => void }) {
   const { t } = useI18n()
-  const [detail, setDetail] = useState<AgentDetail | null>(null)
-  const [error, setError] = useState<unknown>(null), [loading, setLoading] = useState(false)
-  const [revision, setRevision] = useState(0)
+  const [query, setQuery] = useState<SubagentQuery>({})
+  const [detail, setDetail] = useState<SubagentDetail | null>(null)
+  const [error, setError] = useState<unknown>(null)
+  const [loading, setLoading] = useState(false), [changed, setChanged] = useState(false)
+  const refresh = useRef<HTMLButtonElement>(null), retry = useRef<HTMLButtonElement>(null)
+  const panel = useRef<HTMLElement>(null)
   const canInspect = agent.can_inspect !== false
-  useEffect(() => {
-    if (!active || !canInspect) return
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    const poll = async () => {
-      let terminal = ["completed", "failed", "interrupted", "stopped"].includes(agent.status), denied = false
-      setLoading(true)
-      try {
-        const { data: value } = await getSubagent({ path: { session_id: sessionId, run_id: agent.id }, signal: controller.signal })
-        if (controller.signal.aborted) return
-        setDetail(value); setError("")
-        terminal = terminal || value.steps.some(step => ["run_completed", "run_failed"].includes(step.kind))
-      } catch (error) {
-        if (controller.signal.aborted) return
-        setDetail(null); denied = isAccessError(error)
-        setError(error)
-      } finally { if (!controller.signal.aborted) setLoading(false) }
-      if (!controller.signal.aborted && !terminal && !denied) timer = setTimeout(poll, 4000)
+  useLayoutEffect(() => {
+    if (!active || !canInspect) {
+      setDetail(null)
+      setError(null)
+      return
     }
-    void poll()
-    return () => { controller.abort(); clearTimeout(timer) }
-  }, [active, canInspect, agent.id, agent.status, sessionId, revision])
-  const last = detail?.steps.filter(step => ["run_completed", "run_failed"].includes(step.kind)).at(-1)
-  const status = last?.kind === "run_completed" ? "completed" : last?.kind === "run_failed" ? "failed" : agent.status
-  return <section className="workspace-subagent-panel" aria-label={t("workspace.namedDetails", { name: agent.name })}>
-    <header><AgentAvatar avatar={agent.avatar} /><div><h2>{detail?.name || agent.name}</h2><p aria-live="polite">{statusText(status)}</p></div>
-      {canInspect && <Button type="button" size="icon-sm" variant="ghost" aria-label={t("workspace.refreshSubagent")} title={t("workspace.refreshSubagent")} disabled={!active || loading} onClick={() => setRevision(value => value + 1)}><RefreshCw size={16} /></Button>}</header>
+    let working = false
+    setLoading(true)
+    setError(null)
+    return pollVisible(async signal => {
+      const { data } = await getSubagent({ path: { session_id: sessionId, run_id: agent.id }, query, signal })
+      if (signal.aborted) return
+      if (!matchesPage(data, sessionId, agent.id, query)) throw new ApiError("", 0, "response")
+      working = data.status === "running" || data.status === "waiting"
+      setDetail(data)
+      setLoading(false)
+      setChanged(false)
+    }, () => working ? 4000 : 30_000, reason => {
+      setDetail(null)
+      if (reason instanceof ApiError && ((reason.status === 409 && query.revision) ||
+          (reason.status === 422 && query.step_offset))) {
+        if (panel.current?.contains(document.activeElement)) refresh.current?.focus()
+        setChanged(true)
+        setQuery({})
+      } else {
+        setLoading(false)
+        setChanged(false)
+        setError(reason)
+      }
+      return false
+    })
+  }, [active, canInspect, sessionId, agent.id, query])
+  useLayoutEffect(() => {
+    if (error && active) retry.current?.focus()
+  }, [active, error])
+  function reload() {
+    if (loading || !active) return
+    if (document.activeElement === retry.current) refresh.current?.focus()
+    setQuery(definitiveReadDenial(error) || (error instanceof ApiError && error.kind === "response") ? {} : { ...query })
+  }
+  return <section className="workspace-subagent-panel" ref={panel} aria-label={t("workspace.namedDetails", { name: agent.name })}>
+    <header><AgentAvatar avatar={agent.avatar} /><div><h2>{detail?.name || agent.name}</h2><p aria-live="polite">{statusText(detail?.status ?? agent.status)}</p></div>
+      {canInspect && <Button ref={refresh} type="button" size="icon-sm" variant="ghost" aria-label={t("workspace.refreshSubagent")}
+        title={t("workspace.refreshSubagent")} aria-disabled={!active || loading} onClick={reload}><RefreshCw size={16} /></Button>}</header>
     {!canInspect ? <p className="workspace-picker-empty">{t("workspace.subagentPrivate")}</p>
-      : error ? <div className="workspace-picker-error" role="alert"><p>{localizedError(error)}</p><Button type="button" variant="outline" size="sm" disabled={!active || loading} onClick={() => setRevision(value => value + 1)}>{t("workspace.retry")}</Button></div>
-        : !detail ? <p className="workspace-picker-empty" role="status">{active ? t("workspace.loadingSubagent") : t("workspace.detailsWhenSelected")}</p> : <>
-          <div className="subagent-provenance">
-            {detail.source_turn_id && detail.source_step_ordinal !== null && detail.source_step_ordinal !== undefined
-              ? <>
-                <span>{detail.source_node_name
-                  ? t("graphRun.spawnedByStep", { number: formatNumber(detail.source_step_ordinal), node: detail.source_node_name })
-                  : t("graphRun.spawnedByStepShort", { number: formatNumber(detail.source_step_ordinal) })}</span>
-                {onOpenStep && <Button type="button" variant="outline" size="xs"
-                  onClick={() => onOpenStep(detail.source_turn_id!, detail.source_step_ordinal!)}>
-                  {t("graphRun.openSpawningStep", { number: formatNumber(detail.source_step_ordinal) })}
-                </Button>}
-              </>
-              : <span className="muted">{t("graphRun.stepNotRecorded")}</span>}
-          </div>
-          <div className="message-content subagent-result" onClickCapture={event => previewFileLink(event, sessionId, onOpenFile)}>{detail.output ? <Markdown remarkPlugins={[remarkGfm]}>{detail.output}</Markdown> : <p className="workspace-picker-empty">{t("workspace.noSavedResponse")}</p>}</div>
-           <details onKeyDown={closeDetailsOnEscape}><summary>{t("workspace.recordedSteps", { number: formatNumber(detail.steps.length) })}</summary><ol className="subagent-steps">{detail.steps.map((step, index) => <li key={`${step.timestamp}:${index}`}><span>{step.kind === "run_completed" ? t("workspace.stepCompleted") : step.kind === "run_failed" ? t("workspace.stepFailed") : step.kind}{step.tool ? ` · ${toolLabel(step.tool)}` : ""}</span>{Number.isFinite(Date.parse(step.timestamp)) && <time dateTime={step.timestamp}>{formatDate(step.timestamp, { timeStyle: "medium" })}</time>}</li>)}</ol></details>
-        </>}
+      : error ? <div className="workspace-picker-error" role="alert">
+        <p>{error instanceof ApiError ? localizedError(error) : t("common.errorResponse")}</p>
+        <Button ref={retry} type="button" variant="outline" size="sm" onClick={reload}>{t("workspace.retry")}</Button>
+      </div>
+        : !detail ? <p className="workspace-picker-empty" role="status">{!active ? t("workspace.detailsWhenSelected")
+          : changed ? t("workspace.subagentChanged") : t("workspace.loadingSubagent")}</p>
+          : <SubagentBody detail={detail} loading={loading} onChange={setQuery} onOpenFile={onOpenFile} onOpenStep={onOpenStep} />}
   </section>
 }

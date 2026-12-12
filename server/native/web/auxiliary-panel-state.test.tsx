@@ -2,8 +2,20 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
-import { AuxiliaryPanelNotice, auxiliaryPanelMode, initialAuxiliaryReadState } from "./auxiliary-panel-state"
+import { AuxiliaryPanelNotice, activityForTurn, auxiliaryPanelMode, initialAuxiliaryReadState } from "./auxiliary-panel-state"
 import { setLocale, t } from "./i18n"
+
+test("the conversation can catch up to the journal but cannot reuse it for another turn or session", () => {
+  const turn = { id: "B", model: "example", status: "completed", usage: {} }
+  const read = {
+    sessionId: "chat", observedId: "A", loaded: true, loading: false, error: null,
+    snapshot: { session_id: "chat", turn, events: [] },
+  }
+  assert.equal(activityForTurn(read, "chat", "A"), read)
+  assert.equal(activityForTurn(read, "chat", "B"), read)
+  for (const id of ["C", undefined]) assert.equal(activityForTurn(read, "chat", id), initialAuxiliaryReadState)
+  assert.equal(activityForTurn(read, "other", "B"), initialAuxiliaryReadState)
+})
 
 test("HTTP 503 with no prior data enters error mode, never empty mode", () => {
   const state = { loaded: false, loading: false, error: new Error("503 Service Unavailable") }

@@ -18,13 +18,13 @@ function step(overrides: Partial<GraphStep> = {}): GraphStep {
   return {
     ordinal: 1, node_id: "agent", node_kind: "agent", operation: null, selection: null,
     recorded_models: [], response_models: [], reasoning_tokens: null, plan: null, context: null,
-    started_at: "2026-01-01T00:00:00+00:00", output_digest: null, conversation_ref: null,
+    registered_at: null, started_at: "2026-01-01T00:00:00+00:00", finished_at: null, output_digest: null, conversation_ref: null,
     next_visit: null, model_reservations: 0, tool_reservations: 0, inference_requests: 0,
     input_tokens: null, output_tokens: null, cost_usd: null,
     attempts: [], attempts_limited: false,
     cost: { state: "unknown", known_usd: null, priced_attempts: 0, unpriced_attempts: 0, pending_attempts: 0, not_dispatched_attempts: 0, reservation_usd: null },
     retried_attempts: 0, delegated: false, updated_at: null,
-    outcome: null, summary: null, output_data: null, artifacts: [], error: null,
+    outcome: null, summary: null, output_data: null, handoffs: {}, artifacts: [], error: null,
     wait: null, missing: [],
     ...overrides,
   }
@@ -32,7 +32,7 @@ function step(overrides: Partial<GraphStep> = {}): GraphStep {
 
 function run(overrides: Partial<GraphRunStatus> = {}): GraphRunStatus {
   return {
-    turn_id: "turn", run_id: "turn", graph: { id: "graph", revision: 1 },
+    turn_id: "turn", run_id: "turn", turns: [], active_visits: [], graph: { id: "graph", revision: 1 },
     manifest_digest: "a".repeat(64), node_id: "agent", selection: null, tools: [],
     visit: 1, transitions: 0, model_steps: 1, tool_calls: 0, inference_requests: 1,
     state: "completed", deadline: "2026-01-01T01:00:00+00:00", limits: [],

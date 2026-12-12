@@ -13,7 +13,6 @@
 .process-launch-connections p, .process-launch-connections ul { margin: 0 0 8px; }
 .process-launch-connections ul { padding-inline-start: 20px; }
 .process-launch-field { display: grid; gap: 5px; min-width: 0; }
-.process-launch-field select { min-height: 36px; width: 100%; border: 1px solid var(--ui-control-border); border-radius: 8px; background-color: var(--ui-background); color: var(--ui-foreground); padding-block: 6px; padding-inline-start: 8px; }
 .process-launch-details { border-top: 1px solid var(--ui-border); padding-top: 10px; font-size: 12px; color: var(--ui-muted); }
 .process-launch-details summary { cursor: pointer; font-weight: 500; color: var(--ui-muted); }
 .process-launch-details summary:hover { color: var(--ui-foreground); }
@@ -23,5 +22,5 @@
 .process-launch-details-list dd { margin: 0; color: var(--ui-foreground); font-family: var(--ui-font-mono); overflow-wrap: anywhere; }
 .launch-blocker-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 @media (max-width: 600px), (pointer: coarse) {
-  .process-launch-field :is(input, select) { min-height: 44px; font-size: 16px; }
+  .process-launch-field :is(input, [data-slot="select-trigger"]) { min-height: 44px; font-size: 16px; }
 }

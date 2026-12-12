@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react"
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
   getDefaultAgentGraph, getSessionAgentGraph, listModelCatalog, listPublishedAgentGraphs,

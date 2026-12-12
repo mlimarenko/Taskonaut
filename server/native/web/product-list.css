@@ -5,6 +5,8 @@
 .ns-empty[data-empty="unavailable"] { border-color: var(--ui-danger-border); }
 .ns-empty[data-empty="unavailable"] > :is(h2, h3) { color: var(--ui-danger); }
 .ns-result-count { margin: 0; color: var(--ui-muted); font-size: var(--ui-text-control); font-variant-numeric: tabular-nums; }
+.ns-list-more { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-block-start: 16px; }
+.native-settings .ns-list-more .ns-error { margin: 0; }
 @media (max-width: 600px) {
   .ns-empty { padding: 24px 16px; }
 }

@@ -26,7 +26,6 @@ from .structured_logging import configure_logging
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
-    from .product_drain import PausePin
     from .runtime import Runtime
     from .settings import Settings
 
@@ -225,8 +224,7 @@ async def prepare_native_schema(config: ProductConfig, *, apply: bool, preparati
             await engine.dispose()
 
 
-async def provision_product_schemas(config: ProductConfig, *, fresh: bool = False, recovery: bool = False,
-                                    expected_pause: PausePin | None = None, predecessor: bool = True) -> dict:
+async def provision_product_schemas(config: ProductConfig, *, fresh: bool = False, recovery: bool = False) -> dict:
     """Provision one fresh source baseline and one fresh native baseline."""
     from .background_stop import finish
 

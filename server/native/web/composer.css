@@ -5,14 +5,21 @@
   border-radius: var(--ui-radius-surface);
   background: var(--ui-background);
 }
-.composer-entry .skill-editor { min-height: 64px; padding: 12px var(--composer-gutter) 6px; font-size: var(--ui-text-body); line-height: 1.55; }
+.composer-entry .skill-editor {
+  min-height: 64px;
+  /* Leave room for the toolbar and bottom inset when the chat gets shorter. */
+  max-height: min(var(--editor-limit, 240px), calc(var(--composer-limit, 30rem) - 5rem));
+  padding: 12px var(--composer-gutter) 6px;
+  font-size: var(--ui-text-body);
+  line-height: 1.55;
+}
 .composer-entry .skill-editor-placeholder { top: 12px; inset-inline: var(--composer-gutter); font-size: var(--ui-text-body); line-height: 1.55; }
 .composer-entry .skill-editor-wrap:has(.skill-editor:focus-visible)::after {
   content: "";
   position: absolute;
   inset-inline: var(--composer-gutter);
   inset-block-end: 0;
-  border-block-end: 2px solid var(--ui-focus-color, var(--pui-focus));
+  border-block-end: 2px solid var(--ui-focus-color, var(--ui-focus-border));
   pointer-events: none;
 }
 .composer-mode { padding-inline: var(--composer-gutter); }
@@ -44,7 +51,7 @@
 .composer-notice > [role="alert"] > button { min-block-size: var(--composer-target); }
 @container composer (max-width: 440px) {
   .composer-entry { --composer-target: 44px; --composer-gutter: 12px; }
-  .composer-entry .skill-editor { min-height: 54px; max-height: clamp(76px, 28dvh, 164px); }
+  .composer-entry .skill-editor { --editor-limit: clamp(76px, 28dvh, 164px); min-height: 54px; }
   .composer-message-actions .composer-send { padding-inline: 0; }
   .composer-send-label { display: none; }
 }

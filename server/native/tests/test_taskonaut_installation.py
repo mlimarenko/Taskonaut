@@ -58,6 +58,14 @@ class TaskonautInstallationTests(unittest.TestCase):
         with self.assertRaises(InstallationError):
             self.prepare(TASKONAUT_STATE_VOLUME="../invalid")
 
+    def test_from_env_retains_the_explicit_receipt_origin_and_opt_out(self):
+        self.assertEqual(self.prepare()["LITELLM_SPEND_RECOVERY_BASE"], "")
+        origin = "https://receipts.example.invalid"
+        values = self.prepare(LITELLM_SPEND_RECOVERY_BASE=origin, LITELLM_SPEND_RECOVERY_ENABLED="false")
+        self.assertEqual(values["LITELLM_SPEND_RECOVERY_BASE"], origin)
+        self.assertEqual(values["LITELLM_SPEND_RECOVERY_ENABLED"], "false")
+        self.assertEqual(values["LITELLM_API_BASE"], self.environment()["LITELLM_API_BASE"])
+
     def test_bundled_services_own_database_and_object_storage(self):
         environment = dict(
             self.environment(),

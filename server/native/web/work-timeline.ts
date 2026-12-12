@@ -32,6 +32,14 @@ export function liveWorkText(segment: WorkSegment, live?: LiveTranscript) {
   if (preview && belongsToSegment(segment, instant(preview.receivedAt))) return preview
 }
 
+export type RunTurn = Pick<Turn, "id" | "status" | "parent_turn" | "created_at">
+
+export function numberRuns(turns: readonly RunTurn[]) {
+  return new Map(turns.filter(turn => !turn.parent_turn && turn.status !== "queued")
+    .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))
+    .map((turn, index) => [turn.id, index + 1]))
+}
+
 /** A steering message belongs to its original execution, not a new empty run. */
 export function rootTurn(turn: Turn | undefined, turns: Turn[]): Turn | undefined {
   const seen = new Set<string>()
@@ -181,6 +189,7 @@ export function liveTools(live?: LiveTranscript): ToolProgress[] {
       status: event.type === "tool_call" ? "running" : event.failed ? "failed" : "completed",
       created_at: previous?.created_at ?? at,
       finished_at: event.type === "tool_call" ? null : at,
+      source_step_ordinal: null, source_turn_id: null,
     })
   }
   return [...calls.values()]

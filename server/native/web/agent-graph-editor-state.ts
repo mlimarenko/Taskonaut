@@ -1,10 +1,9 @@
-import type { AgentGraphDefinitionOutput, GraphPortable } from "./generated/api"
+import type { AgentGraphDefinitionOutput, GraphImport, GraphPortable } from "./generated/api"
 import { InterfaceError } from "./i18n.ts"
+import { equal, mergeFields, type RebaseConflict } from "./draft-rebase.ts"
 
 type GraphNode = AgentGraphDefinitionOutput["nodes"][number]
 type GraphEdge = AgentGraphDefinitionOutput["edges"][number]
-
-const equal = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right)
 
 /** A parsed unsafe integer must never be written back over the server's precise authored value. */
 export function uneditableNumberPaths(value: unknown, path = "graph"): string[] {
@@ -13,47 +12,36 @@ export function uneditableNumberPaths(value: unknown, path = "graph"): string[] 
   return Object.entries(value).flatMap(([key, item]) => uneditableNumberPaths(item, `${path}.${key}`))
 }
 
-/** Three-way merge of authored fields. Overlapping edits require an explicit choice. */
-function mergeFields<T extends object>(base: T, local: T, remote: T, path: string, conflicts: string[]): T {
-  const result = { ...remote }
-  for (const key in local) {
-    if (equal(base[key], local[key])) continue
-    if (!equal(base[key], remote[key]) && !equal(local[key], remote[key])) conflicts.push(`${path}.${key}`)
-    result[key] = local[key]
-  }
-  for (const key in base) {
-    if (key in local) continue
-    if (!equal(base[key], remote[key])) conflicts.push(`${path}.${key}`)
-    delete result[key]
-  }
-  return result
-}
+const limitFieldMergers = { limits: mergeFields }
 
 export function rebaseGraph(base: AgentGraphDefinitionOutput, local: AgentGraphDefinitionOutput, remote: AgentGraphDefinitionOutput) {
-  const conflicts: string[] = []
-  const definition = mergeFields<AgentGraphDefinitionOutput>({ ...base, nodes: [] }, { ...local, nodes: [] }, { ...remote, nodes: [] }, "graph", conflicts)
+  const conflicts: RebaseConflict[] = []
+  const definition = mergeFields<AgentGraphDefinitionOutput>(
+    { ...base, nodes: [] }, { ...local, nodes: [] }, { ...remote, nodes: [] }, "graph", conflicts, limitFieldMergers,
+  )
   definition.nodes = remote.nodes.flatMap(current => {
+    const path = `nodes.${current.id}`
     const original = base.nodes.find(node => node.id === current.id)
     const edited = local.nodes.find(node => node.id === current.id)
     if (!original) {
-      if (edited && !equal(edited, current)) conflicts.push(`nodes.${current.id}`)
+      if (edited && !equal(edited, current)) conflicts.push({ path, saved: current, local: edited })
       return [edited ?? current]
     }
     if (!edited) {
-      if (!equal(original, current)) conflicts.push(`nodes.${current.id}`)
+      if (!equal(original, current)) conflicts.push({ path, saved: current, local: undefined })
       return []
     }
     if (original.kind !== current.kind || original.kind !== edited.kind) {
-      if (!equal(original, current) && !equal(edited, current)) conflicts.push(`nodes.${current.id}.kind`)
+      if (!equal(original, current) && !equal(edited, current)) conflicts.push({ path, saved: current, local: edited })
       return [equal(original, edited) ? current : edited]
     }
-    return [mergeFields(original, edited, current, `nodes.${current.id}`, conflicts)]
+    return [mergeFields(original, edited, current, path, conflicts, limitFieldMergers)]
   })
   for (const edited of local.nodes) {
     if (remote.nodes.some(node => node.id === edited.id)) continue
     const original = base.nodes.find(node => node.id === edited.id)
     if (original && equal(original, edited)) continue
-    if (original) conflicts.push(`nodes.${edited.id}`)
+    if (original) conflicts.push({ path: `nodes.${edited.id}`, saved: undefined, local: edited })
     definition.nodes.push(edited)
   }
   return { definition, conflicts }
@@ -84,9 +72,10 @@ export function parsePortableDocument(raw: string): GraphPortable {
 }
 
 /** Send the original file bytes inside the typed envelope so the server sees duplicates too. */
-export function portableImportBody(raw: string, expectedVersion: number): string {
-  if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) throw new InterfaceError("editor.invalidVersion")
-  return `{"expected_version":${expectedVersion},"document":${raw}}`
+export function portableImportBody(raw: string, { expected_version, as_copy }: Omit<GraphImport, "document">): string {
+  if (!Number.isSafeInteger(expected_version) || expected_version < 0) throw new InterfaceError("editor.invalidVersion")
+  const options = JSON.stringify({ expected_version, as_copy })
+  return `${options.slice(0, -1)},"document":${raw}}`
 }
 
 /** A new external-event wait is unpinned: the author names the event, its item and the cycle bound. */
@@ -337,154 +326,122 @@ export function describeNodeRemoval(definition: AgentGraphDefinitionOutput, node
   }
 }
 
-export type DeletedNodeSnapshot = {
-  node: GraphNode
-  nodeIndex: number
-  wasEntry: boolean
-  removedEdges: GraphEdge[]
-  convertedToTerminalEdgeIds: string[]
-  removedEntries: AgentGraphDefinitionOutput["entries"]
-  removedArtifactOutputs: AgentGraphDefinitionOutput["artifact_outputs"]
-  removedNeeds: AgentGraphDefinitionOutput["needs"]
-  removedInputBindings: { nodeId: string; key: string; binding: GraphNode["inputs"][string] }[]
-  removedReworkFrom: { nodeId: string; rework: Extract<GraphNode, { kind: "evidence_gate" }>["rework"] }[]
-  previousResultContract: AgentGraphDefinitionOutput["result_contract"] | undefined
+export type GraphEdit = {
+  kind: "remove" | "add" | "connect" | "duplicate" | "transition"
+  label: string
+  before: AgentGraphDefinitionOutput
+  after: AgentGraphDefinitionOutput
+  beforeSelection: string
+  afterSelection: string
 }
 
-/** Delete a node and return both the next draft and a surgical undo snapshot. */
-export function removeGraphNodeWithSnapshot(
-  definition: AgentGraphDefinitionOutput,
-  nodeId: string,
-): { next: AgentGraphDefinitionOutput; snapshot: DeletedNodeSnapshot } | null {
-  const nodeIndex = definition.nodes.findIndex(node => node.id === nodeId)
-  if (nodeIndex < 0) return null
-  const next = removeGraphNode(definition, nodeId)
-  if (next === definition) return null
-  const nextEdgeById = new Map(next.edges.map(edge => [edge.id, edge]))
-  const removedEdges: GraphEdge[] = []
-  const convertedToTerminalEdgeIds: string[] = []
-  for (const edge of definition.edges) {
-    const after = nextEdgeById.get(edge.id)
-    if (!after) removedEdges.push(structuredClone(edge))
-    else if (edge.target_node_id === nodeId && after.target_node_id === null) convertedToTerminalEdgeIds.push(edge.id)
-  }
-  const removedInputBindings: DeletedNodeSnapshot["removedInputBindings"] = []
-  const removedReworkFrom: DeletedNodeSnapshot["removedReworkFrom"] = []
-  for (const node of definition.nodes) {
-    if (node.id === nodeId) continue
-    for (const [key, binding] of Object.entries(node.inputs)) {
-      if (binding.kind === "reference" && binding.node_id === nodeId) {
-        removedInputBindings.push({ nodeId: node.id, key, binding: structuredClone(binding) })
-      }
-    }
-    if (node.kind === "evidence_gate" && node.rework?.from_nodes.includes(nodeId)) {
-      removedReworkFrom.push({ nodeId: node.id, rework: structuredClone(node.rework) })
-    }
-  }
-  const previousResultContract = equal(definition.result_contract, next.result_contract)
-    ? undefined
-    : structuredClone(definition.result_contract)
+/** Collections the three-way merge replaces as a whole; a later change to one cannot be combined with the step. */
+const wholeCollectionFields = ["edges", "entries", "artifact_outputs", "needs", "parameters", "starters", "result_contract"] as const
 
-  return {
-    next,
-    snapshot: {
-      node: structuredClone(definition.nodes[nodeIndex]),
-      nodeIndex,
-      wasEntry: definition.entry_node_id === nodeId,
-      removedEdges,
-      convertedToTerminalEdgeIds,
-      removedEntries: structuredClone(definition.entries.filter(entry => entry.target_node_id === nodeId)),
-      removedArtifactOutputs: structuredClone(definition.artifact_outputs.filter(output => output.node_id === nodeId)),
-      removedNeeds: structuredClone(definition.needs.filter(need => need.node_id === nodeId || need.source_node_id === nodeId)),
-      removedInputBindings,
-      removedReworkFrom,
-      previousResultContract,
-    },
+/** Keep later edits through a three-way merge. Never replace a changed block or a reused ID. */
+export function replayGraphEdit(
+  current: AgentGraphDefinitionOutput,
+  edit: GraphEdit,
+  direction: "undo" | "redo",
+): AgentGraphDefinitionOutput | null {
+  const [from, to] = direction === "undo" ? [edit.after, edit.before] : [edit.before, edit.after]
+  if (current === from || equal(current, from)) return to
+  if (!editSourceIntact(current, from, to)) return null
+  const { definition, conflicts } = rebaseGraph(from, current, to)
+  if (conflicts.length) return null
+  const replayed = { ...definition, nodes: mergeNodeOrder(definition.nodes, current.nodes, to.nodes) }
+  return graphReferencesIntact(replayed) ? replayed : null
+}
+
+function editSourceIntact(
+  current: AgentGraphDefinitionOutput,
+  from: AgentGraphDefinitionOutput,
+  to: AgentGraphDefinitionOutput,
+): boolean {
+  for (const field of wholeCollectionFields) {
+    if (!equal(from[field], to[field]) && !equal(current[field], from[field])) return false
   }
+  const currentNodeIds = new Set(current.nodes.map(node => node.id))
+  const fromNodeIds = new Set(from.nodes.map(node => node.id))
+  const toNodeIds = new Set(to.nodes.map(node => node.id))
+  for (const node of to.nodes) {
+    if (!fromNodeIds.has(node.id) && currentNodeIds.has(node.id)) return false
+  }
+  for (const node of from.nodes) {
+    if (toNodeIds.has(node.id)) continue
+    const existing = current.nodes.find(item => item.id === node.id)
+    if (!existing || !equal(existing, node)) return false
+  }
+  return true
 }
 
 /**
- * Surgically restore a deleted node, its transitions, artifact references, and
- * entry status WITHOUT reverting other unsaved draft edits.
+ * The node merge rebuilds the list in the target order, which would move blocks
+ * created after the step. Keep the current order of surviving blocks and put a
+ * restored block back at its authored index.
  */
-export function undoNodeRemoval(
-  current: AgentGraphDefinitionOutput,
-  snapshot: DeletedNodeSnapshot,
-): AgentGraphDefinitionOutput {
-  if (current.nodes.some(node => node.id === snapshot.node.id)) return current
-  const insertAt = Math.min(snapshot.nodeIndex, current.nodes.length)
-  const nodes = [
-    ...current.nodes.slice(0, insertAt),
-    structuredClone(snapshot.node),
-    ...current.nodes.slice(insertAt),
-  ].map(node => {
-    const bindings = snapshot.removedInputBindings.filter(item => item.nodeId === node.id)
-    const reworkEntry = snapshot.removedReworkFrom.find(item => item.nodeId === node.id)
-    if (!bindings.length && !reworkEntry) return node
-    const nextInputs = { ...node.inputs }
-    for (const item of bindings) {
-      if (!(item.key in nextInputs)) nextInputs[item.key] = structuredClone(item.binding)
-    }
-    if (reworkEntry && node.kind === "evidence_gate") {
-      return { ...node, inputs: nextInputs, rework: structuredClone(reworkEntry.rework) }
-    }
-    return { ...node, inputs: nextInputs }
+function mergeNodeOrder(
+  merged: readonly GraphNode[],
+  current: readonly GraphNode[],
+  target: readonly GraphNode[],
+): GraphNode[] {
+  const byId = new Map(merged.map(node => [node.id, node]))
+  const ordered: GraphNode[] = []
+  const placed = new Set<string>()
+  for (const node of current) {
+    const item = byId.get(node.id)
+    if (!item || placed.has(item.id)) continue
+    ordered.push(item)
+    placed.add(item.id)
+  }
+  target.forEach((node, index) => {
+    const item = byId.get(node.id)
+    if (!item || placed.has(item.id)) return
+    ordered.splice(Math.min(index, ordered.length), 0, item)
+    placed.add(item.id)
   })
-  const nodeIds = new Set(nodes.map(node => node.id))
-  const converted = new Set(snapshot.convertedToTerminalEdgeIds)
-  const edges = current.edges.map(edge =>
-    converted.has(edge.id) && edge.target_node_id === null
-      ? { ...edge, target_node_id: snapshot.node.id }
-      : edge,
-  )
-  const existingEdgeIds = new Set(edges.map(edge => edge.id))
-  for (const edge of snapshot.removedEdges) {
-    if (existingEdgeIds.has(edge.id)) continue
-    if (!nodeIds.has(edge.source_node_id)) continue
-    if (edge.target_node_id !== null && !nodeIds.has(edge.target_node_id)) continue
-    edges.push(structuredClone(edge))
-    existingEdgeIds.add(edge.id)
-  }
-  const existingEntryIds = new Set(current.entries.map(entry => entry.id))
-  const entries = [
-    ...current.entries,
-    ...snapshot.removedEntries.filter(entry => !existingEntryIds.has(entry.id) && nodeIds.has(entry.target_node_id)).map(entry => structuredClone(entry)),
-  ]
-  const existingArtifactIds = new Set(current.artifact_outputs.map(output => output.id))
-  const artifact_outputs = [
-    ...current.artifact_outputs,
-    ...snapshot.removedArtifactOutputs.filter(output => !existingArtifactIds.has(output.id)).map(output => structuredClone(output)),
-  ]
-  const needKey = (need: { node_id: string; source_node_id: string }) => `${need.node_id}\u0000${need.source_node_id}`
-  const existingNeedKeys = new Set(current.needs.map(needKey))
-  const needs = [
-    ...current.needs,
-    ...snapshot.removedNeeds
-      .filter(need => !existingNeedKeys.has(needKey(need)) && nodeIds.has(need.node_id) && nodeIds.has(need.source_node_id))
-      .map(need => structuredClone(need)),
-  ]
-  const result_contract = snapshot.previousResultContract !== undefined && current.result_contract === null
-    ? structuredClone(snapshot.previousResultContract)
-    : snapshot.previousResultContract != null && current.result_contract !== null
-      ? {
-        ...current.result_contract,
-        terminal_edges: [...new Set([
-          ...current.result_contract.terminal_edges,
-          ...snapshot.previousResultContract.terminal_edges.filter(id => existingEdgeIds.has(id)),
-        ])],
-      }
-      : current.result_contract
+  for (const node of merged) if (!placed.has(node.id)) ordered.push(node)
+  return ordered
+}
 
-  return {
-    ...current,
-    entry_node_id: snapshot.wasEntry ? snapshot.node.id : current.entry_node_id,
-    nodes,
-    edges,
-    entries,
-    artifact_outputs,
-    needs,
-    result_contract,
+/** Unconfigured outcomes are allowed in drafts. Dangling references are not. */
+function graphReferencesIntact(definition: AgentGraphDefinitionOutput): boolean {
+  if (definition.nodes.length === 0) return false
+  const nodeIds = new Set(definition.nodes.map(node => node.id))
+  if (nodeIds.size !== definition.nodes.length || !nodeIds.has(definition.entry_node_id)) return false
+  const edgeIds = new Set<string>()
+  const routes = new Map<string, { ends: number; targets: string[] }>()
+  for (const edge of definition.edges) {
+    if (edgeIds.has(edge.id)) return false
+    edgeIds.add(edge.id)
+    if (!nodeIds.has(edge.source_node_id)) return false
+    if (edge.target_node_id !== null && !nodeIds.has(edge.target_node_id)) return false
+    const key = outcomeKey(edge)
+    const route = routes.get(key) ?? { ends: 0, targets: [] }
+    if (edge.target_node_id === null) route.ends += 1
+    else if (route.targets.includes(edge.target_node_id)) return false
+    else route.targets.push(edge.target_node_id)
+    routes.set(key, route)
   }
+  for (const route of routes.values()) {
+    if (route.ends > 1 || (route.ends > 0 && route.targets.length > 0)) return false
+  }
+  for (const entry of definition.entries) if (!nodeIds.has(entry.target_node_id)) return false
+  for (const output of definition.artifact_outputs) if (!nodeIds.has(output.node_id)) return false
+  for (const need of definition.needs) {
+    if (!nodeIds.has(need.node_id) || !nodeIds.has(need.source_node_id) || need.node_id === need.source_node_id) return false
+  }
+  for (const node of definition.nodes) {
+    for (const binding of Object.values(node.inputs)) {
+      if (binding.kind === "reference" && (!nodeIds.has(binding.node_id) || binding.node_id === node.id)) return false
+    }
+    if (node.kind === "evidence_gate" && node.rework?.from_nodes.some(id => !nodeIds.has(id))) return false
+  }
+  for (const id of definition.result_contract?.terminal_edges ?? []) {
+    const edge = definition.edges.find(item => item.id === id)
+    if (!edge || edge.target_node_id !== null) return false
+  }
+  return true
 }
 
 export type ValidationRecord =

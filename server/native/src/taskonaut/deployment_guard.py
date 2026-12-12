@@ -141,13 +141,14 @@ async def split_guard(
             await engine.dispose()
 
 
-def recorded_upgrade_pause(state: dict, values: dict) -> PausePin:
+def recorded_upgrade_pause(state: dict, values: dict, *, resuming: bool = False) -> PausePin:
     """Bind pre-migration observation to the persisted upgrade and worker intent."""
     if values.get("TASKONAUT_PRODUCT_MODE") != "existing":
         raise InstallationError("A predecessor upgrade requires the split installation.")
     upgrade = state.get("upgrade")
     if (state.get("phase") != "upgrading" or not isinstance(upgrade, dict)
-            or upgrade.get("phase") != "drained" or upgrade.get("source") != state.get("revision")
+            or upgrade.get("phase") != ("migrating" if resuming else "drained")
+            or upgrade.get("source") != state.get("revision")
             or not isinstance(state.get("revision"), str) or not re.fullmatch(r"[0-9a-f]{40}", state["revision"])
             or not isinstance(upgrade.get("target"), str) or not re.fullmatch(r"[0-9a-f]{40}", upgrade["target"])
             or upgrade["target"] == state["revision"] or upgrade["target"] != values["TASKONAUT_BUILD_SHA"]

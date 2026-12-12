@@ -1,39 +1,27 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
-import Markdown from "react-markdown"
-import { CodeBlock } from "./code-block"
-import remarkGfm from "remark-gfm"
+import { useEffect, useEffectEvent, useRef, useState, type RefObject } from "react"
+import { DocumentMarkdown } from "./document-markdown"
 import { Download, ExternalLink, FileCode2, FileImage, FileText, Film, Globe, Music, Plus, RefreshCw, Search, X } from "lucide-react"
-import { ActionGroup, Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input } from "@piping-space/ui"
-import { Alert, AlertDescription } from "@/components/ui/alert"
+import { ActionGroup, Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input } from "@/components/ui"
+import { Notice } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { ApiError } from "./api"
+import { definitiveReadDenial } from "./conversation-read-state"
+import { pollVisible } from "./polling"
 import { attachSessionLink, getSessionDelivery, getWorkspace, removeSessionLink, type Deliverable, type SessionDelivery, type SessionWorkspace } from "./generated/api"
 import { getSessionFilePreview, type SessionFilePreview } from "./generated/api"
+import { AttachButton, uploadAttachment } from "./attachments"
+import { attachmentError } from "./attachment-files"
 import type { OutputResource } from "./workspace-types"
-import { fileReference, previewFileLink, type OpenFile } from "./file-links"
+import { externalUrl, type OpenFile } from "./file-links"
 import { OutputOriginBar } from "./output-origin"
 import { useI18n, formatNumber, localizedError, InterfaceError } from "./i18n"
 import "./output.css"
 
 export type { OutputResource } from "./workspace-types"
-type Workspace = SessionWorkspace
 
-function externalUrl(value: string): string | undefined {
-  if (/[\u0000-\u0020\u007f]/.test(value)) return
-  try {
-    const parsed = new URL(value)
-    const authority = value.match(/^https?:\/\/([^/?#]*)/i)?.[1]
-    if (["https:", "http:"].includes(parsed.protocol) && authority && !authority.includes("@") && !parsed.username && !parsed.password) return parsed.href
-  } catch { /* Invalid links remain inert. */ }
-}
 function sizeLabel(size?: number) {
   if (size === undefined || !Number.isFinite(size) || size < 0) return ""
   return size < 1024 ? `${formatNumber(size)} B` : size < 1024 ** 2 ? `${formatNumber(size / 1024, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} KB` : `${formatNumber(size / 1024 ** 2, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} MB`
-}
-function Notice({ children, error = false }: { children: ReactNode; error?: boolean }) {
-  return <Alert className={`output-notice${error ? " output-error" : ""}`} variant={error ? "destructive" : "default"} role={error ? "alert" : "note"}>
-    <AlertDescription>{children}</AlertDescription>
-  </Alert>
 }
 function ResourceIcon({ kind, media }: { kind: OutputResource["kind"]; media?: string }) {
   if (kind === "link") return <Globe size={18} />
@@ -42,21 +30,6 @@ function ResourceIcon({ kind, media }: { kind: OutputResource["kind"]; media?: s
   if (media?.startsWith("audio/")) return <Music size={18} />
   return <FileText size={18} />
 }
-function Prose({ text, sessionId, onOpenFile }: { text: string; sessionId: string; onOpenFile?: OpenFile }) {
-  const { t } = useI18n()
-  return <div className="output-markdown" onClickCapture={event => previewFileLink(event, sessionId, onOpenFile)}><Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
-    pre: CodeBlock,
-    a: ({ href, children }) => {
-      if (href && onOpenFile && fileReference(href, sessionId, location.origin)) return <a href={href}>{children}</a>
-      const url = href ? externalUrl(href) : undefined
-      return url ? <a href={url} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>
-    },
-    // Markdown may refer to arbitrary remote/private resources; never load them.
-    img: ({ alt }) => <span className="output-muted">{t("workspace.markdownImage", { alt: alt || t("workspace.notEmbedded") })}</span>,
-    table: ({ children }) => <div className="output-table" role="region" aria-label={t("workspace.documentTable")} tabIndex={0}><table>{children}</table></div>,
-  }}>{text}</Markdown></div>
-}
-
 type OutputPanelProps = { sessionId: string; resource: OutputResource; active?: boolean; onOpenFile?: OpenFile; onName?: (name: string) => void; onOpenStep?: (turnId: string, ordinal: number) => void }
 export function OutputPanel({ sessionId, resource, active = true, onOpenFile, onName, onOpenStep }: OutputPanelProps) {
   return resource.kind === "link"
@@ -69,6 +42,7 @@ function ExternalPreview({ resource, active }: { resource: OutputResource; activ
   const heading = useRef<HTMLHeadingElement>(null)
   const url = externalUrl(resource.url)
   useEffect(() => { if (active) heading.current?.focus() }, [])
+  if (!active) return null
   return <section className="output-view" aria-label={t("workspace.outputPreview")}>
     <header className="output-header">
       <div className="output-title"><Globe size={18} aria-hidden="true" /><h1 ref={heading} tabIndex={-1}>{resource.name || t("workspace.externalLink")}</h1></div>
@@ -114,33 +88,38 @@ function FilePreview({ sessionId, resource, active, onOpenFile, onName, onOpenSt
     void getSessionFilePreview({ path: { session_id: sessionId, kind, resource_id: id }, signal: controller.signal }).then(({ data: value }) => {
       if (!controller.signal.aborted) { setPreview(value); setLoading(false); nameCallback.current?.(value.name) }
     }, reason => {
-      if (!controller.signal.aborted) { setPreview(null); setError(reason); setLoading(false) }
+      if (controller.signal.aborted) return
+      if (heading.current?.closest("header")?.contains(document.activeElement)) heading.current.focus()
+      nameCallback.current?.(t("workspace.outputPreview"))
+      setPreview(null); setError(reason); setLoading(false)
     })
     return () => controller.abort()
   }, [path, revision, active])
-  const name = preview?.name || resource.name
+  if (!active) return null
+  const name = preview?.name || t("workspace.outputPreview")
+  const refresh = () => { if (path && !loading) setRevision(value => value + 1) }
   const text = preview?.text
-  const size = sizeLabel(preview?.size ?? resource.size)
+  const size = sizeLabel(preview?.size)
   return <section className="output-view" aria-label={t("workspace.outputPreview")}>
     <header className="output-header">
       <div className="output-title"><ResourceIcon kind={resource.kind} media={preview?.media_type} /><h1 ref={heading} tabIndex={-1}>{name}</h1></div>
-      <OutputOriginBar resource={resource} onOpenStep={onOpenStep} />
-      <div className="output-bar">
+      {preview && <OutputOriginBar resource={resource} onOpenStep={onOpenStep} />}
+      {preview && <div className="output-bar">
         <div className="output-meta">
           {size && <span>{size}</span>}
-          {preview?.media_type && <span>{preview.media_type}</span>}
-          {preview?.language && <span className="output-language"><FileCode2 size={12} aria-hidden="true" />{preview.language}</span>}
+          {preview.media_type && <span>{preview.media_type}</span>}
+          {preview.language && <span className="output-language"><FileCode2 size={12} aria-hidden="true" />{preview.language}</span>}
         </div>
-        <div className="output-actions">
-          {downloadUrl && <Button size="sm" variant="ghost" asChild><a href={downloadUrl} download aria-label={t("workspace.downloadOriginal")} title={t("workspace.downloadOriginal")}><Download size={15} />{t("workspace.downloadOriginal")}</a></Button>}
-          <Button size="sm" variant="ghost" aria-label={t("workspace.refresh")} title={t("workspace.refresh")} disabled={!active || loading || !path} onClick={() => setRevision(value => value + 1)}><RefreshCw size={15} />{t("workspace.refresh")}</Button>
-        </div>
-      </div>
+        <ActionGroup className="output-actions" align="end">
+          {downloadUrl && <Button size="sm" variant="ghost" asChild><a href={downloadUrl} download={name} aria-label={t("workspace.downloadOriginal")} title={t("workspace.downloadOriginal")}><Download size={15} />{t("workspace.downloadOriginal")}</a></Button>}
+          {path && <Button size="sm" variant="ghost" aria-label={t("workspace.refresh")} title={t("workspace.refresh")} aria-disabled={loading} onClick={refresh}><RefreshCw size={15} />{t("workspace.refresh")}</Button>}
+        </ActionGroup>
+      </div>}
     </header>
     <div className="output-body">
-      {active && loading && <p className="output-muted" role="status">{t("workspace.loadingPreview")}</p>}
-      {Boolean(error) && <Notice error>{localizedError(error)}<Button size="sm" variant="outline" disabled={!path} onClick={() => setRevision(value => value + 1)}>{t("workspace.retry")}</Button></Notice>}
-      {active && preview && !loading && <>
+      {loading && <p className="output-muted" role="status">{t("workspace.loadingPreview")}</p>}
+      {Boolean(error) && <Notice error returnFocus={heading}>{localizedError(error)}{path && <Button size="sm" variant="outline" onClick={refresh}>{t("workspace.retry")}</Button>}</Notice>}
+      {preview && !loading && <>
         {preview.notice && <Notice>{preview.notice}</Notice>}
         {preview.truncated && <Notice>{t("workspace.partialPreview", { size: formatNumber(Math.round(preview.text_byte_limit / 1024)), lines: formatNumber(preview.text_line_limit) })}</Notice>}
         {preview.preview_kind === "markdown" && <div className="output-switch" role="group" aria-label={t("workspace.markdownDisplay")}>
@@ -148,7 +127,7 @@ function FilePreview({ sessionId, resource, active, onOpenFile, onName, onOpenSt
           <Button variant="ghost" size="xs" aria-pressed={source} onClick={() => setSource(true)}>{t("workspace.source")}</Button>
         </div>}
         {text !== null && text !== undefined && (text.length === 0 ? <p className="output-muted">{t("workspace.fileEmpty")}</p>
-          : preview.preview_kind === "markdown" && !source ? <Prose text={text} sessionId={sessionId} onOpenFile={onOpenFile} />
+          : preview.preview_kind === "markdown" && !source ? <DocumentMarkdown text={text} scope={{ sessionId, onOpenFile }} />
             : <pre className="output-source" tabIndex={0} aria-label={t("workspace.fileSource")}><code>{text}</code></pre>)}
         {preview.preview_kind === "image" && <img className="output-image" src={contentUrl} alt={name} onError={() => setMediaError(true)} />}
         {preview.preview_kind === "video" && <MediaPreview kind="video" url={contentUrl} name={name} onError={() => setMediaError(true)} />}
@@ -176,54 +155,90 @@ function MediaPreview({ kind, url, name, onError }: { kind: "video" | "audio"; u
     : <audio ref={node => { media.current = node }} className="output-audio" src={url} controls preload="metadata" aria-label={name} onError={onError} />
 }
 
-type FilesProps = { sessionId: string; onOpen: (resource: OutputResource) => void; active?: boolean }
-export function FilesPanel({ sessionId, onOpen, active = true }: FilesProps) {
-  return <Files key={sessionId} sessionId={sessionId} onOpen={onOpen} active={active} />
+type FilesProps = {
+  sessionId: string; onOpen: (resource: OutputResource) => void; active: boolean
+  denial: unknown; onAccess: (error?: unknown) => void; heading: RefObject<HTMLHeadingElement | null>
 }
-function Files({ sessionId, onOpen, active = true }: FilesProps) {
+type FilesRead = { data?: SessionWorkspace; delivery?: SessionDelivery; error?: unknown; deliveryError?: unknown }
+export function FilesPanel(props: FilesProps) {
+  return <Files key={props.sessionId} {...props} />
+}
+function Files({ sessionId, onOpen, active, denial, onAccess, heading }: FilesProps) {
   const { t } = useI18n()
-  const [data, setData] = useState<Workspace | null>(null)
-  const [delivery, setDelivery] = useState<SessionDelivery | null>(null)
-  const [deliveryError, setDeliveryError] = useState<unknown>(null)
-  const [error, setError] = useState<unknown>(null)
+  const [read, setRead] = useState<FilesRead>({})
+  const denied = Boolean(denial)
+  const { data, delivery, error, deliveryError } = active && !denied ? read : {}
+  const accessBlocked = useEffectEvent(() => denied)
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState("")
   const [revision, setRevision] = useState(0)
+  const [retrying, setRetrying] = useState(false)
+  const paused = denied && !retrying
+  const reportAccess = useEffectEvent((reason?: unknown) => {
+    if (paused) return
+    setRetrying(false)
+    onAccess(reason)
+  })
   const [sourceOpen, setSourceOpen] = useState(false)
   const [actionError, setActionError] = useState<unknown>(null)
-  const [notice, setNotice] = useState("")
+  const [notice, setNotice] = useState<"workspace.sourceRemoved" | "workspace.sourceAdded" | null>(null)
+  const [fileStatus, setFileStatus] = useState<"uploading" | "saved" | null>(null)
+  const [fileError, setFileError] = useState<ApiError | InterfaceError | null>(null)
   const [removing, setRemoving] = useState(false)
   const pendingRemoval = useRef(false)
+  const access = useRef(0)
   const mounted = useRef(true)
+  const searchInput = useRef<HTMLInputElement>(null)
   const addButton = useRef<HTMLButtonElement>(null)
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  const upload = useRef<AbortController | null>(null)
   useEffect(() => {
-    if (!active) { setData(null); setLoading(false); setSourceOpen(false); return }
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    const load = async () => {
-      setLoading(true)
-      try {
-        const { data: value } = await getWorkspace({ path: { session_id: sessionId }, signal: controller.signal })
-        if (!controller.signal.aborted) { setData(value); setError("") }
-        try {
-          const { data: report } = await getSessionDelivery({ path: { session_id: sessionId }, signal: controller.signal })
-          if (!controller.signal.aborted) { setDelivery(report); setDeliveryError("") }
-        } catch (reason) {
-          if (!controller.signal.aborted) { setDelivery(null); setDeliveryError(reason) }
-        }
-      } catch (reason) {
-        if (!controller.signal.aborted) {
-          if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) setData(null)
-          setError(reason)
-        }
-      } finally {
-        if (!controller.signal.aborted) { setLoading(false); timer = setTimeout(load, 8000) }
-      }
+    mounted.current = true
+    return () => { mounted.current = false; upload.current?.abort() }
+  }, [])
+  useEffect(() => {
+    if (!denial) return
+    ++access.current
+    setSearch(""); setActionError(null); setNotice(null)
+    setFileError(null); setFileStatus(upload.current ? "uploading" : null)
+  }, [denial])
+  useEffect(() => {
+    if (!active || paused) {
+      setRead({}); setLoading(false); setSourceOpen(false); setRetrying(false)
+      return
     }
-    void load()
-    return () => { controller.abort(); clearTimeout(timer) }
-  }, [sessionId, revision, active])
+    return pollVisible(async signal => {
+      setLoading(true)
+      const path = { session_id: sessionId }
+      const { data } = await getWorkspace({ path, signal })
+      if (signal.aborted) return
+      // Only a complete pair can restore access after either read was denied.
+      if (!accessBlocked()) setRead(previous => previous.data || previous.error ? previous : { data })
+      try {
+        const { data: delivery } = await getSessionDelivery({ path, signal })
+        if (signal.aborted) return
+        if (accessBlocked()) reportAccess()
+        setRead({ data, delivery })
+      } catch (deliveryError) {
+        if (signal.aborted) return
+        if (accessBlocked() || definitiveReadDenial(deliveryError)) throw deliveryError
+        setRead({ data, deliveryError })
+      }
+      setLoading(false)
+    }, () => 8000, error => {
+      setLoading(false)
+      if (!accessBlocked() && !definitiveReadDenial(error)) {
+        setRead(previous => ({ data: previous.data, delivery: previous.delivery, error }))
+        return
+      }
+      reportAccess(error)
+      return false
+    })
+  }, [sessionId, revision, active, paused])
+  const refresh = () => {
+    if (loading) return
+    if (denied) setRetrying(true)
+    else setRevision(value => value + 1)
+  }
   const outputs: OutputResource[] = data ? [
     ...data.files.map(file => ({ ...file, kind: "artifact" as const, origin: { kind: "unknown" as const } })),
     ...data.links.filter(link => link.kind === "output").map(link => ({
@@ -238,14 +253,47 @@ function Files({ sessionId, onOpen, active = true }: FilesProps) {
   ] : []
   const matching = (items: OutputResource[]) => items.filter(item => `${item.name} ${item.kind === "link" ? item.url : ""}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()))
   const filteredOutputs = matching(outputs), filteredSources = matching(sources)
-  async function removeSource(resource: OutputResource) {
+  async function saveFile([file]: File[]) {
+    if (!file || !active || !data?.can_upload || upload.current) return
+    setFileError(null); setFileStatus(null)
+    const invalid = attachmentError([file], 0)
+    if (invalid) { setFileError(invalid); return }
+    const controller = new AbortController()
+    upload.current = controller
+    const version = access.current
+    setFileStatus("uploading")
+    try {
+      await uploadAttachment(file, controller.signal, sessionId)
+      if (controller.signal.aborted || version !== access.current) return
+      setSearch(""); setFileStatus("saved"); setRevision(value => value + 1)
+    } catch (reason) {
+      if (controller.signal.aborted || version !== access.current) return
+      setFileStatus(null)
+      if (reason instanceof ApiError && reason.kind === "http" && reason.status < 500) {
+        setFileError(reason)
+        if (definitiveReadDenial(reason)) setRevision(value => value + 1)
+      } else {
+        setSearch("")
+        setFileError(new InterfaceError("workspace.fileSaveUnconfirmed"))
+        setRevision(value => value + 1)
+      }
+    } finally {
+      upload.current = null
+      if (mounted.current && version !== access.current) setFileStatus(null)
+    }
+  }
+  async function removeSource(resource: OutputResource, trigger: HTMLButtonElement) {
     if (!active || pendingRemoval.current || !resource.id) return
-    pendingRemoval.current = true; setRemoving(true); setActionError(""); setNotice("")
+    pendingRemoval.current = true
+    const version = access.current
+    // The trigger is disabled during deletion and may disappear on refresh.
+    if (trigger.ownerDocument.activeElement === trigger) searchInput.current?.focus()
+    setRemoving(true); setActionError(""); setNotice(null)
     try {
       await removeSessionLink({ path: { session_id: sessionId, link_id: resource.id } })
-      if (mounted.current) { setRevision(value => value + 1); setNotice("removed") }
+      if (mounted.current && version === access.current) { setRevision(value => value + 1); setNotice("workspace.sourceRemoved") }
     } catch (reason) {
-      if (mounted.current) setActionError(reason)
+      if (mounted.current && version === access.current) setActionError(reason)
     } finally {
       pendingRemoval.current = false
       if (mounted.current) setRemoving(false)
@@ -256,55 +304,62 @@ function Files({ sessionId, onOpen, active = true }: FilesProps) {
       const removable = sourceGroup && resource.kind === "link" && resource.id
         && data?.links.some(link => link.id === resource.id && link.kind === "source" && link.can_remove)
       return <div className="files-resource-row" key={`${resource.kind}:${resource.id ?? resource.url}`}>
-        <Button type="button" variant="ghost" className="files-item" disabled={!active} onClick={() => onOpen(resource)}>
+        <Button type="button" variant="ghost" className="files-item" onClick={() => onOpen(resource)}>
           <ResourceIcon kind={resource.kind} media={resource.media_type} />
           <span><strong>{resource.name}</strong><small>{resource.kind === "link" ? sourceGroup ? t("workspace.sourceLink") : t("workspace.externalLink") : resource.kind === "upload" ? t("workspace.attachedFile") : t("workspace.savedFile")}{resource.size !== undefined ? ` · ${sizeLabel(resource.size)}` : ""}</small></span>
         </Button>
-        {removable && <Button type="button" size="icon-sm" variant="ghost" disabled={!active || removing} aria-label={t("workspace.removeSource", { name: resource.name })} onClick={() => void removeSource(resource)}><X size={14} /></Button>}
+        {removable && <Button type="button" size="icon-sm" variant="ghost" disabled={removing} aria-label={t("workspace.removeSource", { name: resource.name })} onClick={event => void removeSource(resource, event.currentTarget)}><X size={14} /></Button>}
       </div>
     })}</div>
   }
   return <section className="files-view" aria-label={t("workspace.filesSources")}>
-    <header className="files-header"><h2>{t("workspace.filesSources")}</h2><Button size="icon-sm" variant="ghost" aria-label={t("workspace.refreshFiles")} disabled={!active || loading} onClick={() => setRevision(value => value + 1)}><RefreshCw size={16} /></Button></header>
-    <div className="files-search"><Search size={16} aria-hidden="true" /><Input type="search" aria-label={t("workspace.findFile")} placeholder={t("workspace.findFilePlaceholder")} value={search} onChange={event => setSearch(event.target.value)} disabled={!active} /></div>
-    {Boolean(error) && <Notice error>{localizedError(error)}<Button size="sm" variant="outline" onClick={() => setRevision(value => value + 1)}>{t("workspace.retry")}</Button></Notice>}
-    {Boolean(actionError) && <Notice error>{localizedError(actionError)}<Button size="sm" variant="ghost" onClick={() => setActionError("")}>{t("workspace.dismiss")}</Button></Notice>}
-    {notice && <p className="output-muted" role="status">{notice === "removed" ? t("workspace.sourceRemoved") : t("workspace.sourceAdded")}</p>}
-    {!data && loading && <p className="output-muted" role="status">{t("workspace.loadingFiles")}</p>}
-    {data && search && !filteredOutputs.length && !filteredSources.length && <div className="files-empty"><p className="output-muted">{t("workspace.noMatchingFiles")}</p><Button size="sm" variant="ghost" onClick={() => setSearch("")}>{t("workspace.clearSearch")}</Button></div>}
-    <DeliverySection delivery={delivery} error={deliveryError} onRetry={() => setRevision(value => value + 1)} />
-    <section className="files-group" aria-label={t("workspace.outputs")}>
-      <div className="files-group-heading"><h3>{t("workspace.outputs")}</h3><span>{formatNumber(filteredOutputs.length)}</span></div>
-      {items(filteredOutputs)}
-      {data && !outputs.length && <p className="output-muted">{t("workspace.outputsEmpty")}</p>}
-    </section>
-    <section className="files-group" aria-label={t("workspace.sources")}>
-      <div className="files-group-heading"><h3>{t("workspace.sources")}</h3><span>{formatNumber(filteredSources.length)}</span>
-        <Button ref={addButton} type="button" size="sm" variant="ghost" disabled={!active || !data || removing} onClick={() => { if (!pendingRemoval.current) setSourceOpen(true) }}><Plus size={15} />{t("workspace.addSourceLink")}</Button>
-      </div>
-      {items(filteredSources, true)}
-      {data && !sources.length && <p className="output-muted">{t("workspace.sourcesEmpty")}</p>}
-    </section>
-    <SourceLinkDialog sessionId={sessionId} active={active} open={sourceOpen} onOpenChange={setSourceOpen}
-      onFailure={setActionError} returnFocus={() => { if (active) addButton.current?.focus() }}
-      onSaved={() => { setSearch(""); setActionError(""); setNotice("added"); setRevision(value => value + 1) }} />
+    <header className="files-header">
+      <h2 ref={heading} tabIndex={-1}>{t("workspace.filesSources")}</h2>
+      {active && !denied && <Button size="icon-sm" variant="ghost" aria-label={t("workspace.refreshFiles")} aria-disabled={loading} onClick={refresh}><RefreshCw size={16} /></Button>}
+    </header>
+    {active && !denied && <div className="files-search"><Search size={16} aria-hidden="true" /><Input ref={searchInput} type="search" aria-label={t("workspace.findFile")} placeholder={t("workspace.findFilePlaceholder")} value={search} onChange={event => setSearch(event.target.value)} /></div>}
+    {active && Boolean(denial || error || deliveryError) && <Notice error returnFocus={heading}>
+      {deliveryError ? `${t("delivery.title")}: ${localizedError(deliveryError)}` : localizedError(denial || error)}
+      {Boolean(error && data) && <span>{t("graphRun.panelStale")}</span>}
+      <Button size="sm" variant="outline" aria-disabled={loading} onClick={refresh}>{t("workspace.retry")}</Button>
+    </Notice>}
+    {active && !data && loading && <p className="output-muted" role="status">{t("workspace.loadingFiles")}</p>}
+    {active && !data && fileStatus === "uploading" && <p className="output-muted" role="status">{t("chat.uploading")}</p>}
+    {data && <>
+      {Boolean(actionError) && <Notice error returnFocus={addButton}>{localizedError(actionError)}<Button size="sm" variant="ghost" onClick={() => setActionError("")}>{t("workspace.dismiss")}</Button></Notice>}
+      {notice && <p className="output-muted" role="status">{t(notice)}</p>}
+      {search && !filteredOutputs.length && !filteredSources.length && <div className="files-empty"><p className="output-muted">{t("workspace.noMatchingFiles")}</p><Button size="sm" variant="ghost" onClick={() => { setSearch(""); searchInput.current?.focus() }}>{t("workspace.clearSearch")}</Button></div>}
+      {delivery && <DeliverySection delivery={delivery} />}
+      <section className="files-group" aria-label={t("workspace.outputs")}>
+        <div className="files-group-heading"><h3>{t("workspace.outputs")}</h3><span>{formatNumber(filteredOutputs.length)}</span></div>
+        {items(filteredOutputs)}
+        {!outputs.length && <p className="output-muted">{t("workspace.outputsEmpty")}</p>}
+      </section>
+      <section className="files-group" aria-label={t("workspace.sources")}>
+        <div className="files-group-heading"><h3>{t("workspace.sources")}</h3><span>{formatNumber(filteredSources.length)}</span></div>
+        <ActionGroup className="files-source-actions">
+          {data.can_upload && <AttachButton label={t("workspace.addSourceFile")} multiple={false} busy={fileStatus === "uploading"} add={saveFile} />}
+          <Button ref={addButton} type="button" size="sm" variant="ghost" disabled={removing} onClick={() => { if (!pendingRemoval.current) setSourceOpen(true) }}><Plus size={15} />{t("workspace.addSourceLink")}</Button>
+        </ActionGroup>
+        {fileStatus && <p className="output-muted" role="status">{t(fileStatus === "uploading" ? "chat.uploading" : "workspace.fileAdded")}</p>}
+        {fileError && <Notice error>{localizedError(fileError)}</Notice>}
+        {items(filteredSources, true)}
+        {!sources.length && !fileStatus && !fileError && <p className="output-muted">{data.can_upload ? t("workspace.sourcesEmptyUpload") : t("workspace.sourcesEmpty")}</p>}
+      </section>
+    </>}
+    {!denied && <SourceLinkDialog sessionId={sessionId} active={active} open={sourceOpen} onOpenChange={setSourceOpen}
+      onFailure={setActionError} returnFocus={() => { if (active) (addButton.current ?? heading.current)?.focus() }}
+      onSaved={() => { setSearch(""); setActionError(""); setNotice("workspace.sourceAdded"); setRevision(value => value + 1) }} />}
   </section>
 }
 
-function DeliverySection({ delivery, error, onRetry }: {
-  delivery: SessionDelivery | null; error: unknown; onRetry: () => void
-}) {
+function DeliverySection({ delivery }: { delivery: SessionDelivery }) {
   const { t } = useI18n()
   const translate = t as unknown as (key: string) => string
   const label = (prefix: "delivery.code" | "delivery.next", code: string) => {
     const key = `${prefix}.${code}`
     const text = translate(key)
     return text === key ? code : text
-  }
-  if (!delivery) {
-    return error
-      ? <Notice error>{localizedError(error)}<Button size="sm" variant="outline" onClick={onRetry}>{t("workspace.retry")}</Button></Notice>
-      : null
   }
   return <section className="files-group delivery-group" aria-label={t("delivery.title")}>
     <div className="files-group-heading"><h3>{t("delivery.title")}</h3><span>{formatNumber(delivery.deliverables.length)}</span></div>
@@ -385,7 +440,7 @@ function SourceLinkDialog({ sessionId, active, open, onOpenChange, onSaved, onFa
           if (mounted.current) setBusy(false)
         }
       }}>
-        <label>{t("workspace.sourceUrl")}<Input autoFocus type="url" required maxLength={2048} placeholder="https://…" value={url} disabled={busy} onChange={event => setUrl(event.target.value)} /></label>
+        <label>{t("workspace.sourceUrl")}<Input type="url" required maxLength={2048} placeholder="https://…" value={url} disabled={busy} onChange={event => setUrl(event.target.value)} /></label>
         <label>{t("workspace.optionalLabel")}<Input value={title} maxLength={200} disabled={busy} onChange={event => setTitle(event.target.value)} /></label>
         {Boolean(error) && <Notice error>{localizedError(error)}</Notice>}
         <ActionGroup align="end">

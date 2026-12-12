@@ -1,5 +1,5 @@
 import { Card } from "@/components/ui/card"
-import { TableCell, TableRow } from "@piping-space/ui"
+import { TableCell, TableRow } from "@/components/ui"
 import type { TimingCardKey, TimingInterval } from "./analytics-data"
 import { elapsed, finiteValue, spendCount } from "./analytics-format"
 import { ReportTable } from "./analytics-shared"

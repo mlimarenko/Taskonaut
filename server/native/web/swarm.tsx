@@ -2,7 +2,8 @@ import React, { useEffect, useId, useRef, useState } from "react"
 import { ExternalLink, MessageSquare, Orbit, Pause, Play, Square, Users } from "lucide-react"
 import Markdown from "react-markdown"
 import remarkGfm from "remark-gfm"
-import { Button, Checkbox, Input } from "@piping-space/ui"
+import { Button, Checkbox, Input, useFocusVisibility } from "@/components/ui"
+import { Card } from "@/components/ui/card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ApiError, csrfToken } from "./api"
 import { controlSwarm, getSwarm, type SwarmBoard } from "./generated/api"
@@ -68,6 +69,8 @@ export function SwarmPanel({ sessionId, visible = true, onChanged, space = false
   const [error, setError] = useState<unknown>(null)
   const [busy, setBusy] = useState(false)
   const [expanded, setExpanded] = useState(true)
+  const viewport = useFocusVisibility()
+  const chatButton = useRef<HTMLButtonElement>(null)
   const version = useRef(0), mounted = useRef(true), busyNow = useRef(false)
   const changed = useRef(onChanged); changed.current = onChanged
   useEffect(() => {
@@ -111,11 +114,12 @@ export function SwarmPanel({ sessionId, visible = true, onChanged, space = false
     } finally { busyNow.current = false; if (mounted.current) setBusy(false) }
   }
 
-  if (!data) return <p className="notice" role="status">{error ? `${t("swarm.detailsUnavailable")} ${localizedError(error)}` : t("swarm.loading")}</p>
+  if (!data) return <p className="swarm-panel notice" role="status">{error ? `${t("swarm.detailsUnavailable")} ${localizedError(error)}` : t("swarm.loading")}</p>
   const active = data.status === "active", workers = data.members.filter(member => !member.coordinator)
   const timeOptions = windows.some(option => option.value === String(data.budget_seconds)) ? windows
     : [...windows, { value: String(data.budget_seconds), label: t("swarm.minutes", { count: Math.round(data.budget_seconds / 60) }) }]
-  return <section className="swarm-panel" aria-label={t("swarm.mission")}>
+  return <section className="swarm-panel" aria-label={t("swarm.mission")} tabIndex={0}
+    ref={viewport.setContainer} onFocus={viewport.handleFocus} onBlur={viewport.handleBlur} onScroll={viewport.handleScroll}>
     <div className="swarm-heading">
       <Button variant="ghost" size="sm" aria-expanded={space || expanded} onClick={() => {
         if (space) { onSpaceChange?.(false); setExpanded(false) } else setExpanded(value => !value)
@@ -124,7 +128,7 @@ export function SwarmPanel({ sessionId, visible = true, onChanged, space = false
       <span className="muted">{t("swarm.round", { number: formatNumber(data.round) })}</span>
       {onSpaceChange && <div className="swarm-view-switch" role="group" aria-label={t("swarm.view")}>
         <Button variant={space ? "secondary" : "ghost"} size="sm" aria-pressed={space} onClick={() => onSpaceChange(true)}><Orbit size={14} />{t("swarm.space")}</Button>
-        <Button variant={!space ? "secondary" : "ghost"} size="sm" aria-pressed={!space} onClick={() => { onSpaceChange(false); setExpanded(true) }}><MessageSquare size={14} />{t("swarm.chat")}</Button>
+        <Button ref={chatButton} variant={!space ? "secondary" : "ghost"} size="sm" aria-pressed={!space} onClick={() => { onSpaceChange(false); setExpanded(true) }}><MessageSquare size={14} />{t("swarm.chat")}</Button>
       </div>}
       {sessionId !== data.id && <a href={`#${data.id}`}>{t("swarm.openMission")} <ExternalLink size={12} /></a>}
       {data.can_control && <div className="swarm-controls">
@@ -146,14 +150,18 @@ export function SwarmPanel({ sessionId, visible = true, onChanged, space = false
         </Select>}
         <span className="muted">{data.ends_at ? t("swarm.windowEnds", { date: formatDate(data.ends_at, { dateStyle: "short", timeStyle: "short" }) }) : t("swarm.worksUntilStopped")}</span>
       </div>
-      {space ? <SwarmSpace data={data} sessionId={sessionId} visible={visible} onConversation={() => { setExpanded(true); onSpaceChange?.(false) }} /> : <>
-      <div className="swarm-roster" aria-label={t("swarm.members")}>{data.members.map(member => <a
-        key={member.session_id} href={`#${member.session_id}`} aria-current={member.session_id === sessionId ? "page" : undefined}
-        className="swarm-member">
-        <strong>{member.name}{member.session_id === data.leader_id && <span className="swarm-lead">{t("swarm.lead")}</span>}</strong>
-        <span>{statusLabel(member.status, member.deleted)}</span>
-        <small title={member.model}>{member.model}</small>
-      </a>)}</div>
+      {space ? <SwarmSpace data={data} sessionId={sessionId} visible={visible} onConversation={() => {
+        chatButton.current?.focus()
+        setExpanded(true)
+        onSpaceChange?.(false)
+      }} /> : <>
+      <div className="swarm-roster" aria-label={t("swarm.members")}>{data.members.map(member => <Card asChild key={member.session_id}>
+        <a href={`#${member.session_id}`} aria-current={member.session_id === sessionId ? "page" : undefined} className="swarm-member">
+          <strong>{member.name}{member.session_id === data.leader_id && <span className="swarm-lead">{t("swarm.lead")}</span>}</strong>
+          <span>{statusLabel(member.status, member.deleted)}</span>
+          <small title={member.model}>{member.model}</small>
+        </a>
+      </Card>)}</div>
       <details><summary>{t("swarm.sharedGoal")}</summary><p className="swarm-goal">{data.goal}</p></details>
       <details className="swarm-board" open>
         <summary>{t("swarm.teamChat")} · {data.sequence > 50 ? t("swarm.latest50") : t("swarm.updates", { count: data.posts.length })}</summary>

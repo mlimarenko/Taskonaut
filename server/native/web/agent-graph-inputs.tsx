@@ -1,7 +1,7 @@
 import React, { useId, useRef, useState } from "react"
 import { CalendarClock, Link2, Plus, Terminal, Trash2 } from "lucide-react"
 import { Label } from "@/components/ui/label"
-import { Button, Checkbox } from "@piping-space/ui"
+import { Button, Checkbox } from "@/components/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import type { AgentGraphDefinitionOutput, ConnectionView } from "./generated/api"
 import { EventFields, TimingFields } from "./product-automations"

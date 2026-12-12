@@ -20,10 +20,20 @@ export type Message = Pick<SessionMessage, MessageCore> & Partial<Omit<SessionMe
 export type NewConversation = { session: Session; turn: Turn; prompt: string; attachments: UploadedFile[] }
 
 /** Durable queued admission is normal startup, not necessarily a user queue. */
-export function waitsBehindActive(turn: Turn, active: Turn | undefined, sendingNow = false): boolean {
+export function waitsBehindActive(turn: Pick<Turn, "id" | "status" | "mode">, active: Pick<Turn, "id" | "status"> | undefined): boolean {
   const blocked = active?.status === "waiting"
-  return turn.status === "queued" && (blocked || (turn.mode !== "asap" && !sendingNow))
+  return turn.status === "queued" && (blocked || turn.mode !== "asap")
     && Boolean(active && active.id !== turn.id && ["queued", "starting", "running", "saving", "waiting", "stopping"].includes(active.status))
+}
+
+/** Use transcript order: an older queued input can be the latest correction. */
+export function trailingCorrection(
+  last: Pick<Message, "role" | "turn_id" | "id"> | undefined,
+  turns: Pick<Turn, "id" | "parent_turn" | "status">[], activeId?: string,
+): number | undefined {
+  if (!activeId || last?.role !== "user") return
+  const turn = turns.find(item => item.id === last.turn_id)
+  if (turn?.parent_turn === activeId && ["steering", "signal_sent", "accepted"].includes(turn.status)) return last.id
 }
 
 /** Only seed after the server has accepted the first message and assigned its turn. */
@@ -33,6 +43,12 @@ export function firstMessage(start: NewConversation): Message {
   return { id: -1, turn_id: start.turn.id, role: "user", author_id: start.turn.actor_id,
     ...(sentAsGoal ? { sent_as_goal: true } : {}),
     content: goal?.objective ?? start.prompt, attachments: start.attachments }
+}
+
+/** A refresh can deliver the saved input before the original or retried POST returns. */
+export function appendReceipt(messages: Message[], receipt: Message): Message[] {
+  return messages.some(item => item.role === "user" && item.turn_id === receipt.turn_id)
+    ? messages : [...messages, receipt]
 }
 
 /** Pages update known rows; only a complete snapshot may remove absent saved rows. */

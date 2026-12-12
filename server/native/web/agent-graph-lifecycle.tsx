@@ -1,5 +1,5 @@
 import React from "react"
-import { Checkbox } from "@piping-space/ui"
+import { Checkbox } from "@/components/ui"
 
 export function GraphVisibilityFields({ internal, retired, disabled, internalLabel, retiredLabel, onChange }: {
   internal: boolean; retired: boolean; disabled: boolean; internalLabel: string; retiredLabel: string

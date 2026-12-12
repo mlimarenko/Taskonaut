@@ -1,6 +1,6 @@
 import { FilePicker, type FilePickerHandle } from "./file-picker"
 import React, { useEffect, useId, useRef, useState } from "react"
-import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, Input } from "@piping-space/ui"
+import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, Input } from "@/components/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { csrfToken } from "./api"
 import { getCredentialRequest, resolveCredentialRequest, type CredentialAccessRequestDetail, type ResolveWritable } from "./generated/api"

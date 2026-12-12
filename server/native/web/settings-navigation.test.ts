@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { catalogs } from "./i18n.ts"
-import { connectionViews, SETTINGS_GROUPS, SETTINGS_SECTIONS, settingsNavigation, settingsPageTarget, settingsSectionRoute, visibleSettingsSections } from "./settings-navigation.ts"
+import { connectionViews, SETTINGS_GROUPS, SETTINGS_SECTIONS, settingsNavigation, settingsPageTarget, settingsSection, settingsSectionRoute, settingsSectionVisible, visibleSettingsSections } from "./settings-navigation.ts"
 
 test("stored links resolve to their section", () => {
   assert.equal(settingsSectionRoute("spend"), "settings/usage")
@@ -39,6 +39,27 @@ test("visibility follows role without hiding direct links", () => {
   assert.equal(settingsPageTarget("agent-graphs").section?.id, "agent-graphs")
   assert.equal(settingsSectionRoute("skills"), "settings/skills")
   assert.equal(settingsSectionRoute("automations"), "settings/automations")
+})
+
+test("personal spending is listed in existing-product mode only", () => {
+  const ids = (role: string, mode: "standalone" | "existing" = "standalone", individual = true) =>
+    visibleSettingsSections(role, mode, individual).map(section => section.id)
+  assert.deepEqual(ids("member", "existing"), ["connections", "general", "appearance", "secrets", "skills", "automations", "usage"])
+  assert.deepEqual(ids("member"), ["connections", "general", "appearance", "secrets", "skills", "automations"])
+  assert.deepEqual(ids("member", "existing", false), ["connections", "general", "appearance", "secrets", "skills", "automations"])
+  assert.deepEqual(settingsNavigation("member", "existing", true).map(group => [group.group.id, group.sections.map(section => section.id)]), [
+    ["Workspace", ["connections", "general", "appearance", "secrets"]],
+    ["Agent", ["skills", "automations"]],
+    ["Reports", ["usage"]],
+  ])
+  assert.deepEqual(settingsNavigation("member", "existing", false).map(group => group.group.id), ["Workspace", "Agent"])
+  assert.equal(settingsSectionVisible(settingsSection("usage")!, "member", "existing", true), true)
+  assert.equal(settingsSectionVisible(settingsSection("usage")!, "member", "existing"), false)
+  assert.equal(settingsSectionVisible(settingsSection("usage")!, "member", "existing", false), false)
+  assert.equal(settingsSectionVisible(settingsSection("usage")!, "admin", "existing", false), true)
+  assert.equal(settingsSectionVisible(settingsSection("usage")!, "member"), false)
+  assert.equal(settingsSectionVisible(settingsSection("performance")!, "member", "existing", true), false)
+  assert.equal(settingsSectionVisible(settingsSection("performance")!, "admin", "existing", false), true)
 })
 
 test("connection views keep only shared accounts and input channels", () => {

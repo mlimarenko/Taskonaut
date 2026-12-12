@@ -26,14 +26,19 @@ installation with a standalone setup on the same state.
 
 ## Health
 
-Check `/health`, not only container status. A healthy role reports core, role, build
-and owner identity.
+Run `sh taskonaut.sh status` in the Docker installation directory. In split,
+check each role's `/health` response headers: `X-Taskonaut-Role`,
+`X-Taskonaut-Build`, `X-Taskonaut-Core` and `X-Taskonaut-Owner`. The JSON
+body alone does not identify the build.
 
 ```sh
 docker compose ps -a
 docker compose logs setup
-docker compose logs --tail=100 api coordinator worker broker
+docker compose logs --tail=100
 ```
+
+For standalone, inspect `app`. In split, check `api`, `coordinator`, `worker`
+and `broker` separately.
 
 Kubernetes:
 
@@ -49,45 +54,21 @@ identity, not the API.
 
 ## Install
 
-The canonical procedure is
-[server/deploy/docker/README.md](../../server/deploy/docker/README.md).
-
-```sh
-cd server/deploy/docker
-cp .env.example .env
-# Set database, object storage, Temporal, inference and runner values.
-sh taskonaut.sh up
-```
-
-Split topology:
-
-```sh
-TASKONAUT_INSTALL_TOPOLOGY=split sh taskonaut.sh up
-```
-
-The helper waits for service health and the activation job. It does not prove
-model execution. A fresh v1 installation starts from dedicated schemas and a
-private bucket; no data is migrated from an older product.
+Follow the [Docker installation guide](../../server/deploy/docker/README.md).
+Standalone can bundle PostgreSQL and object storage. Split needs external
+services and a [published default process](../../server/deploy/docker/README.md#first-split-startup)
+before activation. Both can run the included Temporal server. A successful
+readiness check does not prove that a model can answer.
 
 ## Upgrade
 
 Use the upgrade helper, not a hand-edited schema or `docker compose up` on a
-changed image. The image embeds its source revision.
+changed image. The image embeds its source revision. The command, its checks and
+the drain sequence are in
+[planned package upgrades](../../server/deploy/docker/README.md#planned-package-upgrades).
 
-```sh
-sh upgrade.sh <registry>/taskonaut-server:<version> \
-  sha256:<release-manifest-digest> \
-  <full-source-sha>
-```
-
-The helper:
-
-1. verifies image tag, digest and embedded source revision;
-2. drains the current roles;
-3. prepares schemas and native state with the candidate image;
-4. updates `TASKONAUT_IMAGE` after preparation;
-5. starts candidate roles, checks health, then reopens ingress;
-6. resumes execution.
+For a native v2 database, follow the [offline upgrade](../../server/docs/schema-migrations.md#offline-upgrade-from-native-v2).
+The `--verify-only` procedure below cannot change the schema.
 
 A pending effect or uncertain inference receipt can prevent `drained`; keep the
 current roles running. Do not reset schemas, regenerate the encryption key or
@@ -95,11 +76,19 @@ bypass an unknown external effect.
 
 Kubernetes and Argo CD:
 
+The cluster deployment has a deployment-specific selective procedure ("Server
+update without a schema migration") in the infrastructure repository's Taskonaut
+deployment guide. It starts the native upgrade with `begin-upgrade`, proves all
+four roles stopped, runs `apply-upgrade --verify-only` from the candidate image,
+applies only the reviewed serving Deployments and their changed ConfigMaps, then
+finalizes and resumes.
+Do not sync or prune the whole Argo application or held Jobs.
+
+Read-only checks after the selected resources are applied:
+
 ```sh
-# Update the image pin in the infrastructure repository, then sync.
-argocd app get taskonaut
-argocd app sync taskonaut --assumeYes
 kubectl -n taskonaut rollout status deploy/api-server
+kubectl -n taskonaut rollout status deploy/worker-server
 ```
 
 Check the running image, installation revision, role health and a real request.
@@ -108,12 +97,9 @@ Check the running image, installation revision, role health and a real request.
 ## Runners
 
 A runner slot has its own storage, identity and preparation receipt. One slot
-belongs to one session at a time. Prepare Docker storage before first use:
-
-```sh
-cd server/deploy/docker
-sh taskonaut.sh prepare-runner <backing-space-mb> <image-space-mb>
-```
+belongs to one session at a time. Follow the [Compose shell slot procedure](../../server/deploy/docker/README.md#one-shell-slot-on-compose)
+before first use. `prepare-runner` takes **bytes per volume** and **inodes per
+volume**, in that order.
 
 An image upgrade requires a matching preparation receipt. `Invalid physical
 inventory` or `Preparation receipt mismatch` means the slot does not match the
@@ -159,8 +145,9 @@ conversation may warn that its old computer is unavailable.
   `OTEL_RESOURCE_ATTRIBUTES` can add `deployment.environment.name` and `host.name`.
 - GlitchTip/Sentry error reporting is opt-in: set the DSN file and an HTTPS
   origin. It does not replace role health.
-- **Settings** overview shows Lens export status. `HTTP accepted` means the
-  collector accepted the request, not that ingestion or workers are healthy.
+- **Settings** overview shows Lens export status to administrators. `HTTP accepted`
+  means the collector accepted the request, not that ingestion or workers are
+  healthy.
 
 ## Security
 

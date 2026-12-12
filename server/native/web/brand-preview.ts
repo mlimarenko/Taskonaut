@@ -281,10 +281,6 @@ export function brandPreviewScopeVars(accent: string, mode: BrandTheme): Record<
     "--ui-focus-border": tokens.accent,
     "--ui-focus-ring": tokens.focusRing,
     "--ui-headline-accent": tokens.accent,
-    "--pui-accent": tokens.accent,
-    "--pui-accent-fg": tokens.on,
-    "--pui-highlight": tokens.selection,
-    "--pui-focus": tokens.accent,
   }
 }
 
@@ -298,10 +294,6 @@ export function brandOverrideCss(accent: string): string {
     `  --ui-focus-border: ${tokens.accent};`,
     `  --ui-focus-ring: ${tokens.focusRing};`,
     `  --ui-headline-accent: ${tokens.accent};`,
-    `  --pui-accent: ${tokens.accent};`,
-    `  --pui-accent-fg: ${tokens.on};`,
-    `  --pui-highlight: ${tokens.selection};`,
-    `  --pui-focus: ${tokens.accent};`,
   ].join("\n")
   return [
     `:root {\n${block(palette.dark)}\n}`,

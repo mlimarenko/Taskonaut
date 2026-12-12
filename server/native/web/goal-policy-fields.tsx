@@ -1,9 +1,13 @@
 import React, { useId } from "react"
-import { Button, Checkbox, Input, Textarea } from "@piping-space/ui"
+import { Button, Checkbox, Input, Textarea } from "@/components/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import type { BrowserArtifactInput } from "./generated/api"
 import { useI18n } from "./i18n"
-import { goalEffects, seededBrowserArtifacts, type GoalPolicyDraft } from "./goal-policy"
+import {
+  applyPolicy, canRemoveResult, goalEffects, MAX_DELIVERABLES, phaseAllowed, policyAllowed, selectPhase,
+  selectTargetRequirement, targetRequirementKind, targetRequirementOptions,
+  type DeploymentDraft, type GoalPolicyDraft, type TargetRequirementKind,
+} from "./goal-policy"
 
 export function ExternalDecisionFields({ marker, approvers, onMarkerChange, onApproversChange, disabled = false }: {
   marker: string; approvers: string; onMarkerChange: (value: string) => void; onApproversChange: (value: string) => void; disabled?: boolean
@@ -16,14 +20,43 @@ export function ExternalDecisionFields({ marker, approvers, onMarkerChange, onAp
 }
 
 export function GoalPolicyFields({ draft, onChange, disabled, existing }: {
-  draft: GoalPolicyDraft; onChange: (draft: GoalPolicyDraft) => void; disabled: boolean; existing: boolean
-}) {
+  draft: GoalPolicyDraft; existing: boolean
+} & ({ onChange: (draft: GoalPolicyDraft) => void; disabled: boolean } | { onChange?: never; disabled: true })) {
   const { t } = useI18n(), id = useId()
-  const change = (patch: Partial<GoalPolicyDraft>) => onChange({ ...draft, ...patch })
+  const change = (patch: Partial<GoalPolicyDraft>) => onChange?.({ ...draft, ...patch })
   const text = (name: "grant" | "project" | "ref" | "pipeline" | "runtimeTarget" | "artifact" | "sha" | "standGrant" | "standResultSha" | "externalMarker", label: string) =>
     <div className="ns-field"><label htmlFor={`${id}-${name}`}>{label}</label><Input id={`${id}-${name}`} value={draft[name]} disabled={disabled} onChange={event => change({ [name]: event.target.value })} /></div>
   const list = (name: "targets" | "checks" | "coverage" | "externalApprovers", label: string) =>
     <div className="ns-field"><label htmlFor={`${id}-${name}`}>{label}</label><Textarea id={`${id}-${name}`} value={draft[name]} disabled={disabled} onChange={event => change({ [name]: event.target.value })} /></div>
+  const deployment = draft.deployment, operation = draft.operation
+  const overLimit = draft.deliverables.length > MAX_DELIVERABLES
+  function results(key: "deliverables" | "deliverableConflicts") {
+    const items = draft[key]
+    return <ul className="goal-editor-deliverables">
+      {items.map((item, index) => {
+        const code = item.code || item.kind
+        const label = `${id}-${key}-${index}`
+        return <li key={code}>
+          <span id={label}>{code}{code !== item.kind && <> <span className="muted">{item.kind}</span></>}</span>
+          {(key === "deliverableConflicts" || (overLimit && canRemoveResult(draft, item.kind))) &&
+            <Button type="button" variant="outline" aria-describedby={label} disabled={disabled}
+              onClick={() => change({ [key]: items.filter((_, at) => at !== index) })}>{t("goalPolicy.deliverableDiscard")}</Button>}
+        </li>
+      })}
+    </ul>
+  }
+  const deploymentChange = (patch: Partial<DeploymentDraft>) => {
+    if (draft.deployment) change({ deployment: { ...draft.deployment, ...patch } })
+  }
+  const operationChange = (patch: Partial<NonNullable<GoalPolicyDraft["operation"]>>) => {
+    if (draft.operation) change({ operation: { ...draft.operation, ...patch } })
+  }
+  const targetOptions = targetRequirementOptions(draft.phase)
+  const targetKind = targetRequirementKind(draft)
+  const selectedTarget = targetKind && targetOptions.includes(targetKind) ? targetKind : ""
+  const targetMismatch = targetKind !== null && !targetOptions.includes(targetKind)
+  const isTargetKind = (value: string): value is TargetRequirementKind =>
+    value === "runtime" || value === "deployment" || value === "operation"
   const artifacts = (values: BrowserArtifactInput[]) => <section className="goal-editor-artifacts">
     <p className="muted">{t("goalPolicy.browserArtifacts")}</p>
     {values.map((item, index) => <div className="goal-editor-artifact-row" key={index}>
@@ -35,17 +68,27 @@ export function GoalPolicyFields({ draft, onChange, disabled, existing }: {
     <Button type="button" variant="outline" disabled={disabled || values.length >= 16} onClick={() => change({ browserArtifacts: [...values, { name: "", media_type: "", min_bytes: 1 }] })}>{t("goalPolicy.browserArtifactAdd")}</Button>
   </section>
   return <fieldset className="goal-editor-options"><legend>{t("goalPolicy.title")}</legend>
-    <label><Checkbox checked={draft.enabled} disabled={disabled || existing} onChange={event => change({ enabled: event.target.checked })} /> {t("goalPolicy.enable")}</label>
-    <p className="muted">{t("goalPolicy.authority")}</p>
-    {existing && <p className="muted">{t("goalPolicy.cannotRemove")}</p>}
-    {(draft.deployment || draft.operation) && <p className="notice" role="status">{t("goalPolicy.preservedTargetTerms")}</p>}
+    {!existing && <label><Checkbox checked={draft.enabled} disabled={disabled} onChange={event => change({ enabled: event.target.checked })} /> {t("goalPolicy.enable")}</label>}
     {draft.enabled && <>
+      {!disabled && <p className="muted">{t("goalPolicy.authority")}</p>}
       {list("targets", t("goalPolicy.targets"))}
       <fieldset><legend>{t("goalPolicy.effects")}</legend>{goalEffects.map(effect => <label key={effect}><Checkbox checked={draft.effects.includes(effect)} disabled={disabled} onChange={event => change({ effects: event.target.checked ? [...draft.effects, effect] : draft.effects.filter(item => item !== effect) })} /> {t(`goalPolicy.effect.${effect}`)}</label>)}</fieldset>
       <div className="ns-field"><label htmlFor={`${id}-deadline`}>{t("goalPolicy.deadline")}</label><Input id={`${id}-deadline`} value={draft.deadline} placeholder="2030-01-01T12:00:00Z" disabled={disabled} onChange={event => change({ deadline: event.target.value })} /></div>
-      <div className="ns-field"><label htmlFor={`${id}-phase`}>{t("goalPolicy.phase")}</label><Select value={draft.phase} disabled={disabled} onValueChange={value => { if (value === "source" || value === "runtime" || value === "research") change({ phase: value }) }}><SelectTrigger id={`${id}-phase`}><SelectValue /></SelectTrigger><SelectContent><SelectItem value="source">{t("goalPolicy.phaseSource")}</SelectItem><SelectItem value="runtime">{t("goalPolicy.phaseRuntime")}</SelectItem><SelectItem value="research">{t("goalPolicy.phaseResearch")}</SelectItem></SelectContent></Select></div>
-      <div className="ns-field"><label htmlFor={`${id}-policy`}>{t("goalPolicy.acceptance")}</label><Select value={draft.policy} disabled={disabled} onValueChange={value => { if (value === "none" || value === "git" || value === "delivery" || value === "research" || value === "browser") change(value === "browser" ? { policy: value, phase: "research", browserPolicySeen: true, browserArtifacts: seededBrowserArtifacts(draft) } : value === "delivery" ? { policy: value, phase: "source", runtime: false, pipeline: draft.pipeline || "merge_request_event" } : { policy: value }) }}><SelectTrigger id={`${id}-policy`}><SelectValue /></SelectTrigger><SelectContent><SelectItem value="none">{t("goalPolicy.none")}</SelectItem><SelectItem value="git">{t("goalPolicy.git")}</SelectItem><SelectItem value="delivery">{t("goalPolicy.delivery")}</SelectItem><SelectItem value="research">{t("goalPolicy.research")}</SelectItem><SelectItem value="browser">{t("goalPolicy.browser")}</SelectItem></SelectContent></Select></div>
-      <p className="muted">{t("goalPolicy.acceptanceHelp")}</p>
+      <div className="ns-field"><label htmlFor={`${id}-phase`}>{t("goalPolicy.phase")}</label><Select value={draft.phase} disabled={disabled} onValueChange={value => { if (value === "source" || value === "runtime" || value === "runnable" || value === "operation" || value === "research") onChange?.(selectPhase(draft, value)) }}><SelectTrigger id={`${id}-phase`}><SelectValue /></SelectTrigger><SelectContent>
+        <SelectItem value="source" disabled={!phaseAllowed(draft.policy, "source") || targetKind !== null}>{t("goalPolicy.phaseSource")}</SelectItem>
+        <SelectItem value="runtime" disabled={!phaseAllowed(draft.policy, "runtime")}>{t("goalPolicy.phaseRuntime")}</SelectItem>
+        <SelectItem value="runnable" disabled={!phaseAllowed(draft.policy, "runnable")}>{t("goalPolicy.phaseRunnable")}</SelectItem>
+        <SelectItem value="operation" disabled={!phaseAllowed(draft.policy, "operation")}>{t("goalPolicy.phaseOperation")}</SelectItem>
+        <SelectItem value="research" disabled={!phaseAllowed(draft.policy, "research") || targetKind !== null}>{t("goalPolicy.phaseResearch")}</SelectItem>
+      </SelectContent></Select></div>
+      <div className="ns-field"><label htmlFor={`${id}-policy`}>{t("goalPolicy.acceptance")}</label><Select value={draft.policy} disabled={disabled} onValueChange={value => { if (value === "none" || value === "git" || value === "delivery" || value === "research" || value === "browser") onChange?.(applyPolicy(draft, value)) }}><SelectTrigger id={`${id}-policy`}><SelectValue /></SelectTrigger><SelectContent>
+        <SelectItem value="none" disabled={!policyAllowed(draft, "none")}>{t("goalPolicy.none")}</SelectItem>
+        <SelectItem value="git" disabled={!policyAllowed(draft, "git")}>{t("goalPolicy.git")}</SelectItem>
+        <SelectItem value="delivery" disabled={!policyAllowed(draft, "delivery")}>{t("goalPolicy.delivery")}</SelectItem>
+        <SelectItem value="research" disabled={!policyAllowed(draft, "research")}>{t("goalPolicy.research")}</SelectItem>
+        <SelectItem value="browser" disabled={!policyAllowed(draft, "browser")}>{t("goalPolicy.browser")}</SelectItem>
+      </SelectContent></Select></div>
+      {(draft.policy === "git" || draft.policy === "delivery") && !disabled && <p className="muted">{t("goalPolicy.acceptanceHelp")}</p>}
       {(draft.policy === "git" || draft.policy === "delivery") && <>{text("grant", t("goalPolicy.grant"))}{text("project", t("goalPolicy.project"))}{text("ref", t(draft.policy === "delivery" ? "goalPolicy.targetBranch" : "goalPolicy.ref"))}{text("pipeline", t("goalPolicy.pipeline"))}{list("checks", t("goalPolicy.checks"))}
         {draft.policy === "delivery" && <>
           <label><Checkbox checked={draft.expectedTargetProtected} disabled={disabled} onChange={event => change({ expectedTargetProtected: event.target.checked })} /> {t("goalPolicy.targetProtected")}</label>
@@ -78,10 +121,44 @@ export function GoalPolicyFields({ draft, onChange, disabled, existing }: {
         <div className="ns-field"><label htmlFor={`${id}-browser-actor`}>{t("goalPolicy.browserActorRef")}</label><Input id={`${id}-browser-actor`} maxLength={512} value={draft.browserActorRef} placeholder="owner" disabled={disabled} onChange={event => change({ browserActorRef: event.target.value })} /></div>
         {artifacts(draft.browserArtifacts)}
       </>}
-      {draft.policy !== "delivery" && <>
-        <label><Checkbox checked={draft.runtime} disabled={disabled} onChange={event => change({ runtime: event.target.checked })} /> {t("goalPolicy.runtime")}</label>
-        {draft.runtime && <>{text("runtimeTarget", t("goalPolicy.runtimeTarget"))}{text("artifact", t("goalPolicy.artifact"))}{text("sha", t("goalPolicy.sha"))}</>}
-      </>}
+      {targetOptions.length > 0 && <div className="ns-field"><label htmlFor={`${id}-target`}>{t("goalPolicy.targetRequirement")}</label><Select value={selectedTarget} disabled={disabled} onValueChange={value => { if (isTargetKind(value) && targetOptions.includes(value)) onChange?.(selectTargetRequirement(draft, value)) }}><SelectTrigger id={`${id}-target`}><SelectValue placeholder={t("goalPolicy.targetPlaceholder")} /></SelectTrigger><SelectContent>
+        {targetOptions.map(kind => <SelectItem key={kind} value={kind}>{t(`goalPolicy.target.${kind}`)}</SelectItem>)}
+      </SelectContent></Select></div>}
+      {targetMismatch && <p className="notice" role="status">{t("goalPolicy.targetMismatch")}</p>}
+      {draft.runtime && <section className="goal-editor-target-terms">
+        <h4>{t("goalPolicy.runtimeTitle")}</h4>
+        {text("runtimeTarget", t("goalPolicy.runtimeTarget"))}
+        {text("artifact", t("goalPolicy.artifact"))}
+        {text("sha", t("goalPolicy.sha"))}
+        <Button type="button" variant="outline" disabled={disabled} onClick={() => change({ runtime: false })}>{t("goalPolicy.targetRemove")}</Button>
+      </section>}
+      {deployment && <section className="goal-editor-target-terms">
+        <h4>{t("goalPolicy.deploymentTitle")}</h4>
+        {draft.policy !== "git" && <p className="notice" role="status">{t("goalPolicy.deploymentRequiresGitHelp")}</p>}
+        <div className="ns-field"><label htmlFor={`${id}-deployment-target`}>{t("goalPolicy.deploymentTarget")}</label><Input id={`${id}-deployment-target`} value={deployment.target} disabled={disabled} onChange={event => deploymentChange({ target: event.target.value })} /></div>
+        <div className="ns-field"><label htmlFor={`${id}-deployment-source-sha`}>{t("goalPolicy.sha")}</label><Input id={`${id}-deployment-source-sha`} value={deployment.source_sha} disabled={disabled} onChange={event => deploymentChange({ source_sha: event.target.value })} /></div>
+        <div className="ns-field"><label htmlFor={`${id}-deployment-manifest`}>{t("goalPolicy.manifestDigest")}</label><Input id={`${id}-deployment-manifest`} value={deployment.manifest_digest} disabled={disabled} onChange={event => deploymentChange({ manifest_digest: event.target.value })} /></div>
+        <div className="ns-field"><label htmlFor={`${id}-deployment-artifact`}>{t("goalPolicy.artifactDigest")}</label><Input id={`${id}-deployment-artifact`} value={deployment.artifact_digest} disabled={disabled} onChange={event => deploymentChange({ artifact_digest: event.target.value })} /></div>
+        <div className="ns-field"><label htmlFor={`${id}-deployment-generation`}>{t("goalPolicy.minimumGeneration")}</label><Input id={`${id}-deployment-generation`} inputMode="numeric" pattern="[0-9]*" autoComplete="off" value={deployment.minimum_generation} disabled={disabled} onChange={event => deploymentChange({ minimum_generation: event.target.value })} /></div>
+        <div className="ns-field"><label htmlFor={`${id}-deployment-recovery`}>{t("goalPolicy.recoveryOutcome")}</label><Select value={deployment.recovery_outcome} disabled={disabled} onValueChange={value => { if (value === "rollback_ready" || value === "restore_verified") deploymentChange({ recovery_outcome: value }) }}><SelectTrigger id={`${id}-deployment-recovery`}><SelectValue /></SelectTrigger><SelectContent><SelectItem value="rollback_ready">{t("goalPolicy.recoveryRollbackReady")}</SelectItem><SelectItem value="restore_verified">{t("goalPolicy.recoveryRestoreVerified")}</SelectItem></SelectContent></Select></div>
+        <Button type="button" variant="outline" disabled={disabled} onClick={() => change({ deployment: null })}>{t("goalPolicy.targetRemove")}</Button>
+      </section>}
+      {operation && <section className="goal-editor-target-terms">
+        <h4>{t("goalPolicy.operationTitle")}</h4>
+        <div className="ns-field"><label htmlFor={`${id}-operation-resource`}>{t("goalPolicy.operationResource")}</label><Input id={`${id}-operation-resource`} value={operation.resource} disabled={disabled} onChange={event => operationChange({ resource: event.target.value })} /></div>
+        <div className="ns-field"><label htmlFor={`${id}-operation-intent`}>{t("goalPolicy.intentDigest")}</label><Input id={`${id}-operation-intent`} value={operation.intent_digest} disabled={disabled} onChange={event => operationChange({ intent_digest: event.target.value })} /></div>
+        <div className="ns-field"><label htmlFor={`${id}-operation-observed`}>{t("goalPolicy.observedStateDigest")}</label><Input id={`${id}-operation-observed`} value={operation.observed_state_digest} disabled={disabled} onChange={event => operationChange({ observed_state_digest: event.target.value })} /></div>
+        <Button type="button" variant="outline" disabled={disabled} onClick={() => change({ operation: null })}>{t("goalPolicy.targetRemove")}</Button>
+      </section>}
+      {(draft.deliverables.length > 0 || draft.deliverableConflicts.length > 0) && <section className="goal-editor-target-terms">
+        <h4>{t("goalPolicy.deliverablesTitle")}</h4>
+        {overLimit && <p className="notice" role="status">{t("goalPolicy.tooManyResults", { limit: MAX_DELIVERABLES })}</p>}
+        {draft.deliverables.length > 0 && results("deliverables")}
+        {draft.deliverableConflicts.length > 0 && <>
+          <p className="notice" role="status">{t("goalPolicy.deliverableConflicts")}</p>
+          {results("deliverableConflicts")}
+        </>}
+      </section>}
     </>}
   </fieldset>
 }

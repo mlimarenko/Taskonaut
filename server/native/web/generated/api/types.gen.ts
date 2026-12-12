@@ -4327,6 +4327,10 @@ export type ConnectionType = {
  */
 export type ConnectionView = {
     /**
+     * Agent Operations
+     */
+    readonly agent_operations: Array<string>;
+    /**
      * Available Operations
      *
      * Account choices for graph authoring; dispatch checks the current grant again.
@@ -4348,6 +4352,10 @@ export type ConnectionView = {
      * Kind
      */
     kind: string;
+    /**
+     * Mcp Operation
+     */
+    readonly mcp_operation: string | null;
     /**
      * Name
      */
@@ -4422,6 +4430,10 @@ export type ConnectorToolRefInput = {
      */
     kind?: 'connector';
     /**
+     * Mcp Tools
+     */
+    mcp_tools?: Array<string>;
+    /**
      * Operation
      */
     operation: string;
@@ -4443,6 +4455,10 @@ export type ConnectorToolRefOutput = {
      * Kind
      */
     kind: 'connector';
+    /**
+     * Mcp Tools
+     */
+    mcp_tools?: Array<string>;
     /**
      * Operation
      */
@@ -7984,6 +8000,10 @@ export type GraphEntryOutput = {
  * GraphImport
  */
 export type GraphImport = {
+    /**
+     * As Copy
+     */
+    as_copy?: boolean;
     document: GraphPortable;
     /**
      * Expected Version
@@ -8534,6 +8554,10 @@ export type GraphRunLimit = {
  */
 export type GraphRunStatus = {
     /**
+     * Active Visits
+     */
+    active_visits: Array<number>;
+    /**
      * Capabilities
      */
     capabilities: Array<GraphCapabilityState>;
@@ -8594,9 +8618,37 @@ export type GraphRunStatus = {
      */
     turn_id: string;
     /**
+     * Turns
+     */
+    turns: Array<GraphRunTurn>;
+    /**
      * Visit
      */
     visit: number;
+};
+
+/**
+ * GraphRunTurn
+ *
+ * A turn in the requested conversation, not a delegated session.
+ */
+export type GraphRunTurn = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Finished At
+     */
+    finished_at: string | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Status
+     */
+    status: string;
 };
 
 /**
@@ -8703,6 +8755,16 @@ export type GraphStep = {
      */
     error: string | null;
     /**
+     * Finished At
+     */
+    finished_at: string | null;
+    /**
+     * Handoffs
+     */
+    handoffs: {
+        [key: string]: number | null;
+    };
+    /**
      * Inference Requests
      */
     inference_requests: number;
@@ -8766,6 +8828,10 @@ export type GraphStep = {
      */
     recorded_models: Array<string>;
     /**
+     * Registered At
+     */
+    registered_at: string | null;
+    /**
      * Response Models
      */
     response_models: Array<string>;
@@ -8777,7 +8843,7 @@ export type GraphStep = {
     /**
      * Started At
      */
-    started_at: string;
+    started_at: string | null;
     /**
      * Summary
      */
@@ -9429,6 +9495,7 @@ export type HistoryMessage = {
      * Content
      */
     content: string;
+    content_paging?: MessagePaging;
     /**
      * Content Truncated
      */
@@ -10435,6 +10502,20 @@ export type MessageAttachmentStatus = {
      * Upload Id
      */
     upload_id: string | null;
+};
+
+/**
+ * MessagePaging
+ */
+export type MessagePaging = {
+    /**
+     * Parts
+     */
+    parts: number;
+    /**
+     * Revision
+     */
+    revision: string;
 };
 
 /**
@@ -11571,6 +11652,49 @@ export type PerformanceProcesses = {
      * Total
      */
     total: number;
+};
+
+/**
+ * PersonalMcpTokenCreate
+ */
+export type PersonalMcpTokenCreate = {
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * PersonalMcpTokenInfo
+ */
+export type PersonalMcpTokenInfo = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Expires At
+     */
+    expires_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * PersonalMcpTokenIssued
+ */
+export type PersonalMcpTokenIssued = {
+    credential: PersonalMcpTokenInfo;
+    /**
+     * Token
+     */
+    token: string;
 };
 
 /**
@@ -13094,6 +13218,32 @@ export type ProductMessagePage = {
 };
 
 /**
+ * ProductMessagePart
+ */
+export type ProductMessagePart = {
+    /**
+     * Content
+     */
+    content: string;
+    /**
+     * Message Id
+     */
+    message_id: number;
+    /**
+     * Part
+     */
+    part: number;
+    /**
+     * Revision
+     */
+    revision: string;
+    /**
+     * Session Id
+     */
+    session_id: string;
+};
+
+/**
  * ProductRoleActivity
  */
 export type ProductRoleActivity = {
@@ -13523,6 +13673,14 @@ export type ProductSkillCreate = {
      */
     description: string;
     /**
+     * Files
+     *
+     * Relative paths to UTF-8 text. Omit for a skill without supporting files.
+     */
+    files?: {
+        [key: string]: string;
+    } | null;
+    /**
      * Instructions
      */
     instructions: string;
@@ -13627,6 +13785,26 @@ export type ProductSkillFile = {
      * Size
      */
     size: number;
+};
+
+/**
+ * ProductSkillFileChanges
+ */
+export type ProductSkillFileChanges = {
+    /**
+     * Added
+     *
+     * New or replacement relative paths to UTF-8 text.
+     */
+    added?: {
+        [key: string]: string;
+    };
+    /**
+     * Removed
+     *
+     * Current relative paths to remove.
+     */
+    removed?: Array<string>;
 };
 
 /**
@@ -13752,6 +13930,10 @@ export type ProductSkillUpdate = {
      * Expected Revision
      */
     expected_revision: number;
+    /**
+     * Omit to retain existing files; remove the last path to store an empty set.
+     */
+    file_changes?: ProductSkillFileChanges | null;
     /**
      * Instructions
      */
@@ -15745,6 +15927,21 @@ export type SelfManagementOutput = {
 };
 
 /**
+ * SessionActivity
+ */
+export type SessionActivity = {
+    /**
+     * Events
+     */
+    events: Array<ToolCallActivity | ToolResultActivity>;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    turn: TurnEvidence | null;
+};
+
+/**
  * SessionDeleteResult
  */
 export type SessionDeleteResult = {
@@ -15788,10 +15985,7 @@ export type SessionDelivery = {
  * SessionDetail
  */
 export type SessionDetail = {
-    /**
-     * Activity
-     */
-    activity: Array<ToolCallActivity | ToolResultActivity> | null;
+    activity: SessionActivity | null;
     /**
      * Can Answer
      */
@@ -16576,6 +16770,10 @@ export type SessionUpdateResult = {
  * SessionWorkspace
  */
 export type SessionWorkspace = {
+    /**
+     * Can Upload
+     */
+    can_upload: boolean;
     /**
      * Files
      */
@@ -17443,6 +17641,11 @@ export type SubagentDetail = {
      * Output
      */
     output: string;
+    output_paging: SubagentOutputPaging | null;
+    /**
+     * Session Id
+     */
+    session_id: string;
     /**
      * Source Node Id
      */
@@ -17460,9 +17663,32 @@ export type SubagentDetail = {
      */
     source_turn_id: string | null;
     /**
+     * Status
+     */
+    status: 'completed' | 'failed' | 'running' | 'waiting' | 'interrupted';
+    /**
      * Steps
      */
     steps: Array<SubagentStep>;
+    steps_paging: SubagentStepsPaging;
+};
+
+/**
+ * SubagentOutputPaging
+ */
+export type SubagentOutputPaging = {
+    /**
+     * Part
+     */
+    part: number;
+    /**
+     * Parts
+     */
+    parts: number;
+    /**
+     * Revision
+     */
+    revision: string;
 };
 
 /**
@@ -17472,7 +17698,11 @@ export type SubagentStep = {
     /**
      * Kind
      */
-    kind: string;
+    kind: 'run_started' | 'run_completed' | 'run_failed' | 'model_request_started' | 'model_request_completed' | 'model_request_failed' | 'tool_call_started' | 'tool_call_completed' | 'tool_call_failed';
+    /**
+     * Ordinal
+     */
+    ordinal: number;
     /**
      * Timestamp
      */
@@ -17481,6 +17711,24 @@ export type SubagentStep = {
      * Tool
      */
     tool: string | null;
+};
+
+/**
+ * SubagentStepsPaging
+ */
+export type SubagentStepsPaging = {
+    /**
+     * Limit
+     */
+    limit: number;
+    /**
+     * Offset
+     */
+    offset: number;
+    /**
+     * Total
+     */
+    total: number;
 };
 
 /**
@@ -18341,6 +18589,30 @@ export type TurnAcceptance = {
 };
 
 /**
+ * TurnEvidence
+ */
+export type TurnEvidence = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Model
+     */
+    model: string;
+    /**
+     * Status
+     */
+    status: string;
+    /**
+     * Usage
+     */
+    usage: {
+        [key: string]: JsonValue;
+    };
+};
+
+/**
  * TurnExecution
  *
  * Whether the turn ran, independent of acceptance and delivery.
@@ -18887,6 +19159,14 @@ export type WorkActionDetail = {
      */
     source_completeness: 'unknown' | 'complete' | 'partial';
     /**
+     * Source Step Ordinal
+     */
+    source_step_ordinal: number | null;
+    /**
+     * Source Turn Id
+     */
+    source_turn_id: string | null;
+    /**
      * Status
      */
     status: 'running' | 'completed' | 'failed' | 'interrupted';
@@ -19169,6 +19449,14 @@ export type WorkToolProgress = {
      * Name
      */
     name: string;
+    /**
+     * Source Step Ordinal
+     */
+    source_step_ordinal: number | null;
+    /**
+     * Source Turn Id
+     */
+    source_turn_id: string | null;
     /**
      * Status
      */
@@ -19584,6 +19872,10 @@ export type WorkspaceSource = {
      * Name
      */
     name: string;
+    /**
+     * Size
+     */
+    size: number;
     /**
      * Url
      */
@@ -20316,10 +20608,7 @@ export type SecretInputWritable = {
  * SessionDetail
  */
 export type SessionDetailWritable = {
-    /**
-     * Activity
-     */
-    activity: Array<ToolCallActivity | ToolResultActivity> | null;
+    activity: SessionActivity | null;
     /**
      * Can Answer
      */
@@ -20647,6 +20936,38 @@ export type ListPublishedAgentGraphsResponses = {
 
 export type ListPublishedAgentGraphsResponse = ListPublishedAgentGraphsResponses[keyof ListPublishedAgentGraphsResponses];
 
+export type ListAgentGraphMcpToolsData = {
+    body?: never;
+    path: {
+        /**
+         * Grant Id
+         */
+        grant_id: string;
+    };
+    query?: never;
+    url: '/api/agent-graphs/connections/{grant_id}/mcp-tools';
+};
+
+export type ListAgentGraphMcpToolsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListAgentGraphMcpToolsError = ListAgentGraphMcpToolsErrors[keyof ListAgentGraphMcpToolsErrors];
+
+export type ListAgentGraphMcpToolsResponses = {
+    /**
+     * Response Listagentgraphmcptools
+     *
+     * Successful Response
+     */
+    200: Array<string>;
+};
+
+export type ListAgentGraphMcpToolsResponse = ListAgentGraphMcpToolsResponses[keyof ListAgentGraphMcpToolsResponses];
+
 export type GetDefaultAgentGraphData = {
     body?: never;
     path?: never;
@@ -20822,6 +21143,10 @@ export type ListConnectionsData = {
          * Read Only
          */
         read_only?: boolean;
+        /**
+         * Agent Catalog
+         */
+        agent_catalog?: boolean;
     };
     url: '/api/connections';
 };
@@ -21375,6 +21700,14 @@ export type SearchHistoryData = {
          * Cursor
          */
         cursor?: string | null;
+        /**
+         * Target
+         */
+        target?: 'all' | 'root_titles' | 'personal_root_titles' | 'automation_chats';
+        /**
+         * Session Id
+         */
+        session_id?: string | null;
     };
     url: '/api/history/search';
 };
@@ -21623,7 +21956,7 @@ export type ListProductAutomationsData = {
         /**
          * State
          */
-        state?: 'all' | 'unmigrated' | 'active' | 'paused' | 'blocked';
+        state?: 'all' | 'unmigrated' | 'active' | 'paused' | 'blocked' | 'retired';
     };
     url: '/api/product/automations';
 };
@@ -23180,6 +23513,49 @@ export type ListProductSessionMessagesResponses = {
 
 export type ListProductSessionMessagesResponse = ListProductSessionMessagesResponses[keyof ListProductSessionMessagesResponses];
 
+export type GetProductSessionMessagePartData = {
+    body?: never;
+    path: {
+        /**
+         * Run Id
+         */
+        run_id: string;
+        /**
+         * Message Id
+         */
+        message_id: number;
+    };
+    query: {
+        /**
+         * Revision
+         */
+        revision: string;
+        /**
+         * Part
+         */
+        part: number;
+    };
+    url: '/api/product/sessions/{run_id}/messages/{message_id}';
+};
+
+export type GetProductSessionMessagePartErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetProductSessionMessagePartError = GetProductSessionMessagePartErrors[keyof GetProductSessionMessagePartErrors];
+
+export type GetProductSessionMessagePartResponses = {
+    /**
+     * Successful Response
+     */
+    200: ProductMessagePart;
+};
+
+export type GetProductSessionMessagePartResponse = GetProductSessionMessagePartResponses[keyof GetProductSessionMessagePartResponses];
+
 export type ListProductSessionWorkspaceData = {
     body?: never;
     path: {
@@ -23289,6 +23665,36 @@ export type CreateProductSkillResponses = {
 };
 
 export type CreateProductSkillResponse = CreateProductSkillResponses[keyof CreateProductSkillResponses];
+
+export type GetCreatedProductSkillData = {
+    body?: never;
+    path: {
+        /**
+         * Request Key
+         */
+        request_key: string;
+    };
+    query?: never;
+    url: '/api/product/skills/creations/{request_key}';
+};
+
+export type GetCreatedProductSkillErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetCreatedProductSkillError = GetCreatedProductSkillErrors[keyof GetCreatedProductSkillErrors];
+
+export type GetCreatedProductSkillResponses = {
+    /**
+     * Successful Response
+     */
+    200: ProductSkillDetail;
+};
+
+export type GetCreatedProductSkillResponse = GetCreatedProductSkillResponses[keyof GetCreatedProductSkillResponses];
 
 export type GetProductSkillData = {
     body?: never;
@@ -23790,11 +24196,9 @@ export type GetSessionActivityError = GetSessionActivityErrors[keyof GetSessionA
 
 export type GetSessionActivityResponses = {
     /**
-     * Response Getsessionactivity
-     *
      * Successful Response
      */
-    200: Array<ToolCallActivity | ToolResultActivity>;
+    200: SessionActivity;
 };
 
 export type GetSessionActivityResponse = GetSessionActivityResponses[keyof GetSessionActivityResponses];
@@ -24949,7 +25353,20 @@ export type GetSubagentData = {
          */
         run_id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * Part
+         */
+        part?: number;
+        /**
+         * Revision
+         */
+        revision?: string | null;
+        /**
+         * Step Offset
+         */
+        step_offset?: number;
+    };
     url: '/api/sessions/{session_id}/subagents/{run_id}';
 };
 
@@ -25041,6 +25458,41 @@ export type GetTurnFailureDetailsResponses = {
 };
 
 export type GetTurnFailureDetailsResponse = GetTurnFailureDetailsResponses[keyof GetTurnFailureDetailsResponses];
+
+export type UploadSessionFileData = {
+    body: Blob | File;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query: {
+        /**
+         * Name
+         */
+        name: string;
+    };
+    url: '/api/sessions/{session_id}/uploads';
+};
+
+export type UploadSessionFileErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UploadSessionFileError = UploadSessionFileErrors[keyof UploadSessionFileErrors];
+
+export type UploadSessionFileResponses = {
+    /**
+     * Successful Response
+     */
+    201: UploadedFile;
+};
+
+export type UploadSessionFileResponse = UploadSessionFileResponses[keyof UploadSessionFileResponses];
 
 export type GetWorkspaceData = {
     body?: never;
@@ -25798,6 +26250,79 @@ export type GetSettingsLensStatusResponses = {
 
 export type GetSettingsLensStatusResponse = GetSettingsLensStatusResponses[keyof GetSettingsLensStatusResponses];
 
+export type ListPersonalMcpTokensData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/settings/mcp-tokens';
+};
+
+export type ListPersonalMcpTokensResponses = {
+    /**
+     * Response Listpersonalmcptokens
+     *
+     * Successful Response
+     */
+    200: Array<PersonalMcpTokenInfo>;
+};
+
+export type ListPersonalMcpTokensResponse = ListPersonalMcpTokensResponses[keyof ListPersonalMcpTokensResponses];
+
+export type IssuePersonalMcpTokenData = {
+    body: PersonalMcpTokenCreate;
+    path?: never;
+    query?: never;
+    url: '/api/settings/mcp-tokens';
+};
+
+export type IssuePersonalMcpTokenErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type IssuePersonalMcpTokenError = IssuePersonalMcpTokenErrors[keyof IssuePersonalMcpTokenErrors];
+
+export type IssuePersonalMcpTokenResponses = {
+    /**
+     * Successful Response
+     */
+    201: PersonalMcpTokenIssued;
+};
+
+export type IssuePersonalMcpTokenResponse = IssuePersonalMcpTokenResponses[keyof IssuePersonalMcpTokenResponses];
+
+export type RevokePersonalMcpTokenData = {
+    body?: never;
+    path: {
+        /**
+         * Token Id
+         */
+        token_id: string;
+    };
+    query?: never;
+    url: '/api/settings/mcp-tokens/{token_id}';
+};
+
+export type RevokePersonalMcpTokenErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type RevokePersonalMcpTokenError = RevokePersonalMcpTokenErrors[keyof RevokePersonalMcpTokenErrors];
+
+export type RevokePersonalMcpTokenResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type RevokePersonalMcpTokenResponse = RevokePersonalMcpTokenResponses[keyof RevokePersonalMcpTokenResponses];
+
 export type GetSettingsOverviewData = {
     body?: never;
     path?: never;
@@ -26368,6 +26893,10 @@ export type ListInvocableSkillsData = {
          * Limit
          */
         limit?: number;
+        /**
+         * Q
+         */
+        q?: string;
         /**
          * Session Id
          */

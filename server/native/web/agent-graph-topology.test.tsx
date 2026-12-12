@@ -67,7 +67,10 @@ test("topology renders an open legend, places nodes before edge buttons in DOM o
 
   // Legend is open by default; model labels stay out of the card face.
   assert.match(markup, /aria-label="Hide legend"[^>]*aria-expanded="true"/)
-  assert.match(markup, /<table[^>]*><tbody><tr><th scope="row">Icons<\/th>/)
+  assert.match(markup, /<th scope="row">Links<\/th>/)
+  assert.match(markup, /<th scope="row">Steps<\/th>/)
+  assert.match(markup, /Into the selected step/)
+  assert.match(markup, /From the selected step/)
   assert.doesNotMatch(markup, /agent-graph-node-model/)
 
   // No 90-degree rotated captions.
@@ -79,6 +82,11 @@ test("topology renders an open legend, places nodes before edge buttons in DOM o
   assert.ok(firstNodeIndex > 0 && firstEdgeIndex > firstNodeIndex, "nodes render before edge buttons in DOM order")
   const edgeButtons = markup.match(/<button[^>]*data-topology-edge=[^>]*>/g) ?? []
   assert.equal(edgeButtons.length, 4)
+  assert.equal(edgeButtons.filter(button => button.includes('data-route-tone="incoming"')).length, 1)
+  assert.equal(edgeButtons.filter(button => button.includes('data-route-tone="outgoing"')).length, 2)
+  assert.match(edgeButtons[0], /aria-description="Into the selected step"/)
+  assert.match(edgeButtons[2], /aria-description="From the selected step"/)
+  assert.doesNotMatch(edgeButtons[3], /aria-description=/)
   assert.ok(edgeButtons.every(button => /aria-label=/.test(button) && !/\btitle=/.test(button)),
     "edges keep an accessible name without a native tooltip")
 
@@ -96,4 +104,29 @@ test("topology renders an open legend, places nodes before edge buttons in DOM o
   // A gate that starts delivery says so on its face; the preparation graph stays read-only.
   assert.match(markup, /agent-graph-node-delivery[^>]*title="Approval starts the delivery process/)
   assert.match(markup, />MR delivery</)
+  assert.match(markup, /data-topology-node="finish"[^>]*aria-label="Finish[^"]*MR delivery/)
+  assert.doesNotMatch(markup, /data-graph-connect|agent-graph-node-actions/)
+})
+
+test("only editable transition diagrams expose step actions, with a single keyboard anchor", () => {
+  const example = {
+    nodes: [{ id: "a", label: "Intake", modelLabel: "Agent" }, { id: "b", label: "Review", modelLabel: "Agent", delivery: "example-delivery" }],
+    edges: [{ id: "e", source: "a", target: "b", label: "done" }],
+    entry: "a", selected: "b", onSelect() {},
+    actions: {
+      touch: false, connect() {}, remove() {}, add: () => null,
+      removalError: () => null, connectionError: () => null,
+    },
+  }
+  const render = (mode: "transitions" | "data", view: "diagram" | "list") => renderToStaticMarkup(
+    <Tooltip.Provider><AgentGraphTopology {...example} mode={mode} view={view} /></Tooltip.Provider>,
+  )
+  const diagram = render("transitions", "diagram")
+  assert.match(diagram, /tabindex="-1"[^>]*data-graph-connect="a"[^>]*aria-label="Connect from “Intake”"/)
+  assert.match(diagram, /tabindex="0"[^>]*data-graph-connect="b"[^>]*aria-label="Connect from “Review”"/)
+  assert.match(diagram, /aria-label="Remove step “Review”"/)
+  assert.doesNotMatch(render("data", "diagram"), /data-graph-connect|agent-graph-node-actions/)
+  const list = render("transitions", "list")
+  assert.doesNotMatch(list, /data-graph-connect|agent-graph-node-actions/)
+  for (const view of [diagram, list]) assert.equal(view.match(/>MR delivery</g)?.length, 1)
 })

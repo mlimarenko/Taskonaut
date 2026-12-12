@@ -27,7 +27,8 @@ from .analytics_service import processes as analytics_processes
 from .analytics_service import report as analytics_report
 from .general_preferences import GeneralPreferences, general_preferences, preference_document
 from .input_channels import channels as input_channel_catalog
-from .models import Connection, Turn, User, now
+from .local_account import change_local_account
+from .models import Connection, Session, Turn, User, now
 from .product_auth import ProductUserDirectory, user_directory
 from .product_secrets import CredentialInventory
 from .pull_requests import PullRequestService
@@ -247,8 +248,6 @@ def automation_view(runtime: Any, row: SettingAutomation) -> SettingsAutomation:
 async def change_user(runtime: Any, caller: User, identity: str, changes: UserEdit) -> SettingsAccount:
     admin(caller)
     values = changes.model_dump(exclude_none=True)
-    if "password" in values:
-        values["password"] = await asyncio.to_thread(password_hash, values["password"].get_secret_value())
     async with runtime.database.sessions.begin() as db:
         # A database write lock, not a process-local lock: concurrent admin
         # demotions cannot both observe the other as the last administrator.
@@ -268,12 +267,7 @@ async def change_user(runtime: Any, caller: User, identity: str, changes: UserEd
             if count == 1:
                 raise HTTPException(409, "Keep at least one enabled administrator.")
         if values:
-            for key, value in values.items():
-                setattr(row, key, value)
-            row.auth_version += 1
-            # Use native stopped status so existing authority checks fence tools
-            # immediately and the normal dispatcher cancels active workflows.
-            await runtime.database.stop_turns(db, Turn.actor_id == row.id)
+            await change_local_account(runtime.database, db, row, values)
         return user_view(row)
 
 
@@ -675,9 +669,12 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
         await runtime.database.prefetch_session_audiences(user, [body.session_id])
         async with runtime.database.sessions.begin() as db:
             await lock_actor(db, user)
+            await db.scalar(select(Session.id).where(Session.id == body.session_id).with_for_update())
             session = await runtime.database.allowed_session(db, body.session_id, user)
             if session.owner_id != user.id or session.visibility != "private" or session.surface != "web":
                 raise HTTPException(403, "Choose your own private web conversation for an automation.")
+            if session.archived:
+                raise HTTPException(409, "Choose an active private web conversation for an automation.")
             context = await runtime.database.execution_context(db, session)
             grants = await runtime.database.resolve_grants(
                 db, user.id, body.connections, shared_session=context.visibility == "shared", surface=context.surface,

@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from app.connector_errors import ConnectorError
 from app.connector_outcomes import Basis, ConnectorObservation, Outcome
+from app.mcp_tools import MCP_OPERATIONS
 from app.piping_mcp import MCP_OPERATION
 from app.planfix import COMMENT_OPERATION
 from cryptography.fernet import InvalidToken
@@ -36,7 +37,7 @@ OPERATIONS = frozenset({"gitlab_create_commit", "gitlab_remediation_commit",
                          COMMENT_OPERATION,
                         "sonarqube_quality_gate_select", "sonarqube_project_exclusions_set",
                          "ssh_file_write", "ssh_service_restart", "kubernetes_patch", "api_write",
-                          MCP_OPERATION})
+                          *MCP_OPERATIONS.values()})
 # Reconcile reauthorizes a read of the same admitted grant, never the original write.
 RECONCILIATION_READS: dict[str, str] = {
     "gitlab_play_review_job": "gitlab_job",
@@ -63,8 +64,8 @@ RECONCILIATION_READS: dict[str, str] = {
     "kubernetes_patch": "kubernetes_get",
     "api_write": "api_read",
 }
-MANUAL_RECONCILIATION_OPERATIONS = frozenset({MCP_OPERATION})
-"""Operations without a provider read-back; the requester inspects Piping before retrying."""
+MANUAL_RECONCILIATION_OPERATIONS = frozenset(MCP_OPERATIONS.values())
+"""The requester checks the remote service before repeating an opaque call."""
 
 RETIRED_PIPING_LAUNCH = "piping_playbook_launch"
 """The historical Piping playbook launch operation: retained receipts only, never dispatched."""

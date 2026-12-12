@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { Message, Turn } from "./conversation-state"
-import { applyLiveEvent, activityItems, emptyLiveTranscript, liveResponseText, type ActivityEvent } from "./live-transcript"
+import { applyLiveEvent, activityItems, activityJournal, emptyLiveTranscript, liveResponseText, type ActivityEvent } from "./live-transcript"
 import { liveWorkText, positionWorkSegments, unanchoredWorkSegments, workSegments, type WorkSegment } from "./work-timeline"
 
 test("root text grows without replaying deltas and the next graph visit starts clean", () => {
@@ -81,6 +81,32 @@ test("reconnect duplicates do not add activity rows", () => {
   const items = activityItems([call, result, call, result, { ...call }])
   assert.equal(items.length, 1)
   assert.equal(items[0].kind === "call" && items[0].status, "completed")
+})
+
+test("a newer saved journal owns the context even before the conversation refreshes", () => {
+  const live = applyLiveEvent(emptyLiveTranscript("first"), {
+    type: "tool_call", id: "same", name: "read_file", arguments: { path: "first.txt" },
+  }, 0)
+  const result = { type: "tool_result", id: "same", name: "read_file", content: "second", failed: false } as const
+  const first = { id: "first", model: "previous", status: "running", usage: {} }
+  const second = { id: "second", model: "current", status: "completed", usage: { tool_calls: 2 } }
+  const saved = { session_id: "chat", turn: second, events: [result] }
+  const journal = activityJournal(saved, live, first)
+  assert.equal(journal.turn, second)
+  assert.deepEqual(journal.items, activityItems([result]))
+  assert.deepEqual(activityJournal({ ...saved, turn: null, events: [] }, live, first), { turn: null, items: [] })
+  assert.deepEqual(activityJournal(undefined, live, second), { turn: second, items: [] })
+  assert.deepEqual(activityJournal(undefined, live, undefined), { turn: undefined, items: [] })
+})
+
+test("only the same turn can join a live invocation to its saved result", () => {
+  const call = { type: "tool_call", id: "same", name: "read_file", arguments: { path: "read.txt" } } as const
+  const live = applyLiveEvent(emptyLiveTranscript("active"), call, 0)
+  const result = { type: "tool_result", id: "same", name: "read_file", content: "done", failed: false } as const
+  const turn = { id: "active", model: "current", status: "running", usage: {} }
+  assert.deepEqual(activityJournal(undefined, live, turn), { turn, items: activityItems([call]) })
+  const saved = { session_id: "chat", turn, events: [result] }
+  assert.deepEqual(activityJournal(saved, live, turn).items, activityItems([call, result]))
 })
 
 test("only retained completion with a saved answer moves the work log below that answer", () => {

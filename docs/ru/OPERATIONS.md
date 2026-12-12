@@ -26,14 +26,19 @@ state.
 
 ## Health
 
-Проверяйте `/health`, а не только статус контейнера. Здоровая роль сообщает core,
-role, build и owner identity.
+В каталоге установки Docker выполните `sh taskonaut.sh status`. В режиме split
+проверьте заголовки ответа `/health` каждой роли: `X-Taskonaut-Role`,
+`X-Taskonaut-Build`, `X-Taskonaut-Core` и `X-Taskonaut-Owner`. По одному телу
+ответа в JSON нельзя определить сборку.
 
 ```sh
 docker compose ps -a
 docker compose logs setup
-docker compose logs --tail=100 api coordinator worker broker
+docker compose logs --tail=100
 ```
+
+В standalone проверьте журнал `app`. В split отдельно проверьте `api`,
+`coordinator`, `worker` и `broker`.
 
 Kubernetes:
 
@@ -48,76 +53,54 @@ kubectl -n taskonaut rollout status deploy/worker-server
 
 ## Установка
 
-Каноническая процедура:
-[server/deploy/docker/README.md](../../server/deploy/docker/README.md).
-
-```sh
-cd server/deploy/docker
-cp .env.example .env
-# Задайте database, object storage, Temporal, inference и runner.
-sh taskonaut.sh up
-```
-
-Split:
-
-```sh
-TASKONAUT_INSTALL_TOPOLOGY=split sh taskonaut.sh up
-```
-
-Helper ждет health сервисов и activation job. Он не доказывает работу модели.
-Свежая v1 установка стартует с отдельных схем и приватного bucket; данные старого
-продукта не переносятся.
+Следуйте [руководству по установке Docker](../../server/deploy/docker/README.md).
+В standalone можно запустить PostgreSQL и хранилище объектов вместе с приложением.
+Для split нужны внешние сервисы, а до активации нужно
+[опубликовать процесс по умолчанию](../../server/deploy/docker/README.md#first-split-startup).
+В обоих режимах можно использовать встроенный Temporal. Проверка готовности
+не подтверждает, что модель отвечает.
 
 ## Обновление
 
-Используйте upgrade helper, а не ручную правку схем или `docker compose up` на
-измененном образе. Образ содержит revision источника.
+Используйте [команду обновления пакета](../../server/deploy/docker/README.md#planned-package-upgrades).
+Не меняйте схемы вручную и не запускайте новый образ через `docker compose up`.
+
+Для базы с нативной схемой v2 нужен [переход с остановкой приложения](../../server/docs/schema-migrations.md#offline-upgrade-from-native-v2).
+Процедура с `--verify-only` ниже не меняет схему.
+
+Если результат внешней операции или запроса к модели неизвестен, дождитесь
+статуса `drained`, не останавливая текущие роли. Не сбрасывайте схемы и не
+меняйте ключ шифрования.
+
+Для Kubernetes и Argo CD используйте раздел «Server update without a schema
+migration» в руководстве по развертыванию Taskonaut в репозитории инфраструктуры.
+После `begin-upgrade` подтвердите остановку всех четырех ролей, выполните
+`apply-upgrade --verify-only` из нового образа и примените только проверенные
+Deployments и измененные ConfigMaps. Затем завершите обновление и возобновите
+работу. Не запускайте синхронизацию или `prune` для всего приложения Argo CD
+или отложенных Jobs.
+
+Проверки после применения выбранных ресурсов:
 
 ```sh
-sh upgrade.sh <registry>/taskonaut-server:<version> \
-  sha256:<release-manifest-digest> \
-  <full-source-sha>
-```
-
-Helper:
-
-1. проверяет tag, digest и revision образа;
-2. дренирует текущие роли;
-3. готовит схемы и native state кандидатом;
-4. обновляет `TASKONAUT_IMAGE` после подготовки;
-5. запускает роли, проверяет health и открывает ingress;
-6. возобновляет исполнение.
-
-Pending effect или неизвестный inference receipt могут не дать `drained`;
-оставьте текущие роли запущенными. Не сбрасывайте схемы, не перегенерируйте ключ
-шифрования и не обходите неизвестный внешний эффект.
-
-Kubernetes и Argo CD:
-
-```sh
-# Обновите image pin в infrastructure repo, затем sync.
-argocd app get taskonaut
-argocd app sync taskonaut --assumeYes
 kubectl -n taskonaut rollout status deploy/api-server
+kubectl -n taskonaut rollout status deploy/worker-server
 ```
 
-Проверьте образ, revision установки, health ролей и реальный запрос. `Synced` сам
-по себе не доказательство.
+Сверьте образ и ревизию установки, проверьте состояние ролей и выполните
+реальный запрос. Одного статуса `Synced` недостаточно.
 
 ## Runners
 
-Слот runner имеет свое storage, identity и preparation receipt. Один слот
-принадлежит одной сессии. Подготовьте Docker storage перед первым запуском:
+У слота runner свои хранилище, идентификатор и квитанция подготовки. Один слот
+принадлежит одной сессии. Перед первым запуском [подготовьте слот в Compose](../../server/deploy/docker/README.md#one-shell-slot-on-compose).
+Команда `prepare-runner` принимает сначала **число байтов на том**, затем
+**число inode на том**.
 
-```sh
-cd server/deploy/docker
-sh taskonaut.sh prepare-runner <backing-space-mb> <image-space-mb>
-```
-
-Обновление образа требует совпадающего preparation receipt. `Invalid physical
-inventory` или `Preparation receipt mismatch` означают несовпадение слота и
-образа. Перейдите на свежий слот или оставьте known-good образ; очистка слота
-может уничтожить данные workspace.
+Для обновления образа нужна соответствующая квитанция подготовки. `Invalid
+physical inventory` или `Preparation receipt mismatch` означают, что слот не
+подходит образу. Подготовьте новый слот или оставьте проверенный образ:
+при очистке слота можно потерять рабочие данные.
 
 ## Backup и restore
 
@@ -157,8 +140,9 @@ Pause, drain, finalize и resume - отдельные операции. Испо
   `OTEL_RESOURCE_ATTRIBUTES` добавляет `deployment.environment.name` и `host.name`.
 - GlitchTip/Sentry включается явно: DSN-файл и HTTPS origin. Это не замена health
   ролей.
-- **Настройки** показывают статус **Экспорта Lens**. `HTTP accepted` означает, что
-  collector принял запрос, а не что данные проиндексированы или worker здоров.
+- **Настройки** показывают статус **Экспорта Lens** администраторам. `HTTP accepted`
+  означает, что collector принял запрос, а не что данные проиндексированы или
+  worker здоров.
 
 ## Безопасность
 

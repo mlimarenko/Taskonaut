@@ -9,12 +9,14 @@ the native execution/mutation endpoints. Responses retain the original IDs.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, Literal, Protocol
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from pydantic import MISSING, BaseModel, ConfigDict, Field
 from sqlalchemy import bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -26,12 +28,19 @@ SOURCE_FORMAT = "taskonaut-product-v1"
 MAX_PAGE = 100
 MAX_OFFSET = 10_000
 MAX_MESSAGE_CHARS = 32_768
+# PostgreSQL text values are smaller than 1 GiB even for single-byte text.
+MAX_MESSAGE_PARTS = (1 << 30) // MAX_MESSAGE_CHARS
 MAX_SEARCH_CHARS = 65_536
+SESSION_TITLE = "substr(COALESCE(NULLIF(r.display_title,''),NULLIF(r.agent_label,''),r.prompt),1,300)"
 CAPABILITIES = {
     "read": True, "continue": False, "rename": False, "move": False,
     "pin": False, "archive": False, "delete": False, "restore": False,
     "stop": False, "computer": False,
 }
+
+
+def search_pattern(query: str) -> str:
+    return "%" + query.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
 def _missing(value: object) -> bool:
@@ -182,6 +191,19 @@ class HistoryAttachmentStatus(ResponseModel):
     preview_error: Literal["preview_unavailable"] | MISSING = absent()
 
 
+class MessagePaging(ResponseModel):
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    parts: int = Field(ge=2, le=MAX_MESSAGE_PARTS)
+
+
+class ProductMessagePart(ResponseModel):
+    session_id: str
+    message_id: int
+    revision: str
+    part: int = Field(ge=1, le=MAX_MESSAGE_PARTS)
+    content: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
+
+
 class HistoryMessage(ResponseModel):
     """A native or earlier-product public message. Slack-sourced rows add the source fields."""
     id: int
@@ -191,6 +213,7 @@ class HistoryMessage(ResponseModel):
     created_at: str
     author_id: str | None
     content_truncated: bool | MISSING = absent()
+    content_paging: MessagePaging | MISSING = absent()
     content_unavailable: bool | MISSING = absent()
     turn_id: str
     author_name: str | None | MISSING = absent()
@@ -306,11 +329,12 @@ class ProductHistoryAdapter:
         return f'"{self.schema}"."{name}"' if self.schema else f'"{name}"'
 
     @asynccontextmanager
-    async def read(self) -> AsyncIterator[AsyncConnection]:
+    async def read(self, *, snapshot: bool = False) -> AsyncIterator[AsyncConnection]:
         try:
             async with asyncio.timeout(5), self.engine.connect() as conn:
                 if self.engine.dialect.name == "postgresql":
-                    await conn.execute(text("SET TRANSACTION READ ONLY"))
+                    await conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+                                            if snapshot else "SET TRANSACTION READ ONLY"))
                     await conn.execute(text("SET LOCAL statement_timeout = '5000ms'"))
                 await prepare_history_query(conn)
                 # No commit, DDL, bootstrap or migration, including on SQLite.
@@ -375,7 +399,7 @@ class ProductHistoryAdapter:
         t = self.table
         return f"""r.id,r.owner_id,r.private_owner_id,r.status,r.model,r.harness,
             r.parent_run_id,r.created_at,r.updated_at,r.deleted_at,r.deletion_requested_at,v.root_id,
-            substr(COALESCE(NULLIF(r.display_title,''),NULLIF(r.agent_label,''),r.prompt),1,300) AS title,
+            {SESSION_TITLE} AS title,
             CASE WHEN r.side_chat_of IN (SELECT id FROM visible) THEN r.side_chat_of ELSE '' END AS side_chat_of,
             substr(owner.name,1,200) AS owner_name,
             EXISTS(SELECT 1 FROM {t('session_pins')} p WHERE p.owner_id=:actor AND p.run_id=v.root_id) AS pinned,
@@ -495,10 +519,27 @@ class ProductHistoryAdapter:
             {f"OR EXISTS(SELECT 1 FROM {t('session_archives')} a WHERE a.owner_id=:actor AND a.run_id=v.root_id)"
               if archived is None else ""})"""
 
+    async def credential_requesters(self, conn: AsyncConnection, owner: str) -> list[str]:
+        """Use the same verified requester relation as ProductSecrets.require_root, not navigation links."""
+        from app.requester_identity import same_requester
+
+        from .product_connection_store import ConnectionSnapshot
+
+        users = self.table("users")
+        candidates = (await conn.execute(text(f"""
+            SELECT s.id FROM {users} s JOIN {users} u ON s.email=u.email
+            WHERE u.id=:owner AND s.kind='slack' AND s.email!=''
+        """), {"owner": owner})).scalars().all()
+        if not candidates:
+            return [owner]
+        return await conn.run_sync(lambda db: [
+            owner, *(actor for actor in candidates if same_requester(ConnectionSnapshot(db, self.schema), owner, actor)),
+        ])
+
     async def sessions(
         self, principal: Principal, *, limit: int = 50, offset: int = 0,
         archived: bool = False, deleted: bool = False, exclude_continued: bool = False,
-        personal: bool = False,
+        personal: bool = False, root_title: str = "", personal_credential: bool = False,
     ) -> dict[str, Any]:
         bounded(limit, offset)
         current = await self.identity.require_current(principal.grant)
@@ -510,6 +551,10 @@ class ProductHistoryAdapter:
             where += self.navigation_scope(current, archived=archived, personal=personal)
             where += f" AND {' ' if archived else 'NOT '}EXISTS(SELECT 1 FROM {t('session_archives')} a " \
                      "WHERE a.owner_id=:actor AND a.run_id=r.id)"
+        if root_title:
+            where += f" AND lower({SESSION_TITLE}) LIKE :title ESCAPE '\\'"
+        if personal_credential:
+            where += " AND r.active_user_id IN :requesters"
         if exclude_continued and self.continuation_schema:
             where += f""" AND NOT EXISTS(SELECT 1 FROM "{self.continuation_schema}".taskonaut_product_continuations c
                 WHERE c.source_schema=:continuation_source AND c.source_session_id=r.id)"""
@@ -519,7 +564,7 @@ class ProductHistoryAdapter:
         # Materialize only IDs/timestamps; project sidebar fields after paging.
         materialized = "MATERIALIZED " if self.engine.dialect.name == "postgresql" else ""
         async with self.read() as conn:
-            result = await conn.execute(text(
+            query = text(
                 self.access_cte(deleted=deleted) + f""", navigation_candidates AS {materialized}(
                     SELECT r.id,r.updated_at,r.created_at FROM {t('runs')} r
                     JOIN visible v ON v.id=r.id WHERE {where}
@@ -528,8 +573,14 @@ class ProductHistoryAdapter:
                     ORDER BY updated_at DESC,created_at DESC,id DESC LIMIT :limit OFFSET :offset
                 ) SELECT {self.columns()} {self.from_runs()} WHERE r.id IN (SELECT id FROM navigation_page)
                 ORDER BY r.updated_at DESC,r.created_at DESC,r.id DESC"""
-            ), self.params(current) | {"limit": limit + 1, "offset": offset, "is_admin": int(current.role == "admin"),
-                                      "continuation_source": self.schema})
+            )
+            if personal_credential:
+                requesters = await self.credential_requesters(conn, current.id)
+                query = query.bindparams(bindparam("requesters", value=requesters, expanding=True))
+            result = await conn.execute(query, self.params(current) | {
+                "limit": limit + 1, "offset": offset, "is_admin": int(current.role == "admin"),
+                "continuation_source": self.schema, "title": search_pattern(root_title),
+            })
             rows = [dict(r) for r in result.mappings()]
         valid = await self.recheck(current, [r["id"] for r in rows], deleted=deleted)
         return {"sessions": [self.view(r, current) for r in rows[:limit] if r["id"] in valid],
@@ -576,6 +627,51 @@ class ProductHistoryAdapter:
         return {"folders": rows[:limit], "has_more": len(rows) > limit,
                 "next_offset": offset + limit if len(rows) > limit else None, "read_only": True}
 
+    async def message_rows(
+        self, conn: AsyncConnection, current: Principal, run_id: str, *, limit: int = 1, offset: int = 0,
+        message_id: int | None = None, part: int = 1,
+    ) -> list[dict[str, Any]]:
+        # Always project the original prefix. Slack removes its receipt-backed
+        # header there, never a similar line at the start of a later part.
+        suffix = ",substr(m.content,:start,:chars) AS requested_part" if part > 1 else ""
+        # A PostgreSQL row replacement can change only the tail, without
+        # changing either the stored length or the application revision.
+        version = "CAST(m.xmin AS text)" if conn.dialect.name == "postgresql" else "m.revision"
+        selection = "AND m.id=:message_id" if message_id is not None else """
+            ORDER BY CASE WHEN m.role='user' AND m.started_at='' AND m.status='queued' THEN 1 ELSE 0 END,
+                COALESCE(NULLIF(m.started_at,''),m.created_at),m.id LIMIT :limit OFFSET :offset"""
+        rows = [dict(r) for r in (await conn.execute(text(f"""
+            SELECT m.id,m.role,substr(m.content,1,:chars) AS content{suffix},
+                length(m.content) AS stored_chars,{version} AS stored_version,
+                m.status,m.created_at,m.started_at,m.user_id AS author_id,
+                m.response_to_id,m.model,m.revision,substr(u.name,1,200) AS author_name
+            FROM {self.table('messages')} m LEFT JOIN {self.table('users')} u ON u.id=m.user_id
+            WHERE m.run_id=:id AND m.status!='deleted' AND m.role IN ('user','assistant')
+            {selection}
+        """), {"id": run_id, "chars": MAX_MESSAGE_CHARS, "start": (part - 1) * MAX_MESSAGE_CHARS + 1,
+               "message_id": message_id, "limit": limit, "offset": offset})).mappings()]
+        if self.decorate_messages is not None:
+            await self.decorate_messages(conn, current, run_id, rows)
+        for row in rows:
+            size, stored_version = row.pop("stored_chars"), row.pop("stored_version")
+            requested = row.pop("requested_part", None)
+            row["content_truncated"] = size > MAX_MESSAGE_CHARS
+            if not row["content_truncated"]:
+                continue
+            # Presentation flags such as is_self can depend on the other rows in the page.
+            identity = json.dumps([
+                current.id, current.grant.authority_version, run_id, row["id"], row["role"], row["status"],
+                row["author_id"], row["revision"], stored_version, size, row["content"],
+                row.get("source"), row.get("source_url"), row.get("source_timestamp"),
+            ], ensure_ascii=False)
+            row["content_paging"] = {
+                "revision": hashlib.sha256(identity.encode()).hexdigest(),
+                "parts": (size + MAX_MESSAGE_CHARS - 1) // MAX_MESSAGE_CHARS,
+            }
+            if requested is not None:
+                row["content"] = requested
+        return rows
+
     async def messages(
         self, principal: Principal, run_id: str, *, limit: int = 50, offset: int = 0,
     ) -> dict[str, Any]:
@@ -585,18 +681,7 @@ class ProductHistoryAdapter:
         t = self.table
         async with self.read() as conn:
             await self.allowed(conn, current, run_id)
-            rows = [dict(r) for r in (await conn.execute(text(f"""
-                SELECT m.id,m.role,substr(m.content,1,:chars) AS content,
-                    length(m.content)>:chars AS content_truncated,
-                    m.status,m.created_at,m.started_at,m.user_id AS author_id,
-                    m.response_to_id,m.model,m.revision,substr(u.name,1,200) AS author_name
-                FROM {t('messages')} m LEFT JOIN {t('users')} u ON u.id=m.user_id
-                WHERE m.run_id=:id AND m.status!='deleted' AND m.role IN ('user','assistant')
-                ORDER BY CASE WHEN m.role='user' AND m.started_at='' AND m.status='queued' THEN 1 ELSE 0 END,
-                    COALESCE(NULLIF(m.started_at,''),m.created_at),m.id LIMIT :limit OFFSET :offset
-            """), {"id": run_id, "chars": MAX_MESSAGE_CHARS, "limit": limit + 1, "offset": offset})).mappings()]
-            if self.decorate_messages is not None:
-                await self.decorate_messages(conn, current, run_id, rows)
+            rows = await self.message_rows(conn, current, run_id, limit=limit + 1, offset=offset)
             # One bounded query for the whole message page; draft uploads are never visible.
             ids = [r["id"] for r in rows[:limit]]
             attachments: dict[int, list[dict[str, Any]]] = {}
@@ -620,6 +705,33 @@ class ProductHistoryAdapter:
             "content_limit": MAX_MESSAGE_CHARS, "attachments_truncated": len(found) > 500,
             "source_format": SOURCE_FORMAT}
 
+    async def message_part(
+        self, principal: Principal, run_id: str, message_id: int, *, revision: str, part: int,
+    ) -> ProductMessagePart:
+        current = await self.identity.require_current(principal.grant)
+        await self.prefetch(current, [run_id])
+        async with self.read() as conn:
+            await self.allowed(conn, current, run_id)
+            rows = await self.message_rows(conn, current, run_id, message_id=message_id, part=part)
+        if not rows:
+            raise HTTPException(404, "Message not found.")
+        paging = rows[0].get("content_paging")
+        if not paging or revision != paging["revision"]:
+            raise HTTPException(409, "The message changed. Refresh the conversation.")
+        if not 1 <= part <= paging["parts"]:
+            raise HTTPException(422, "Invalid message part.")
+        # Finish provider reads first. The final message, ancestry and mapped
+        # continuation must then agree in one read-only database snapshot.
+        await self.prefetch(current, [run_id])
+        current = await self.identity.require_current(current.grant)
+        async with self.read(snapshot=True) as conn:
+            latest = await self.message_rows(conn, current, run_id, message_id=message_id)
+            if not latest or latest[0].get("content_paging") != paging:
+                raise HTTPException(404, "Message not found.")
+            await self.allowed(conn, current, run_id)
+        return ProductMessagePart(session_id=run_id, message_id=message_id, revision=revision,
+                                  part=part, content=rows[0]["content"])
+
     async def search(
         self, principal: Principal, query: str, *, limit: int = 20, offset: int = 0,
         exclude_continued: bool = False, continued_only: bool = False,
@@ -629,7 +741,7 @@ class ProductHistoryAdapter:
         if not 1 <= len(query) <= 200:
             raise HTTPException(422, "Search text must contain 1–200 characters.")
         current = await self.identity.require_current(principal.grant)
-        needle = "%" + query.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        needle = search_pattern(query)
         t = self.table
         continuation_filter = ""
         if self.continuation_schema and (exclude_continued or continued_only):
@@ -707,6 +819,15 @@ def routes(adapter: ProductHistoryAdapter) -> APIRouter:
         offset: int = Query(0, ge=0, le=MAX_OFFSET),
     ):
         return await adapter.messages(await actor(request, response), run_id, limit=limit, offset=offset)
+
+    @router.get("/sessions/{run_id}/messages/{message_id}", operation_id="getProductSessionMessagePart")
+    async def message_part(
+        run_id: str, request: Request, response: Response,
+        message_id: int = Path(gt=0, le=9_007_199_254_740_991),
+        revision: str = Query(pattern=r"^[a-f0-9]{64}$"), part: int = Query(ge=1, le=MAX_MESSAGE_PARTS),
+    ) -> ProductMessagePart:
+        return await adapter.message_part(await actor(request, response), run_id, message_id,
+                                          revision=revision, part=part)
 
     @router.get("/sessions/{run_id}/children", operation_id="listProductSessionChildren", response_model=ProductChildrenPage)
     async def children(

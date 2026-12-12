@@ -5,10 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .product_drain import PausePin
 
 import psycopg
 from psycopg import sql
@@ -66,8 +62,7 @@ def source_upgrade_state(values: Mapping[str, str]) -> str:
 
 
 async def provision(
-    values: Mapping[str, str], *, fresh: bool, expected_pause: PausePin | None = None,
-    predecessor: bool = True, recovery: bool = False,
+    values: Mapping[str, str], *, fresh: bool, recovery: bool = False,
 ) -> dict:
     from .product_config import load_product_config
     from .product_start import provision_product_schemas
@@ -81,8 +76,7 @@ async def provision(
             await asyncio.to_thread(create_schema)
         config = load_product_config(values)
         assert config is not None
-        return await provision_product_schemas(config, fresh=fresh, recovery=recovery,
-                                               expected_pause=expected_pause, predecessor=predecessor)
+        return await provision_product_schemas(config, fresh=fresh, recovery=recovery)
 
     from .database import Database
     from .product_schema import provision_product_schema, verify_product_schema

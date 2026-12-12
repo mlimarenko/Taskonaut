@@ -30,7 +30,7 @@ from taskonaut.agent_graph_contracts import (
     persisted_content_digest,
 )
 from taskonaut.agent_graph_models import AgentGraphDefault, AgentGraphDraft, AgentGraphPublication
-from taskonaut.agent_graph_runtime import NodePolicy
+from taskonaut.agent_graph_runtime import NodePolicy, permits
 from taskonaut.agent_graph_service import AgentGraphs
 from taskonaut.connection_catalog import connection_search
 from taskonaut.connection_policy import ConnectionPolicy
@@ -664,6 +664,17 @@ class NodePolicyDefaultAllTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(admitted, [selected])
         self.assertEqual(database.graphs.calls, [(MCP_OPERATION, chosen.id)])
 
+        node = AgentNode.model_validate({**node.model_dump(), "tools": (
+            ConnectorToolRef(operation=MCP_OPERATION, grant_id=chosen.id),
+            ConnectorToolRef(operation=MCP_OPERATION, grant_id=sibling.id),
+        )})
+        database = _Database(node, policy)
+        admitted = await NodePolicy(database).filter_definitions(
+            self.ctx(self.scope(grants=[chosen, sibling])), [selected, *others],
+        )
+        self.assertEqual(admitted, [selected, others[0]])
+        self.assertEqual(database.graphs.calls, [(MCP_OPERATION, chosen.id), (MCP_OPERATION, sibling.id)])
+
     async def test_default_all_and_unbound_piping_do_not_expose_a_connection(self):
         from app.piping_mcp import MCP_OPERATION
 
@@ -683,21 +694,35 @@ class NodePolicyDefaultAllTests(unittest.IsolatedAsyncioTestCase):
             default_graph(), None, self.node, [piping],
         ), [])
         with self.assertRaises(HTTPException):
-            AgentGraphs._validate_piping_flow_binding([unbound])
+            AgentGraphs._validate_connector_bindings([unbound])
 
-    def test_piping_binding_must_be_unique_across_subflows(self):
+    def test_piping_bindings_can_differ_across_subflows(self):
         from app.piping_mcp import MCP_OPERATION
 
-        def flow(grant_id):
+        def flow(grant_id, **kwargs):
             return default_graph(
-                tools=(ConnectorToolRef(operation=MCP_OPERATION, grant_id=grant_id),),
+                tools=(ConnectorToolRef(operation=MCP_OPERATION, grant_id=grant_id, **kwargs),),
                 connector_tools_default=False,
             )
 
         main = flow("piping-one")
-        AgentGraphs._validate_piping_flow_binding([main, flow("piping-one")])
-        with self.assertRaises(HTTPException):
-            AgentGraphs._validate_piping_flow_binding([main, flow("piping-two")])
+        AgentGraphs._validate_connector_bindings([main, flow("piping-one")])
+        AgentGraphs._validate_connector_bindings([main, flow("piping-two")])
+        with self.assertRaisesRegex(HTTPException, "Choose the MCP tools"):
+            AgentGraphs._validate_connector_bindings([main], authoring=True)
+        AgentGraphs._validate_connector_bindings([flow("piping-one", mcp_tools=("one",))], authoring=True)
+
+    def test_metered_library_tools_must_pin_the_grant_even_with_one_account(self):
+        grant = Grant(id="library", kind="ironrag", revision=1, credential="", read_only=False,
+                      policy={"product": {"provider": "ironrag", "library_ref": "team/docs"}})
+        for operation in ("ironrag_search_documents", "ironrag_read_document"):
+            ref = ConnectorToolRef(operation=operation)
+            graph = default_graph(tools=(ref,), connector_tools_default=False)
+            with self.assertRaisesRegex(HTTPException, "Choose a connection"):
+                AgentGraphs._validate_connector_bindings([graph])
+            state, _ = AgentGraphs(SimpleNamespace())._tool_capability(graph, 1, graph.nodes[0], ref, [grant])
+            self.assertEqual(state.reason, "missing_grant")
+            self.assertFalse(permits(graph.nodes[0], self.scope(grants=[grant]), _connector_definition(grant, operation)))
 
     async def test_default_all_denies_an_unselected_provider(self):
         database = _Database(self.node, self.policy)

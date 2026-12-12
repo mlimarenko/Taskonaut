@@ -9,7 +9,7 @@ from dataclasses import asdict, replace
 from typing import Any
 
 from app.infrastructure_connections import INFRASTRUCTURE_WRITE_OPERATIONS
-from app.piping_mcp import MCP_OPERATION, PipingMCPArgs
+from app.mcp_tools import MCP_OPERATIONS, MCPToolArgs
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.capabilities.abstract import WrapToolExecuteHandler
@@ -55,6 +55,9 @@ class PendingEffectError(PermissionError):
 
 
 def requires_receipt(tool: ToolDefinition) -> bool:
+    binding = (tool.metadata or {}).get("taskonaut_connection")
+    if isinstance(binding, dict) and binding.get("operation") in OPERATIONS:
+        return True
     if (
         tool.name in SKILL_EFFECTS or tool.name == "credentials_run"
         or tool.name in SCOPED_AUTOMATION_EFFECTS or tool.name in BROWSER_WRITES
@@ -150,8 +153,8 @@ class EffectReceipts(AbstractCapability[RunScope]):
         connector: ConnectorBinding | None = None,
     ) -> None:
         await self.database.authorize_scope(scope)
-        if connector is not None and connector.operation == MCP_OPERATION:
-            args = PipingMCPArgs.model_validate(args).model_dump(exclude_unset=True, mode="json")
+        if connector is not None and connector.operation in MCP_OPERATIONS.values():
+            args = MCPToolArgs.model_validate(args).model_dump(exclude_unset=True, mode="json")
         serialized = json.dumps(args, sort_keys=True, default=str)
         fingerprint = hashlib.sha256(f"{name}:{serialized}".encode()).hexdigest()
         retained_arguments = serialized

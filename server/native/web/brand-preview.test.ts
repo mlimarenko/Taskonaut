@@ -68,7 +68,7 @@ test("derived light and dark palettes meet WCAG AA 4.5:1 contrast for all 7 pres
   assert.ok(css.includes(":root {"))
   assert.ok(css.includes('html[data-theme="light"] {'))
   assert.ok(css.includes("--ui-primary:"))
-  assert.ok(css.includes("--pui-accent:"))
+  assert.equal(css.includes("--pui-"), false)
   assert.equal(css.includes("--ui-danger"), false)
   assert.equal(css.includes("--ui-success"), false)
 })

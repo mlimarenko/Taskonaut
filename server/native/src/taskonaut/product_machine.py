@@ -31,6 +31,13 @@ OPERATIONS = frozenset({"create", "resume", "read", "notify"})
 READERSHIP = frozenset({"none", "outputs"})
 
 
+class MachineOutputDenied(HTTPException):
+    """A single session is no longer readable, not a denial of the entire request."""
+
+    def __init__(self) -> None:
+        super().__init__(403, "The admitted execution authority no longer permits this output.")
+
+
 @dataclass(frozen=True)
 class ExecutionDelegation:
     id: str

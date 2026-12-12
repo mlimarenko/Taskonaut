@@ -1,5 +1,5 @@
 import React, { useLayoutEffect, useRef, useState } from "react"
-import { Button, Input } from "@piping-space/ui"
+import { Button, Input } from "@/components/ui"
 import { sessionIsReadOnly, useSessionActions, type SidebarSession } from "./session-actions"
 import { useI18n, t as translate } from "./i18n"
 

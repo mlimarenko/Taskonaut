@@ -185,6 +185,23 @@ class AutomationRootTests(unittest.IsolatedAsyncioTestCase):
         self.source_row.assert_not_awaited()
         await self._assert_manual_receipt_unchanged()
 
+    async def test_archiving_the_selected_chat_blocks_schedule_creation(self):
+        async with self.sessions.begin() as db:
+            self.session.archived = True
+            db.add(self.session)
+        with (
+            patch("taskonaut.settings_api.automation_readiness", AsyncMock(return_value={"create": True})),
+            patch("taskonaut.settings_api.reconcile_schedule", AsyncMock()) as reconcile,
+        ):
+            response = await self.client.post("/api/settings/automations", json={
+                "name": "Scheduled check", "prompt": "Run", "session_id": self.session.id,
+                "graph_configuration": {"graph": {"id": "schedule", "revision": 1}, "selection": None},
+                "interval_minutes": 5,
+            })
+        self.assertEqual(response.status_code, 409, response.text)
+        self.resolve.assert_not_awaited()
+        reconcile.assert_not_awaited()
+
     async def test_settings_create_and_edit_keep_non_agent_graph_configuration(self):
         with (
             patch("taskonaut.settings_api.automation_readiness", AsyncMock(return_value={"create": True})),

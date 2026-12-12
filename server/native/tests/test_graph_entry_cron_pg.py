@@ -226,7 +226,10 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             admin.execute(
                 f'CREATE TABLE "{self.product}".run_ancestry (ancestor_id text, run_id text)'
             )
-            admin.execute(f'CREATE TABLE "{self.product}".runs (id text PRIMARY KEY, status text)')
+            admin.execute(
+                f'CREATE TABLE "{self.product}".runs (id text PRIMARY KEY, status text, '
+                "private_owner_id text, deleted_at text, deletion_requested_at text)"
+            )
         self.addCleanup(self.drop)
 
         self.directory = tempfile.TemporaryDirectory(prefix="graph-cron-pg-")
@@ -572,6 +575,136 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(final[1:3], before[1:3])
             self.assertEqual(final[4:], before[4:])
         self.service.connect.assert_not_awaited()
+
+    async def test_owner_retires_a_paused_definition_without_scheduling_and_retains_history(self):
+        async with self.database.sessions.begin() as db:
+            owner = await db.get(User, OWNER)
+            owner.username = "product:" + hashlib.sha256(OWNER.encode()).hexdigest()
+
+        application = FastAPI()
+        application.include_router(automation_routes(self.service))
+        security = self.identity.legacy_security
+
+        def signed_headers(role):
+            sid = f"{role}-retirement-test"
+            claims = {"sid": sid, "role": role, "method": "password"}
+            if role == "member":
+                claims["password_tag"] = hashlib.sha256(b"synthetic-member-password").hexdigest()
+            return {
+                "cookie": f"workspace_session={security.signer.dumps(claims)}",
+                "origin": "http://localhost", "x-csrf-token": security.csrf(sid),
+            }
+
+        def saved_source(identity):
+            with psycopg.connect(POSTGRES) as db:
+                return db.execute(
+                    f'SELECT definition,revision,paused,synced_revision,synced_schedule_version '
+                    f'FROM "{self.product}".automations WHERE id=%s', (identity,),
+                ).fetchone()
+
+        definition = self.definition.model_dump(mode="json") | {
+            "name": "Paused retirement", "environment_id": "none", "harness": Definition.model_fields["harness"].default,
+        }
+        root = "/api/product/automations"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=application), base_url="http://localhost", headers=signed_headers("admin"),
+        ) as client:
+            created = await client.post(root, json={
+                "revision": 0, "request_key": "create-paused", "definition": definition,
+            })
+            self.assertEqual(created.status_code, 200, created.text)
+            identity = created.json()["id"]
+            path = f"{root}/{identity}"
+            before = saved_source(identity)
+            with psycopg.connect(POSTGRES, autocommit=True) as db:
+                db.execute(f'INSERT INTO "{self.product}".users VALUES '
+                           "('shared:password:member', 'shared', '', 'Member', 'then', 1, 1, NULL)")
+                db.execute(
+                    f'INSERT INTO "{self.product}".automation_runs VALUES (%s,%s,1,NULL,%s,%s,%s)',
+                    ("recorded-occurrence", identity, "completed", "Historical receipt", "2026-01-01T00:00:00+00:00"),
+                )
+                db.execute(f'UPDATE "{self.product}".automations SET paused=0 WHERE id=%s', (identity,))
+            history = await client.get(f"{path}/history")
+            self.assertEqual(history.status_code, 200, history.text)
+            self.assertEqual([item["occurrence"] for item in history.json()["history"]], ["recorded-occurrence"])
+            body = {"revision": before[1], "request_key": "retire-paused"}
+            working = (await client.get(path + "/preview")).json()
+            self.assertIsNone(working["native"])
+            self.assertFalse(working["capabilities"]["retire"])
+            self.assertEqual((await client.post(path + "/retire", json=body)).status_code, 409)
+            self.assertEqual(saved_source(identity), (before[0], before[1], 0, *before[3:]))
+            with psycopg.connect(POSTGRES, autocommit=True) as db:
+                db.execute(f'UPDATE "{self.product}".automations SET paused=1 WHERE id=%s', (identity,))
+            paused = (await client.get(path + "/preview")).json()
+            self.assertTrue(paused["capabilities"]["retire"])
+            for overrides, headers, status in (
+                ({}, signed_headers("member"), 403),
+                ({}, {"x-csrf-token": ""}, 403),
+                ({"revision": body["revision"] + 1}, {}, 409),
+            ):
+                refused = await client.post(path + "/retire", json=body | overrides, headers=headers)
+                self.assertEqual(refused.status_code, status, refused.text)
+            self.assertEqual(saved_source(identity), before)
+            async with self.database.sessions() as db:
+                self.assertIsNone(await db.get(Binding, identity))
+
+            retired = await client.post(path + "/retire", json=body)
+            self.assertEqual(retired.status_code, 200, retired.text)
+            revision = before[1] + 1
+            result = retired.json()
+            self.assertEqual((result["revision"], result["native_state"], result["sync_state"]), (revision, "deleted", "ready"))
+            replay = await client.post(path + "/retire", json=body)
+            self.assertEqual(replay.status_code, 200, replay.text)
+            self.assertEqual(replay.json(), result)
+            self.assertEqual(saved_source(identity), (before[0], revision, *before[2:]))
+            self.assertEqual((await client.get(path + "/history")).json(), history.json())
+            preview = (await client.get(path + "/preview")).json()
+            self.assertEqual(preview["definition"], paused["definition"])
+            self.assertEqual(preview["schedule"]["admission"], "fenced_retired")
+            self.assertIsNone(preview["schedule"]["next_fire"])
+            self.assertFalse(any(preview["capabilities"][action] for action in ("enable", "run", "retire")))
+            for step in ("enable", "run"):
+                refused = await client.post(path + "/" + step, json={"revision": revision, "request_key": f"refused-{step}"})
+                self.assertEqual(refused.status_code, 409, refused.text)
+            page = (await client.get(root, params={"limit": 1})).json()
+            self.assertEqual([row["id"] for row in page["automations"]], [self.automation])
+            self.assertIsNone(page["next_offset"])
+            for state in ("all", "unmigrated", "paused", "active", "blocked", "retired"):
+                page = await client.get(root, params={"state": state, "q": " PAUSED RETIREMENT "})
+                self.assertEqual(page.status_code, 200, page.text)
+                self.assertEqual(
+                    [row["id"] for row in page.json()["automations"]], [identity] if state == "retired" else [],
+                )
+
+        async with self.database.sessions() as db:
+            binding = await db.get(Binding, identity)
+            self.assertTrue(binding.retirement_complete)
+            self.assertEqual(binding.source_revision, revision)
+            self.assertEqual(await db.scalar(select(func.count()).select_from(ExecutionContext).where(
+                ExecutionContext.automation_id == identity,
+            )), 0)
+            for model in (Turn, AgentGraphRun, AgentGraphVisit):
+                self.assertEqual(await db.scalar(select(func.count()).select_from(model)), 0)
+        self.assertEqual(await self.service.dispatch_pending(), 0)
+        self.assertEqual(await self.service.reconcile(identity), {"status": "ready", "generation": 1})
+        self.service.connect.assert_not_awaited()
+
+        self.service.connect.side_effect = OSError("Isolated test has no Temporal server.")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=application), base_url="http://localhost", headers=signed_headers("admin"),
+        ) as client:
+            restored = await client.post(path + "/migrate", json={
+                "revision": revision, "request_key": "restore-paused", "activate": False,
+            })
+            self.assertEqual(restored.status_code, 200, restored.text)
+            self.assertEqual(restored.json()["native_state"], "paused")
+            self.assertEqual(restored.json()["sync_state"], "pending")
+            self.assertEqual(restored.json()["previous_harness"], paused["definition"]["harness"])
+            self.assertTrue(restored.json()["legacy_paused"])
+            self.assertEqual((await client.get(path + "/history")).json(), history.json())
+            retired_page = (await client.get(root, params={"state": "retired"})).json()
+            self.assertEqual(retired_page["automations"], [])
+        self.service.connect.assert_awaited_once()
 
     async def test_one_youtrack_scope_get_reaches_step_03_once(self):
         import hashlib

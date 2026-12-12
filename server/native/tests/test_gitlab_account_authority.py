@@ -22,6 +22,7 @@ from pydantic_ai.tools import ToolDefinition
 
 from taskonaut.acceptance_contracts import GitAcceptancePolicy
 from taskonaut.acceptance_service import AcceptanceService
+from taskonaut.api_views import ConnectionView
 from taskonaut.connector_effects import load_evidence, reconcile_effect
 from taskonaut.contracts import RunScope
 from taskonaut.database import Database
@@ -261,6 +262,18 @@ class AccountAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({g.policy["product"]["project_id"] for g in youtrack}, {"0-1", "0-2"})
         ironrag = await catalog_grants(self.service, "actor", self.ironrag)
         self.assertEqual({g.policy["product"]["library_ref"] for g in ironrag}, {"team/docs", "team/code"})
+        editor = [ConnectionView.model_validate(row) for row in await self.service.catalog(
+            "actor", shared_session=True, agent_catalog=True,
+        ) if row["instance_id"] == self.ironrag]
+        token, = [item for item in editor if item.mcp_operation]
+        self.assertEqual(token.agent_operations, ["ironrag_mcp"])
+        self.assertEqual({item.id for item in editor if not item.mcp_operation}, {g.id for g in ironrag})
+        resolved, = await self.service.resolve_grants("actor", [token.id], shared_session=True)
+        self.assertEqual(await self.service.instance_id_for_grant(resolved), self.ironrag)
+        self.assertEqual(resolved.policy["product"]["account_scope"], "full")
+        self.assertTrue(all("ironrag_mcp" not in item.available_operations for item in editor if item.id != token.id))
+        with patch.object(self.service.connectors.ironrag, "tool_names", new=AsyncMock(return_value=["server_tool"])):
+            self.assertEqual(await self.service.mcp_tool_names(resolved, authorize=AsyncMock()), ["server_tool"])
         self.assertEqual(self.calls, [])
 
     async def test_new_project_and_enumeration_keep_one_account_and_workspace_domain(self):

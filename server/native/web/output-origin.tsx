@@ -1,5 +1,5 @@
 import React from "react"
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
 import type { OutputResource } from "./workspace-types"
 import { formatNumber, useI18n } from "./i18n"
 
@@ -20,7 +20,7 @@ export function OutputOriginBar({
     })
     : resource.kind === "upload" || origin?.kind === "user-attachment"
       ? t("graphRun.fileOriginUserAttachment")
-      : t("graphRun.fileOriginUnknown")
+      : t("graphRun.stepNotRecorded")
   return <div className="output-origin">
     <span className={stepOrigin ? undefined : "output-muted"}>{originText}</span>
     {stepOrigin && onOpenStep && <Button type="button" size="xs" variant="outline"

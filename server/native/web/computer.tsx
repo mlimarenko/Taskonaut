@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react"
 import RFB from "@novnc/novnc"
 import { Monitor, MousePointer2, RefreshCw, X } from "lucide-react"
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
 import { controlComputer, getComputer, type ComputerState } from "./generated/api"
 import { DesktopLifetime, HeldKey, pasteRemote, pauseRemote, releaseRemoteKeys } from "./desktop-session"
 import { useI18n, localizedError } from "./i18n"

@@ -11,11 +11,11 @@ const models: ModelDescriptor[] = [{
 
 function step(overrides: Partial<GraphStep> = {}): GraphStep {
   return {
-    ordinal: 1, node_id: "agent", started_at: "2026-01-01T00:00:00+00:00",
+    ordinal: 1, node_id: "agent", registered_at: null, started_at: "2026-01-01T00:00:00+00:00", finished_at: null,
     output_digest: null, conversation_ref: null, next_visit: null,
     model_reservations: 0, tool_reservations: 0, inference_requests: 0,
     input_tokens: null, output_tokens: null, cost_usd: null,
-    outcome: null, summary: null, output_data: null, artifacts: [], error: null,
+    outcome: null, summary: null, output_data: null, handoffs: {}, artifacts: [], error: null,
     wait: null, missing: [],
     node_kind: "agent", operation: null, selection: null, recorded_models: [], response_models: [],
     reasoning_tokens: null, plan: null, context: null,

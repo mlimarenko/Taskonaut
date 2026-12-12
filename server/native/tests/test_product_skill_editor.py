@@ -1,6 +1,9 @@
 """Product skill mutations against isolated canonical and native PostgreSQL schemas."""
 
 import asyncio
+import hashlib
+import hmac
+import json
 import os
 import tempfile
 import unittest
@@ -118,6 +121,41 @@ class SkillEditorTests(unittest.IsolatedAsyncioTestCase):
     async def create(self, who="member", **overrides):
         return await self.client.post("/api/product/skills", json=self.body(**overrides), headers=self.headers[who])
 
+    async def test_search_uses_unicode_case_even_for_a_c_locale_description(self):
+        self.store.execute('ALTER TABLE skills ALTER COLUMN description TYPE text COLLATE "C"')
+        saved = await self.create(description="ИНДЕКС")
+        self.assertEqual(saved.status_code, 201)
+        found = await self.client.get("/api/product/skills", params={"q": "индекс"}, headers=self.headers["member"])
+        self.assertEqual(found.status_code, 200)
+        self.assertEqual([row["id"] for row in found.json()["skills"]], [saved.json()["id"]])
+
+    async def test_creation_lookup_is_owner_scoped_and_reads_the_current_revision(self):
+        body = self.body(name="recover", scope="organization")
+        lookup = f"/api/product/skills/creations/{body['request_key']}"
+        admin = self.headers["admin"]
+        self.assertEqual((await self.client.get(lookup, headers=admin)).status_code, 404)
+        first = await self.client.post("/api/product/skills", json=body, headers=admin)
+        self.assertEqual(first.status_code, 201)
+        skill = f"/api/product/skills/{first.json()['id']}"
+        member = self.headers["member"]
+        self.assertEqual((await self.client.get(skill, headers=member)).status_code, 200)
+        self.assertEqual((await self.client.get(lookup, headers=member)).status_code, 404)
+        changed = await self.client.post("/api/product/skills", json={**body, "description": "draft"}, headers=admin)
+        self.assertEqual(changed.status_code, 409)
+        updated = await self.client.patch(skill, headers=admin, json={
+            "expected_revision": 1, "description": "updated", "instructions": "current",
+        })
+        self.assertEqual(updated.status_code, 200)
+        found = await self.client.get(lookup, headers=admin)
+        self.assertEqual(found.status_code, 200)
+        self.assertEqual(found.headers["cache-control"], "no-store")
+        self.assertEqual(found.json(), (await self.client.get(skill, headers=admin)).json())
+        self.assertEqual((found.json()["revision"], found.json()["instructions"]), (2, "current"))
+        personal = await self.create("member", request_key=body["request_key"])
+        self.assertEqual(personal.status_code, 201)
+        self.assertEqual((await self.client.get(lookup, headers=member)).json()["id"], personal.json()["id"])
+        self.assertEqual((await self.client.get(lookup, headers=admin)).json()["id"], first.json()["id"])
+
     async def test_real_auth_scope_retries_revisions_and_files(self):
         body = self.body()
         headers = self.headers["member"]
@@ -179,6 +217,157 @@ class SkillEditorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("skill_restore", actions)
         self.assertTrue(any(action.startswith("settings_create:") and len(action) == 80 for action in actions))
         self.assertNotIn("updated", " ".join(actions))
+
+    async def test_supporting_files_round_trip_changes_and_revision_fences(self):
+        headers = self.headers["member"]
+        # BOM, CRLF, a tab, NFC and combining Unicode must survive storage and download.
+        checklist = "\ufeffline one\r\nline two\té e\u0301\n"
+        readme = "plain UTF-8 text\n"
+        body = self.body(name="attachments", files={"notes/checklist.txt": checklist, "docs/readme.md": readme})
+        created = await self.client.post("/api/product/skills", json=body, headers=headers)
+        self.assertEqual(created.status_code, 201, created.text)
+        skill_id = created.json()["id"]
+        path = f"/api/product/skills/{skill_id}"
+        detail = (await self.client.get(path, headers=headers)).json()
+        self.assertEqual([(file["path"], file["size"], file["sha256"]) for file in detail["files"]], [
+            ("docs/readme.md", len(readme.encode()), hashlib.sha256(readme.encode()).hexdigest()),
+            ("notes/checklist.txt", len(checklist.encode()), hashlib.sha256(checklist.encode()).hexdigest()),
+        ])
+        raw = await self.client.get(f"{path}/files/notes/checklist.txt?revision=1", headers=headers)
+        self.assertEqual((raw.status_code, raw.text), (200, checklist))
+        self.assertEqual((raw.headers["content-type"], raw.headers["cache-control"]), ("text/plain; charset=utf-8", "no-store"))
+
+        # Repeating the accepted create is idempotent; a different file set under the same key is not.
+        self.assertEqual((await self.client.post("/api/product/skills", json=body, headers=headers)).json(), created.json())
+        changed = await self.client.post("/api/product/skills", json={
+            **body, "files": {"notes/checklist.txt": "different"},
+        }, headers=headers)
+        self.assertEqual(changed.status_code, 409)
+
+        # A text-only edit keeps the current bundle instead of rewriting files.
+        edited = await self.client.patch(path, headers=headers, json={
+            "expected_revision": 1, "description": "d2", "instructions": "i2",
+        })
+        self.assertEqual(edited.status_code, 200, edited.text)
+        async with self.sessions() as db:
+            bundles = await db.scalar(text(
+                f'SELECT count(*) FROM "{self.product}".skill_bundles WHERE skill_id=:id'), {"id": skill_id})
+        self.assertEqual(bundles, 1)
+
+        # Replace one file and remove the other at the revision the client read.
+        replaced = await self.client.patch(path, headers=headers, json={
+            "expected_revision": 2, "description": "d2", "instructions": "i2",
+            "file_changes": {"added": {"notes/checklist.txt": "replacement\n"}, "removed": ["docs/readme.md"]},
+        })
+        self.assertEqual(replaced.status_code, 200, replaced.text)
+        self.assertEqual([file["path"] for file in (await self.client.get(path, headers=headers)).json()["files"]],
+                         ["notes/checklist.txt"])
+        self.assertEqual((await self.client.get(f"{path}/files/docs/readme.md?revision=3", headers=headers)).status_code,
+                         404)
+
+        # Removing the last file stores an explicit empty set rather than retaining the old bundle.
+        emptied = await self.client.patch(path, headers=headers, json={
+            "expected_revision": 3, "description": "d2", "instructions": "i2",
+            "file_changes": {"added": {}, "removed": ["notes/checklist.txt"]},
+        })
+        self.assertEqual(emptied.status_code, 200, emptied.text)
+        self.assertEqual((await self.client.get(path, headers=headers)).json()["files"], [])
+        # A later text-only edit must not resurrect the previous non-empty bundle.
+        later = await self.client.patch(path, headers=headers, json={
+            "expected_revision": 4, "description": "d3", "instructions": "i3",
+        })
+        self.assertEqual(later.status_code, 200, later.text)
+        self.assertEqual((await self.client.get(path, headers=headers)).json()["files"], [])
+        # Replaying the settled write is a conflict and creates no second audit or bundle.
+        async with self.sessions() as db:
+            before = await db.scalar(text(f'SELECT count(*) FROM "{self.product}".skill_bundles WHERE skill_id=:id'),
+                                     {"id": skill_id})
+        replay = await self.client.patch(path, headers=headers, json={
+            "expected_revision": 3, "description": "d2", "instructions": "i2",
+            "file_changes": {"added": {}, "removed": ["notes/checklist.txt"]},
+        })
+        self.assertEqual(replay.status_code, 409)
+        async with self.sessions() as db:
+            after = await db.scalar(text(f'SELECT count(*) FROM "{self.product}".skill_bundles WHERE skill_id=:id'),
+                                    {"id": skill_id})
+            audits = (await db.execute(text(
+                f'SELECT action FROM "{self.product}".skill_audit WHERE skill_id=:id ORDER BY id'), {"id": skill_id}
+            )).scalars().all()
+        self.assertEqual(after, before)
+        self.assertEqual(audits, ["settings_create:" + hmac.new(
+            self.identity.legacy_security.secret.encode(),
+            (json.dumps({key: body[key] for key in ("description", "instructions", "name", "scope", "request_key")},
+                        ensure_ascii=False, separators=(",", ":")) + ":" + json.dumps(
+                body["files"], sort_keys=True, ensure_ascii=False, separators=(",", ":"))).encode(),
+            hashlib.sha256,
+        ).hexdigest(), "skill_update", "skill_update", "skill_update", "skill_update"])
+
+        # Unsafe paths and unknown removals are rejected without changing files.
+        unsafe = await self.client.patch(path, headers=headers, json={
+            "expected_revision": 5, "description": "d3", "instructions": "i3",
+            "file_changes": {"added": {"../escape.txt": "x"}, "removed": []},
+        })
+        self.assertEqual(unsafe.status_code, 422)
+        unknown = await self.client.patch(path, headers=headers, json={
+            "expected_revision": 5, "description": "d3", "instructions": "i3",
+            "file_changes": {"added": {}, "removed": ["missing.txt"]},
+        })
+        self.assertEqual(unknown.status_code, 422)
+        denied = await self.client.patch(path, headers=self.headers["other"], json={
+            "expected_revision": 5, "description": "d3", "instructions": "i3",
+            "file_changes": {"added": {"other.txt": "x"}, "removed": []},
+        })
+        self.assertEqual(denied.status_code, 404)
+
+    async def test_file_limits_apply_to_the_result_without_changing_the_previous_revision(self):
+        headers = self.headers["member"]
+        files = {f"notes/{i}.txt": "" for i in range(49)}
+        files["full.txt"] = "я" * 131_072
+        body = self.body(name="file-limits", files=files)
+        created = await self.client.post("/api/product/skills", headers=headers, json=body)
+        self.assertEqual(created.status_code, 201)
+        path = f'/api/product/skills/{created.json()["id"]}'
+        draft = {"expected_revision": 1, "description": "change", "instructions": "change"}
+        for added in ({"another.txt": ""}, {"notes/0.txt": "x"}, {"full.txt": "a\0b"}):
+            rejected = await self.client.patch(path, headers=headers, json={**draft, "file_changes": {"added": added}})
+            self.assertEqual(rejected.status_code, 422)
+        current = (await self.client.get(path, headers=headers)).json()
+        self.assertEqual((current["revision"], current["instructions"]), (1, body["instructions"]))
+        self.assertEqual(len(current["files"]), 50)
+        swapped = await self.client.patch(path, headers=headers, json={
+            **draft, "file_changes": {"removed": ["full.txt"], "added": {"another.txt": "ok"}},
+        })
+        self.assertEqual(swapped.status_code, 200)
+        async with self.sessions() as db:
+            _, previous = await self.catalog._stored_bundle(db, created.json()["id"], 1)
+            self.assertEqual(previous, files)
+        stale = await self.client.get(f"{path}/files/full.txt?revision=1", headers=headers)
+        self.assertEqual(stale.status_code, 409)
+        current = (await self.client.get(path, headers=headers)).json()
+        self.assertEqual({row["path"] for row in current["files"]}, set(files) - {"full.txt"} | {"another.txt"})
+
+    async def test_legacy_creation_fingerprint_without_files_is_stable(self):
+        headers = self.headers["member"]
+        body = self.body(name="legacy-request", request_key=str(uuid4()))
+        legacy_payload = json.dumps(
+            {key: body[key] for key in ("description", "instructions", "name", "scope", "request_key")},
+            ensure_ascii=False, separators=(",", ":"),
+        )
+        fingerprint = hmac.new(
+            self.identity.legacy_security.secret.encode(), legacy_payload.encode(), hashlib.sha256,
+        ).hexdigest()
+        principal = await self.identity.current(self.ids["member"])
+        async with self.sessions.begin() as db:
+            await self.catalog.write(
+                db, principal, action="skill_create", name=body["name"], description=body["description"],
+                instructions=body["instructions"], scope=body["scope"],
+                client_id=f"settings:{body['request_key']}", audit_action=f"settings_create:{fingerprint}",
+            )
+        repeated = await self.client.post("/api/product/skills", json=body, headers=headers)
+        self.assertEqual(repeated.status_code, 201, repeated.text)
+        async with self.sessions() as db:
+            count = await db.scalar(text(f'SELECT count(*) FROM "{self.product}".skills'))
+        self.assertEqual(count, 1)
 
     async def test_role_change_after_authentication_is_rejected(self):
         authenticate = self.identity.authenticate

@@ -1,40 +1,39 @@
 # Install Taskonaut with Docker
 
-A fresh Taskonaut installation starts from empty, dedicated database schemas.
-Setup creates source/product schema revision `2` and native
-`taskonaut-baseline-v2`. Serving roles verify those receipts. Setup does not
-convert or adopt an existing native schema.
+A fresh installation needs empty, dedicated database schemas. Both topologies
+use `taskonaut-baseline-v3`; split also creates product schema revision `2`.
+Serving roles verify the schema receipts. Setup does not convert or adopt an
+existing native schema. For an installed v2 database, see
+the [offline upgrade](../../docs/schema-migrations.md#offline-upgrade-from-native-v2).
 
-Bring a PostgreSQL database, private S3-compatible storage, configured
-inference routes and a supported compute provider. Choose an external Temporal
-service or the included persistent Temporal server.
+Bring a model gateway. You can run PostgreSQL and S3-compatible storage
+alongside the standalone app or supply your own. Choose Temporal separately.
+Computer tasks also need a prepared runner slot.
 
 Use Docker Compose 2.30 or newer for raw env-file support. The helper uses the
 image's Python runtime; you do not need Python or Node installed on the host.
 Run it on the machine hosting Docker.
 
-The observed source proposal is empty working data. Financial commitments are
-not invented by the installer; if the owner carries existing commitments, that
-is a separate protected `install-financial-state` operation with its own export
-manifest, provenance hashes and independent acceptance. A fresh startup with a
-budget period but no matching protected grant fails closed.
+Setup does not import financial commitments. Carrying existing commitments
+requires a separate `install-financial-state` operation with an export manifest,
+provenance hashes and independent acceptance. A budget period without a matching
+protected grant blocks startup.
 
 ## First installation
 
-Install the latest release:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/master/server/deploy/docker/install.sh | sh
-```
-
-The installer starts Taskonaut with PostgreSQL, S3-compatible storage and
-Temporal. To select a version, use its tag in the installer URL as shown in the
+The installer requires a published release tag; the tag in the URL selects the
+version. Use the tag-selected installer URL shown in the
 [Quick Start](https://github.com/mlimarenko/taskonaut/blob/master/docs/en/QUICKSTART.md#docker).
+
+The installer starts **standalone** with PostgreSQL, S3-compatible storage and
+Temporal. For **split**, use the [external services example](#example-external-services)
+and [publish the first process](#first-split-startup) before starting the roles.
 
 To use existing services, build from a checkout using the instructions below, or
 extract a release bundle. Its `.env.example` selects the release image by tag.
-Verify the manifest digest and source revision separately. Export the settings
-below and run this command from the extracted `taskonaut-docker` directory:
+Verify the manifest digest and source revision separately. For standalone,
+export the settings below and run this command from the extracted
+`taskonaut-docker` directory:
 
 ```sh
 sh taskonaut.sh up
@@ -50,47 +49,34 @@ future starts and upgrades.
 
 ### Self-contained services
 
-For an evaluation or a small installation, the helper can run PostgreSQL, an
-S3-compatible object store and the included Temporal server beside the
-application. Set `TASKONAUT_BUNDLED_SERVICES=true` for the first start. The
-helper generates the database and object storage passwords, writes them to
-`.env` and appends `compose.bundled.yaml`; only the model gateway stays
-external:
+For standalone, `TASKONAUT_BUNDLED_SERVICES=true` adds PostgreSQL and object
+storage. The helper generates their passwords, saves them in `.env` and adds
+`compose.bundled.yaml`. Set `TASKONAUT_TEMPORAL_MODE=bundled` as well to include
+Temporal. Export `LITELLM_API_KEY` from your secret manager before running:
 
 ```sh
 TASKONAUT_BUNDLED_SERVICES=true \
+TASKONAUT_TEMPORAL_MODE=bundled \
 TASKONAUT_PUBLIC_URL=https://taskonaut.example.com \
 LITELLM_API_BASE=https://gateway.example.com/v1 \
-LITELLM_API_KEY=... \
 AGENT_MODEL=your-model \
 sh taskonaut.sh up
 ```
 
 The bundled object store is Versity S3 Gateway on a POSIX volume. Application
 data lives in the Compose project's `app-db-data` and `object-storage-*`
-volumes; include them in backup and retention. To use existing services
-instead, omit the flag and supply `TASKONAUT_DATABASE_URL`,
-`OBJECT_STORAGE_BUCKET`, `OBJECT_STORAGE_ENDPOINT` and the storage credentials
-below. The model gateway is never bundled: it holds provider credentials and
-must be an HTTPS endpoint.
+volumes; include them in backup and retention. Split requires external
+PostgreSQL and storage. Omit `TASKONAUT_BUNDLED_SERVICES`: split rejects the
+bundled store's internal HTTP address. Use AWS S3 or an HTTPS endpoint for
+another S3-compatible service. [Bundled Temporal](#choose-temporal) works with
+either topology.
 
-When configuring explicitly rather than with `up`, pass `--bundled-services`:
+For a separate configuration step, export the same public URL, gateway URL,
+key and model alias, then run:
 
 ```sh
-sh taskonaut.sh configure --from-env --secrets-from-env --bundled-services
+sh taskonaut.sh configure --from-env --secrets-from-env --bundled-services --temporal bundled
 ```
-
-For Temporal Cloud or your own server, supply `TEMPORAL_ADDRESS`,
-`TEMPORAL_NAMESPACE`, `TEMPORAL_TLS` and any required `TEMPORAL_API_KEY`.
-External Temporal is the unattended default. To run the included Temporal
-server instead, set `TASKONAUT_TEMPORAL_MODE=bundled`; setup prepares its persistent
-database and namespace. No separately configured Temporal service or database
-password is required.
-
-Set `TASKONAUT_INSTALL_TOPOLOGY=split` for all four application roles, or leave it
-unset for standalone. A fresh split installation needs an administrator to
-publish its first default graph before activation. The [shell slot procedure](#one-shell-slot-on-compose)
-includes that step.
 
 The application generates and retains its own missing signing/encryption keys
 during setup. Subsequent starts retain the saved configuration and data
@@ -124,7 +110,7 @@ Each installation needs its own ID and Compose project.
 | `TASKONAUT_RUNNER_BINDINGS` | Explicit configured runner bindings, or empty to leave computers unassigned. |
 | `TASKONAUT_RUNNER_CAPACITY` | Bounded, explicitly prepared shell slots for new sessions; empty means no fresh capacity. |
 | `TASKONAUT_RUNNER_IDENTITY_TOKEN_FILE` | Worker-only renewable assertion file. The Compose shell installer sets this for the worker. |
-| `WORKSPACE_PASSWORD` | An initial administrator password of at least 16 characters, or leave empty to generate one. |
+| `WORKSPACE_PASSWORD` | Initial administrator password (at least 16 characters). Leave empty to generate one. In standalone mode this only sets the first password. For [recovery](#lost-standalone-administrator-password), leave the original installation settings unchanged. |
 
 The LiteLLM URL must include a hostname and use HTTPS, except for explicit
 loopback HTTP test endpoints. Credentials belong in `LITELLM_API_KEY`, not the
@@ -338,38 +324,41 @@ installer forwards all four; it creates no client, binding or credential. See
 
 ### Example: external services
 
-Provide these through your secret manager or private shell environment:
+For a fresh split installation with password sign-in, export `TASKONAUT_DATABASE_URL`,
+`LITELLM_API_KEY`, any required `TEMPORAL_API_KEY` and storage credentials
+from your secret manager. AWS workload credentials can replace explicit S3 keys.
+Set the connection details before configuration:
 
 ```sh
 export TASKONAUT_PUBLIC_URL=https://taskonaut.example.com
-export TASKONAUT_DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/DATABASE
 export OBJECT_STORAGE_BUCKET=your-private-bucket
 export OBJECT_STORAGE_REGION=us-east-1
-# Export storage credentials, or use your AWS workload credentials.
 export TEMPORAL_ADDRESS=your-namespace.tmprl.cloud:7233
 export TEMPORAL_NAMESPACE=your-namespace
 export TEMPORAL_TLS=true
-export TEMPORAL_API_KEY=YOUR_TEMPORAL_KEY
 export LITELLM_API_BASE=https://your-gateway.example.com/v1
-export LITELLM_API_KEY=YOUR_MODEL_KEY
 export AGENT_MODEL=YOUR_RESPONSES_MODEL
-export MODAL_TOKEN_ID=YOUR_MODAL_ID
-export MODAL_TOKEN_SECRET=YOUR_MODAL_SECRET
 export TASKONAUT_INSTALL_TOPOLOGY=split
 export AUTH_LOGIN_POLICY_BOOTSTRAP=local
-sh taskonaut.sh up
 ```
 
 For bundled Temporal, omit the external Temporal connection settings and export
-`TASKONAUT_TEMPORAL_MODE=bundled` before the same `up` command. For S3-compatible
-storage, export `OBJECT_STORAGE_ENDPOINT` too.
+`TASKONAUT_TEMPORAL_MODE=bundled`. For non-AWS storage, export
+`OBJECT_STORAGE_ENDPOINT` too. Choose a [standing budget](#standing-inference-budget)
+or [finite qualification policy](#finite-inference-qualification) before
+configuration; without either, Taskonaut refuses the first turn.
+
+To include a [shell slot](#one-shell-slot-on-compose), follow that procedure
+now. Otherwise run `sh taskonaut.sh configure --from-env --secrets-from-env`
+and continue to [first split startup](#first-split-startup).
 
 ### Optional separate configuration
 
-To generate and inspect configuration before startup:
+To inspect configuration before a standalone startup with external PostgreSQL
+and storage and the included Temporal server:
 
 ```sh
-sh taskonaut.sh configure --from-env --secrets-from-env --topology split --temporal bundled
+sh taskonaut.sh configure --from-env --secrets-from-env --topology standalone --temporal bundled
 sh taskonaut.sh up
 ```
 
@@ -428,30 +417,18 @@ formatting any of them.
 
 Build the [runner image](../../../images/runner/README.md) from your chosen source
 and push it to a registry you control, or use a verified release image. Set
-`TASKONAUT_RUNNER_IMAGE` to its full `repository@sha256:…` reference. Export
-the database, bucket, model route, Temporal and public origin settings described
-above. Before configuring, export your [standing inference budget](#standing-inference-budget)
-or [finite qualification policy](#finite-inference-qualification). Without either,
-Taskonaut refuses the first turn. For a fresh installation using password login:
+`TASKONAUT_RUNNER_IMAGE` to its full `repository@sha256:…` reference. After
+exporting the [split settings and inference policy](#example-external-services),
+configure the installation and prepare the slot:
 
 ```sh
-export TASKONAUT_INSTALL_TOPOLOGY=split AUTH_LOGIN_POLICY_BOOTSTRAP=local
 export TASKONAUT_RUNNER_IMAGE="$RUNNER_REPOSITORY_DIGEST"
 export TASKONAUT_RUNNER_STORAGE_ROOT="$PERSISTENT_DISK/taskonaut-shell"
 sh taskonaut.sh configure --from-env --secrets-from-env
 sh taskonaut.sh prepare-runner 268435456 16384
-sh taskonaut.sh initialize
-sh taskonaut.sh install-first-graph "$AGENT_MODEL"
-sh taskonaut.sh up
 ```
 
-`initialize` prepares the schemas but keeps admission closed. Supply the desired
-model alias explicitly and enter the local administrator password at the prompt.
-If setup generated the password, retrieve it with `sh taskonaut.sh password` in
-a private terminal. For unattended setup the graph command accepts
-`--password-stdin`. It installs the [authored default workflow](../../docs/default-workflow.md)
-on a fresh installation; it cannot replace an existing default.
-
+Continue to [first split startup](#first-split-startup) after preparation.
 In this example each of the projects, home, downloads and journal filesystems
 has a 256 MiB image and at most 16,384 inodes. The installer verifies the image's
 source and helper metadata and writes the same slot identity into the controller
@@ -500,13 +477,13 @@ migration.
 
 ### Choose Temporal
 
-For Temporal Cloud or an existing self-hosted server, keep
-`TASKONAUT_TEMPORAL_MODE=external`. Configure `TEMPORAL_ADDRESS`,
+For Temporal Cloud or an existing self-hosted server, keep the unattended
+default `TASKONAUT_TEMPORAL_MODE=external`. Configure `TEMPORAL_ADDRESS`,
 `TEMPORAL_NAMESPACE`, and the appropriate TLS/API-key settings. The namespace
 must already exist. Taskonaut does not request cloud-administration credentials.
 
 For the included server, export `TASKONAUT_TEMPORAL_MODE=bundled` before the first
-`sh taskonaut.sh up`. The helper adds `compose.temporal.yaml` automatically and
+`configure` or automatic `up`. The helper adds `compose.temporal.yaml` and
 generates a database password, or uses `TASKONAUT_TEMPORAL_DATABASE_PASSWORD` if you
 export one. Leave `TEMPORAL_NAMESPACE` empty to use an
 installation-specific name, or choose one. The package starts a separate
@@ -518,6 +495,30 @@ If you prepare `.env` manually instead of using automatic configuration, set
 `TASKONAUT_INSTALL_TOPOLOGY` to `standalone` or `split`, select the matching
 Compose file in `COMPOSE_FILE`, append `:compose.temporal.yaml` for bundled
 Temporal, and supply its database password yourself.
+
+### First split startup
+
+On a fresh, configured split installation, publish a default process **before**
+`up`. `install-first-graph` requires a policy that permits password sign-in and
+an enabled administrator. It cannot bootstrap an SSO-only installation.
+Do not change an existing sign-in policy to run this command.
+
+```sh
+sh taskonaut.sh initialize
+```
+
+`initialize` prepares the schemas and leaves the roles stopped. If setup
+generated the administrator password, retrieve it in a private terminal with
+`sh taskonaut.sh password`. Enter the password at the next prompt, or pipe it
+from a secret manager with `--password-stdin`:
+
+```sh
+sh taskonaut.sh install-first-graph "$AGENT_MODEL"
+```
+
+This publishes the [default workflow](../../docs/default-workflow.md) with the
+selected model alias. It cannot replace an existing default. Once publication
+succeeds, [start the roles](#start).
 
 ### Start
 
@@ -538,9 +539,7 @@ readiness wait phase. A timeout leaves services and volumes in place for
 inspection. `sh taskonaut.sh status` checks HTTP/activation readiness without waiting
 behind a maintenance command's file lock.
 
-For a fresh split installation, explicitly select `AUTH_LOGIN_POLICY_BOOTSTRAP`
-before configuration; choose a mode supported by the configured administrator
-credentials and identity provider. The setup service checks PostgreSQL, reads and writes a small encrypted storage
+The setup service checks PostgreSQL, reads and writes a small encrypted storage
 probe, checks the Temporal namespace and selected gateway model, and then
 prepares application schemas. These
 checks do not execute a model or start a computer.
@@ -598,6 +597,33 @@ This command retains the original keys and uses the same migration guards.
 Missing installation state alongside populated schemas requires restoring the
 original state backup; the package does not generate replacement keys for that
 data.
+
+### Lost standalone administrator password
+
+An operator with access to the containers and state volume can reset the
+existing, enabled `TASKONAUT_ADMIN_USER` account. Wait for important runs to
+finish: the reset signs this administrator out, revokes their personal MCP
+tokens and stops their active turns.
+From the installation directory, restore any credentials normally supplied
+through the environment, including `LITELLM_API_KEY`. Use the helper for all
+three steps so Compose uses the correct project and reads literal values safely:
+
+```sh
+sh taskonaut.sh stop
+sh taskonaut.sh reset-administrator-password
+sh taskonaut.sh up
+```
+
+`stop` stops only the application. The reset requires the initialized installation
+and its current image revision. Enter a different password of at least 16
+characters at the hidden prompt. For automation, pipe one line from a secret
+manager to `sh taskonaut.sh reset-administrator-password --password-stdin`.
+Do not pass the new password as a command argument or edit `.env`.
+
+Conversations, files, settings and encryption keys are retained. The command
+does not create accounts. `sh taskonaut.sh password` still shows the initial
+password, not the new one. Split installations use a separate sign-in policy:
+the reset refuses them, including OIDC-only installations.
 
 ## Maintenance upgrades
 
@@ -960,9 +986,8 @@ set `TASKONAUT_SOURCE_URL` to the URL of this product repository,
 `TASKONAUT_PYTHON_BASE_IMAGE` to a digest-pinned Python 3.13 image,
 `TASKONAUT_UV_IMAGE` to a digest-pinned uv image and `TASKONAUT_RUST_IMAGE`
 to a digest-pinned Rust image. The [image toolchain](../../../images/toolchain.yml)
-lists the image pins used for release builds. `@piping-space/ui` is served by the
-public Design System registry configured in `server/.npmrc`; the Docker build
-needs no registry secret.
+lists the image pins used for release builds. The frontend dependencies come
+from the public npm registry; the Docker build needs no private registry secret.
 
 ```sh
 docker build -f images/server/Dockerfile \

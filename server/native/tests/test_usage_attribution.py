@@ -22,7 +22,7 @@ from taskonaut.agent_graph_models import (
 from taskonaut.agent_graph_service import AgentGraphs
 from taskonaut.inference_usage import InferenceUsage
 from taskonaut.model_catalog import ModelSelection
-from taskonaut.models import Turn
+from taskonaut.models import Event, Turn
 from taskonaut.usage_attribution import amount, cost, latest, record, retried, run, visit
 
 
@@ -248,7 +248,7 @@ class StepAttributionTests(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as connection:
             for table in (Turn.__table__, AgentGraphAdmission.__table__, AgentGraphRun.__table__,
                           AgentGraphVisit.__table__, AgentGraphReservation.__table__,
-                          InferenceUsage.__table__):
+                          Event.__table__, InferenceUsage.__table__):
                 await connection.run_sync(table.create)
         self.sessions = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
         self.route = SimpleNamespace(

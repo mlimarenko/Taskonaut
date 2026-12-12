@@ -8,11 +8,13 @@ from unittest.mock import AsyncMock, Mock, patch
 from pydantic_ai import ConversationTypeAdapter
 from temporalio.exceptions import ActivityError, ApplicationError
 
+from app.ironrag import READ_TEXT_REVISION
 from taskonaut.agent_graph_contracts import (
     ConditionNode,
     DeterministicNode,
     GraphBinding,
     GraphReference,
+    NodeLimits,
     NodeResult,
     TimerWait,
     WaitDecision,
@@ -29,7 +31,7 @@ from taskonaut.workflow import TurnWorkflow
 
 class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def dispatch(
-        self, *, terminal=True, accepted=True, deterministic=False, workspace=False,
+        self, *, terminal=True, accepted=True, operation=None, deadline_seconds=900, workspace=False,
         lost_ack=False, recovery_available=True, timer=False,
     ):
         scope = RunScope(
@@ -47,10 +49,10 @@ class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 outcomes=("true", "false", "missing", "error"),
             ),
         )
-        if deterministic:
+        if operation is not None:
             prepared.graph_node = DeterministicNode(
-                id="check", label="Read", operation="gitlab_api_read", grant_id="grant",
-                outcomes=("success",),
+                id="check", label="Connector", operation=operation, grant_id="grant",
+                outcomes=("success",), limits=NodeLimits(deadline_seconds=deadline_seconds),
             )
         if workspace:
             prepared.graph_node = WorkspaceNode(
@@ -65,7 +67,7 @@ class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 outcomes=("success", "failure", "timeout", "output_limit"),
             )
-        programmatic = deterministic or workspace
+        programmatic = operation is not None or workspace
         if timer:
             prepared.graph_node = WaitNode(
                 id="check", label="Wait", reason="Allow the authored interval",
@@ -119,7 +121,7 @@ class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 saved = ConversationTypeAdapter.validate_json(kwargs["args"][2])
                 self.assertEqual(saved.usage.requests, 0)
                 self.assertEqual(saved.messages[-1].metadata["taskonaut_execution_kind"],
-                                 "wait" if timer else "workspace" if workspace else "deterministic" if deterministic else "condition")
+                                 "wait" if timer else "workspace" if workspace else "deterministic" if operation else "condition")
                 return terminal
             if name == "taskonaut_graph_usage_v1":
                 return {"requests": 0}
@@ -174,8 +176,21 @@ class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[-1][0], "taskonaut_stopped_turn_v1")
 
     async def test_deterministic_activity_never_blindly_retries_or_enters_agent(self):
-        value, _, _ = await self.dispatch(deterministic=True)
-        self.assertEqual(value["status"], "completed")
+        for operation in ("gitlab_api_read", "gitlab_api_write"):
+            with self.subTest(operation=operation):
+                value, calls, _ = await self.dispatch(operation=operation)
+                self.assertEqual(value["status"], "completed")
+                options = next(options for name, _, options in calls if name == "taskonaut_execute_deterministic_node_v1")
+                self.assertEqual(options["start_to_close_timeout"].total_seconds(), 60)
+
+    async def test_long_read_uses_adapter_budget_bounded_by_the_authored_deadline(self):
+        for authored, expected in ((85, 85), (180, 150)):
+            with self.subTest(authored=authored):
+                value, calls, _ = await self.dispatch(operation=READ_TEXT_REVISION, deadline_seconds=authored)
+                self.assertEqual(value["status"], "completed")
+                options = next(options for name, _, options in calls if name == "taskonaut_execute_deterministic_node_v1")
+                self.assertEqual(options["start_to_close_timeout"].total_seconds(), expected)
+                self.assertEqual(options["schedule_to_close_timeout"].total_seconds(), 180)
 
     async def test_workspace_activity_uses_native_lifecycle_without_agent_or_short_connector_timeout(self):
         value, _, _ = await self.dispatch(workspace=True)
@@ -190,7 +205,7 @@ class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("taskonaut_fail_turn_v1", names)
 
     async def test_lost_execution_ack_recovers_receipt_through_normal_settlement(self):
-        value, calls, _ = await self.dispatch(deterministic=True, lost_ack=True)
+        value, calls, _ = await self.dispatch(operation="gitlab_api_read", lost_ack=True)
         self.assertEqual(value["status"], "completed")
         names = [name for name, _, _ in calls]
         self.assertEqual(names.count("taskonaut_execute_deterministic_node_v1"), 1)
@@ -200,7 +215,7 @@ class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("taskonaut_fail_turn_v1", names)
 
     async def test_uncertain_receipt_never_reexecutes_or_advances_the_graph(self):
-        value, calls, _ = await self.dispatch(deterministic=True, lost_ack=True, recovery_available=False)
+        value, calls, _ = await self.dispatch(operation="gitlab_api_read", lost_ack=True, recovery_available=False)
         self.assertIsNone(value)
         names = [name for name, _, _ in calls]
         self.assertEqual(names.count("taskonaut_execute_deterministic_node_v1"), 1)

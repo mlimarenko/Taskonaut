@@ -9,6 +9,7 @@ import anyio
 from fastapi import HTTPException
 
 from .product_identity import ProductAuthorityBusy
+from .product_machine import MachineOutputDenied
 from .telemetry import record_stream_authority_cleanup
 
 
@@ -73,7 +74,9 @@ async def authorized_events(
             pending = None
             yield item
     except (HTTPException, ProductAuthorityBusy) as error:
-        if isinstance(error, HTTPException) and error.status_code in {401, 403, 404}:
+        if isinstance(error, MachineOutputDenied) or (isinstance(error, HTTPException) and error.status_code == 404):
+            yield 'event: conversation_revoked\ndata: {}\n\n'
+        elif isinstance(error, HTTPException) and error.status_code in {401, 403}:
             yield 'event: access_revoked\ndata: {}\n\n'
         else:
             yield 'event: refresh\ndata: {}\n\n'
@@ -82,9 +85,11 @@ async def authorized_events(
         # cancellation must not interrupt cleanup of the work this stream owns.
         interrupted = authorizing
         with anyio.CancelScope(shield=True):
-            tasks = [task for task in (stopping, pending, checking) if task is not None]
-            for task in tasks:
-                task.cancel()
+            tasks: list[Awaitable[object]] = []
+            for task in (stopping, pending, checking):
+                if task is not None:
+                    task.cancel()
+                    tasks.append(task)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             close = getattr(source, "aclose", None)

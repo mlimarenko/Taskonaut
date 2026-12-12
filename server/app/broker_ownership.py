@@ -12,6 +12,7 @@ from .db import database
 
 
 logger = logging.getLogger('uvicorn.error.taskonaut.broker')
+BROKER_MAINTENANCE_LOCK = 726946
 
 
 class BrokerWork:
@@ -72,10 +73,11 @@ class BrokerMaintenance:
     A replacement can serve requests while waiting for this independent lock.
     Release comes after shutdown of the tasks, never before cancellation drains.
     """
-    def __init__(self, store, spend_recovery, repository_context=None, *, skill_learning=None):
+    def __init__(self, store, spend_recovery, repository_context=None, *, skill_learning=None, receipt_owner_label: str):
         self.store, self.spend_recovery = store, spend_recovery
         self.repository_context = repository_context
         self.skill_learning = skill_learning
+        self.receipt_owner_label = receipt_owner_label
         self.task = None
         self.owned = False
 
@@ -83,9 +85,13 @@ class BrokerMaintenance:
         if self.owned:
             return True
         self.store.database.check_owner()
-        self.owned = self.store.database.owner.execute(
-            'SELECT pg_try_advisory_lock(726946, %s::regnamespace::oid::int)',
-            (self.store.database.schema,)).fetchone()[0]
+        owner = self.store.database.owner
+        self.owned = owner.execute(
+            'SELECT pg_try_advisory_lock(%s, %s::regnamespace::oid::int)',
+            (BROKER_MAINTENANCE_LOCK, self.store.database.schema)).fetchone()[0]
+        if self.owned:
+            # Only the session holding the lock can advertise a recovery owner.
+            owner.execute("SELECT set_config('application_name', %s, false)", (self.receipt_owner_label,))
         return self.owned
 
     def start(self):
@@ -122,8 +128,10 @@ class BrokerMaintenance:
                 owner = self.store.database.owner
                 if not owner.closed and not owner.broken:
                     with suppress(Exception):
-                        owner.execute('SELECT pg_advisory_unlock(726946, %s::regnamespace::oid::int)',
-                                      (self.store.database.schema,))
+                        owner.execute('SELECT pg_advisory_unlock(%s, %s::regnamespace::oid::int)',
+                                      (BROKER_MAINTENANCE_LOCK, self.store.database.schema))
+                    with suppress(Exception):
+                        owner.execute("RESET application_name")
                 self.owned = False
 
     async def close(self):

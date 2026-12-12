@@ -77,8 +77,8 @@ inference, записывает receipt и восстанавливает пре
 
 ## Хранение
 
-- PostgreSQL хранит product state и native schema. Миграции используют receipts и
-  verification; свежая v1 установка стартует с отдельных схем.
+- PostgreSQL хранит состояние приложения в отдельных схемах. При запуске каждая
+  серверная роль проверяет [квитанции схем](../../server/docs/schema-migrations.md).
 - Object storage хранит неизменяемые артефакты и evidence под installation prefix.
   Он приватный и зашифрованный; ключ принадлежит установке.
 - `installation.json` хранит source revision, schema receipts и installation

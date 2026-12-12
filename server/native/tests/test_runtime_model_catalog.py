@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import unittest
@@ -45,6 +46,7 @@ class RuntimeModelCatalogTests(unittest.IsolatedAsyncioTestCase):
             "analysis": InferenceRoute(alias="analysis", model="proxy/reasoner", transport="litellm", roles=("admin",)),
         }
         self.runtime = Runtime.__new__(Runtime)
+        self.runtime.product_config = None
         self.runtime._catalog_injected = self.runtime._catalog_unavailable = False
         self.runtime.settings = SimpleNamespace(models=list(configured), route_for=configured.__getitem__)
         self.runtime.database = SimpleNamespace(graphs=None)
@@ -83,7 +85,7 @@ class RuntimeModelCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("private", response.text)
 
-    async def test_failed_initial_provisioning_never_exposes_unregistered_choices(self):
+    async def test_standalone_cannot_replace_models_registered_with_temporal(self):
         self.runtime._catalog_unavailable = True
         self.assertEqual((await self.client.get("/api/models")).status_code, 503)
         self.fetch.assert_not_awaited()
@@ -138,6 +140,56 @@ class GatewayMaxReasoningWireTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
+    async def test_api_recovers_once_after_a_gateway_outage_at_startup(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        settings = Settings(
+            _env_file=None, data_dir=Path(directory.name), default_model="writer",
+            gateway_url="http://127.0.0.1:4141/v1", gateway_key=SecretStr("local-catalog-fixture"),
+            model_routes=[
+                InferenceRoute(alias="writer", model="proxy/writer", transport="litellm"),
+                InferenceRoute(alias="private", model="proxy/private", transport="litellm", roles=("admin",)),
+                InferenceRoute(alias="later", model="proxy/later", transport="litellm"),
+            ],
+        )
+        runtime = Runtime(settings)
+        runtime.product_config = SimpleNamespace(role="api")
+        fetch = self.enterContext(patch.object(runtime, "_gateway_model_ids"))
+        fetch.side_effect = GatewayCatalogError("offline")
+        await runtime.start()
+        self.addAsyncCleanup(runtime.close)
+        user = SimpleNamespace(role="member")
+        app = FastAPI()
+        app.include_router(routes(runtime, lambda: user))
+        client = await self.enterAsyncContext(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ))
+        self.assertEqual((await client.get("/api/models")).status_code, 503)
+        self.assertEqual(settings.models, [])
+
+        concurrent = asyncio.Barrier(2)
+
+        async def restored():
+            await concurrent.wait()
+            return ("proxy/writer", "proxy/private", "undeclared")
+
+        fetch.side_effect = restored
+        with patch("taskonaut.runtime.inference_models", wraps=inference_models) as register:
+            async with asyncio.timeout(5):
+                responses = await asyncio.gather(client.get("/api/models"), client.get("/api/models"))
+            for response in responses:
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual([item["alias"] for item in response.json()], ["writer"])
+            register.assert_called_once_with(settings)
+        self.assertEqual(set(runtime.models), {"writer", "private"})
+        self.assertIs(runtime.agent.admitted_models["writer"], runtime.models["writer"])
+
+        fetch.side_effect = None
+        fetch.return_value = ("proxy/private", "proxy/later")
+        self.assertEqual((await client.get("/api/models")).json(), [])
+        user.role = "admin"
+        self.assertEqual([item["alias"] for item in (await client.get("/api/models")).json()], ["private"])
+
     async def test_pinned_flash_efforts_and_tool_reasoning_reach_the_responses_wire(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

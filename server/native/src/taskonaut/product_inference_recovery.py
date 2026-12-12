@@ -403,39 +403,23 @@ class ProductInferenceRecovery:
             return True
 
     async def _lookup(self, client: httpx.AsyncClient, row: ProductInferenceRequest) -> object:
-        from app.spend_recovery import MAX_RECEIPT_BYTES, REQUEST_TIMEOUT, ReceiptError
+        from app.spend_recovery import ReceiptError, lookup_receipt
 
         settings = self.service.settings
-        base, key = settings.litellm_api_base.rstrip("/").removesuffix("/v1"), settings.litellm_api_key
-        created = datetime.fromisoformat(row.created_at)
-        async with asyncio.timeout(REQUEST_TIMEOUT):
-            async with client.stream(
-                "GET", base + "/spend/logs/v2",
-                params={
-                    "request_id": row.id, "api_key": row.key_hash,
-                    "start_date": (created.astimezone(UTC) - timedelta(days=1)).strftime("%Y-%m-%d 00:00:00"),
-                    "end_date": (datetime.now(UTC) + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00"),
-                    "page": 1, "page_size": 2,
-                },
-                headers={"Authorization": "Bearer " + key}, follow_redirects=False,
-            ) as response:
-                if response.status_code in {401, 403}:
-                    raise ReceiptError("receipt_access_denied")
-                if response.status_code != 200:
-                    raise ReceiptError("gateway_unavailable")
-                data = bytearray()
-                async for chunk in response.aiter_bytes():
-                    if len(data) + len(chunk) > MAX_RECEIPT_BYTES:
-                        raise ReceiptError("oversized_receipt")
-                    data.extend(chunk)
-        if not self.matches(row) or self.service.settings.litellm_api_key != key:
+        base, key = settings.litellm_spend_recovery_base, settings.litellm_api_key
+        value = await lookup_receipt(
+            client, base, key, request_id=row.id, key_hash=row.key_hash, created_at=row.created_at,
+        )
+        current = self.service.settings
+        if not self.matches(row) or (current.litellm_spend_recovery_base, current.litellm_api_key) != (base, key):
             raise ReceiptError("scope_mismatch")
-        return json.loads(data, parse_float=Decimal)
+        return value
 
     async def process(self, client: httpx.AsyncClient, row: ProductInferenceRequest) -> None:
-        from app.spend_recovery import ReceiptError, receipt
+        from app.spend_recovery import ReceiptError, receipt, receipt_recovery_configured
 
-        if row.cost_usd is not None or row.status == "not_dispatched" or not self.matches(row):
+        if (row.cost_usd is not None or row.status == "not_dispatched" or not self.matches(row)
+                or not receipt_recovery_configured(self.service.settings)):
             return
         async with self.service.database.sessions() as db:
             if row.id in await self.carried_ids(db):
@@ -446,8 +430,7 @@ class ProductInferenceRecovery:
             })
             if money(cost) is None:
                 raise ReceiptError("invalid_receipt")
-            # Reuse the exact legacy receipt validator, including rejection of
-            # unverified log zero and ambiguous/conflicting request identifiers.
+            # The shared validator rejects ambiguous receipts and unverified zero cost.
             await self.settle(row, identifier, cost)
         except asyncio.CancelledError:
             raise
@@ -461,7 +444,7 @@ class ProductInferenceRecovery:
             await self.defer(row, "invalid_receipt")
 
     async def poll(self, client: httpx.AsyncClient | None = None) -> int:
-        from app.spend_recovery import BATCH_SIZE, REQUEST_TIMEOUT
+        from app.spend_recovery import BATCH_SIZE, receipt_recovery_configured, spend_receipt_client
 
         from .financial_carry import protected_financial_state
 
@@ -471,9 +454,11 @@ class ProductInferenceRecovery:
             return 0
         orphaned = await self.recover_orphans()
         stale = await self.finalize_stale_dispatch()
-        if not self.service.settings.litellm_spend_recovery_enabled:
+        if not receipt_recovery_configured(self.service.settings):
             return orphaned + stale
         gateway, key_hash = self.service.scope()
+        if not gateway or not key_hash:
+            return orphaned + stale
         async with self.service.database.sessions() as db:
             carried = await self.carried_ids(db)
             rows = list((await db.scalars(select(ProductInferenceRequest).where(
@@ -494,7 +479,7 @@ class ProductInferenceRecovery:
                 ),
             ).order_by(ProductInferenceRequest.next_attempt_at, ProductInferenceRequest.id).limit(BATCH_SIZE))).all())
         if client is None:
-            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, limits=httpx.Limits(max_connections=1)) as owned:
+            async with spend_receipt_client() as owned:
                 for row in rows:
                     await self.process(owned, row)
         else:

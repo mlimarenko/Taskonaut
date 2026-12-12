@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react"
 import { Globe, LockKeyhole } from "lucide-react"
-import { Button } from "@piping-space/ui"
+import { Button, useFocusVisibility } from "@/components/ui"
 import { SkillComposer } from "./skill-composer"
 import { Composer, ComposerSubmit } from "./composer"
 import { useDocumentTitle } from "./brand"
@@ -27,6 +27,7 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
 }) {
   const { t } = useI18n()
   const heading = useRef<HTMLHeadingElement>(null)
+  const viewport = useFocusVisibility()
   const initialDraft = useRef<HomeDraft | null>(null)
   if (initialDraft.current === null) {
     initialDraft.current = readHomeDraft(homeSessionStorage(), userId) ?? emptyHomeDraft()
@@ -165,7 +166,8 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
     finally { submitting.current = false; if (mounted.current) setBusy(false) }
   }
 
-  return <section className="home file-drop-zone" {...fileDrop.handlers}>
+  return <section className="home file-drop-zone" {...fileDrop.handlers}
+    ref={viewport.setContainer} onFocus={viewport.handleFocus} onBlur={viewport.handleBlur} onScroll={viewport.handleScroll}>
     {fileDrop.dragging && <FileDropOverlay />}
     <div className="home-content">
       <header className="home-header">

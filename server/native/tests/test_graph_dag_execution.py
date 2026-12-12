@@ -26,6 +26,7 @@ from pydantic_ai.usage import RunUsage
 from sqlalchemy import func, select
 
 from taskonaut.agent import Authority, make_agent
+from taskonaut.agent_graph_artifacts import receipt_identity
 from taskonaut.agent_graph_contracts import (
     AgentEdge,
     AgentGraphDefinition,
@@ -452,6 +453,21 @@ class ForkJoinExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         join_wave = await self.graphs.frontier("ready", self.objects)
         self.assertEqual((join_wave.ready_visits, join_wave.status), ((4,), "active"))
+        joining = await self.database.prepare("ready", root_visit=4)
+        async with self.database.sessions() as db:
+            page = await self.graphs.steps(db, "ready", after=3)
+            self.assertEqual(page.steps[0].handoffs, {"brief": 1, "scope": 2, "issues": 3})
+            # Lose one creation receipt after registration but before the join receives its inputs.
+            receipt = await db.scalar(select(Event).where(
+                Event.identity == receipt_identity("ready", 2, left_file["id"]),
+            ))
+            await db.delete(receipt)
+            await db.flush()
+            with self.assertRaisesRegex(PermissionError, "creation receipt"):
+                await self.graphs.resolve_node_inputs(db, joining.scope, joining.graph_node, {}, fork_join_graph())
+            unavailable = await self.graphs.steps(db, "ready", after=3)
+            self.assertEqual(unavailable.steps[0].handoffs, {"brief": None, "scope": None, "issues": None})
+            await db.rollback()
         join = await self.prepare("ready", 4)
         self.assertEqual((join.scope.graph.node_id, join.scope.graph.visit), ("join", 4))
         self.assertIn("entry brief value", join.prompt)

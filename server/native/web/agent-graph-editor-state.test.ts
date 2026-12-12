@@ -1,13 +1,14 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
-  copyGraphDraft, describeNodeRemoval, nodeRemovalBlock, rebaseGraph, removeGraphNode, removeGraphNodeWithSnapshot,
-  resolveValidationDisplay, templateDraft, undoNodeRemoval, parsePortableDocument, portableImportBody,
+  copyGraphDraft, describeNodeRemoval, nodeRemovalBlock, rebaseGraph, removeGraphNode, replayGraphEdit,
+  resolveValidationDisplay, templateDraft, parsePortableDocument, portableImportBody,
   uneditableNumberPaths, externalEventWaitDraft, externalEventWaitIssues, incomingTransitions, outcomeHintKey,
   blankWaitReasonNodeId, waitReasonFieldId,
-  type ValidationRecord,
+  type GraphEdit, type ValidationRecord,
 } from "./agent-graph-editor-state.ts"
 import { createGraphNode } from "./agent-graph-fields-model.ts"
+import { duplicateGraphNode } from "./agent-graph-templates.ts"
 import { ApiError, send, validationIssues } from "./api.ts"
 import type { AgentGraphDefinitionOutput } from "./generated/api"
 
@@ -38,14 +39,62 @@ test("rebase keeps authored fields and independent server edits without mutating
   assert.deepEqual(remote.nodes[0].inputs, {})
 })
 
+test("rebase combines independent limits of the graph and the same step", () => {
+  const base = graph(), local = structuredClone(base), remote = structuredClone(base)
+  local.limits.tool_calls = 128
+  remote.limits.output_bytes = 32 * 1024 * 1024
+  local.nodes[0].limits.deadline_seconds = 50
+  remote.nodes[0].limits.visits = 2
+  const result = rebaseGraph(base, local, remote)
+  assert.deepEqual(result.conflicts, [])
+  assert.deepEqual(result.definition.limits, { ...remote.limits, tool_calls: 128 })
+  assert.deepEqual(result.definition.nodes[0].limits, { ...remote.nodes[0].limits, deadline_seconds: 50 })
+})
+
+test("rebase reports only the conflicting limit and preserves independently edited siblings", () => {
+  const base = graph(), local = structuredClone(base), remote = structuredClone(base)
+  local.limits.model_steps = remote.limits.model_steps = 24
+  local.nodes[0].limits.visits = 3
+  remote.nodes[0].limits.visits = 2
+  local.nodes[0].limits.deadline_seconds = 50
+  remote.nodes[0].limits.inference_requests = 8
+  const result = rebaseGraph(base, local, remote)
+  assert.deepEqual(result.conflicts, [{ path: "nodes.agent.limits.visits", saved: 2, local: 3 }])
+  assert.equal(result.definition.limits.model_steps, 24)
+  assert.deepEqual(result.definition.nodes[0].limits, { ...remote.nodes[0].limits, visits: 3, deadline_seconds: 50 })
+})
+
 test("overlapping and remote-deleted nodes require an explicit conflict choice", () => {
   const base = graph(), local = structuredClone(base), remote = structuredClone(base)
   local.name = "Local"; remote.name = "Remote"
   local.nodes[0].label = "Edited"; remote.nodes = []
   const result = rebaseGraph(base, local, remote)
-  assert.deepEqual(result.conflicts, ["graph.name", "nodes.agent"])
+  assert.deepEqual(result.conflicts, [
+    { path: "graph.name", saved: "Remote", local: "Local" },
+    { path: "nodes.agent", saved: undefined, local: local.nodes[0] },
+  ])
   assert.equal(result.definition.nodes[0].label, "Edited")
   assert.equal(local.name, "Local")
+})
+
+test("rebase distinguishes deleted fields from populated saved values", () => {
+  const base = graph()
+  base.limits.output_bytes = 100
+  const local = structuredClone(base), remote = structuredClone(base)
+  delete local.limits.output_bytes
+  remote.limits.output_bytes = 200
+  const result = rebaseGraph(base, local, remote)
+  assert.deepEqual(result.conflicts, [{ path: "graph.limits.output_bytes", saved: 200, local: undefined }])
+  assert.equal(Object.hasOwn(result.definition.limits, "output_bytes"), false)
+})
+
+test("a conflicting step replacement exposes the two steps, not only their kinds", () => {
+  const base = graph(), local = structuredClone(base), remote = structuredClone(base)
+  local.nodes[0] = { ...createGraphNode("condition", "agent", ""), label: "Local check" }
+  remote.nodes[0] = { ...createGraphNode("condition", "agent", ""), label: "Saved check" }
+  const result = rebaseGraph(base, local, remote)
+  assert.deepEqual(result.conflicts, [{ path: "nodes.agent", saved: remote.nodes[0], local: local.nodes[0] }])
+  assert.deepEqual(result.definition.nodes, local.nodes)
 })
 
 test("a template is an independent editable definition with no publication identity", () => {
@@ -80,9 +129,11 @@ test("portable submission preserves original duplicate keys and compound fields 
   const raw = '{"digest":"abc","definition":{"id":"one","id":"two","future":{"x":[0,false,null]}}}'
   const document = parsePortableDocument(raw)
   assert.deepEqual(document.definition.future, { x: [0, false, null] })
-  assert.equal(portableImportBody(raw, 3), `{"expected_version":3,"document":${raw}}`)
+  assert.equal(portableImportBody(raw, { expected_version: 3 }), `{"expected_version":3,"document":${raw}}`)
+  assert.equal(portableImportBody(raw, { expected_version: 0, as_copy: true }),
+    `{"expected_version":0,"as_copy":true,"document":${raw}}`)
   assert.throws(() => parsePortableDocument("[]"))
-  assert.throws(() => portableImportBody(raw, -1))
+  assert.throws(() => portableImportBody(raw, { expected_version: -1 }))
 })
 
 test("an external-event wait draft keeps the event unpinned and reports the identity still missing", () => {
@@ -272,7 +323,8 @@ test("a step is not deleted while it carries the last external declaration", () 
   assertSaves(next)
 })
 
-test("node removal preview lists terminal conversions, dropped fan-out branches, references and entry change, and undo preserves other edits", () => {
+/** A draft where deleting "a" touches every declaration the removal can restore. */
+function removalDraft(): AgentGraphDefinitionOutput {
   const base = {
     ...fanOut(),
     entries: [
@@ -282,17 +334,33 @@ test("node removal preview lists terminal conversions, dropped fan-out branches,
     artifact_outputs: [
       { id: "a-file", node_id: "a", name: "Report", type: "file" },
       { id: "b-file", node_id: "b", name: "Summary", type: "file" },
+      { id: "start-file", node_id: "start", name: "Brief", type: "file" },
     ] as AgentGraphDefinitionOutput["artifact_outputs"],
     needs: [
       { node_id: "b", source_node_id: "a", artifact_ids: ["a-file"] },
+      { node_id: "b", source_node_id: "start", artifact_ids: ["start-file"] },
     ] as AgentGraphDefinitionOutput["needs"],
     result_contract: { version: 1, terminal_edges: ["a-end"], inputs: [], outputs: [], predicate: null, required_artifacts: [], evidence: [] } as AgentGraphDefinitionOutput["result_contract"],
   } as AgentGraphDefinitionOutput
   base.entry_node_id = "a"
   base.nodes = base.nodes.map(node => node.id === "b"
-    ? { ...node, inputs: { brief: { kind: "reference", node_id: "a", field: "file" } } } as AgentGraphDefinitionOutput["nodes"][number]
+    ? { ...node, inputs: {
+      brief: { kind: "reference", node_id: "a", field: "file" },
+      note: { kind: "literal", value: "Before deletion" },
+    } }
     : node)
+  return base
+}
 
+function removalEdit(before: AgentGraphDefinitionOutput, after: AgentGraphDefinitionOutput): GraphEdit {
+  return {
+    kind: "remove", label: before.nodes.find(node => node.id === "a")?.label ?? "a",
+    before, after, beforeSelection: "a", afterSelection: after.nodes[0].id,
+  }
+}
+
+test("node removal preview lists terminal conversions, dropped fan-out branches, references and entry change", () => {
+  const base = removalDraft()
   const impact = describeNodeRemoval(base, "a")
   assert.ok(impact)
   assert.equal(impact.nextEntryNode?.id, "start")
@@ -303,22 +371,169 @@ test("node removal preview lists terminal conversions, dropped fan-out branches,
   assert.deepEqual(impact.removedInputRefs, [{ nodeId: "b", nodeLabel: "b", inputName: "brief" }])
   assert.equal(impact.removedResultEdgesCount, 1)
   assert.equal(impact.clearsResultContract, true)
+})
 
-  // Delete node "a", then make an unrelated draft edit (rename the graph), then Undo.
-  const removed = removeGraphNodeWithSnapshot(base, "a")
-  assert.ok(removed)
-  const editedAfterDelete: AgentGraphDefinitionOutput = { ...removed.next, name: "Edited after delete" }
-  const undone = undoNodeRemoval(editedAfterDelete, removed.snapshot)
+test("replaying a removal restores the exact draft and repeats it exactly", () => {
+  const draft = removalDraft()
+  assert.ok(draft.result_contract)
+  for (const terminal_edges of [["a-end"], ["a-end", "b-end"]]) {
+    const before: AgentGraphDefinitionOutput = { ...draft, result_contract: { ...draft.result_contract, terminal_edges } }
+    const after = removeGraphNode(before, "a")
+    const edit = removalEdit(before, after)
+    const beforeJson = JSON.stringify(before), afterJson = JSON.stringify(after)
+    const undone = replayGraphEdit(after, edit, "undo")
+    const redone = replayGraphEdit(before, edit, "redo")
+    assert.ok(undone)
+    assert.ok(redone)
+    assertSaves(undone)
+    assertSaves(redone)
+    assert.equal(JSON.stringify(undone), beforeJson, "undo restores the authored draft, including its order")
+    assert.equal(JSON.stringify(redone), afterJson, "redo repeats the recorded deletion, including its order")
+    assert.equal(JSON.stringify(after), afterJson, "undo does not mutate the draft it reads")
+    assert.equal(JSON.stringify(before), beforeJson, "redo does not mutate the draft it reads")
+  }
+})
 
-  assert.equal(undone.name, "Edited after delete", "undo preserves unrelated unsaved draft edits")
-  assert.equal(undone.entry_node_id, "a", "entry node is restored")
+test("undo keeps later edits to the process and another block and restores the block in place", () => {
+  const before = removalDraft()
+  const after = removeGraphNode(before, "a")
+  const edit = removalEdit(before, after)
+  const renamed: AgentGraphDefinitionOutput = {
+    ...after,
+    name: "Renamed after delete",
+    nodes: after.nodes.map(node => node.id === "b" ? { ...node, label: "Renamed b" } : node),
+  }
+  const expected: AgentGraphDefinitionOutput = {
+    ...before,
+    name: renamed.name,
+    nodes: before.nodes.map(node => node.id === "b" ? { ...node, label: "Renamed b" } : node),
+  }
+  const undone = replayGraphEdit(renamed, edit, "undo")
+  assert.ok(undone)
+  assert.deepEqual(undone, expected)
   assert.deepEqual(undone.nodes.map(node => node.id), ["start", "a", "b"])
-  assert.ok(undone.edges.some(edge => edge.id === "start-a" && edge.target_node_id === "a"))
-  assert.ok(undone.edges.some(edge => edge.id === "a-end" && edge.target_node_id === null))
-  assert.ok(undone.artifact_outputs.some(output => output.id === "a-file"))
-  assert.ok(undone.needs.some(need => need.source_node_id === "a" && need.node_id === "b"))
-  assert.deepEqual(undone.nodes.find(node => node.id === "b")?.inputs, { brief: { kind: "reference", node_id: "a", field: "file" } })
-  assert.deepEqual(undone.result_contract?.terminal_edges, ["a-end"])
+  assertSaves(undone)
+
+  const redone = replayGraphEdit(undone, edit, "redo")
+  assert.ok(redone)
+  assert.equal(redone.name, renamed.name)
+  assert.equal(redone.nodes.find(node => node.id === "b")?.label, "Renamed b")
+  assert.deepEqual(redone.nodes.map(node => node.id), ["start", "b"])
+  assertSaves(redone)
+})
+
+test("replay returns null instead of overwriting a reused ID or an overlapping later edit", () => {
+  const before = removalDraft()
+  const after = removeGraphNode(before, "a")
+  const edit = removalEdit(before, after)
+  const removedNode = before.nodes.find(node => node.id === "a")
+
+  // The deleted ID came back as a new block.
+  const reused = { ...after, nodes: [...after.nodes, { ...createGraphNode("agent", "a", "test"), label: "New a" }] }
+  assert.equal(replayGraphEdit(reused, edit, "undo"), null)
+
+  // The removed block is already back, so the undo is not pending.
+  assert.ok(removedNode)
+  const restored = { ...after, nodes: [...after.nodes, structuredClone(removedNode)] }
+  assert.equal(replayGraphEdit(restored, edit, "undo"), null)
+
+  // The deletion is already applied, so the redo is not pending either.
+  assert.equal(replayGraphEdit(after, edit, "redo"), null)
+
+  // A later transition edit intersects the edges the undo would restore.
+  const rewired = { ...after, edges: [...after.edges, { id: "extra", source_node_id: "start", on_outcome: "done", target_node_id: "b" }] }
+  assert.equal(replayGraphEdit(rewired, edit, "undo"), null)
+
+  // A later entry-node change conflicts with the entry the undo would restore.
+  assert.equal(replayGraphEdit({ ...after, entry_node_id: "b" }, edit, "undo"), null)
+
+  // A later edit to the same references overlaps the bindings the undo would restore.
+  const editedInputs: AgentGraphDefinitionOutput = {
+    ...after,
+    nodes: after.nodes.map(node => node.id === "b"
+      ? { ...node, inputs: { note: { kind: "literal", value: "Later edit" } } } as AgentGraphDefinitionOutput["nodes"][number]
+      : node),
+  }
+  assert.equal(replayGraphEdit(editedInputs, edit, "undo"), null)
+})
+
+test("consecutive removals undo and redo one step at a time", () => {
+  const first = fanOut()
+  const afterFirst = removeGraphNode(first, "a")
+  const second = removeGraphNode(afterFirst, "b")
+  const edits: GraphEdit[] = [
+    { kind: "remove", label: "a", before: first, after: afterFirst, beforeSelection: "a", afterSelection: "start" },
+    { kind: "remove", label: "b", before: afterFirst, after: second, beforeSelection: "b", afterSelection: "start" },
+  ]
+  assert.deepEqual(replayGraphEdit(second, edits[1], "undo"), afterFirst)
+  assert.deepEqual(replayGraphEdit(afterFirst, edits[0], "undo"), first)
+  assert.deepEqual(replayGraphEdit(first, edits[0], "redo"), afterFirst)
+  assert.deepEqual(replayGraphEdit(afterFirst, edits[1], "redo"), second)
+})
+
+test("replay refuses a merge that would leave a dangling reference", () => {
+  const before = removalDraft()
+  const after = removeGraphNode(before, "a")
+  const edit = removalEdit(before, after)
+  const dangling: AgentGraphDefinitionOutput = {
+    ...after,
+    nodes: after.nodes.map(node => node.id === "start"
+      ? { ...node, inputs: { ghost: { kind: "reference", node_id: "ghost", field: "file" } } } as AgentGraphDefinitionOutput["nodes"][number]
+      : node),
+  }
+  assert.equal(replayGraphEdit(dangling, edit, "undo"), null)
+})
+
+test("replaying a duplicate removes the inserted block and repeats it in authored order", () => {
+  const before = fanOut()
+  const duplicated = duplicateGraphNode(before, "a", () => "start-copy", "copy")
+  assert.ok(duplicated)
+  const after = duplicated.next
+  assertSaves(after)
+  const edit: GraphEdit = {
+    kind: "duplicate",
+    label: after.nodes.find(node => node.id === duplicated.duplicatedId)?.label ?? duplicated.duplicatedId,
+    before, after, beforeSelection: "a", afterSelection: duplicated.duplicatedId,
+  }
+  assert.deepEqual(replayGraphEdit(after, edit, "undo"), before)
+  assert.deepEqual(replayGraphEdit(before, edit, "redo"), after)
+
+  const renamed: AgentGraphDefinitionOutput = {
+    ...after,
+    nodes: after.nodes.map(node => node.id === "b" ? { ...node, label: "Renamed b" } : node),
+  }
+  const undone = replayGraphEdit(renamed, edit, "undo")
+  assert.ok(undone)
+  assert.deepEqual(undone.nodes.map(node => node.id), ["start", "a", "b"])
+  assert.equal(undone.nodes.find(node => node.id === "b")?.label, "Renamed b")
+  assertSaves(undone)
+})
+
+test("undoing the first link can restore an unconfigured outcome without dropping a later rename", () => {
+  const before = { ...graph(), edges: [] }
+  const after = graph()
+  const edit: GraphEdit = { kind: "connect", label: "done", before, after, beforeSelection: "agent", afterSelection: "agent" }
+  assert.deepEqual(replayGraphEdit({ ...after, name: "Renamed" }, edit, "undo"), { ...before, name: "Renamed" })
+})
+
+test("replaying a transition change rewires one edge without touching the rest of the draft", () => {
+  const before: AgentGraphDefinitionOutput = {
+    ...graph(), entry_node_id: "start",
+    nodes: [createGraphNode("agent", "start", "test"), createGraphNode("agent", "b", "test")],
+    edges: [
+      { id: "start-b", source_node_id: "start", on_outcome: "done", target_node_id: "b" },
+      { id: "b-end", source_node_id: "b", on_outcome: "done", target_node_id: null },
+    ],
+  }
+  assertSaves(before)
+  const after = { ...before, edges: [{ ...before.edges[0], target_node_id: null }, before.edges[1]] }
+  assertSaves(after)
+  const edit: GraphEdit = { kind: "connect", label: "start", before, after, beforeSelection: "start", afterSelection: "b" }
+  assert.deepEqual(replayGraphEdit(after, edit, "undo"), before)
+  assert.deepEqual(replayGraphEdit(before, edit, "redo"), after)
+
+  const rewired = { ...after, edges: [{ ...after.edges[0], on_outcome: "other" }, after.edges[1]] }
+  assert.equal(replayGraphEdit(rewired, edit, "undo"), null)
 })
 
 test("validation status clears active passed state on 200 -> 503 failure or edit-after-200 and recovers on 200 -> 503 -> 200", () => {

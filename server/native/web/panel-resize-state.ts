@@ -30,11 +30,14 @@ export function writePanelRatio(storage: RatioStorage | undefined, key: string |
   if (!storage || !key || !validChatRatio(ratio)) return false
   try { storage.setItem(key, JSON.stringify({ version: 1, chatRatio: ratio })); return true } catch { return false }
 }
+export function canSplitPanel(width: number, viewportWidth: number): boolean {
+  return viewportWidth > PANEL_COMPACT_BREAKPOINT && width >= MIN_CHAT_WIDTH + PANEL_DIVIDER_WIDTH + MIN_PANEL_WIDTH
+}
 /** Resolve a preferred ratio without changing it when the viewport forces a clamp. */
 export function panelLayout(width: number, preferred: number, viewportWidth = Infinity): PanelLayout {
   const safeWidth = Number.isFinite(width) && width > 0 ? width : 0
   const available = Math.max(0, safeWidth - PANEL_DIVIDER_WIDTH)
-  const split = viewportWidth > PANEL_COMPACT_BREAKPOINT && available >= MIN_CHAT_WIDTH + MIN_PANEL_WIDTH
+  const split = canSplitPanel(safeWidth, viewportWidth)
   if (!split) return { width: safeWidth, available, chat: safeWidth, panel: safeWidth, minRatio: 0, maxRatio: 1, split: false }
   const minRatio = MIN_CHAT_WIDTH / available, maxRatio = 1 - MIN_PANEL_WIDTH / available
   const ratio = validChatRatio(preferred) ? preferred : DEFAULT_CHAT_RATIO

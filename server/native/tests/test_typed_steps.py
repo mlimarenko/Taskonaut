@@ -485,8 +485,8 @@ class TypedExecutionHandoffTests(unittest.IsolatedAsyncioTestCase):
 
         async with self.sessions() as db:
             binding, _node = await self.graphs.binding(db, "turn")
-        scope = SimpleNamespace(turn_id="turn", graph=binding, model="test", acceptance_review_id=None,
-                                actor_id="actor", authority_id=None)
+        scope = SimpleNamespace(turn_id="turn", session_id="session", graph=binding, model="test",
+                                acceptance_review_id=None, actor_id="actor", authority_id=None)
         conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id="turn")).decode()
 
         # Missing required outputs raises PermissionError naming the node and fields.

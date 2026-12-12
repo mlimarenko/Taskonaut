@@ -9,10 +9,8 @@ Normal API/worker startup:
 The baseline is the current ORM inventory under one receipt identity. A new
 schema is created with ``Base.metadata.create_all`` plus the reviewed immutable
 triggers, the single receipt, and the untouched maintenance control row in the
-same transaction. A
-non-empty schema is never adopted: only the matching baseline receipt may be
-re-verified. This covers Taskonaut's application tables, not the SDK's
-independent lazy DDL.
+same transaction. Only an explicit offline upgrade can replace a verified v2
+receipt. The SDK owns its schema independently.
 """
 
 from __future__ import annotations
@@ -42,10 +40,8 @@ from sqlalchemy.schema import CreateIndex
 
 from .models import Base
 
-PRODUCT_SCHEMA_VERSION = "taskonaut-baseline-v2"
-# Retained only as the transition arm's predecessor comparison; a fresh schema
-# never carries this receipt.
-INFERENCE_BUDGET_SCHEMA_VERSION = "2026-11-03-inference-budget-v27"
+PRODUCT_SCHEMA_VERSION = "taskonaut-baseline-v3"
+MCP_UPGRADE_SOURCE = "taskonaut-baseline-v2"
 RECEIPTS = "taskonaut_schema_versions"
 DRAIN_STATE_TABLE = "taskonaut_product_drain_state"
 DRAIN_STATE_COLUMNS = (
@@ -174,6 +170,7 @@ def register_application_models() -> None:
         "agent_graph_models",
         "notification_models",
         "product_machine_models",
+        "product_mcp_models",
         "target_claim_models",
     ):
         import_module(f"{__package__}.{module}")
@@ -343,10 +340,10 @@ async def _verify(
     if receipt_required:
         if not await _has_table(connection, schema, RECEIPTS):
             raise ProductSchemaError("Native schema receipt is missing; run explicit provisioning first.")
-        receipt = (await connection.execute(text(
-            f'SELECT manifest FROM "{schema}"."{RECEIPTS}" WHERE version=:version'
-        ), {"version": version})).scalar_one_or_none()
-        if receipt != _manifest(metadata):
+        receipts = (await connection.execute(text(
+            f'SELECT version,manifest FROM "{schema}"."{RECEIPTS}" ORDER BY version'
+        ))).all()
+        if receipts != [(version, _manifest(metadata))]:
             raise ProductSchemaError("Native schema version/manifest differs; review a new baseline.")
     if not structure:
         return
@@ -465,6 +462,63 @@ async def verify_product_schema(
         await _verify(connection, schema, metadata, version=version)
 
 
+async def _lock_native_schema(connection: AsyncConnection, schema: str) -> None:
+    locked = await connection.scalar(text(
+        "SELECT pg_try_advisory_xact_lock(hashtext(:name))"
+    ), {"name": f"taskonaut-native-schema:{schema}"})
+    if locked is not True:
+        raise ProductSchemaError("Another native provisioning run owns this schema; wait for it to finish.")
+
+
+async def _lock_writer(connection: AsyncConnection, source_schema: str) -> None:
+    locked = await connection.scalar(text(
+        "SELECT pg_try_advisory_xact_lock(726941, CAST(CAST(:source AS regnamespace) AS oid)::int)"
+    ), {"source": source_schema})
+    if locked is not True:
+        raise ProductSchemaError("A product writer still owns the source schema; stop it before provisioning.")
+
+
+async def upgrade_mcp_schema(
+    engine: AsyncEngine, *, schema: str, source_schema: str | None,
+    resuming: bool, record_intent: Callable[[], None],
+) -> None:
+    """Run only inside the stopped installation's maintenance fence."""
+    from .product_mcp_models import PersonalMcpToken
+
+    schema = _schema(schema)
+    if engine.dialect.name != "postgresql" or (source_schema is not None and _schema(source_schema) == schema):
+        raise ProductSchemaError("The offline upgrade requires a separate native PostgreSQL schema.")
+    target = application_metadata(schema)
+    token_table = target.tables[f"{schema}.{PersonalMcpToken.__tablename__}"]
+    async with engine.begin() as connection:
+        await connection.exec_driver_sql("SET LOCAL lock_timeout = '5s'")
+        await _lock_native_schema(connection, schema)
+        if source_schema is not None:
+            await _lock_writer(connection, source_schema)
+        if not await _has_table(connection, schema, RECEIPTS):
+            raise ProductSchemaError("The native upgrade requires the original baseline receipt.")
+        await connection.exec_driver_sql(f'LOCK TABLE "{schema}"."{RECEIPTS}" IN SHARE ROW EXCLUSIVE MODE')
+        if await _has_table(connection, schema, token_table.name):
+            if not resuming:
+                raise ProductSchemaError("The personal MCP table already exists before the upgrade.")
+            await _verify(connection, schema, target, version=PRODUCT_SCHEMA_VERSION)
+            return
+
+        source = application_metadata(schema)
+        source.remove(source.tables[token_table.key])
+        await connection.run_sync(lambda conn: reject_unmigrated_product_relations(conn, schema))
+        await _verify(connection, schema, source, version=MCP_UPGRADE_SOURCE)
+        if not resuming:
+            record_intent()
+        await connection.run_sync(token_table.create)
+        await connection.execute(text(
+            f'UPDATE "{schema}"."{RECEIPTS}" SET version=:version,manifest=:manifest '
+            "WHERE version=:old AND manifest=:original"
+        ), {"version": PRODUCT_SCHEMA_VERSION, "manifest": _manifest(target),
+            "old": MCP_UPGRADE_SOURCE, "original": _manifest(source)})
+        await _verify(connection, schema, target, version=PRODUCT_SCHEMA_VERSION)
+
+
 async def provision_product_schema(
     engine: AsyncEngine, *, schema: str, source_schema: str | None = None,
     version: str = PRODUCT_SCHEMA_VERSION,
@@ -480,21 +534,13 @@ async def provision_product_schema(
     metadata = application_metadata(schema, version=version)
     manifest = _manifest(metadata)
     async with engine.begin() as connection:
-        locked = await connection.scalar(text(
-            "SELECT pg_try_advisory_xact_lock(hashtext(:name))"
-        ), {"name": f"taskonaut-native-schema:{schema}"})
-        if locked is not True:
-            raise ProductSchemaError("Another native provisioning run owns this schema; wait for it to finish.")
+        await _lock_native_schema(connection, schema)
         if source_schema is not None:
             source_exists = await connection.scalar(text(
                 "SELECT to_regnamespace(:source) IS NOT NULL"
             ), {"source": source_schema})
             if source_exists:
-                write_lock = await connection.scalar(text(
-                    "SELECT pg_try_advisory_xact_lock(726941, CAST(CAST(:source AS regnamespace) AS oid)::int)"
-                ), {"source": source_schema})
-                if write_lock is not True:
-                    raise ProductSchemaError("A product writer still owns the source schema; stop it before provisioning.")
+                await _lock_writer(connection, source_schema)
         await connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
         relation_count = await connection.scalar(text(
             "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
@@ -541,11 +587,7 @@ async def seed_maintenance_bootstrap(
         raise ProductSchemaError("Existing-product application schema requires PostgreSQL.")
     metadata = application_metadata(schema)
     async with engine.begin() as connection:
-        locked = await connection.scalar(text(
-            "SELECT pg_try_advisory_xact_lock(hashtext(:name))"
-        ), {"name": f"taskonaut-native-schema:{schema}"})
-        if locked is not True:
-            raise ProductSchemaError("Another native provisioning run owns this schema; wait for it to finish.")
+        await _lock_native_schema(connection, schema)
         await _verify(connection, schema, metadata, version=PRODUCT_SCHEMA_VERSION)
         outcome = await _seed_drain_bootstrap(connection, schema, metadata)
         await ready(connection)

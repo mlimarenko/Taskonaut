@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useState } from "react"
 import { ChevronDown, ChevronRight } from "lucide-react"
-import { Button, TableCell, TableRow } from "@piping-space/ui"
+import { Button, TableCell, TableRow } from "@/components/ui"
 import { getSettingsPerformanceProcesses } from "./generated/api"
 import type { PerformanceProcess, PerformanceProcessCost, PerformanceProcessStep, PerformanceProcesses } from "./generated/api"
 import type { AnalyticsFilters } from "./analytics-url"
 import type { AnalyticsRange } from "./analytics-dates"
-import { ReportTable } from "./analytics-shared"
+import { ReportPager, ReportTable } from "./analytics-shared"
 import { dollars, elapsed, spendCount } from "./analytics-format"
 import { ProductStatus } from "./product-list"
 import type { ProductStatusTone } from "./product-list-status"
@@ -255,7 +255,7 @@ export function ProcessExplorer({ range, filters, revision }: {
       <Button variant="outline" onClick={() => void load(new AbortController().signal)}>{t("usage.processRetry")}</Button>
     </div> : state.loading && !data ? <div className="process-explorer-loading" role="status" aria-busy="true">
       <span className="process-loading-line" /><span className="process-loading-line" /><span className="process-loading-line" />
-    </div> : data && !data.processes.length ? <div className="ns-empty" role="status">
+    </div> : data && !data.processes.length && !data.offset ? <div className="ns-empty" role="status">
       <h3>{t("usage.processNoRuns")}</h3><p>{t("usage.processNoRunsHint")}</p>
     </div> : <>
       <div className="process-explorer-layout">
@@ -266,11 +266,9 @@ export function ProcessExplorer({ range, filters, revision }: {
         </ol>
         {selectedProcess ? <RunDetail key={`${key}:${selectedProcess.turn_id}`} process={selectedProcess} /> : null}
       </div>
-      {total > PAGE_SIZE && <div className="process-explorer-pagination">
-        <Button variant="outline" size="sm" disabled={offset === 0 || state.loading} onClick={() => setOffset(value => Math.max(0, value - PAGE_SIZE))}>{t("usage.processPrevious")}</Button>
-        <span>{t("usage.processShown", { shown: data!.processes.length, total })}</span>
-        <Button variant="outline" size="sm" disabled={offset + PAGE_SIZE >= total || state.loading} onClick={() => setOffset(value => value + PAGE_SIZE)}>{t("usage.processNext")}</Button>
-      </div>}
+      {data && (total > data.limit || data.offset > 0) && <ReportPager label="usage.processPage"
+        offset={data.offset} limit={data.limit} total={total} shown={data.processes.length}
+        onOffset={setOffset} loading={state.loading || offset !== data.offset} />}
     </>}
   </section>
 }

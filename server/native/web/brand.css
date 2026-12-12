@@ -42,23 +42,7 @@
 .sidebar-brand-row { display: flex; align-items: center; gap: 4px; min-height: 36px; }
 .sidebar-brand-row > .brand-link { flex: 1; }
 
-/* Compact summary link in General settings */
-.brand-preview-control { display: inline-flex; gap: 4px; align-items: center; min-width: 0; }
-.brand-preview-trigger {
-  display: inline-flex;
-  flex: none;
-  gap: 8px;
-  align-items: center;
-  min-height: 34px;
-  padding: 0 12px;
-  font-size: 13px;
-  font-weight: 500;
-}
-.brand-preview-reset { flex: none; width: 32px; height: 32px; min-height: 32px; padding: 0; color: var(--ui-muted); }
-.brand-preview-reset:hover,
-.brand-preview-reset:focus-visible { color: var(--ui-foreground); background: var(--ui-secondary); }
 .brand-preview-swatch { width: 12px; height: 12px; flex: none; border-radius: 50%; background: var(--ui-primary); box-shadow: 0 0 0 1px var(--ui-border); }
-.brand-preview-trigger-label { white-space: nowrap; }
 
 /* ── Dedicated White Label / Appearance studio (#settings/appearance) ────── */
 
@@ -79,11 +63,7 @@
   display: grid;
   gap: 14px;
   align-content: start;
-  min-width: 0;
   padding: 18px 20px;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--ui-radius-surface);
-  background: var(--ui-background);
 }
 
 .wl-card-head {
@@ -574,8 +554,6 @@
 }
 
 @media (max-width: 600px) {
-  .brand-preview-trigger { min-height: 44px; }
-  .brand-preview-reset { width: 44px; height: 44px; min-height: 44px; }
   .wl-card { padding: 14px; }
   .wl-identity-fields { grid-template-columns: minmax(0, 1fr); }
   .wl-presets-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -585,5 +563,5 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .brand-preview-trigger, .wl-preset-card { transition: none; }
+  .wl-preset-card { transition: none; }
 }

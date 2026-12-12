@@ -12,7 +12,7 @@
 .agent-graph-wiring-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; font-size: 13px; font-weight: 550; line-height: 1.45; }
 .agent-graph-wiring-name strong { font-weight: 600; overflow-wrap: anywhere; }
 .agent-graph-wiring-name small { color: var(--ui-muted); font-size: 12px; font-weight: 400; }
-.agent-graph-wiring-name code { padding: 0; color: var(--ui-muted); font-family: var(--ui-font-mono); font-size: 11px; }
+.agent-graph-wiring-name code { min-width: 0; padding: 0; color: var(--ui-muted); font-family: var(--ui-font-mono); font-size: var(--ui-text-meta); overflow-wrap: anywhere; }
 .agent-graph-wiring-meta { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .agent-graph-wiring-empty { margin: 10px 0 2px; color: var(--ui-muted); font-size: 12px; line-height: 1.5; }
 .agent-graph-wiring-edit { flex: none; color: var(--ui-muted); }
@@ -55,7 +55,7 @@
 .agent-graph-wiring-actions .agent-graph-wiring-danger { margin-inline-start: auto; }
 .agent-graph-wiring-confirm { display: grid; gap: 8px; padding-block-start: 10px; border-top: 1px solid var(--ui-border); }
 .agent-graph-wiring-confirm p { margin: 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
-.agent-graph-wiring-dialog { max-width: min(540px, calc(100vw - 24px)); }
+.agent-graph-wiring-dialog { max-width: min(540px, calc(100vw - 24px)); overflow-wrap: anywhere; }
 
 .agent-graph-incoming-record { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 4px; min-height: 28px; padding: 2px 6px; color: var(--ui-muted); font-size: 12px; overflow-wrap: anywhere; }
 

@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 from app.connector_errors import ConnectorError
-from app.piping_mcp import MCP_OPERATION, PipingMCPArgs
+from app.mcp_tools import MCPToolArgs
+from app.piping_mcp import MCP_OPERATION
 from cryptography.fernet import Fernet
 
 from taskonaut.connector_effects import (
@@ -110,12 +111,12 @@ class RetiredPipingLaunchHoldTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.db, "authorize_scope", AsyncMock()):
             await EffectReceipts(self.db).reserve(scope, "effect", name, wire, connector=binding)
 
-        dispatched = PipingMCPArgs.model_validate(request).model_dump(exclude_unset=True)
+        dispatched = MCPToolArgs.model_validate(request).model_dump(exclude_unset=True)
         effect = ConnectorEffect(self.db, "effect", binding, name, dispatched, AsyncMock())
         state, evidence = await effect.retained_state()
         self.assertEqual((state, evidence.phase), ("pending", "reserved"))
         self.assertEqual(
-            PipingMCPArgs.model_validate(wire).model_dump(exclude_unset=True, mode="json"), dispatched,
+            MCPToolArgs.model_validate(wire).model_dump(exclude_unset=True, mode="json"), dispatched,
         )
 
     async def test_unknown_launch_hold_blocks_tools_call_only(self):

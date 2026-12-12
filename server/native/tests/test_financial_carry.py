@@ -457,7 +457,9 @@ class PostgresCarryTests(unittest.IsolatedAsyncioTestCase):
                 installation_root=Path(self.environment["DATA_DIR"]),
                 data_dir=Path(self.environment["DATA_DIR"]),
             )),
-            settings=SimpleNamespace(litellm_spend_recovery_enabled=True), scope=lambda: ("gateway", "k" * 64),
+            settings=SimpleNamespace(litellm_spend_recovery_enabled=True,
+                                     litellm_spend_recovery_base="https://receipts.example.test"),
+            scope=lambda: ("gateway", "k" * 64),
         ))
 
     async def test_mixed_ledger_keeps_only_the_carried_subset_historical(self):

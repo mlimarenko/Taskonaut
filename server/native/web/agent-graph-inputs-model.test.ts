@@ -14,7 +14,7 @@ import { setLocale } from "./i18n.ts"
 const slack: ConnectionView = {
   id: "0b3f1c52-6f1d-4f0a-9d4e-2a1a7c5e8d90", instance_id: "slack", name: "Slack #ops", kind: "slack",
   owner_id: "owner", shared: true, read_only: false, enabled: true, revision: 1, source: "product",
-  policy: {} as unknown as ConnectionPolicyView, available_operations: [], supports_youtrack_issue_scope: false,
+  policy: {} as unknown as ConnectionPolicyView, available_operations: [], agent_operations: [], mcp_operation: null, supports_youtrack_issue_scope: false,
 }
 const choices = { slack: [["message.posted", "New message"], ["reaction.added", "Reaction added"]] as [string, string][] }
 

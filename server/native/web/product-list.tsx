@@ -1,7 +1,9 @@
-import React from "react"
-import { AlertTriangle, Ban, CircleCheck, CircleHelp, LoaderCircle, OctagonAlert, type LucideIcon } from "lucide-react"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow } from "@piping-space/ui"
+import React, { useEffect, useId, useRef, useState } from "react"
+import { AlertTriangle, Ban, CircleCheck, CircleHelp, LoaderCircle, OctagonAlert, Search, X, type LucideIcon } from "lucide-react"
+import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow, TextField } from "@/components/ui"
 import { formatNumber, useI18n } from "./i18n"
+import { useLoadMoreFocus } from "./use-load-more-focus"
+import { remoteListSearchLimit, remoteListSearchTooLong } from "./product-list-search"
 import type { ProductStatusTone, ProductStatusValue } from "./product-list-status"
 import "./product-list.css"
 
@@ -31,9 +33,10 @@ export function ProductList({ label, children }: { label: string; children: Reac
   return <div className="ns-records" role="list" aria-label={label}>{children}</div>
 }
 
-export function ProductListRow({ icon: Icon, title, href, status, tags, meta, actions, children }: {
+export function ProductListRow({ icon: Icon, title, level = 2, href, status, tags, meta, actions, children }: {
   icon?: LucideIcon
   title: string
+  level?: 2 | 3
   href?: string
   status?: ProductStatusValue
   tags?: React.ReactNode
@@ -41,11 +44,12 @@ export function ProductListRow({ icon: Icon, title, href, status, tags, meta, ac
   actions?: React.ReactNode
   children?: React.ReactNode
 }) {
+  const Heading = level === 3 ? "h3" : "h2"
   return <article className="ns-record" role="listitem">
     {Icon && <Icon className="ns-record-icon" aria-hidden="true" />}
     <div className="ns-record-copy">
       <div className="ns-record-title">
-        <h2>{href ? <a className="ns-record-link" href={href}>{title}</a> : title}</h2>
+        <Heading>{href ? <a className="ns-record-link" href={href}>{title}</a> : title}</Heading>
         {status && <ProductStatus value={status} />}
         {tags}
       </div>
@@ -74,11 +78,108 @@ export function ProductListEmpty({ kind, title, description, action, level = 2 }
   </div>
 }
 
+export function useListSearch() {
+  const [value, setValue] = useState("")
+  const input = useRef<HTMLInputElement>(null)
+  function clear() {
+    setValue("")
+    input.current?.focus()
+  }
+  return { value, setValue, input, clear }
+}
+
+type RemoteListSearchQuery = { kind: "ready"; term: string } | { kind: "pending" | "blocked" }
+export type ListSearch = ReturnType<typeof useListSearch> & { query?: RemoteListSearchQuery }
+
+export function useRemoteListSearch() {
+  const search = useListSearch()
+  const [settled, setSettled] = useState("")
+  const term = search.value.trim()
+  const tooLong = remoteListSearchTooLong(term)
+  useEffect(() => {
+    if (tooLong || term === settled) return
+    if (!term) { setSettled(""); return }
+    const timer = setTimeout(() => setSettled(term), 200)
+    return () => clearTimeout(timer)
+  }, [term, settled, tooLong])
+  // Returning to the previous word during debounce must restart its canceled request.
+  const query: RemoteListSearchQuery = tooLong
+    ? { kind: "blocked" }
+    : term === settled
+      ? { kind: "ready", term }
+      : { kind: "pending" }
+  return {
+    ...search, query,
+    clear() { search.clear(); setSettled("") },
+    replace(value: string) {
+      search.setValue(value)
+      const next = value.trim()
+      if (!remoteListSearchTooLong(next)) setSettled(next)
+    },
+  }
+}
+
+export function ProductListSearch({ label, placeholder, search, inputProps }: {
+  label: string
+  placeholder: string
+  search: ListSearch
+  inputProps?: Pick<React.ComponentProps<"input">, "disabled" | "onKeyDown" | "autoComplete">
+}) {
+  const { t } = useI18n()
+  const hint = useId()
+  const limitHint = useId()
+  const blocked = search.query?.kind === "blocked"
+  return <div className="ns-search-field" data-invalid={blocked || undefined}>
+    <span id={hint} className="ns-search-hint">{placeholder}</span>
+    <div className="ns-search">
+      <Search size={16} aria-hidden="true" />
+      <TextField {...inputProps} ref={search.input} label={label} type="search" placeholder={placeholder}
+        aria-describedby={blocked ? `${hint} ${limitHint}` : hint} aria-invalid={blocked || undefined}
+        value={search.value} onChange={event => search.setValue(event.target.value)} />
+      {search.value && <Button type="button" variant="ghost" size="icon-sm" aria-label={t("settings.clearSearch")}
+        disabled={inputProps?.disabled} onClick={search.clear}><X aria-hidden="true" /></Button>}
+    </div>
+    {blocked && <p id={limitHint} className="ns-search-limit" role="status">
+      {t("settings.searchQueryTooLong", { limit: formatNumber(remoteListSearchLimit) })}
+    </p>}
+  </div>
+}
+
 /** Result count for a product list. Zero belongs to the empty state, never a second line. */
 export function ProductListCount({ shown, note }: { shown: number; note?: string }) {
   const { t } = useI18n()
   if (!shown) return null
   return <p className="ns-result-count">{t("automation.shown", { value: formatNumber(shown) })}{note ? ` · ${note}` : ""}</p>
+}
+
+export type ListActionRef = (id: string) => React.Ref<HTMLButtonElement> | undefined
+
+export function ProductListPages({ rows, hasMore, loading, loadingMore, error, label, loadingLabel, note, onMore, children }: {
+  rows: readonly { id: string }[]
+  hasMore: boolean
+  loading: boolean
+  loadingMore: boolean
+  error?: string
+  label: string
+  loadingLabel: string
+  note?: string
+  onMore: () => void
+  children: (actionRef: ListActionRef) => React.ReactNode
+}) {
+  const action = useRef<HTMLButtonElement>(null)
+  const { before: offset, buttonProps } = useLoadMoreFocus({
+    loading: loadingMore, disabled: loading, snapshot: () => rows.length, resolve: () => action.current, onMore,
+  })
+  // Both lists update duplicates in place. The first new row follows the previous visible count.
+  const next = offset === null ? undefined : rows[offset] ?? (hasMore ? undefined : rows.at(-1))
+  return <>
+    {children(id => id === next?.id ? action : undefined)}
+    {hasMore && <div className="ns-list-more">
+      {note && <p className="ns-muted" role="status">{note}</p>}
+      {error && <p className="ns-error" role="alert">{error}</p>}
+      <Button type="button" variant="outline" {...buttonProps}>{loadingMore ? loadingLabel : label}</Button>
+    </div>}
+  </>
 }
 
 /** One keyboard-focusable table region for product records and run history. */

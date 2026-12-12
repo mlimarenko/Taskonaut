@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react"
 import { Bot, Check, Circle, Crown, OctagonAlert } from "lucide-react"
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
 import type { SwarmView } from "./swarm"
 import type { SpaceGraph } from "./space-field"
 import { useI18n, t, formatDate } from "./i18n"
@@ -12,7 +12,7 @@ const publicKinds = new Set(["finding", "result", "lead", "completed"])
 
 export function statusLabel(status: string, deleted: boolean) {
   if (deleted) return t("swarm.deleted")
-  const labels: Record<string, string> = { running: t("swarm.working"), starting: t("swarm.starting"), saving: t("swarm.saving"), queued: t("swarm.queued"), idle: t("swarm.ready"), waiting: t("swarm.needsInput"), failed: t("swarm.failed"), stopped: t("swarm.stopped") }
+  const labels: Record<string, string> = { running: t("swarm.working"), starting: t("swarm.starting"), saving: t("swarm.saving"), queued: t("swarm.queued"), idle: t("swarm.ready"), waiting: t("swarm.needsInput"), failed: t("swarm.failed"), stopped: t("swarm.stopped"), completed: t("swarm.completed") }
   return labels[status] ?? status
 }
 export function postKindLabel(kind: string) {
@@ -25,7 +25,6 @@ export function SwarmSpace({ data, sessionId, visible, onConversation }: {
 }) {
   const { t } = useI18n()
   const canvas = useRef<HTMLCanvasElement>(null)
-  const region = useRef<HTMLDivElement>(null)
   const stage = useRef<HTMLDivElement>(null)
   const redraw = useRef<(() => void) | undefined>(undefined)
   const [bounds, setBounds] = useState({ width: 800, height: 600 })
@@ -50,14 +49,15 @@ export function SwarmSpace({ data, sessionId, visible, onConversation }: {
 
   useEffect(() => {
     const element = stage.current
-    if (!element || !region.current) return
+    const panel = element?.closest(".swarm-panel")
+    if (!element || !panel) return
     const measure = () => {
-      const next = { width: element.clientWidth, height: region.current?.clientHeight ?? 600 }
+      const next = { width: element.clientWidth, height: panel.clientHeight }
       setBounds(previous => previous.width === next.width && previous.height === next.height ? previous : next)
     }
     const observer = new ResizeObserver(measure)
     observer.observe(element)
-    observer.observe(region.current)
+    observer.observe(panel)
     measure()
     return () => observer.disconnect()
   }, [])
@@ -76,7 +76,7 @@ export function SwarmSpace({ data, sessionId, visible, onConversation }: {
     }
   }
 
-  return <div className="swarm-space" ref={region} role="region" aria-label={t("swarm.liveSpace")} data-compact={compact}>
+  return <div className="swarm-space" role="region" aria-label={t("swarm.liveSpace")} data-compact={compact}>
     <div className="swarm-space-mission">
       <p className="swarm-space-kicker">{t("swarm.oneGoalWorkers", { count: workers.length })}</p>
       <details className="swarm-space-goal"><summary aria-label={t("swarm.sharedGoal")}><span>{data.goal}</span></summary><p>{data.goal}</p></details>

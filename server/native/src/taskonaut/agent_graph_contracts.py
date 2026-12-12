@@ -15,6 +15,7 @@ import regex
 from app.automation_definitions import CONNECTION_ID, Timing
 from app.automation_sources import CONTEXT_KEYS, EventTrigger
 from app.context_contracts import ContextRequirements
+from app.mcp_tools import MAX_CATALOG_TOOLS, MAX_TOOL_NAME_LENGTH, MCP_OPERATIONS
 from pydantic import (
     MISSING,
     AfterValidator,
@@ -100,6 +101,18 @@ class ConnectorToolRef(AuthoredToolRef):
     kind: Literal["connector"] = "connector"
     operation: str = Field(min_length=1, max_length=150, pattern=r"^[a-z][a-z0-9_]+$")
     grant_id: str | None = Field(default=None, min_length=1, max_length=200, strict=True, exclude_if=lambda value: value is None)
+    mcp_tools: tuple[Annotated[str, Field(strict=True, min_length=1, max_length=MAX_TOOL_NAME_LENGTH)], ...] | MISSING = Field(
+        default=MISSING, min_length=1, max_length=MAX_CATALOG_TOOLS, exclude_if=lambda value: value is MISSING,
+    )
+
+    @model_validator(mode="after")
+    def validate_mcp_tools(self) -> Self:
+        if self.mcp_tools is not MISSING:
+            if self.operation not in MCP_OPERATIONS.values() or self.grant_id is None:
+                raise ValueError("MCP tools require an explicit connection.")
+            if len(set(self.mcp_tools)) != len(self.mcp_tools):
+                raise ValueError("MCP tool names must be unique.")
+        return self
 
 
 ToolRef = Annotated[BuiltinToolRef | ConnectorToolRef, Field(discriminator="kind")]
@@ -405,7 +418,7 @@ class AgentNode(BaseNode):
     selection: ModelSelection
     fallback_model: ModelAlias | None = Field(default=None, exclude_if=lambda value: value is None)
     instructions: str = Field(default="", max_length=32768)
-    tools: tuple[ToolRef, ...] = Field(default=(), max_length=128)
+    tools: tuple[ToolRef, ...] = Field(default=(), max_length=4096)
     # True admits every catalog operation of the caller's selected grants at
     # admission; False keeps the explicit ``tools`` subset. The field is
     # additive: a historical serialized graph without it keeps the explicit
@@ -433,6 +446,10 @@ class AgentNode(BaseNode):
             raise ValueError("Node tools must be unique.")
         connector_refs = [item for item in self.tools if isinstance(item, ConnectorToolRef)]
         for item in connector_refs:
+            # Only Piping has published whole-token references.
+            if (item.operation in MCP_OPERATIONS.values() and item.operation != MCP_OPERATIONS["piping"]
+                    and item.mcp_tools is MISSING):
+                raise ValueError("Choose the MCP tools for the connection.")
             if item.grant_id is None and sum(ref.operation == item.operation for ref in connector_refs) > 1:
                 raise ValueError("An unpinned connector operation cannot be combined with another binding.")
         if self.connector_tools_default and any(
@@ -2022,6 +2039,13 @@ class GraphPortable(GraphContract):
 class GraphImport(GraphContract):
     expected_version: int = Field(strict=True, ge=0, le=2_147_483_646)
     document: GraphPortable
+    as_copy: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def copy_must_create(self) -> Self:
+        if self.as_copy and self.expected_version != 0:
+            raise ValueError("Importing a copy requires expected_version zero.")
+        return self
 
 
 class GraphConfiguration(GraphContract):
@@ -2141,9 +2165,20 @@ class GraphRunLimit(GraphContract):
     state: Literal["available", "exhausted", "unavailable"]
 
 
+class GraphRunTurn(GraphContract):
+    """A turn in the requested conversation, not a delegated session."""
+
+    id: str
+    status: str
+    created_at: str
+    finished_at: str | None
+
+
 class GraphRunStatus(GraphContract):
     turn_id: str
     run_id: str
+    turns: tuple[GraphRunTurn, ...]
+    active_visits: tuple[int, ...]
     graph: GraphReference
     manifest_digest: str
     node_id: str
@@ -2317,7 +2352,12 @@ class GraphStep(GraphContract):
     response_models: tuple[str, ...] = ()
     reasoning_tokens: int | None = None
     plan: GraphStepPlan | None = None
-    started_at: str
+    # A child can be queued long before its first authorized worker pickup.
+    registered_at: str | None = None
+    started_at: str | None
+    # The recorded instant this visit's result was committed. Null means no
+    # reliable end was retained, never an estimate from a later visit or clock.
+    finished_at: str | None
     output_digest: str | None
     conversation_ref: str | None
     next_visit: int | None
@@ -2337,6 +2377,8 @@ class GraphStep(GraphContract):
     outcome: str | None = None
     summary: str | None = None
     output_data: dict[str, Any] | None = None
+    # graph_outputs key → producing visit. A missing receipt never supplies a value.
+    handoffs: dict[str, int | None] = Field(default_factory=dict)
     effect_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | MISSING = Field(
         default=MISSING, exclude_if=lambda value: value is MISSING,
         description="The requester's confirmed launch receipt, even if the visit output was not saved.",

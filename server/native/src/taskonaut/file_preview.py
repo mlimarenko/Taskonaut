@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict
 from .artifacts import MAX_ARTIFACT_BYTES
 from .images import MAX_UPLOAD_BYTES, image_type
 from .models import Artifact, Upload, User
+from .product_machine import MachineOutputDenied
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -214,7 +215,7 @@ class FilePreviewService:
         async with self.runtime.database.sessions() as db:
             await self.runtime.database.allowed_session(db, session_id, user)
             if not set(targets) <= await self.runtime.database.machine_readable(db, user, targets):
-                raise HTTPException(403, "The admitted execution authority no longer permits this output.")
+                raise MachineOutputDenied()
             row = await db.get(Artifact if kind == "artifact" else Upload, resource_id)
             if row is None:
                 raise HTTPException(404, "File not found in this session.")

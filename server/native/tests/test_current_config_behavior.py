@@ -6,6 +6,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+from pydantic import ValidationError
 from temporalio.exceptions import ApplicationError
 
 from app.broker_failure import exception_diagnostic
@@ -15,6 +16,17 @@ from app.storage_maintenance import MaintenanceError, source_database
 
 
 class CurrentConfigBehaviorTests(unittest.TestCase):
+    def test_receipt_origin_is_explicit_and_never_uses_an_insecure_external_host(self):
+        with patch.dict(os.environ, {}, clear=True):
+            ordinary = Settings(_env_file=None, litellm_api_base="https://generation.example.test/v1")
+            self.assertEqual(ordinary.litellm_spend_recovery_base, "")
+            private = Settings(_env_file=None, litellm_spend_recovery_base="http://litellm-admin.llm.svc:9444/")
+            self.assertEqual(private.litellm_spend_recovery_base, "http://litellm-admin.llm.svc:9444")
+            for value in ("http://gateway.example.test", "https://user:fixture@host.test", "https://host.test/v1",
+                          "https://host.test?x=1", "https://host.test/#fragment"):
+                with self.subTest(value=value), self.assertRaises(ValidationError):
+                    Settings(_env_file=None, litellm_spend_recovery_base=value)
+
     def test_trace_destinations_and_converted_selectors(self):
         with patch.dict(os.environ, {}, clear=True), tempfile.TemporaryDirectory() as directory:
             credentials = dict(langsmith_api_key='test-key', braintrust_api_key='test-key')

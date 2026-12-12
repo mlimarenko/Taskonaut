@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { AgentGraphDefinitionOutput } from "./generated/api"
-import { declaredTerminalMap, graphIdentifierPattern, graphToolRows, materializeConnectorTools, parseGraphInteger, setConnectorGrantTools, setConnectorToolsDefault, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model.ts"
+import type { AgentGraphDefinitionOutput, ConnectionView, ConnectorToolRefOutput } from "./generated/api"
+import { connectorInstances, declaredTerminalMap, graphIdentifierPattern, graphToolRows, parseGraphInteger, setConnectorSelection, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleConnectorRow, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model.ts"
 
 type Node = Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "agent" }>
 type Subflow = Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "subworkflow" }>
@@ -34,42 +34,46 @@ function subflow(overrides: Partial<Subflow> = {}): Subflow {
   }
 }
 
-test("the all-connector switch drops explicit connector refs", () => {
-  const next = setConnectorToolsDefault(node({ tools: [builtin, connectorA] }), true)
-  assert.equal(next.connector_tools_default, true)
-  assert.deepEqual(next.tools, [builtin])
-})
+function grant(id: string, kind: string, agent_operations: string[], instance_id = id, read_only = false): ConnectionView {
+  return { id, kind, instance_id, read_only, name: id, agent_operations, available_operations: agent_operations,
+    mcp_operation: agent_operations.find(name => name.endsWith("_mcp")) ?? null,
+    enabled: true, owner_id: "", shared: true, revision: 1, source: "product", supports_youtrack_issue_scope: false,
+    policy: { allowed_tools: null, excluded_tools: [], allowed_effects: null, browser_only: false, require_approval: false, product: null } }
+}
 
 test("leaving the all-connector switch keeps builtins and no stale connector refs", () => {
-  const next = setConnectorToolsDefault(node({ connector_tools_default: true, tools: [builtin] }), false)
+  const next = setConnectorSelection(node({ connector_tools_default: true, tools: [builtin] }), [], false)
   assert.equal(next.connector_tools_default, false)
   assert.deepEqual(next.tools, [builtin])
 })
 
-test("selecting an instance pins every one of its tools and keeps builtins", () => {
-  const next = setConnectorGrantTools(node({ tools: [builtin, connectorA] }), "grant-alpha", [connectorA, connectorB], true)
+test("selecting deferred tools preserves builtins and includes search once", () => {
+  const [instance] = connectorInstances([grant("grant-alpha", "gitlab", ["gitlab.read_file", "gitlab.list_issues"])], [], [], new Map())
+  const next = setConnectorSelection(node({ tools: [builtin, connectorA] }), instance.tools, true)
   assert.equal(next.connector_tools_default, false)
-  assert.deepEqual(next.tools.map(toolRefKey), [
+  assert.deepEqual(next.tools.map(toolRefKey).sort(), [
     "builtin:read_file",
-    "connector:gitlab.read_file:grant-alpha",
+    "builtin:search_tools",
     "connector:gitlab.list_issues:grant-alpha",
+    "connector:gitlab.read_file:grant-alpha",
   ])
+  assert.deepEqual(setConnectorSelection(next, instance.tools, true), next)
 })
 
 test("selecting an instance replaces an unpinned sibling of the same operation", () => {
-  const next = setConnectorGrantTools(node({ tools: [builtin, connectorA] }), "grant-alpha", [connectorA], true)
-  assert.deepEqual(next.tools.map(toolRefKey), ["builtin:read_file", "connector:gitlab.read_file:grant-alpha"])
+  const next = setConnectorSelection(node({ tools: [builtin, connectorA] }), [pinnedAlpha], true)
+  assert.deepEqual(next.tools.map(toolRefKey), ["builtin:read_file", "builtin:search_tools", "connector:gitlab.read_file:grant-alpha"])
 })
 
 test("clearing one instance leaves another pinned grant and builtins", () => {
-  const next = setConnectorGrantTools(node({ tools: [builtin, pinnedAlpha, pinnedBeta] }), "grant-alpha", [pinnedAlpha], false)
+  const next = setConnectorSelection(node({ tools: [builtin, pinnedAlpha, pinnedBeta] }), [pinnedAlpha], false)
   assert.deepEqual(next.tools.map(toolRefKey), ["builtin:read_file", "connector:gitlab.read_file:grant-beta"])
 })
 
 test("materializing default-all keeps builtins and deduplicates connected refs", () => {
-  const next = materializeConnectorTools(node({ connector_tools_default: true, tools: [builtin] }), [pinnedAlpha, pinnedAlpha, pinnedBeta])
+  const next = setConnectorSelection(node({ connector_tools_default: true, tools: [builtin] }), [pinnedAlpha, pinnedAlpha, pinnedBeta], true)
   assert.equal(next.connector_tools_default, false)
-  assert.deepEqual(next.tools.map(toolRefKey), ["builtin:read_file", "connector:gitlab.read_file:grant-alpha", "connector:gitlab.read_file:grant-beta"])
+  assert.deepEqual(next.tools.map(toolRefKey), ["builtin:read_file", "builtin:search_tools", "connector:gitlab.read_file:grant-alpha", "connector:gitlab.read_file:grant-beta"])
 })
 
 test("selecting a connector tool under default-all narrows to an explicit subset", () => {
@@ -100,8 +104,77 @@ test("an unavailable historical connector ref can still be removed", () => {
   assert.deepEqual(next.tools, [builtin])
 })
 
-const pinnedAlpha: Tool = { kind: "connector", operation: "gitlab.read_file", grant_id: "grant-alpha", required: false }
-const pinnedBeta: Tool = { kind: "connector", operation: "gitlab.read_file", grant_id: "grant-beta", required: false }
+const pinnedAlpha: ConnectorToolRefOutput = { kind: "connector", operation: "gitlab.read_file", grant_id: "grant-alpha", required: false }
+const pinnedBeta: ConnectorToolRefOutput = { kind: "connector", operation: "gitlab.read_file", grant_id: "grant-beta", required: false }
+
+test("the picker keeps distinct grants, merges the GitLab projection and preserves saved pins", () => {
+  const catalog = [
+    grant("write", "gitlab", ["gitlab_projects", "gitlab_create_commit"], "gitlab"),
+    grant("projection", "gitlab", ["gitlab_projects"], "gitlab", true),
+    grant("sonar", "sonarqube", ["sonarqube_project_status"], "sonar", true),
+    grant("docs", "ironrag", ["ironrag_search_documents", "ironrag_read_document", "ironrag_read_text_revision"]),
+    ...Array.from({ length: 10 }, (_, i) => grant(`p${i}`, "piping", ["piping_mcp"])),
+  ]
+  const saved: Tool = { kind: "connector", operation: "gitlab_projects", grant_id: "projection", required: true }
+  const instances = connectorInstances(catalog, [], [saved], new Map([["p0", null]]))
+  assert.equal(instances.length, 13)
+  assert.deepEqual(instances[0].rows.find(item => item.checked)?.ref, saved)
+  assert.equal(instances[0].tools.find(item => item.operation === "gitlab_create_commit")?.grant_id, "write")
+  assert.equal(instances[2].rows.length, 3)
+  assert.equal(instances[3].failed, true)
+  assert.equal(instances[3].tools.length, 0)
+  const gate = { kind: "evidence_gate", delivery: { grant_id: "write" } } as AgentGraphDefinitionOutput["nodes"][number]
+  assert.deepEqual(connectorInstances(catalog, [gate], [saved], new Map())[0].tools, [saved])
+})
+
+test("MCP selection round trips per grant, excludes later names and removes the last unchecked binding", () => {
+  const grants = ["one", "two"].map(id => grant(id, "piping", ["piping_mcp"]))
+  const catalogs = new Map(grants.map(({ id }) => [id, ["inventory.list", "jobs.run"]]))
+  const [first, second] = connectorInstances(grants, [], [], catalogs)
+  const all = setConnectorSelection(node(), [...first.tools, ...second.tools], true)
+  const partial = toggleConnectorRow(all, first.tools[0], "jobs.run", false)
+  const restored = JSON.parse(JSON.stringify(partial)) as Node
+  catalogs.set("one", ["inventory.list", "jobs.run", "later"])
+  const reopened = connectorInstances(grants, [], restored.tools, catalogs)
+  assert.deepEqual(reopened.map(item => item.rows.map(row => row.checked)), [[true, false, false], [true, true]])
+  const cleared = toggleConnectorRow(restored, reopened[0].tools[0], "inventory.list", false)
+  assert.deepEqual(cleared.tools, [builtin, ...second.tools])
+})
+
+test("bulk selection changes only listed names and leaves earlier whole-token grants alone", () => {
+  const grants = ["one", "two"].map(id => grant(id, "piping", ["piping_mcp"]))
+  const catalogs = new Map(grants.map(({ id }) => [id, ["new"]]))
+  const previous = node({ tools: [
+    { kind: "connector", operation: "piping_mcp", grant_id: "one", required: true, mcp_tools: ["missing"] },
+    { kind: "connector", operation: "piping_mcp", grant_id: "two", required: false },
+  ] })
+  const [first, second] = connectorInstances(grants, [], previous.tools, catalogs)
+  const all = setConnectorSelection(previous, [...first.tools, ...second.tools], true)
+  assert.deepEqual(all.tools, [{ ...previous.tools[0], mcp_tools: ["missing", "new"] }, previous.tools[1]])
+  assert.deepEqual(setConnectorSelection(all, first.tools, false).tools, previous.tools)
+  assert.equal(first.wholeToken, undefined)
+  assert.deepEqual(toggleNodeTool(all, second.wholeToken!, true).tools[1], { ...previous.tools[1], mcp_tools: ["new"] })
+  assert.deepEqual(toggleConnectorRow(previous, first.tools[0], "missing", false).tools, [previous.tools[1]])
+})
+
+test("a token's discovered tools and scoped actions share one instance but never a grant", () => {
+  const token = grant("token", "ironrag", ["ironrag_mcp"], "docs")
+  const library = grant("docs", "ironrag", ["ironrag_read_document"])
+  library.policy.product = { library_ref: "team/docs" }
+  const current: Tool = { kind: "connector", operation: "ironrag_read_document", grant_id: library.id, required: true }
+  const catalogs = new Map([[token.id, ["read_document", "server_specific"]]])
+  const instances = connectorInstances([library, token], [], [current], catalogs)
+  assert.equal(instances.length, 1)
+  const [read, specific, scoped] = instances[0].rows
+  assert.deepEqual(scoped.ref, current)
+  assert.equal(scoped.library, "team/docs")
+  assert.deepEqual([read.checked, specific.checked, scoped.checked], [false, false, true])
+  const selected = toggleConnectorRow(node({ tools: [current] }), specific.ref, specific.name, true)
+  assert.deepEqual(selected.tools, [current, { ...specific.ref, grant_id: token.id, mcp_tools: ["server_specific"] }])
+  const [unavailable] = connectorInstances([library, token], [], selected.tools, new Map([[token.id, null]]))
+  assert.equal(unavailable.failed, true)
+  assert.deepEqual(unavailable.tools, [current])
+})
 
 test("two pinned refs of one operation are distinct keys", () => {
   assert.notEqual(toolRefKey(pinnedAlpha), toolRefKey(pinnedBeta))

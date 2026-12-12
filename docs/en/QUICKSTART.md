@@ -2,54 +2,34 @@
 
 [Documentation](README.md) · [Connect services](CONNECTORS.md) · [Operations](OPERATIONS.md)
 
-This page takes a fresh checkout to a chat, a goal and a reviewed merge request.
-Provider credentials are covered in the linked pages. For a screen-by-screen tour,
-see [UI-TOUR.md](UI-TOUR.md).
+Install Taskonaut, start a chat and try a goal. To work with a repository,
+[connect the service](CONNECTORS.md) first. For a screen-by-screen tour, see
+[UI-TOUR.md](UI-TOUR.md).
 
 ## 1. Run Taskonaut
 
 ### Docker
 
-You need Linux Docker, PostgreSQL, private object storage, Temporal and a
-LiteLLM-compatible inference endpoint.
+You need Linux Docker and a LiteLLM-compatible inference endpoint. The installer
+runs PostgreSQL, private S3-compatible object storage and Temporal in one Compose
+project.
 
-Install the latest release:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/taskonaut/master/server/deploy/docker/install.sh | sh
-```
-
-For this and later releases, the tag in the URL selects the version to install:
+To choose the standalone administrator password, export `WORKSPACE_PASSWORD`
+before the first start (at least 16 characters). Otherwise setup generates it.
+The tag in the URL selects the release:
 
 ```sh
-VERSION=0.0.7
+VERSION=0.0.8
 curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh
 ```
 
-Or build from a checkout:
-
-```sh
-cd server/deploy/docker
-cp .env.example .env
-# Fill the required values. Never commit or paste secrets into chat.
-sh taskonaut.sh up
-```
-
-Split roles:
-
-```sh
-TASKONAUT_INSTALL_TOPOLOGY=split sh taskonaut.sh up
-```
-
-Check the installation:
-
-```sh
-docker compose ps -a
-docker compose logs setup
-```
-
-The helper checks health, not only running containers. A release is accepted only
-when the image digest and source revision match the release receipt.
+The installer asks for the model gateway URL, key and model alias, then verifies
+the release bundle's SHA-256. Open `http://127.0.0.1:8787` on the Docker host and
+sign in as `admin`. If setup generated the password, run `sh taskonaut.sh password`
+in `taskonaut-docker` from a private terminal. This shows the initial password
+only. Before restarting, export `LITELLM_API_KEY` again: the installer does not
+save the gateway key. For existing services, a source build or split deployment, see the
+[installation guide](../../server/deploy/docker/README.md).
 
 ### Development
 
@@ -66,7 +46,8 @@ local administrator.
 
 ## 2. Start a chat
 
-1. Choose **New chat** and select **Public** or **Private**.
+1. Choose **New chat** and select **Public** or **Private**. Private chats
+   require an individual sign-in.
 2. Keep the default process or select another published revision.
 3. Open **Process settings** to inspect the process, model, connections and
    launch details.
@@ -79,7 +60,8 @@ do not change schedules, API entries or external triggers.
 
 ## 3. Ask for a result
 
-Name the repository, the outcome and the boundary:
+For this example, select a process with GitLab write access and SonarQube
+read access to the project. Name the repository, the outcome and the boundary:
 
 ```text
 In example/example-app, fix the open SonarQube findings in the
@@ -87,24 +69,16 @@ application code. Keep Dockerfile and CI ownership findings out of scope.
 Open one merge request and show me its link.
 ```
 
-The agent confirms the project, branch and base SHA, reads the files, plans the
-change, applies it through GitLab, opens one merge request and waits for its
-`merge_request_event` pipeline. The chat shows the link and acceptance state. A
-blocked result names the missing evidence or provider error.
+Check the result in the chat. For a reviewed delivery, verify the merge request
+link, head SHA and `merge_request_event` pipeline for that SHA. If delivery is
+blocked, check which evidence is missing or which provider reported an error.
 
 ## 4. Goals
 
 `/goal` keeps one objective across turns. Questions and approvals still require
-answers; a goal never grants new permissions.
-
-| Command | Action |
-| --- | --- |
-| `/goal <objective>` | Start a goal, replacing an existing one |
-| `/goal` | Select goal mode in the composer |
-| `/goal edit <objective>` | Revise the objective |
-| `/goal pause` | Pause work and automatic continuation |
-| `/goal resume` | Resume with the saved model and accounts |
-| `/goal clear` | Stop the goal and keep the conversation |
+answers; a goal never grants new permissions. Start, edit, pause, resume and clear
+a goal from the composer; the command reference is in
+[usage.md](../../server/docs/usage.md#goals).
 
 ## 5. Connect a service
 
@@ -134,27 +108,21 @@ the exact head, reads required CI and provider evidence, assigns an independent
 reviewer and records technical and product judgments. By default it merges only
 the reviewed head; an external-decision policy waits for the owner.
 
-| State | Meaning |
-| --- | --- |
-| `running` | Delivery is still working |
-| `checking` | Candidate is pinned; evidence and review are in progress |
-| `awaiting_decision` | Review and CI are ready; the owner decision is missing |
-| `blocked` | Acceptance did not complete; the reason is in the delivery chat |
-| `accepted` | The policy and all required evidence settled |
-
 The merge-request link appears as soon as the candidate is pinned, including for
-`blocked` and `awaiting_decision`. Deploy is separate. More: [DELIVERY.md](DELIVERY.md).
+`blocked` and `awaiting_decision`. Deploy is separate. States and failure rules:
+[DELIVERY.md](DELIVERY.md#chat-states).
 
 ## 7. Troubleshooting
 
 | Symptom | Check |
 | --- | --- |
-| `setup` fails on a new image | The revision changed; use the maintenance upgrade, do not reset schemas |
-| A role is running but unhealthy | `docker compose ps -a`, `/health` identity and role logs |
+| `setup` reports a revision mismatch | Use the [maintenance upgrade](../../server/deploy/docker/README.md#maintenance-upgrades). Do not reset the schemas |
+| A role is running but unhealthy | Run `sh taskonaut.sh status` in the installation directory and check [role health and logs](OPERATIONS.md#health) |
 | The agent has no computer | The runner slot is not prepared or is assigned to another session |
 | A service is missing | The connection is not selected for this chat, or its grant was revoked |
 | A turn is slow | Inspect the run steps and debug trace; a slow provider is not a failed turn |
 | A delivery is blocked | Read the acceptance reason in the delivery chat |
+| Lost the standalone administrator password | [Reset the password from the Docker installation directory](../../server/deploy/docker/README.md#lost-standalone-administrator-password). Changing `WORKSPACE_PASSWORD` does not reset an existing account |
 
 ## Where to go next
 

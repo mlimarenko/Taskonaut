@@ -92,11 +92,56 @@ test("budget denial offers a budget edit and never a replay", () => {
   assert.equal(status.actions.some(action => action.kind === "cancel_run"), false)
 })
 
-test("an unsettled external effect offers only observation", () => {
-  const effects = [{ id: "effect-1", tool_name: "gitlab_create_commit", turn_id: "turn-1" }]
-  const status = workStatus(base({ effects }))
-  assert.ok(status.reasons.includes("unknown_effect"))
-  assert.deepEqual(status.actions, [{ kind: "reconcile_effect", effectId: "effect-1", tool: "gitlab_create_commit" }])
+const effect = { id: "effect-1", tool_name: "gitlab_create_commit", turn_id: "turn-1" }
+
+test("pending effects stay neutral until the active turn ends, even before its row arrives", () => {
+  for (const state of ["starting", "running", "saving", "waiting", "stopping"]) {
+    const status = workStatus(base({
+      session: { status: state, active_turn: effect.turn_id },
+      turns: state === "starting" ? [] : [{ ...turn(state), id: effect.turn_id }], effects: [effect],
+    }))
+    assert.equal(status.awaitingEffect, true)
+    assert.deepEqual(status.reasons, [])
+    assert.deepEqual(status.unresolvedEffects, [])
+    assert.deepEqual(status.actions, [{ kind: "cancel_run" }])
+  }
+  const settled = workStatus(base({ session: { status: "running", active_turn: effect.turn_id }, effects: [] }))
+  assert.equal(settled.awaitingEffect, false)
+  assert.deepEqual(settled.reasons, [])
+})
+
+test("an earlier unresolved action stays visible but cannot be checked during another turn", () => {
+  const previous = { ...effect, id: "effect-0", turn_id: "turn-0" }
+  const status = workStatus(base({
+    session: { status: "waiting", active_turn: effect.turn_id }, effects: [previous, effect],
+    pending: { calls: [], approvals: [], questions: [{ id: "q", questions: [{ header: "Choice", question: "?", options: [], multi_select: false }] }] },
+  }))
+  assert.deepEqual(status.reasons, ["unknown_effect"])
+  assert.deepEqual(status.unresolvedEffects, [previous])
+  assert.deepEqual(status.actions, [{ kind: "provide_input", count: 1 }, { kind: "cancel_run" }])
+})
+
+test("only observation is offered after a turn ends with an unsettled effect", () => {
+  for (const state of ["completed", "failed", "stopped"]) {
+    const status = workStatus(base({ turns: [{ ...turn(state), id: effect.turn_id }], effects: [effect] }))
+    assert.equal(status.awaitingEffect, false)
+    assert.deepEqual(status.unresolvedEffects, [effect])
+    assert.deepEqual(status.reasons, ["unknown_effect"])
+    assert.deepEqual(status.actions, [{ kind: "reconcile_effect", effectId: effect.id, tool: effect.tool_name }])
+  }
+  assert.deepEqual(advertisedActions(base({ session: { status: "idle", active_turn: null, archived: true }, effects: [effect] })), [])
+  assert.deepEqual(advertisedActions(base({ turns: [{ ...turn("running"), id: effect.turn_id }], effects: [effect] })), [])
+  assert.deepEqual(workStatus(base({ turns: [turn("completed")], effects: [] })).reasons, [])
+})
+
+test("a later run supersedes observation of the previous run, unlike an included correction", () => {
+  const completed = { ...turn("completed"), id: effect.turn_id }
+  const later = turn("included", "2026-11-07T10:01:00Z")
+  const input = base({ turns: [later, completed], effects: [effect] })
+  assert.equal(advertisedActions(input)[0]?.kind, "reconcile_effect")
+  const superseded = workStatus({ ...input, turns: [{ ...later, status: "stopped" }, completed] })
+  assert.deepEqual(superseded.actions, [])
+  assert.deepEqual(superseded.unresolvedEffects, [effect])
 })
 
 test("a paused task offers the advertised resume", () => {
@@ -106,6 +151,7 @@ test("a paused task offers the advertised resume", () => {
 test("stop is acknowledged from the durable turn state", () => {
   const status = workStatus(base({ turns: [turn("stopped")] }))
   assert.equal(status.stopAcknowledged, true)
+  assert.equal(workStatus(base({ session: { status: "running", active_turn: "next" }, turns: [turn("stopped")] })).stopAcknowledged, false)
 })
 
 test("the newest turn is the lifecycle turn", () => {
@@ -168,4 +214,18 @@ test("lanes carry their own labels and tones", () => {
   assert.ok(waiting)
   assert.equal(laneLabelKey(waiting), "status.lane.turn.waiting")
   assert.equal(laneTone(waiting), "waiting")
+})
+
+test("a correction admitted to the active run stays a working state", () => {
+  for (const state of ["steering", "signal_sent", "accepted"] as const) {
+    const status = workStatus(base({ session: { status: "running", active_turn: `turn-${state}` }, turns: [turn(state)] }))
+    const turnLane = status.lanes.find(lane => lane.key === "turn")
+    const runLane = status.lanes.find(lane => lane.key === "run")
+    assert.ok(turnLane && runLane)
+    assert.equal(turnLane.state, state)
+    assert.equal(runLane.state, state)
+    assert.equal(laneTone(turnLane), "active")
+    assert.equal(laneTone(runLane), "active")
+    assert.notEqual(laneLabelKey(turnLane), "status.lane.turn.unknown")
+  }
 })

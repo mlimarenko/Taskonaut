@@ -101,6 +101,35 @@ Do not change anything.
 - An uncertain write is retained for reconciliation.
 - A read-only grant cannot be widened by a prompt, skill or approval.
 
+## Personal MCP access
+
+Use an individual account in **Settings → General → MCP access**. Shared
+sign-ins and machine accounts cannot issue personal tokens.
+
+1. Select **Issue token** and name the client. Copy the token before closing
+   the dialog. Taskonaut saves only its digest and cannot show it again.
+2. In your MCP client, choose **Streamable HTTP**, paste the server address
+   shown in Settings (it ends in `/mcp`) and save the token in the client's
+   bearer token field. Keep it out of the URL and chat. Any access checks
+   in front of this installation still apply.
+3. Refresh the tool list. Try `list_processes` or `list_sessions`. Use the
+   returned graph ID and revision, or the session ID and source, for details.
+
+| Tools | Who can use them | Result |
+| --- | --- | --- |
+| `list_processes`, `get_process` | Members and administrators | Published processes you can select, with revision and entry details. No instructions or executable graph. |
+| `list_sessions`, `get_session_summary` | Members and administrators | Search and metadata for chats you can open. No messages or attachments. |
+| `get_analytics_summary` | Administrators | Aggregate usage and cost for a period. No individual records or exports. |
+
+These are the only tools. The client cannot start or change a process, send
+messages, approve actions, manage settings, read secrets or operate a runner.
+Taskonaut checks your current access on every request.
+
+Tokens expire after 30 days. In standalone installations, editing a local
+account or resetting its password revokes all of that account's MCP tokens.
+If you lose a token or stop using a client, select **Revoke token** next to
+its name and confirm. The next request will fail. To reconnect, issue a new token.
+
 ## Next
 
 - [Operations](OPERATIONS.md)

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 from app.capabilities import descriptor_for
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
+from pydantic_ai.tools import ToolDefinition
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_graph_historical_integrity import OLD_GRAPH
 
@@ -16,7 +17,7 @@ from taskonaut.agent_graph_api import routes
 from taskonaut.agent_graph_contracts import AgentGraphDefinition, GraphAuthorityPolicy
 from taskonaut.agent_graph_models import AgentGraphAdmission, AgentGraphDraft
 from taskonaut.agent_graph_plan import build_plan
-from taskonaut.agent_graph_runtime import permits_wire_tool
+from taskonaut.agent_graph_runtime import permits, permits_wire_tool
 from taskonaut.agent_graph_service import AgentGraphs
 from taskonaut.connections import scoped_operation_name
 from taskonaut.contracts import Grant, RunScope
@@ -195,8 +196,70 @@ class GraphExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
         graph["nodes"][0]["tools"].append(
             {"kind": "connector", "operation": "gitlab_create_commit", "grant_id": "gitlab-write"},
         )
-        with self.assertRaisesRegex(HTTPException, "pinned read-only operation"):
-            AgentGraphs.validate_execution_support(AgentGraphDefinition.model_validate(graph))
+        definition = AgentGraphDefinition.model_validate(graph)
+        AgentGraphs.validate_execution_support(definition)
+        node = definition.node("start")
+        for grant, allowed in (("gitlab-write", True), ("gitlab-read", False)):
+            name = scoped_operation_name("gitlab", grant, "gitlab_create_commit")
+            self.assertEqual(permits_wire_tool(node, scope, policy, name), allowed)
+            tool = ToolDefinition(name=name, parameters_json_schema={"type": "object", "properties": {}},
+                                  metadata={"taskonaut_connection": {
+                                      "operation": "gitlab_create_commit", "grant_id": grant,
+                                  }})
+            self.assertEqual(permits(node, scope, tool), allowed)
+
+        missing_pin = policy.model_copy(update={"capability_pins": ()})
+        self.assertFalse(permits_wire_tool(node, scope, missing_pin,
+                                           scoped_operation_name("gitlab", "gitlab-write", "gitlab_create_commit")))
+
+    def test_dag_explicit_remote_operations_are_supported(self):
+        from app.mcp_tools import MCP_OPERATIONS
+
+        graph = branching().model_dump(mode="json")
+        for operation in ("ironrag_search_documents", "ironrag_read_document",
+                          "ironrag_read_text_revision", *MCP_OPERATIONS.values()):
+            with self.subTest(operation=operation):
+                graph["nodes"][0]["tools"] = [
+                    {"kind": "connector", "operation": operation, "grant_id": "selected"},
+                ]
+                if operation == "ironrag_mcp":
+                    with self.assertRaisesRegex(ValueError, "Choose the MCP tools"):
+                        AgentGraphDefinition.model_validate(graph)
+                    graph["nodes"][0]["tools"][0]["mcp_tools"] = ["server_tool"]
+                definition = AgentGraphDefinition.model_validate(graph)
+                AgentGraphs.validate_execution_support(definition)
+                node = definition.node("start")
+                descriptor = descriptor_for(operation)
+                product = {"access": "organization"}
+                if operation == "ironrag_mcp":
+                    product["account_scope"] = "full"
+                grant = Grant(id="selected", kind=descriptor.provider, revision=1, credential="",
+                              read_only=False, policy={"product": product})
+                scope = RunScope("session", "turn", "actor", "test", grants=[grant])
+                state, _ = AgentGraphs(SimpleNamespace())._tool_capability(
+                    definition, 1, node, node.tools[0], [grant],
+                )
+                self.assertTrue(state.admissible)
+                name = scoped_operation_name(descriptor.provider, grant.id, operation)
+                policy = GraphAuthorityPolicy.model_validate({
+                    "models": ["test"], "tools": [operation], "grants": [grant.id],
+                    "capability_pins": [{"operation": operation, "digest": descriptor.authority_digest()}],
+                    "deadline": "2099-01-01T00:00:00Z", "visits": 3, "transitions": 3,
+                    "model_steps": 8, "inference_requests": 8, "tool_calls": 8, "output_bytes": 2048,
+                })
+                self.assertTrue(permits_wire_tool(node, scope, policy, name))
+                tool = ToolDefinition(name=name, parameters_json_schema={"type": "object", "properties": {}},
+                                      metadata={"taskonaut_connection": {
+                                          "operation": operation, "grant_id": grant.id,
+                                      }})
+                self.assertTrue(permits(node, scope, tool))
+                graph["nodes"][0]["tools"][0]["grant_id"] = None
+                if operation == "ironrag_mcp":
+                    with self.assertRaisesRegex(ValueError, "MCP tools require an explicit connection"):
+                        AgentGraphDefinition.model_validate(graph)
+                    continue
+                with self.assertRaisesRegex(HTTPException, "explicitly pinned"):
+                    AgentGraphs.validate_execution_support(AgentGraphDefinition.model_validate(graph))
 
     async def test_specific_unsupported_dag_modes_are_rejected(self):
         graph = branching().model_dump(mode="json")
@@ -220,7 +283,7 @@ class GraphExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
         graph["nodes"][0]["tools"] = [{"kind": "connector", "operation": "unknown_operation", "grant_id": "g"}]
         with self.assertRaises(HTTPException) as error:
             AgentGraphs.validate_execution_support(AgentGraphDefinition.model_validate(graph))
-        self.assertIn("read-only", error.exception.detail)
+        self.assertIn("explicitly pinned", error.exception.detail)
 
     async def test_supported_shape_and_nested_refusal(self):
         definition = branching()

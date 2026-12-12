@@ -1,4 +1,4 @@
-.work-status { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: start; gap: 4px 6px; min-width: 0; font-size: var(--ui-text-meta); }
+.work-status { container-type: inline-size; display: grid; grid-template-columns: minmax(0, 1fr) fit-content(50%); align-items: start; gap: 4px 6px; min-width: 0; font-size: var(--ui-text-meta); overflow-wrap: anywhere; }
 .composer-context > .work-status { margin-block-end: 6px; }
 .goal-panel > .work-status { padding-block-start: 2px; }
 
@@ -15,15 +15,15 @@
 
 .work-status-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
 .work-status-tools:empty { display: none; }
-.work-status-tools > button { max-width: 100%; height: auto; min-height: 34px; white-space: normal; overflow-wrap: anywhere; }
-.work-status-stop { display: flex; align-items: center; }
+.work-status [data-slot="button"] { max-width: 100%; height: auto; min-height: max(34px, var(--ui-utility-size)); white-space: normal; overflow-wrap: anywhere; }
+.work-status-stop { display: flex; align-items: center; min-width: 0; }
 .work-status-stop > [data-slot="button"] { color: var(--ui-foreground); font-weight: 550; }
 
 .work-status-details { grid-row: 1; grid-column: 2; justify-self: end; min-width: 0; }
 .work-status-details[open] { grid-row: auto; grid-column: 1 / -1; justify-self: stretch; padding-block-end: 5px; }
-.work-status-details > summary { cursor: pointer; min-height: 34px; padding: 7px 4px; font-size: var(--ui-text-control); color: var(--ui-muted); }
+.work-status-details > summary { cursor: pointer; min-height: max(34px, var(--ui-utility-size)); padding: 7px 4px; font-size: var(--ui-text-control); color: var(--ui-muted); }
 .work-status-details > summary:hover { color: var(--ui-foreground); }
-.work-status-details > summary:focus-visible { outline-offset: -2px; }
+.work-status :is(summary, [data-slot="button"]):focus-visible { outline-offset: -3px; }
 .work-status-lanes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 6px 20px; margin: 4px 0; }
 .work-status-lane { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
 .work-status-lane dt { flex-shrink: 0; color: var(--ui-muted); }
@@ -36,19 +36,23 @@
 
 .work-status-note { grid-column: 1 / -1; margin: 0; color: var(--ui-muted); overflow-wrap: anywhere; }
 .work-status-reason { grid-column: 1 / -1; padding: 6px 8px; }
-.work-status-reason [data-slot="alert-title"] { line-clamp: none; }
 .work-status-reason [data-slot="alert-description"] { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 
 .work-status-effects { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 4px; }
 .work-status-effect { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
 .work-status-effect-name { display: inline-flex; align-items: center; gap: 4px; min-width: 0; color: var(--ui-foreground); overflow-wrap: anywhere; }
-.work-status-effect small { color: var(--ui-muted); overflow-wrap: anywhere; }
+.work-status-effect small { color: var(--ui-muted); font-size: var(--ui-text-meta); }
 .work-status-effect p { flex-basis: 100%; margin: 0; color: var(--ui-muted); overflow-wrap: anywhere; }
+
+@container (max-width: 26em) {
+  .work-status-main, .work-status-details { grid-row: auto; grid-column: 1 / -1; justify-self: stretch; }
+  .work-status-lane { display: block; grid-column: 1 / -1; }
+}
 
 @media (max-width: 640px) {
   .work-status-main { gap: 0 4px; }
   .work-status-detail { flex-basis: 100%; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-  .work-status-tools > button, .work-status-stop > button, .work-status-details > summary, .work-status-details button { min-height: 44px; }
+  .work-status [data-slot="button"], .work-status-details > summary { min-height: 44px; }
   .work-status-details > summary { padding-block: 12px; }
   .work-status-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 10px; }
   .work-status-lane { display: block; }

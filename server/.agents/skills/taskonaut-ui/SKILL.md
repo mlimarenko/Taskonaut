@@ -1,6 +1,6 @@
 ---
 name: taskonaut-ui
-description: Build and review Taskonaut's React frontend using its shared Piping.Space typography, semantic tokens, navigation, forms and accessible components. Use for native/web and frontend changes, not backend-only work.
+description: Build and review Taskonaut's React frontend with local shadcn/ui components, semantic tokens, navigation, forms and accessible interaction. Use for native/web and frontend changes, not backend-only work.
 ---
 
 # Taskonaut UI
@@ -11,10 +11,11 @@ application has one design system, not a theme per screen.
 ## Shared owners
 
 - `frontend/theme.css` owns semantic light/dark colors, typography and sizing.
-- `frontend/components/ui` owns the remaining shadcn/Radix primitives (selects,
-  alerts and similar). Buttons, dialogs, popovers, dropdown menus, inputs,
-  checkboxes, textareas, tables and the action group come from the pinned
-  `@piping-space/ui` release.
+- `frontend/components/ui` owns the local shadcn/ui and Radix primitives
+  (buttons, dialogs, popovers, dropdown menus, inputs, checkboxes, textareas,
+  tables, tabs, the action group and the data table), plus selects, alerts and
+  similar. There is no shared UI package; see
+  [the component contract](../../../docs/shadcn-ui.md).
 - `native/web` owns the workspace, Settings, panels and route-specific content.
 
 Use the compact blue/neutral semantic palette with the Medeo family that Piping

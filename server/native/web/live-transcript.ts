@@ -1,5 +1,5 @@
 /** Presentation of the SDK's root-only stream. Saved messages remain authoritative. */
-import type { LiveEvent as LiveEventFrame, TextEvent } from "./generated/api"
+import type { LiveEvent as LiveEventFrame, SessionActivity, TextEvent, TurnEvidence } from "./generated/api"
 
 /** One server frame; activity rows also record when the browser received them. */
 export type LiveEvent = LiveEventFrame & { created_at?: string }
@@ -55,13 +55,12 @@ export function liveResponseText({ response }: LiveTranscript) {
     receivedAt: response.receivedAt,
   }
 }
-export function mergeActivity(saved: ActivityEvent[], live: ActivityEvent[]): ActivityEvent[] {
-  const seen = new Set<string>()
-  return [...saved, ...live].filter(item => {
-    const key = item.type !== "capability" && item.id ? `${item.type}:${item.id}` : JSON.stringify(item)
-    if (seen.has(key)) return false
-    seen.add(key); return true
-  })
+
+/** The journal can observe a new turn before the conversation poll does. */
+export function activityJournal(saved: SessionActivity | undefined, live: LiveTranscript, observed: TurnEvidence | undefined) {
+  const turn = saved ? saved.turn : observed
+  const stream = turn?.id === live.turnId ? live.activity : []
+  return { turn, items: activityItems([...(saved?.events ?? []), ...stream]) }
 }
 
 /** One row per recorded invocation; parallel or repeated same-name calls stay distinct. */
@@ -80,7 +79,11 @@ export type ActivityItem = ActivityCall | ActivityNote
 export function activityItems(events: ActivityEvent[]): ActivityItem[] {
   const items: ActivityItem[] = []
   const calls = new Map<string, ActivityCall>()
-  for (const event of mergeActivity(events, [])) {
+  const seen = new Set<string>()
+  for (const event of events) {
+    const key = event.type !== "capability" && event.id ? `${event.type}:${event.id}` : JSON.stringify(event)
+    if (seen.has(key)) continue
+    seen.add(key)
     if (event.type === "capability") {
       items.push({ kind: "note", id: `note:${items.length}`, name: event.name, data: event.data })
       continue

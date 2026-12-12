@@ -1,9 +1,10 @@
 import React, { useId, useState } from "react"
-import { Button } from "@piping-space/ui"
-import type { AgentGraphDefinitionOutput, ConnectionView, ModelDescriptor } from "./generated/api"
+import { Button } from "@/components/ui"
+import type { AgentGraphDefinitionOutput, ConnectionView, GraphStep, ModelDescriptor } from "./generated/api"
 import { graphToolLabel, toolRefKey } from "./agent-graph-fields-model"
 import { formatNumber, useI18n } from "./i18n"
 import { effortLabel } from "./model-selection"
+import { inputSources } from "./agent-graph-run-presentation"
 
 type Step = AgentGraphDefinitionOutput["nodes"][number]
 type Binding = Step["inputs"][string]
@@ -27,14 +28,30 @@ function SavedText({ value, label, code = false }: { value: string; label: strin
   </div>
 }
 
-function InputSource({ binding, definition, name }: { binding: Binding; definition: AgentGraphDefinitionOutput; name: string }) {
+function OutputSource({ source, field, name, label }: {
+  source?: GraphStep; field: string; name: string; label?: string
+}) {
+  const { t } = useI18n()
+  const data = source?.output_data
+  return <>
+    {source && t("graphRun.fallbackStepName", { number: formatNumber(source.ordinal) })}
+    {label && <>{source && " · "}{label} · <code>{field}</code></>}
+    {data && Object.hasOwn(data, field)
+      ? <SavedText value={JSON.stringify(data[field], null, 2)} label={name} code />
+      : !label && <span className="muted">{source && " · "}{t("workspace.notRecorded")}</span>}
+  </>
+}
+
+function InputSource({ binding, definition, name, source }: {
+  binding: Binding; definition: AgentGraphDefinitionOutput; name: string; source?: GraphStep
+}) {
   const { t } = useI18n()
   switch (binding.kind) {
     case "literal":
       return <SavedText value={JSON.stringify(binding.value, null, 2) ?? "null"} label={name} code />
     case "reference": {
       const step = definition.nodes.find(item => item.id === binding.node_id)
-      return <>{step?.label ?? binding.node_id} · <code>{binding.field}</code></>
+      return <OutputSource source={source} name={name} field={binding.field} label={step?.label || binding.node_id} />
     }
     case "input": {
       const parameter = definition.parameters.find(item => item.key === binding.key)
@@ -45,6 +62,36 @@ function InputSource({ binding, definition, name }: { binding: Binding; definiti
   }
 }
 
+export function StepInputs({ step, definition, visit, steps = [] }: {
+  step?: Step; definition?: AgentGraphDefinitionOutput; visit?: GraphStep; steps?: readonly GraphStep[]
+}) {
+  const { t } = useI18n()
+  const inputs = Object.entries(step?.inputs ?? {})
+  const handoffs = Object.entries(visit?.handoffs ?? {})
+  const sources = visit && inputSources(steps, visit)
+  function producer(key: string) {
+    const ordinal = visit?.handoffs[key]
+    return visit && ordinal != null && ordinal < visit.ordinal
+      ? steps.find(item => item.ordinal === ordinal && item.delegated === visit.delegated) : undefined
+  }
+  function sourceFor(binding: Binding) {
+    if (binding.kind !== "reference") return
+    const source = producer(binding.field)
+    if (source?.node_id === binding.node_id) return source
+    return sources?.get(binding.node_id)
+  }
+  return inputs.length || handoffs.length ? <dl className="agent-graph-step-inputs">
+    {inputs.map(([name, binding]) => <div key={name}>
+      <dt><code>{name}</code></dt>
+      <dd>{definition && <InputSource binding={binding} definition={definition} name={name} source={sourceFor(binding)} />}</dd>
+    </div>)}
+    {handoffs.map(([field]) => <div key={`graph_outputs.${field}`}>
+      <dt><code>graph_outputs.{field}</code></dt>
+      <dd><OutputSource source={producer(field)} name={field} field={field} /></dd>
+    </div>)}
+  </dl> : <p className="agent-graph-step-secondary">{t("graphs.stepNoInputs")}</p>
+}
+
 export function GraphStepSettings({ step, definition, models, grants }: {
   step: Step
   definition: AgentGraphDefinitionOutput
@@ -52,7 +99,6 @@ export function GraphStepSettings({ step, definition, models, grants }: {
   grants: readonly ConnectionView[]
 }) {
   const { t } = useI18n()
-  const inputs = Object.entries(step.inputs)
   const instructions = "instructions" in step ? step.instructions : null
   const nameOf = (id: string) => definition.nodes.find(item => item.id === id)?.label ?? id
   const accountName = (id?: string | null) => id ? grants.find(grant => grant.id === id)?.name : undefined
@@ -79,7 +125,7 @@ export function GraphStepSettings({ step, definition, models, grants }: {
           {step.tools.length > 0 && <ul aria-label={t("graphFields.tools")}>
             {step.tools.map(tool => {
               const account = tool.kind === "connector" ? accountName(tool.grant_id) : undefined
-              return <li key={toolRefKey(tool)}>{graphToolLabel(tool)}
+              return <li key={toolRefKey(tool)}>{tool.kind === "connector" && tool.mcp_tools ? tool.mcp_tools.join(", ") : graphToolLabel(tool)}
                 {account && <span className="agent-graph-step-secondary"> · {account}</span>}
               </li>
             })}
@@ -118,12 +164,7 @@ export function GraphStepSettings({ step, definition, models, grants }: {
       </>}
       <div>
         <dt>{t("graphFields.inputs")}</dt>
-        <dd>{inputs.length > 0 ? <dl className="agent-graph-step-inputs">
-          {inputs.map(([name, binding]) => <div key={name}>
-            <dt><code>{name}</code></dt>
-            <dd><InputSource binding={binding} definition={definition} name={name} /></dd>
-          </div>)}
-        </dl> : <p className="agent-graph-step-secondary">{t("graphs.stepNoInputs")}</p>}</dd>
+        <dd><StepInputs step={step} definition={definition} /></dd>
       </div>
       {instructions !== null && <div>
         <dt>{t("graphFields.instructions")}</dt>

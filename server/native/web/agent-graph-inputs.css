@@ -14,7 +14,7 @@
 .gi-badge { align-self: center; padding: 2px 7px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-action); color: var(--ui-muted); font-size: 12px; white-space: nowrap; }
 .gi-row-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; margin-inline-start: auto; }
 .gi-target { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
-.gi-target [role="alert"] { color: var(--ui-destructive); }
+.gi-target [role="alert"] { color: var(--ui-danger); }
 .gi-confirm { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); background: var(--ui-subtle); }
 .gi-confirm p { margin: 0; font-size: 13px; }
 .gi-confirm-actions { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -24,4 +24,4 @@
 .gi-actions [data-slot="button"] { justify-self: start; }
 .gi-firing { margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.55; }
 .gi-label { color: var(--ui-foreground); font-size: 14px; font-weight: 500; line-height: 1.35; }
-.gi-error { margin: 0; color: var(--ui-destructive); font-size: 12px; line-height: 1.5; }
+.gi-error { margin: 0; color: var(--ui-danger); font-size: 12px; line-height: 1.5; }

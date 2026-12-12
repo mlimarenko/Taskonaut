@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 from fastapi import HTTPException, Request
 
 from .models import User
+from .product_machine import MachineOutputDenied
 
 if TYPE_CHECKING:
     from .database import Database
@@ -35,4 +36,4 @@ async def authorize_stream_viewer(
             raise HTTPException(401, "Your access changed.")
         await database.allowed_session(db, session_id, user)
         if session_id not in await database.machine_readable(db, user, [session_id]):
-            raise HTTPException(403, "The admitted execution authority no longer permits this output.")
+            raise MachineOutputDenied()

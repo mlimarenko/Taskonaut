@@ -11,6 +11,7 @@ dependencies = [
     "pydantic-ai-harness[code-mode,coder,github,linear,modal,notion,playwright,skills,slack,temporal]==0.59.0",
     "modal>=1.6.3,<2",
     "fastapi>=0.115,<1",
+    "mcp>=2.3,<3",
     "uvicorn[standard]>=0.34,<1",
     "httpx>=0.28,<1",
     "dnspython>=2.9,<3",
@@ -29,6 +30,7 @@ dependencies = [
     "temporalio==1.35.0",
     "packaging>=24",
     "markdown-it-py>=4,<5",
+    "pyyaml>=6,<7",
     "regex>=2024.11.6",
 ]
 

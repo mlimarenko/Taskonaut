@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useMemo } from "react"
-import Markdown from "react-markdown"
+import Markdown, { type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import type { Root, RootContent, PhrasingContent, Text } from "mdast"
 import { decodeString } from "micromark-util-decode-string"
@@ -8,7 +8,7 @@ import { MessageImage, MessageImageLink } from "./message-image"
 import { SkillMention } from "./skill-content"
 import { transcriptSkills, skillMentions, type SkillReference } from "./skill-mentions"
 
-const SkillReferences = createContext<readonly SkillReference[]>([])
+const SkillReferences = createContext<ReadonlyMap<string, SkillReference>>(new Map())
 
 /** Use only metadata already present in this conversation's authorized messages. */
 export function SkillMarkdownProvider({ messages, children }: {
@@ -20,7 +20,7 @@ export function SkillMarkdownProvider({ messages, children }: {
       if (message.role !== "user") continue
       for (const skill of transcriptSkills(message.content)) selected.set(skill.reference, skill)
     }
-    return [...selected.values()]
+    return selected
   }, [messages])
   return <SkillReferences.Provider value={skills}>{children}</SkillReferences.Provider>
 }
@@ -33,8 +33,7 @@ function skillNode(skill: SkillReference): PhrasingContent {
 }
 
 /** Transform Markdown text, never HTML, link labels/destinations or code blocks. */
-function remarkSkills(skills: readonly SkillReference[], source: string) {
-  const references = new Map(skills.map(skill => [skill.reference, skill]))
+function remarkSkills(references: ReadonlyMap<string, SkillReference>, source: string) {
   const names = new Map<string, SkillReference | null>()
   for (const skill of references.values()) {
     names.set(skill.name, names.has(skill.name) ? null : skill)
@@ -88,18 +87,20 @@ function remarkSkills(skills: readonly SkillReference[], source: string) {
   return () => (tree: Root) => { walk(tree) }
 }
 
+const messageComponents: Components = {
+  pre: CodeBlock,
+  img: ({ src, alt, title }) => <MessageImage key={typeof src === "string" ? src : undefined} src={typeof src === "string" ? src : undefined} alt={alt} title={title} />,
+  a: ({ node, ...props }) => <MessageImageLink key={props.href} {...props} />,
+  span: function SkillSpan({ node, children }) {
+    const references = useContext(SkillReferences)
+    const reference = node?.properties["data-skill-reference"] ?? node?.properties.dataSkillReference
+    const skill = typeof reference === "string" ? references.get(reference) : undefined
+    return skill ? <SkillMention skill={skill} /> : <span>{children}</span>
+  },
+}
+
 export function SkillMarkdown({ children }: { children: string }) {
   const skills = useContext(SkillReferences)
   const plugin = useMemo(() => remarkSkills(skills, children), [skills, children])
-  const references = useMemo(() => new Map(skills.map(skill => [skill.reference, skill])), [skills])
-  return <Markdown remarkPlugins={[remarkGfm, plugin]} components={{
-    pre: CodeBlock,
-    img: ({ src, alt, title }) => <MessageImage key={typeof src === "string" ? src : undefined} src={typeof src === "string" ? src : undefined} alt={alt} title={title} />,
-    a: ({ node, ...props }) => <MessageImageLink {...props} />,
-    span: ({ node, children: content }) => {
-      const reference = node?.properties["data-skill-reference"] ?? node?.properties.dataSkillReference
-      const skill = typeof reference === "string" ? references.get(reference) : undefined
-      return skill ? <SkillMention skill={skill} /> : <span>{content}</span>
-    },
-  }}>{children}</Markdown>
+  return <Markdown remarkPlugins={[remarkGfm, plugin]} components={messageComponents}>{children}</Markdown>
 }

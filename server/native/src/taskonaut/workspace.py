@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 from collections import deque
 from typing import TYPE_CHECKING, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, ValidationError
 from pydantic_ai.messages import ModelResponse
-from pydantic_ai_harness.step_persistence import RunRecord
+from pydantic_ai_harness.step_persistence import ContinuableSnapshot, EventKind, RunRecord, StepEvent
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import load_only
 
@@ -20,9 +21,10 @@ from .commentary import public_text_parts
 from .database import SESSION_METADATA
 from .delegation_models import DelegatedSession
 from .delivery_report import SessionDelivery, delivery_report
+from .images import can_upload_session_file
 from .links import PR_MENTION, LinkInput, save_link
 from .models import Artifact, Message, Session, SessionLink, SubagentLabel, Turn, Upload, User
-from .presentation import redact
+from .presentation import private_tool, redact
 from .progress import progress_secrets
 
 if TYPE_CHECKING:
@@ -53,6 +55,7 @@ class WorkspaceSource(BaseModel):
     id: str
     name: str
     media_type: str
+    size: int
     url: str
 
 
@@ -78,21 +81,46 @@ class SessionWorkspace(BaseModel):
     sources: list[WorkspaceSource]
     subagents: list[WorkspaceSubagent]
     subagents_limited: bool
+    can_upload: bool
+
+
+SUBAGENT_OUTPUT_CHARS = 30_000
+SUBAGENT_STEP_PAGE = 50
+SubagentStatus = Literal["completed", "failed", "running", "waiting", "interrupted"]
 
 
 class SubagentStep(BaseModel):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
-    kind: str
+    ordinal: int
+    kind: EventKind
     tool: str | None
     timestamp: str
 
 
+class SubagentOutputPaging(BaseModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+    revision: str
+    part: int
+    parts: int
+
+
+class SubagentStepsPaging(BaseModel):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+    total: int
+    offset: int
+    limit: int
+
+
 class SubagentDetail(BaseModel):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+    session_id: str
     id: str
     name: str
+    status: SubagentStatus
     output: str
+    output_paging: SubagentOutputPaging | None
     steps: list[SubagentStep]
+    steps_paging: SubagentStepsPaging
     source_turn_id: str | None = None
     source_step_ordinal: int | None = None
     source_node_id: str | None = None
@@ -192,6 +220,17 @@ async def run_lineage(
     return found, bool(queue)
 
 
+def subagent_status(events: list[StepEvent], turn: Turn) -> SubagentStatus:
+    for event in reversed(events):
+        if event.kind == "run_completed":
+            return "completed"
+        if event.kind == "run_failed":
+            return "failed"
+    if turn.status in {"starting", "running"}:
+        return "running"
+    return "waiting" if turn.status == "waiting" else "interrupted"
+
+
 async def native_subagents(runtime: Runtime, session_id: str, turns: list[Turn], user: User) -> tuple[list[dict], bool]:
     found, limited = await run_lineage(runtime, turns)
 
@@ -201,31 +240,90 @@ async def native_subagents(runtime: Runtime, session_id: str, turns: list[Turn],
     async def summary(record: RunRecord, turn: Turn, depth: int) -> dict:
         async with semaphore:
             events = await runtime.stores.steps.list_events(run_id=record.run_id)
-        terminal = next((event for event in reversed(events) if event.kind in {"run_completed", "run_failed"}), None)
-        status = (
-            "completed" if terminal and terminal.kind == "run_completed" else
-            "failed" if terminal else
-            "running" if turn.status in {"starting", "running"} else
-            "waiting" if turn.status == "waiting" else "interrupted"
-        )
         return {
             "id": record.run_id, "parent_id": record.parent_run_id, "turn_id": turn.id,
             "name": labels[record.run_id].name, "avatar": labels[record.run_id].avatar,
-            "status": status, "started_at": record.started_at.isoformat(),
+            "status": subagent_status(events, turn), "started_at": record.started_at.isoformat(),
             "can_inspect": True, "depth": depth,
         }
 
     return list(await asyncio.gather(*(summary(*item) for item in found))), limited
 
 
+def subagent_output(
+    snapshot: ContinuableSnapshot | None, run_id: str, root: Turn, user: User, secrets: list[str],
+    part: int, revision: str | None,
+) -> tuple[str, SubagentOutputPaging | None]:
+    # Redact before slicing: a protected value can straddle two parts.
+    output = redact("\n\n".join(
+        content for message in (snapshot.messages if snapshot else [])
+        if isinstance(message, ModelResponse) and message.run_id == run_id
+        for _, content, _ in public_text_parts(message)
+    ), secrets)
+    if len(output) <= SUBAGENT_OUTPUT_CHARS and revision is None and part == 1:
+        return output, None
+    identity = [user.id, user.auth_version, user.role, root.session_id, root.id, run_id, SUBAGENT_OUTPUT_CHARS]
+    digest = hashlib.sha256(json.dumps(identity).encode())
+    digest.update(output.encode())
+    current = digest.hexdigest()
+    if revision is not None and revision != current:
+        raise HTTPException(409, "The subagent output changed.")
+    parts = (len(output) + SUBAGENT_OUTPUT_CHARS - 1) // SUBAGENT_OUTPUT_CHARS
+    if part > parts:
+        raise HTTPException(422, "Invalid output part.")
+    start = (part - 1) * SUBAGENT_OUTPUT_CHARS
+    return output[start:start + SUBAGENT_OUTPUT_CHARS], SubagentOutputPaging(
+        revision=current, part=part, parts=parts,
+    )
+
+
+async def subagent_scope(runtime: Runtime, user: User, session_id: str, run_id: str):
+    """Resolve a run only through an authorized turn of the requested session."""
+    await runtime.database.session(user, session_id)
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,250}", run_id) or ".." in run_id:
+        raise HTTPException(404, "Subagent not found.")
+    record = await runtime.stores.steps.get_run(run_id=run_id)
+    cursor = record
+    visited: set[str] = set()
+    authorized = False
+    root = None
+    visit_ref: tuple[str, int] | None = None
+    provenance: dict[str, str | int | None] = {}
+    from .work_progress import parse_visit_run_id, resolve_visit_provenance
+    async with runtime.database.sessions() as db:
+        while cursor and cursor.parent_run_id and len(visited) < 32:
+            parent_id = cursor.parent_run_id
+            if parent_id in visited:
+                break
+            visited.add(parent_id)
+            parsed = parse_visit_run_id(parent_id)
+            if parsed is not None:
+                visit_ref = parsed
+                root = await db.get(Turn, parsed[0])
+                if root:
+                    authorized = root.session_id == session_id
+                    break
+            root = await db.get(Turn, parent_id)
+            if root:
+                authorized = root.session_id == session_id
+                break
+            cursor = await runtime.stores.steps.get_run(run_id=parent_id)
+        if authorized and visit_ref is not None:
+            resolved = await resolve_visit_provenance(db, {visit_ref})
+            provenance = resolved.get(visit_ref, {})
+    if not authorized or record is None or root is None:
+        raise HTTPException(404, "Subagent not found.")
+    return record, root, provenance
+
+
 def routes(runtime: Runtime, actor) -> APIRouter:
     router = APIRouter()
 
     async def recheck(user: User, session_id: str) -> None:
-        current = await runtime.database.user(user.id)
-        if current.auth_version != user.auth_version:
-            raise HTTPException(401, "Your session expired.")
         await runtime.database.session(user, session_id, metadata_only=True)
+        current = await runtime.database.user(user.id)
+        if current.auth_version != user.auth_version or current.role != user.role:
+            raise HTTPException(401, "Your session expired.")
 
     @router.get("/api/sessions/{session_id}/workspace", operation_id="getWorkspace")
     async def overview(session_id: str, user: User = Depends(actor)) -> SessionWorkspace:
@@ -253,7 +351,8 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                 Artifact.session_id == session_id, ~Artifact.name.startswith(SOURCE_CAPTURE_PREFIX),
             ).order_by(Artifact.created_at.desc()).limit(100))]
             sources = [{
-                "id": row.id, "name": row.name, "media_type": row.media_type, "url": f"/api/uploads/{row.id}",
+                "id": row.id, "name": row.name, "media_type": row.media_type,
+                "size": row.size, "url": f"/api/uploads/{row.id}",
             } for row in await db.scalars(select(Upload).where(
                 Upload.session_id == session_id,
             ).order_by(Upload.created_at.desc()).limit(100))]
@@ -280,6 +379,8 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                     mentioned.append({**item.model_dump(), "origin": "mentioned", "can_remove": False})
         subagents, truncated = await native_subagents(runtime, session_id, turns, user)
         async with runtime.database.sessions() as db:
+            current_session = await runtime.database.allowed_session(db, session_id, user, metadata_only=True)
+            can_upload = await can_upload_session_file(runtime.database, db, current_session, user)
             children = (await db.execute(select(DelegatedSession, Session).join(
                 Session, Session.id == DelegatedSession.session_id,
             ).where(
@@ -298,7 +399,7 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         await recheck(user, session_id)
         return SessionWorkspace.model_validate({
             "links": attached + mentioned, "files": files, "sources": sources,
-            "subagents": subagents, "subagents_limited": truncated or recent_limited,
+            "subagents": subagents, "subagents_limited": truncated or recent_limited, "can_upload": can_upload,
         })
 
     @router.get("/api/sessions/{session_id}/delivery", operation_id="getSessionDelivery")
@@ -309,61 +410,36 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         return report
 
     @router.get("/api/sessions/{session_id}/subagents/{run_id}", operation_id="getSubagent")
-    async def subagent(session_id: str, run_id: str, user: User = Depends(actor)) -> SubagentDetail:
-        await runtime.database.session(user, session_id)
-        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,250}", run_id) or ".." in run_id:
-            raise HTTPException(404, "Subagent not found.")
-        record = await runtime.stores.steps.get_run(run_id=run_id)
-        cursor = record
-        visited: set[str] = set()
-        authorized = False
-        root = None
-        visit_ref: tuple[str, int] | None = None
-        provenance: dict[str, str | int | None] = {}
-        from .work_progress import parse_visit_run_id, resolve_visit_provenance
-        async with runtime.database.sessions() as db:
-            while cursor and cursor.parent_run_id and len(visited) < 32:
-                parent_id = cursor.parent_run_id
-                if parent_id in visited:
-                    break
-                visited.add(parent_id)
-                parsed = parse_visit_run_id(parent_id)
-                if parsed is not None:
-                    visit_ref = parsed
-                    root = await db.get(Turn, parsed[0])
-                    if root:
-                        authorized = root.session_id == session_id
-                        break
-                root = await db.get(Turn, parent_id)
-                if root:
-                    authorized = root.session_id == session_id
-                    break
-                cursor = await runtime.stores.steps.get_run(run_id=parent_id)
-            if authorized and visit_ref is not None:
-                resolved = await resolve_visit_provenance(db, {visit_ref})
-                provenance = resolved.get(visit_ref, {})
-        if not authorized or record is None or root is None:
-            raise HTTPException(404, "Subagent not found.")
+    async def subagent(
+        session_id: str, run_id: str, part: int = Query(1, ge=1),
+        revision: str | None = Query(None, pattern=r"^[a-f0-9]{64}$"),
+        step_offset: int = Query(0, ge=0), user: User = Depends(actor),
+    ) -> SubagentDetail:
+        if part > 1 and revision is None:
+            raise HTTPException(422, "An output revision is required.")
+        record, root, provenance = await subagent_scope(runtime, user, session_id, run_id)
+        secrets = progress_secrets(runtime, root)
         events = await runtime.stores.steps.list_events(run_id=run_id)
+        if step_offset and step_offset >= len(events):
+            raise HTTPException(422, "Invalid step offset.")
         snapshot = await runtime.stores.steps.latest_snapshot(run_id=run_id, include_interrupted=True)
-        replies = [
-            content for message in (snapshot.messages if snapshot else [])
-            if isinstance(message, ModelResponse) and message.run_id == run_id
-            for _, content, _ in public_text_parts(message)
-        ]
+        output, paging = subagent_output(snapshot, run_id, root, user, secrets, part, revision)
         labels = await agent_labels(runtime, session_id, [record])
+        result = SubagentDetail(
+            id=run_id, session_id=session_id, name=redact(labels[run_id].name, secrets),
+            status=subagent_status(events, root), output=output, output_paging=paging,
+            steps=[
+                SubagentStep(
+                    ordinal=index, kind=event.kind, timestamp=event.timestamp.isoformat(),
+                    tool=None if private_tool(event.tool_name) else redact(event.tool_name, secrets),
+                )
+                for index, event in enumerate(events[step_offset:step_offset + SUBAGENT_STEP_PAGE], step_offset + 1)
+            ],
+            steps_paging=SubagentStepsPaging(total=len(events), offset=step_offset, limit=SUBAGENT_STEP_PAGE),
+            **redact(provenance, secrets),
+        )
         await recheck(user, session_id)
-        return SubagentDetail.model_validate(redact({
-            "id": run_id, "name": labels[run_id].name,
-            "output": "\n\n".join(replies[-3:])[-30_000:],
-            "steps": [{
-                "kind": event.kind, "tool": event.tool_name, "timestamp": event.timestamp.isoformat(),
-            } for event in events[-60:]],
-            "source_turn_id": provenance.get("source_turn_id"),
-            "source_step_ordinal": provenance.get("source_step_ordinal"),
-            "source_node_id": provenance.get("source_node_id"),
-            "source_node_name": provenance.get("source_node_name"),
-        }, progress_secrets(runtime, root)))
+        return result
 
     @router.post("/api/sessions/{session_id}/links", status_code=201, operation_id="attachSessionLink")
     async def attach(session_id: str, body: LinkInput, user: User = Depends(actor)) -> WorkspaceLink:

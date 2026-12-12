@@ -26,8 +26,9 @@ out.
 | Users, Sign-in | `#settings/users`, `#settings/authentication` |
 | Performance, Spend & usage | `#settings/performance`, `#settings/usage` |
 
-The Settings overview also shows **Lens export** status. `HTTP accepted` means the
-collector accepted a request, not that ingestion or workers are healthy.
+The Settings overview also shows **Lens export** status to administrators. `HTTP
+accepted` means the collector accepted a request, not that ingestion or workers are
+healthy.
 
 ## Start a run
 
@@ -54,10 +55,17 @@ Do not change anything.
 
 ## Follow the run
 
-- **Work status** shows the current step.
-- The run card expands into **Steps and process map**, actions, **Model and usage**
-  and **Diagnostics**.
-- Each step shows its actions, model calls, tokens and cost.
+- Expand the run in chat. **Steps** shows a separate row for each visit to a
+  block. Parallel steps have individual timers. Time spent in the subworkflow
+  queue does not count towards a child step's duration.
+- Select a row to inspect the available inputs, result and transition. For an
+  agent, check the model, tokens and tool calls. Select a call to inspect the
+  details you have permission to see.
+- A `+` after the price means only part of the cost is known. A dash means
+  there is not enough data to show a price or duration. Older runs may show
+  start times instead of durations.
+- **Timeline** covers the entire run, including continuations. **Graph** opens
+  the process map. Expand **Activity log** or **Diagnostics** below the steps.
 - Execution continues if the browser closes.
 - **+** adds **Side chat**, **Files**, **Computer**, **Activity** or **Plan**. The
   panel starts at 65/35.
@@ -66,24 +74,19 @@ Do not change anything.
 
 ## Goals
 
-| Command | Action |
-| --- | --- |
-| `/goal <objective>` | Start a goal, replacing an existing one |
-| `/goal` | Select goal mode |
-| `/goal edit <objective>` | Revise the objective |
-| `/goal pause` / `resume` | Pause or resume work |
-| `/goal clear` | Stop the goal and keep the conversation |
-
-A goal can carry a token budget and engineering acceptance terms. It does not grant
-new access.
+`/goal <objective>` starts a goal and replaces an existing one; `/goal` selects
+goal mode in the composer. A goal can carry a token budget and engineering
+acceptance terms, and it does not grant new access. Pause, resume, edit and clear
+from the goal chip; the full command reference is in
+[usage.md](../../server/docs/usage.md#goals).
 
 ## Processes
 
-**Processes** lists **All**, **Published** and **Drafts**, with search, **Create
-process**, **Import**, copy, **Default** and **Edit draft**. A published revision is
-immutable; a chat pins its revision.
+In **Processes**, filter by **All**, **Published** or **Drafts**. Choose **Create
+process**, **Import** or **Copy process**. Open a published process by name to
+inspect its revision. To make changes, choose **Edit draft**.
 
-**Add block** offers:
+Select **+ Block** (**Add block**) to choose a step:
 
 | Block | Purpose |
 | --- | --- |
@@ -98,20 +101,22 @@ are not ordinary palette blocks. A gate waits for declared producers and decides
 only current artifact versions.
 
 Select a node to edit its name, model, instructions and tools. Tools are grouped by
-connection; the connection policy and node selection both apply. **Inputs**,
-**Outgoing transitions** and **Step data** are separate tabs.
+connection; the connection policy and node selection both apply. Use the
+**Settings**, **Step data** and **Outgoing transitions** tabs.
 
 **Validate** checks references, models, capabilities and limits. **Publish** creates
-the next revision. **Default** makes it the workspace default; a chat or automation
-keeps its own pin.
+a new immutable revision. To change the process for new chats, choose **Make
+default**, check the process and version in the dialog and confirm. Existing chats
+and automations keep their pinned revisions.
 
 Demo: open the published default process, select its agent node and show the model,
 tools and transitions. Do not publish during a customer demo.
 
 ## Connections
 
-**Settings → Connections** has **Workspace accounts** and **Task channels**. One
-provider can have several named connections with different scope and write policy.
+In **Settings → Connections**, open **Accounts** in standalone or **Workspace
+accounts** in split. **Task channels** is available in both. One provider can
+have several named connections with different scopes and write policies.
 
 **Add connection** asks for a type and a name. The current catalog includes GitHub,
 Linear, Notion, Slack, GitLab, YouTrack, IronRAG, GlitchTip, SSH, Kubernetes, API,
@@ -151,48 +156,53 @@ and instructions. Personal skills require an individual sign-in and appear
 in the owner's private chats. Workspace administrators can create and edit
 organization skills. Type `/` in chat to select a skill.
 
-Open a saved skill to edit its description and instructions. Its slash
-reference and supporting files stay in place. To hide it from the picker,
-archive it. To bring it back, enable **Include archived skills** and restore it.
+In standalone, edit a skill to enable or disable it. In split, you can add,
+replace or remove supporting files while editing the instructions. If someone
+changes a file, **Download current file** fetches the saved version without
+discarding your draft. Archive a skill to hide it from the picker. To restore
+it, select **Include archived skills**.
 
-**Settings → Secrets** stores encrypted personal and shared credentials. The list
-shows metadata only; values never reach the browser or a computer. **Add credential**
-creates a secure request. Generic task-secret shell execution is unavailable.
+In **Settings → Secrets**, choose **Add secret** in standalone or **Add
+credential** in split. The list shows metadata, not saved values. Saving a
+credential does not grant arbitrary shell access to it.
 
 ## Settings and reports
 
 - **General:** language, message delivery, interface diagnostics (off by default),
-  notifications, default connections and graphs in the composer.
+  notifications, default connections and graphs in the composer. Individual
+  accounts can also [issue and revoke MCP tokens](CONNECTORS.md#personal-mcp-access).
 - **Appearance:** application name, logo, favicon and accent palette for the
   workspace.
 - **Users:** members and roles; the last enabled administrator cannot be removed.
-- **Sign-in:** local password, SSO or both.
+- **Sign-in:** standalone uses local passwords. Split supports a workspace
+  password, SSO or both.
 
-**Performance** filters by date, model, user and status; exports turns as CSV. Cards
-show **Startup**, **Queue wait**, **Request setup** and **Computer startup** with
-average, median, p95, slowest and coverage. The process explorer lists runs, steps,
-model calls, tokens and cost.
+**Performance** is for administrators. Filter by date, model, user or status
+and export turns as CSV. Compare **Startup**, **Queue wait**, **Request setup**
+and **Computer startup**. Under **Process runs**, select a run to see its steps,
+model calls, tokens and recorded cost.
 
-**Spend & usage** has **Overall**, **Users** and **Usage history**. The overall view
-shows model spend, requests, tokens, sessions and pull requests. Administrators also
-see the operating API allowance: ceiling, actual cost, open reservations, committed
-and safe remaining. Missing costs stay missing; reservations remain committed until
-settlement.
+Open **Settings → Spend & usage**:
+
+- Administrators see **Overall**, **Users** and **Usage history** in both
+  deployments. In standalone only administrators can open this report.
+- In split, members signed in individually see **Personal spend**. **Overall**
+  and **Charges** cover only their own model requests. Filter by period and
+  model. A shared sign-in does not provide a personal report.
+- In split, **Charges** lists the requests you can inspect. Totals can include
+  private charges omitted from the table and its CSV. An unknown cost is not
+  zero. Export reads the data again, so later charges can appear in the file.
+- For infrastructure invoices and estimates, a split administrator opens
+  **Charges → Infrastructure**, clears filters and selects full UTC days.
+  Check data coverage before comparing costs. If an API allowance is configured,
+  open reservations count against it until settled.
 
 ## Reviewed delivery
 
-The chat shows the MR link, exact head SHA and required checks.
-
-| State | Meaning |
-| --- | --- |
-| `running` | Delivery is working |
-| `checking` | Candidate is pinned; evidence and review are in progress |
-| `awaiting_decision` | Review and CI are ready; owner decision is missing |
-| `blocked` | Acceptance did not complete; the reason is named |
-| `accepted` | Policy and required evidence settled |
-
-The host merges only the reviewed head; an owner policy can require an external
-decision. Delivery does not deploy. A blocked result keeps the MR link.
+The chat shows the MR link, exact head SHA and required checks. The host merges
+only the reviewed head; an owner policy can require an external decision. Delivery
+does not deploy. A blocked result keeps the MR link. States and failure rules:
+[DELIVERY.md](DELIVERY.md#chat-states).
 
 ## 15-minute demo path
 
@@ -225,7 +235,7 @@ infrastructure sessions for a customer.
 | Can it use our knowledge? | Yes, an IronRAG connection selects libraries and exposes bounded search/read. |
 | Can it change Jira? | Jira is not a connection provider; it can be an automation event source. Use YouTrack, Linear or Planfix for issue actions. |
 | Can it schedule work? | Yes. Automations pin a process revision and save paused until enabled. |
-| Can we control cost? | Spend & usage shows actual cost, reservations and the operating allowance. |
+| Can we control cost? | In split, administrators can check the configured API allowance and remaining budget in Spend & usage. |
 | Can we use our own gateway? | Yes. LiteLLM routes supply the model catalog. |
 | Is data shared with other customers? | The installation is self-hosted. Private/shared chats and runner isolation are separate boundaries. |
 | What is not automated? | Deploy, unreviewed merges, arbitrary host shell and operations outside the connector catalog. |

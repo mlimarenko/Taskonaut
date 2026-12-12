@@ -3,6 +3,7 @@ import type {
   WebhookMappingOutput, TriggerInput,
   ProductAutomationSummary, TimingOutput, ProductAutomationTrigger,
 } from "./generated/api"
+import { equal, mergeFields, type RebaseChoice, type RebaseConflict } from "./draft-rebase.ts"
 import { InterfaceError, t } from "./i18n"
 import { ApiError } from "./api"
 import { parseLaunchParameters } from "./process-launch-state"
@@ -91,13 +92,108 @@ export function automationEditRevision(basis: number | null, conflict: boolean):
   return conflict ? null : basis
 }
 
+export function automationRevisionConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409
+    && error.details === "The automation changed. Read its current revision."
+}
+
+type AutomationRebaseChange = { field: string; conflict: boolean }
+export type AutomationRebase = {
+  definition: AutomationDefinition
+  local: AutomationDefinition
+  saved: AutomationDefinition
+  conflicts: AutomationRebaseChange[]
+  changes: AutomationRebaseChange[]
+}
+
+/** Compare JSON objects by content, not by the order their keys were parsed in. */
+function canonicalJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalJson)
+  if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map(key =>
+    [key, canonicalJson((value as Record<string, unknown>)[key])]))
+  return value
+}
+/** A chat change hides the new-chat controls. Never combine it with another tab's setup. */
+function automationUnits(definition: AutomationDefinition, changingChat: boolean) {
+  const { graph, selection, parameters, repo_url, github_repository_id, session_id, environment_id, connection_ids, ...rest } = definition
+  const units: Record<string, Partial<AutomationDefinition>> = {
+    process: parameters === undefined ? { graph, selection } : { graph, selection, parameters },
+  }
+  const repository = { repo_url, github_repository_id }
+  const connections = [...connection_ids].sort()
+  if (changingChat) {
+    units.destination = { session_id, ...repository, environment_id, connection_ids: connections }
+  } else {
+    units.session_id = { session_id }
+    units.repository = repository
+    units.environment_id = { environment_id }
+    units.connection_ids = { connection_ids: connections }
+  }
+  for (const [field, value] of Object.entries(rest)) units[field] = { [field]: value }
+  for (const field of Object.keys(units)) units[field] = canonicalJson(units[field]) as Partial<AutomationDefinition>
+  return units
+}
+
+export function automationRebase(
+  base: AutomationDefinition, local: AutomationDefinition, remote: AutomationDefinition,
+  choices: Readonly<Record<string, RebaseChoice>> = {},
+): AutomationRebase {
+  const changingChat = local.session_id !== remote.session_id && (
+    local.repo_url !== remote.repo_url || local.github_repository_id !== remote.github_repository_id
+    || local.environment_id !== remote.environment_id || !equal([...local.connection_ids].sort(), [...remote.connection_ids].sort())
+  )
+  const original = automationUnits(base, changingChat)
+  const draft = automationUnits(local, changingChat)
+  const saved = automationUnits(remote, changingChat)
+  const overlaps: RebaseConflict[] = []
+  const merged = mergeFields(original, draft, saved, "", overlaps)
+  for (const { path } of overlaps) {
+    if (choices[path] === "saved") merged[path] = saved[path]
+  }
+  const changes = Object.keys(merged)
+    .filter(field => !equal(draft[field], saved[field]))
+    .map(field => ({ field, conflict: overlaps.some(item => item.path === field) }))
+  const definition = Object.assign({}, ...Object.values(merged)) as AutomationDefinition
+  return { definition, local, saved: remote, changes, conflicts: changes.filter(change => change.conflict) }
+}
+
+const rebaseFieldKeys = {
+  name: "automation.name", prompt: "settings.instructions", session_id: "automation.runIn",
+  process: "automation.rebaseProcess", destination: "automation.rebaseDestination",
+  triggers: "automation.anyTriggerMatches", repository: "automation.repository", environment_id: "automation.executionEnvironment",
+  connection_ids: "settings.connections", metadata: "automation.metadata", queue_events: "automation.queueOverlapping",
+  overlap: "automation.eventHandling", max_runs_per_hour: "automation.maxRunsHourly",
+  self_management: "automation.selfManagement", mode: "automation.executionMode",
+  model: "automation.savedExecutionSettings", harness: "automation.savedExecutionSettings",
+} as const
+
+export function automationRebaseFieldLabel(field: string): string {
+  return Object.hasOwn(rebaseFieldKeys, field)
+    ? t(rebaseFieldKeys[field as keyof typeof rebaseFieldKeys])
+    : t("automation.rebaseOtherField")
+}
+
+const nativeErrorKeys = {
+  "Definition or original authority changed.": "automation.nativeErrorDefinitionChanged",
+  "Original owner authority is no longer current.": "automation.nativeErrorAuthorityChanged",
+} as const
+
+/** Map the service's fixed sync diagnostics; an unknown diagnostic stays a safe localized message. */
+export function automationNativeError(value: string): string {
+  if (!value) return ""
+  return Object.hasOwn(nativeErrorKeys, value)
+    ? t(nativeErrorKeys[value as keyof typeof nativeErrorKeys])
+    : t("automation.nativeErrorUnknown")
+}
+
+/** The service sends one application-owned notice; render its localized wording, never the English literal. */
+export function automationSharingNotice(): string {
+  return t("automation.sharedResources")
+}
+
 export function automationReadFailureData<T>(path: string, previous: { path: string | null; data?: T }, error: unknown, retain: boolean): T | undefined {
   if (!retain || previous.path !== path || (error instanceof ApiError && [401, 403, 404].includes(error.status))) return undefined
   return previous.data
-}
-
-export function automationEditorKey(id: string, reloadVersion: number): string {
-  return `${id}:${reloadVersion}`
 }
 
 export const calendarFrequencies: { value: AutomationTiming["frequency"]; label: string }[] = [
@@ -121,7 +217,7 @@ export function automationActions(preview: AutomationPreview) {
     enable: caps?.enable === true && supported && binding?.state === "paused" && synchronized,
     pause: caps?.pause === true && (binding?.state === "active" || !preview.legacy_paused),
     run: caps?.run === true && supported && synchronized && Boolean(binding) && binding?.state !== "deleted",
-    retire: caps?.retire === true && Boolean(binding) && binding?.state !== "deleted",
+    retire: caps?.retire === true,
   }
 }
 export function eventFieldVisible(event: AutomationEvent, name: string): boolean {

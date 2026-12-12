@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated
 
 import httpx
-from pydantic import Field, field_validator, model_validator
+from pydantic import MISSING, Field, field_validator, model_validator
 
 from .capabilities import CapabilityDescriptor
 from .connector_errors import ConnectorError
@@ -41,6 +41,7 @@ _CONTEXT_BUDGETS: ContextVar[tuple[SourceContextBudget, ...]] = ContextVar('yout
 _CONTEXT_AUTH: ContextVar[object | None] = ContextVar('youtrack_context_auth', default=None)
 
 ResourceID = Annotated[str, Field(pattern=r"^(?:\d+-\d+|[A-Za-z][A-Za-z0-9_]*-(?:A-)?\d+)$")]
+ArticleLine = Annotated[int, Field(ge=1, strict=True)]
 
 
 class Page(Args):
@@ -70,6 +71,20 @@ class IssueRead(Page):
 
 class ArticleRead(Args):
     article_id: ResourceID
+
+
+class ArticleLineRead(ArticleRead):
+    start_line: ArticleLine | MISSING = MISSING
+    end_line: ArticleLine | MISSING = MISSING
+
+    @model_validator(mode="after")
+    def bounded_line_range(self):
+        if self.start_line is MISSING and self.end_line is MISSING:
+            return self
+        if (self.start_line is MISSING or self.end_line is MISSING or self.end_line < self.start_line
+                or self.end_line - self.start_line + 1 > MAX_ARTICLE_LINES):
+            raise ValueError(f"Supply both ends of an inclusive range of 1 to {MAX_ARTICLE_LINES} lines.")
+        return self
 
 
 class ArticleUpdate(ArticleRead):
@@ -137,8 +152,10 @@ TOOLS = {
     ),
     "youtrack_issue_read": CapabilityDescriptor(
         "youtrack", False, IssueRead,
-        ("Read an issue's full description and a page of accessible comments. Follow next_arguments "
-        "until null for all comments. Does not read attachments or activity history."), operation="youtrack_issue_read", remote_inference=False,
+        ("Read an issue's full description, one page of accessible comments, and requested links and custom fields. "
+         "Compare issue_revision receipts without passing the issue body; a changed issue has no receipt. "
+         "Follow next_arguments until null to read only further comment pages. Does not read attachments or activity history."),
+        operation="youtrack_issue_read", remote_inference=False,
     ),
     "youtrack_article_search": CapabilityDescriptor(
         "youtrack", False, Search,
@@ -146,9 +163,12 @@ TOOLS = {
         "Follow next_arguments even for empty matches. Offset pagination is not a stable snapshot."), operation="youtrack_article_search", remote_inference=False,
     ),
     "youtrack_article_read": CapabilityDescriptor(
-        "youtrack", False, ArticleRead,
-        ("Read full article title and Markdown plus before_image for a guarded update. "
-        "Does not read attachments or article comments."), operation="youtrack_article_read", remote_inference=False,
+        "youtrack", False, ArticleLineRead,
+        ("Read article title and Markdown. With both one-based start_line and end_line, return exactly that "
+         "inclusive LF-separated range and its source coordinates, not the full article or an edit receipt. "
+         "A range outside the article is refused. Omit both bounds for a full read; only a full, unredacted "
+         "read supplies before_image. "
+         "Does not read attachments or article comments."), operation="youtrack_article_read", remote_inference=False,
     ),
     "youtrack_article_update": CapabilityDescriptor(
         "youtrack", True, ArticleUpdate,
@@ -219,17 +239,20 @@ def source_capture(name, value):
         return collection_capture(value)
     resource = value.get("article", value.get("issue", {})) if isinstance(value, dict) else {}
     body = resource.get("content", resource.get("description"))
+    # The adapter built the URL from the verified enrollment and the provider's own ID.
+    coordinates = {"url": resource["url"]} if resource.get("url") else {}
+    partial = name == "youtrack_article_read" and isinstance(value, dict) and "content_start_line" in value
+    if partial:
+        coordinates.update({key: value[f"content_{key}"] for key in ("start_line", "end_line", "total_lines")})
     return value, {
         "observed_scope": {key: resource[key] for key in ("id", "idReadable", "project") if key in resource},
         "source_revision": str(resource["updated"]) if resource.get("updated") is not None else None,
-        # The adapter built this link from the verified enrollment endpoint and
-        # the provider's own readable ID; it is never model-supplied.
-        "source_coordinates": {"url": resource["url"]} if resource.get("url") else {},
+        "source_coordinates": coordinates,
         # Provider credential projection precedes this hook; original lengths are
         # unknown, not the potentially shorter redacted body length.
         "readability": "readable" if isinstance(body, str) else "unknown",
         # Full body is not the issue's attachments, history or all comment pages.
-        "source_completeness": "unknown",
+        "source_completeness": "partial" if partial else "unknown",
     }
 RETRY_SAFE_READS = READS
 ARTICLE_FIELDS = "id,idReadable,project(id),summary,content,updated"
@@ -238,6 +261,7 @@ COMMENT_FIELDS = "id,text,created,updated,deleted,author(id,name)"
 CUSTOM_ISSUE_FIELDS = ISSUE_FIELDS + ",customFields(id,name,value(id,name,text,login))"
 LINK_FIELDS = "id,direction,linkType(id,name)"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_ARTICLE_LINES = 200
 REDACTED = "[REDACTED]"
 # A retry-safe tracker write proves absence or presence from a complete scan.
 SCAN_PAGES = 20
@@ -455,9 +479,7 @@ class YouTrack:
                             observed.append(SourceIdentity(provider='youtrack', resource_type='issue', id=issue['id'],
                                                            name=issue['idReadable'], parent_id=issue['project']['id']))
                             revisions.append(SourceRevision(kind='updated', value=str(issue['updated'])))
-                        elif (issue['id'], issue['project'], issue['updated']) != (
-                            first['issue']['id'], first['issue']['project'], first['issue']['updated']
-                        ):
+                        elif any(issue[key] != first['issue'][key] for key in ('id', 'idReadable', 'project', 'updated')):
                             gap, state = ContextGap(reason='source_changed'), 'partial'
                             break
                         comments.extend(result['comments'])
@@ -475,8 +497,6 @@ class YouTrack:
                             state = 'complete'
                             break
                         continuation = OffsetContinuation(kind='offset', value=current['skip'])
-                        # Links and selected custom fields were acquired on the first page.
-                        current = {**current, 'link_depth': 0, 'custom_fields': []}
                     if first is not None:
                         body = {**first, 'comments': comments, 'next_arguments': current if continuation else None,
                                 'complete': state == 'complete',
@@ -663,6 +683,19 @@ class YouTrack:
         article = await read_article(args["article_id"])
         if name == "youtrack_article_read":
             editable = article.pop("editable", True)
+            if (start := args.get("start_line")) is not None:
+                end = args["end_line"]
+                lines = article["content"].split("\n") if article["content"] else []
+                if end > len(lines):
+                    raise failure("The requested lines are outside the article body.", code="article_lines_unavailable")
+                return {
+                    "article": {**article, "content": "\n".join(lines[start - 1:end])},
+                    "content_start_line": start,
+                    "content_end_line": end,
+                    "content_total_lines": len(lines),
+                    "editable": False,
+                    "complete": False,
+                }
             return {"article": article, "before_image": fingerprint(article) if editable else None,
                     "editable": editable, "complete": True}
         if fingerprint(article) != args["before_image"]:
@@ -1219,9 +1252,17 @@ class YouTrack:
         ), config, article=False)
         if current["id"] != issue["id"] or current["project"] != issue["project"]:
             raise failure("Issue project changed while reading comments.", code="project_out_of_scope")
-        continuation = {**args, "skip": args["skip"] + len(comments)} if comments else None
-        changed = current["updated"] != issue["updated"]
-        return {"issue": issue, "source_ref": issue["url"], "comments": [
+        continuation = {
+            "issue_id": args["issue_id"],
+            "skip": args["skip"] + len(comments),
+            "page_size": args["page_size"],
+        } if comments else None
+        changed = (current["idReadable"], current["updated"]) != (issue["idReadable"], issue["updated"])
+        revision = None if changed else {
+            "id": issue["id"], "idReadable": issue["idReadable"],
+            "project_id": issue["project"]["id"], "updated": issue["updated"],
+        }
+        return {"issue": issue, "issue_revision": revision, "source_ref": issue["url"], "comments": [
             comment_projection(row) for row in comments
         ], "links": links, "link_gap": link_gap, "missing_custom_fields": missing_fields,
             "next_arguments": continuation,

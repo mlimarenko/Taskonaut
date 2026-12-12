@@ -14,7 +14,9 @@ from .agent_graph_models import AgentGraphVisit
 from .models import Artifact, Event
 
 if TYPE_CHECKING:
+    from .agent_graph_contracts import AgentGraphDefinition
     from .agent_graph_evidence import SubjectVersion
+    from .agent_graph_rework import ReworkHistory
 
 MAX_GRAPH_FILE_BYTES = 256 * 1024
 
@@ -111,6 +113,28 @@ def settled_visit_result(database: Any, visit: AgentGraphVisit) -> NodeResult:
         raise PermissionError("The graph visit receipt is invalid.") from None
 
 
+async def handoff_sources(
+    db: Any, database: Any, scope: Any, definition: AgentGraphDefinition, consumer: AgentGraphVisit,
+    visits: list[AgentGraphVisit], rework: ReworkHistory | None,
+) -> dict[str, int | None]:
+    """The consumer gets the whole input set or none of it. Return only references."""
+    missing: dict[str, int | None] = {
+        key: None for need in definition.needs if need.node_id == consumer.node_id for key in need.artifact_ids
+    }
+    if not missing or rework is None:
+        return missing
+    previous = rework.before(consumer.ordinal).active(definition, [
+        row for row in visits if row.invocation_id == consumer.invocation_id and row.ordinal < consumer.ordinal
+    ])
+    try:
+        resolved = await _resolve_handoffs(
+            db, database, scope, definition.node(consumer.node_id), definition, previous=previous,
+        )
+    except PermissionError:
+        return missing
+    return {key: ordinal for key, (ordinal, _) in resolved.items()}
+
+
 async def approved_gate_version(
     db: Any, database: Any, scope: Any, definition: Any, gate: EvidenceGateNode,
 ) -> SubjectVersion:
@@ -146,6 +170,14 @@ async def require_gate_approval(
 async def resolve_needs(
     db: Any, database: Any, scope: Any, node: Any, definition: Any, *, outputs_only: bool = False,
 ) -> dict[str, Any]:
+    resolved = await _resolve_handoffs(db, database, scope, node, definition, outputs_only=outputs_only)
+    return {key: value for key, (_, value) in resolved.items()}
+
+
+async def _resolve_handoffs(
+    db: Any, database: Any, scope: Any, node: Any, definition: Any, *,
+    outputs_only: bool = False, previous: list[AgentGraphVisit] | None = None,
+) -> dict[str, tuple[int, Any]]:
     from .agent_graph_rework import current_visit
 
     binding = scope.graph
@@ -160,9 +192,13 @@ async def resolve_needs(
         need for need in definition.needs
         if need.node_id == node.id and (not outputs_only or need.artifact_ids)
     ]
-    resolved: dict[str, Any] = {}
+    resolved: dict[str, tuple[int, Any]] = {}
     for need in needs:
-        visit = await current_visit(db, database, definition, binding, need.source_node_id)
+        if previous is None:
+            visit = await current_visit(db, database, definition, binding, need.source_node_id)
+        else:
+            matches = [row for row in previous if row.node_id == need.source_node_id]
+            visit = matches[0] if len(matches) == 1 else None
         if visit is None:
             raise PermissionError("The required producer has no unique confirmed visit.")
         if not visit.output or not visit.output_digest:
@@ -190,7 +226,7 @@ async def resolve_needs(
                 await require_file_provenance(
                     db, database, run_id=binding.run_id, visit=visit, result=result, artifact_id=value,
                 )
-            resolved[identity] = value
+            resolved[identity] = (visit.ordinal, value)
     await require_gate_approval(
         db, database, scope, node, definition, tuple(resolved),
     )

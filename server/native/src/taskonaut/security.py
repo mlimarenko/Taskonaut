@@ -36,6 +36,11 @@ class Security:
         self.cipher = Fernet(key)
         self.signer = URLSafeTimedSerializer(key, salt="taskonaut-session-v1")
         self.object_key = hmac.digest(key, b"taskonaut-object-identity-v1", "sha256")
+        self._mcp_key = hmac.digest(key, b"taskonaut-personal-mcp-v1", "sha256")
+
+    def mcp_digest(self, token: str, *, installation: str, owner: str, epoch: int, created: str) -> str:
+        binding = json.dumps([installation, owner, epoch, created, token], separators=(",", ":"))
+        return hmac.digest(self._mcp_key, binding.encode(), "sha256").hex()
 
     def object_id(self, data: bytes) -> str:
         """Stable private references without exposing plaintext content hashes."""

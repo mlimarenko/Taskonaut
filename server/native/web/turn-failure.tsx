@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { AlertCircle, Check, Copy, Download } from "lucide-react"
-import { ActionGroup, Button } from "@piping-space/ui"
+import { ActionGroup, Button } from "@/components/ui"
 import { ApiError, csrfToken } from "./api"
 import type { Turn } from "./conversation-state"
 import { rootTurn } from "./work-timeline"

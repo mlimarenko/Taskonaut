@@ -1,0 +1,88 @@
+/* Local table behaviour. Visual primitives come from the shadcn components. */
+.ta-data-table__table {
+  border-collapse: separate;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.ta-data-table__table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--ui-secondary);
+}
+
+.ta-data-table__table th {
+  white-space: nowrap;
+}
+
+.ta-data-table__table tr:last-child td {
+  border-block-end: 0;
+}
+
+.ta-data-table__table tr[data-selected] {
+  background: var(--ui-selection);
+}
+
+.ta-data-table__table [data-align="end"] {
+  text-align: end;
+}
+
+.ta-data-table__table [data-align="end"] .ta-data-table__heading {
+  justify-content: end;
+}
+
+.ta-data-table__table th[aria-sort] {
+  box-shadow: inset 0 -2px var(--ui-focus-border);
+}
+
+.ta-data-table__table th[aria-sort] .ta-data-table__sort-mark {
+  color: var(--ui-primary);
+}
+
+.ta-data-table__table tr[data-activatable] {
+  cursor: pointer;
+}
+
+.ta-data-table__caption {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.ta-data-table__region {
+  scroll-padding-block-start: var(--ta-table-header-height, 0);
+}
+
+.ta-data-table__region[data-overflow-start] {
+  box-shadow: inset 8px 0 8px -8px var(--ui-control-border);
+}
+
+.ta-data-table__region[data-overflow-end] {
+  box-shadow: inset -8px 0 8px -8px var(--ui-control-border);
+}
+
+.ta-table-popover {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.ta-table-popover__options {
+  display: grid;
+  margin: 0;
+  padding: 0.125rem;
+  border: 0;
+}
+
+@media (pointer: coarse) {
+  .ta-table-popover__option,
+  .ta-data-table__check-target {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+}

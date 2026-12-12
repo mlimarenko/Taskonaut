@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react"
 import { FileText, LoaderCircle, Paperclip, Upload, X } from "lucide-react"
-import { Button } from "@piping-space/ui"
-import { uploadFile as sendUpload } from "./generated/api"
+import { Button } from "@/components/ui"
+import { uploadFile as sendUpload, uploadSessionFile as sendSessionUpload } from "./generated/api"
 import { isFileDrag, isInlineImage, receiveFileDrop } from "./attachment-files"
 import { AttachmentUploads, type DraftFile, type UploadedFile } from "./attachment-uploads"
 import { useI18n, formatNumber, localizedError } from "./i18n"
@@ -9,18 +9,21 @@ import "./attachments.css"
 
 export type { UploadedFile } from "./attachment-uploads"
 
-async function uploadFile(file: File, signal: AbortSignal): Promise<UploadedFile> {
-  const { data } = await sendUpload({
+export async function uploadAttachment(file: File, signal: AbortSignal, sessionId?: string): Promise<UploadedFile> {
+  const request = {
     query: { name: file.name || "clipboard.png" }, body: file, signal,
     headers: { "Content-Type": file.type || "application/octet-stream" },
-  })
+  }
+  const { data } = sessionId
+    ? await sendSessionUpload({ ...request, path: { session_id: sessionId } })
+    : await sendUpload(request)
   return data
 }
 
 export function useAttachments(onError: (message: unknown) => void) {
   const [files, setFiles] = useState<DraftFile[]>([])
   const queue = useRef<AttachmentUploads | null>(null)
-  if (!queue.current) queue.current = new AttachmentUploads(setFiles, uploadFile)
+  if (!queue.current) queue.current = new AttachmentUploads(setFiles, uploadAttachment)
   useEffect(() => {
     queue.current!.activate()
     return () => queue.current!.dispose()
@@ -138,12 +141,19 @@ export function FileDropOverlay() {
   return <div className="file-drop-overlay" role="status"><Upload size={28} /><strong>{t('chat.dropFiles')}</strong><span>{t('chat.dropLimit')}</span></div>
 }
 
-export function AttachButton({ add, disabled, compact = false, focusRef }: { add: (files: File[]) => Promise<void>; disabled?: boolean; compact?: boolean; focusRef?: React.RefObject<HTMLButtonElement | null> }) {
+export function AttachButton({ add, disabled, busy, compact = false, focusRef, label, multiple = true }: {
+  add: (files: File[]) => Promise<void>; disabled?: boolean; compact?: boolean
+  focusRef?: React.RefObject<HTMLButtonElement | null>; busy?: boolean; label?: string; multiple?: boolean
+}) {
   const { t } = useI18n()
   const input = useRef<HTMLInputElement>(null)
   return <>
     {/* One visible focus stop: the button owns the accessible name, and the unrendered input still opens the native picker. */}
-    <input ref={input} hidden type="file" multiple disabled={disabled} onChange={event => { void add(Array.from(event.target.files ?? [])); event.target.value = "" }} />
-    <Button ref={focusRef} type="button" variant="ghost" size={compact ? "icon-sm" : "sm"} aria-label={t('chat.attach')} title={t('chat.attachFiles')} disabled={disabled} onClick={() => input.current?.click()}><Paperclip size={16} />{!compact && <span className="composer-optional-label">{t('chat.attach')}</span>}</Button>
+    <input ref={input} hidden type="file" multiple={multiple} disabled={disabled || busy} onChange={event => { void add(Array.from(event.target.files ?? [])); event.target.value = "" }} />
+    <Button ref={focusRef} type="button" variant="ghost" size={compact ? "icon-sm" : "sm"}
+      aria-label={label ?? t('chat.attach')} title={label ?? t('chat.attachFiles')} disabled={disabled}
+      aria-disabled={busy || undefined} onClick={() => { if (!busy) input.current?.click() }}>
+      <Paperclip size={16} aria-hidden="true" />{!compact && (label ?? <span className="composer-optional-label">{t('chat.attach')}</span>)}
+    </Button>
   </>
 }

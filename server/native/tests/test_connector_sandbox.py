@@ -226,7 +226,14 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(preparations, [("turn", True, None, None, None, True)])
         self.assertEqual(observations, [(True, True, True, False, False, True, True)])
 
-    async def test_admitted_piping_catalog_dispatches_through_real_node_policy(self):
+    async def test_admitted_mcp_catalog_dispatches_through_real_node_policy(self):
+        from app.mcp_tools import MCP_OPERATIONS
+
+        for kind, operation in MCP_OPERATIONS.items():
+            with self.subTest(kind=kind):
+                await self._mcp_dispatch(kind, operation)
+
+    async def _mcp_dispatch(self, kind, operation_name):
         """The sandboxed NodePolicy admission must not break the durable connector call.
 
         ``NodePolicy.before_tool_execute`` runs in workflow code before the SDK's
@@ -234,7 +241,7 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         ``connector_goal_effect``; that import must stay dependency-light, or the
         workflow fails before any catalog request is dispatched. This drives the
         real agent, the real ``NodePolicy`` and real Temporal durability, and only
-        stubs the remote Piping transport.
+        stubs the remote MCP transport.
         """
         from pydantic_ai import Agent
         from pydantic_ai.capabilities import durable_operation
@@ -242,7 +249,6 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         from pydantic_ai.messages import ToolReturnPart
         from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
-        from app.piping_mcp import MCP_OPERATION
         from taskonaut.agent import Authority, make_durability
         from taskonaut.agent_graph_contracts import (
             AgentNode,
@@ -254,6 +260,7 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         from taskonaut.connection_catalog import ConnectionToolSearch, connection_search
         from taskonaut.connections import connection_tools
         from taskonaut.contracts import Grant, NativeToolInvocation
+        from taskonaut.effects import requires_receipt
         from taskonaut.model_catalog import ModelSelection
         from taskonaut.product_connections import ProductConnections
         from taskonaut.settings import Settings
@@ -261,7 +268,7 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         from taskonaut.worker_capacity import ActivityCapacity
 
         admitted, unadmitted = "testgrant", "sparegrant"
-        tool_name = f"piping_{admitted[:8]}_mcp"
+        tool_name = f"{kind}_{admitted[:8]}_mcp"
         seen: list[object] = []
         dispatched: list[tuple[str, dict]] = []
 
@@ -311,9 +318,8 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
             async def authorize_authority(self, _db, _scope, *, operation=None, grant_id=None,
                                           tool_definition=None):
                 self.calls.append((operation, grant_id))
-                if operation != MCP_OPERATION or grant_id != admitted:
+                if operation != operation_name or grant_id != admitted:
                     raise PermissionError("The operation is outside the admitted authority.")
-                return None
 
         class _Database:
             def __init__(self, node):
@@ -331,12 +337,13 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
                                           run_id: str, call_id: str, input_id: str) -> NativeToolInvocation:
                 from app.capabilities import descriptor_for
 
-                descriptor = descriptor_for(MCP_OPERATION)
+                descriptor = descriptor_for(operation_name)
                 if (definition.name != tool_name or descriptor is None
+                        or not requires_receipt(definition)
                         or definition.parameters_json_schema != descriptor.schema.model_json_schema()):
                     raise PermissionError("The prepared connector schema changed.")
-                common = dict(operation=MCP_OPERATION, grant_id=admitted,
-                              definition_digest=descriptor.authority_digest(), input_id=input_id)
+                common = {"operation": operation_name, "grant_id": admitted,
+                          "definition_digest": descriptor.authority_digest(), "input_id": input_id}
                 return NativeToolInvocation(
                     root_id=scope.graph.run_id, authority_id=scope.authority_id,
                     visit=scope.graph.visit, run_id=run_id, call_id=call_id,
@@ -353,7 +360,7 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         function_model = FunctionModel(stream_function=model)
         node = AgentNode(
             id="answer", label="Answer", outcomes=("answered",),
-            tools=(ConnectorToolRef(operation=MCP_OPERATION, grant_id=admitted),),
+            tools=(ConnectorToolRef(operation=operation_name, grant_id=admitted, mcp_tools=("read_inventory",)),),
             selection=ModelSelection(model="fake"),
         )
         database = _Database(node)
@@ -371,8 +378,9 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         ConnectorDispatchWorkflow.__pydantic_ai_agents__ = [agent]
 
         def grant(identity):
-            return Grant(id=identity, kind="piping", revision=1, credential="test-only", read_only=False,
-                         policy={"product": {"provider": "piping"}})
+            return Grant(id=identity, kind=kind, revision=1, credential="test-only", read_only=False,
+                         policy={"product": {"provider": kind, "account_scope": "full"},
+                                 "allowed_tools": [operation_name]})
 
         scope = RunScope(
             session_id="session", turn_id="turn", actor_id="actor", model=function_model.model_name,
@@ -390,7 +398,7 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
             async with await WorkflowEnvironment.start_time_skipping(
                 download_dest_dir=_test_server_download_dir(), plugins=[PydanticAIPlugin()],
             ) as env, AsyncExitStack() as stack:
-                queue = f"piping-dispatch-{uuid.uuid4()}"
+                queue = f"{kind}-dispatch-{uuid.uuid4()}"
                 await stack.enter_async_context(Worker(
                     env.client, task_queue=queue, workflows=[ConnectorDispatchWorkflow],
                     interceptors=[ActivityCapacity()],
@@ -418,12 +426,12 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[1]["nextCursor"], "page-2")
         self.assertEqual(seen[1]["tools"][0]["name"], "read_inventory")
         self.assertEqual(dispatched, [
-            (MCP_OPERATION, {"method": "tools/list"}),
-            (MCP_OPERATION, {"method": "tools/call", "name": "read_inventory", "arguments": {}}),
+            (operation_name, {"method": "tools/list"}),
+            (operation_name, {"method": "tools/call", "name": "read_inventory", "arguments": {}}),
         ])
         calls = [name for name in activities if name.endswith("__call_tool")]
         self.assertEqual(len(calls), 2)
         self.assertTrue(any(name.endswith("node_policy__permitted_tools") for name in activities))
         self.assertTrue(any(name.endswith("node_policy__permitted_tool") for name in activities))
         self.assertTrue(any(name.endswith("node_policy__context_effect") for name in activities))
-        self.assertEqual(set(database.graphs.calls), {(MCP_OPERATION, admitted)})
+        self.assertEqual(set(database.graphs.calls), {(operation_name, admitted)})

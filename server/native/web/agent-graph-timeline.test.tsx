@@ -17,7 +17,7 @@ setLocale("en")
 
 function step(ordinal: number, nodeId: string, startedAt: string, updatedAt: string | null, outcome: string | null = "ok", attempts: unknown[] = []) {
   return {
-    ordinal, node_id: nodeId, started_at: startedAt, updated_at: updatedAt, outcome,
+    ordinal, node_id: nodeId, started_at: startedAt, updated_at: updatedAt, finished_at: null, outcome,
     attempts, delegated: false, error: null, wait: null,
   } as unknown as import("./generated/api").GraphStep
 }
@@ -33,11 +33,12 @@ test("completed run renders the admitted-to-finish scale and every measured stat
   const markup = render({
     steps, turnId: "turn-1", open: false, selectedOrdinal: 2,
     runWindow: { created_at: "2026-12-10T10:00:00.000Z", finished_at: "2026-12-10T10:10:00.000Z" },
-    work: {
+    work: [{ turnId: "turn-1", data: {
       messages: [], subagents: [], subagents_limited: false, tools: [
-        { id: "call_1", name: "read_file", status: "running", created_at: "2026-12-10T10:02:00.000Z", finished_at: null },
+        { id: "call_1", name: "read_file", status: "running", created_at: "2026-12-10T10:02:00.000Z", finished_at: null,
+          source_turn_id: null, source_step_ordinal: null },
       ], tools_limited: true,
-    },
+    } }],
     labelFor: item => item.node_id,
     onSelect: () => {},
   })

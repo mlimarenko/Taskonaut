@@ -7,7 +7,10 @@ from unittest.mock import patch
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.gitlab import GitLab
+from app.gitlab import PIPELINE_CI_COMPARISON_OPERATION, GitLab
+from taskonaut.agent_graph_contracts import DeterministicNode
+from taskonaut.agent_graph_service import AgentGraphs
+from taskonaut.remediation_admission import requires_host_only
 
 PROJECT = "7"
 SHA = "a" * 40
@@ -45,6 +48,10 @@ class DeliveryFixture:
         self.base_jobs = []
         self.current_triggers = []
         self.base_triggers = []
+        self.pipeline_reads = 0
+        self.later_pipeline = {}
+        self.later_base_pipeline = {}
+        self.trigger_pagination_headers = {"x-next-page": ""}
         self.mr_sha = SHA
         self.pipeline_head_sha = SHA
         self.mr_id = 71
@@ -81,15 +88,18 @@ class DeliveryFixture:
                     [self.base_pipeline] if sha == BASE and self.base_pipeline_available else [])
             return httpx.Response(200, json=rows, headers={"x-next-page": ""})
         if path == f"/projects/{PROJECT}/pipelines/{PIPELINE}":
-            return httpx.Response(200, json=self.current_pipeline)
+            self.pipeline_reads += 1
+            value = self.current_pipeline | (self.later_pipeline if self.pipeline_reads > 1 else {})
+            return httpx.Response(200, json=value)
         if path == f"/projects/{PROJECT}/pipelines/{BASE_PIPELINE}":
-            return httpx.Response(200, json=self.base_pipeline)
+            value = self.base_pipeline | (self.later_base_pipeline if self.pipeline_reads else {})
+            return httpx.Response(200, json=value)
         if path == f"/projects/{PROJECT}/pipelines/{PIPELINE}/jobs":
             return httpx.Response(200, json=self.current_jobs, headers={"x-next-page": ""})
         if path == f"/projects/{PROJECT}/pipelines/{BASE_PIPELINE}/jobs":
             return httpx.Response(200, json=self.base_jobs, headers={"x-next-page": ""})
         if path == f"/projects/{PROJECT}/pipelines/{PIPELINE}/trigger_jobs":
-            return httpx.Response(200, json=self.current_triggers, headers={"x-next-page": ""})
+            return httpx.Response(200, json=self.current_triggers, headers=self.trigger_pagination_headers)
         if path == f"/projects/{PROJECT}/pipelines/{BASE_PIPELINE}/trigger_jobs":
             return httpx.Response(200, json=self.base_triggers, headers={"x-next-page": ""})
         if path.endswith("/trigger_jobs"):
@@ -133,6 +143,244 @@ class DeliveryCiTests(unittest.IsolatedAsyncioTestCase):
                 "source_branch": SOURCE, "target_branch": TARGET,
             }, credentials=CREDENTIALS, instance_id="fixture",
         )
+
+    async def observe_exact_pipeline(self, **overrides):
+        return await GitLab(SimpleNamespace()).call(
+            "gitlab_pipeline_ci", {
+                "project_id": PROJECT, "pipeline_id": PIPELINE, "sha": SHA,
+                "ref": SOURCE, "source": "schedule", **overrides,
+            }, credentials=CREDENTIALS, instance_id="fixture",
+        )
+
+    async def compare_pipelines(self):
+        return await GitLab(SimpleNamespace()).call(
+            PIPELINE_CI_COMPARISON_OPERATION, {
+                "project_id": PROJECT, "pipeline_a": BASE_PIPELINE, "pipeline_b": PIPELINE,
+            }, credentials=CREDENTIALS, instance_id="fixture",
+        )
+
+    def comparison_pair(self):
+        fixture = self.fixture
+        for attr, created, finished, job_finished, identifier in (
+            ("base", "00:00:00", "00:01:01.9", "00:01:00", 1),
+            ("current", "00:00:00", "00:09:00", "00:07:51.636", 2),
+        ):
+            parent = getattr(fixture, f"{attr}_pipeline") | {
+                "ref": TARGET, "source": "push",
+                "created_at": f"2026-01-02T{created}Z", "finished_at": f"2026-01-02T{finished}Z",
+            }
+            setattr(fixture, f"{attr}_pipeline", parent)
+            job = check(identifier, "build", "success", pipeline_value=parent, finished=f"2026-01-02T{job_finished}Z")
+            setattr(fixture, f"{attr}_jobs", [job])
+
+    async def test_native_comparison_reports_exact_times_and_one_measurement_without_model(self):
+        self.comparison_pair()
+        self.fixture.base_jobs[0]["queued_duration"] = 12.5
+        self.fixture.base_jobs.append(
+            check(3, "lint", "success", pipeline_value=self.fixture.base_pipeline, allow_failure=True)
+            | {"queued_duration": 190},
+        )
+        self.fixture.current_jobs.append(
+            check(4, "lint", "success", pipeline_value=self.fixture.current_pipeline, allow_failure=True)
+            | {"queued_duration": 100},
+        )
+        result = await self.compare_pipelines()
+        self.assertTrue(requires_host_only(PIPELINE_CI_COMPARISON_OPERATION))
+        node = DeterministicNode(
+            id="compare", label="Compare CI", operation=PIPELINE_CI_COMPARISON_OPERATION,
+            grant_id="gitlab-test", outcomes=("success",),
+            outputs=("a", "b", "measurement_state", "next_measurement", "limitation"),
+        )
+        output = AgentGraphs.deterministic_result(node, result)
+        self.assertEqual(output.data, result)
+        self.assertEqual(result["a"]["coverage"], {"complete": True, "include_retried": False})
+        self.assertEqual(result["a"]["pipeline"]["sha"], BASE)
+        self.assertEqual(result["b"]["pipeline"]["sha"], SHA)
+        self.assertEqual(result["b"]["timing"]["last_required_result"]["seconds_from_created"], 471.636)
+        self.assertEqual(result["b"]["timing"]["pipeline"]["reported_queue_seconds"], None)
+        self.assertEqual(result["a"]["timing"]["job_queue"]["observed_max"]["id"], 3)
+        self.assertEqual(result["b"]["timing"]["job_queue"]["observed_max"]["id"], 4)
+        self.assertEqual(result["a"]["timing"]["matched_required_attempt"], {
+            "id": 1, "name": "build", "queued_seconds": 12.5, "execution_seconds": 60.0,
+        })
+        self.assertEqual(result["b"]["timing"]["matched_required_attempt"], {
+            "id": 2, "name": "build", "queued_seconds": None, "execution_seconds": 471.636,
+        })
+        self.assertNotIn("required_jobs", result["b"])
+        self.assertIn("Last required job #1 (success) at 60.0 s from creation", output.summary)
+        self.assertIn("Last required job #2 (success) at 471.636 s from creation", output.summary)
+        self.assertIn("reported pipeline queue: unknown", output.summary)
+        self.assertIn("Matched required job #1: queue: 12.5 s; execution: 60.0 s.", output.summary)
+        self.assertIn("Matched required job #2: queue: unknown; execution: 471.636 s.", output.summary)
+        self.assertEqual(result["measurement_state"], "same_name_candidate")
+        self.assertIn("attempts #1 and #2 share a job name", result["next_measurement"])
+        base = f"/api/v4/projects/{PROJECT}/pipelines/{BASE_PIPELINE}"
+        current = f"/api/v4/projects/{PROJECT}/pipelines/{PIPELINE}"
+        expected = [base, base + "/jobs", base + "/trigger_jobs", current, current + "/jobs",
+                    current + "/trigger_jobs", current, base]
+        self.assertEqual([(method, path) for method, path, _ in self.fixture.calls],
+                         [("GET", path) for path in expected])
+
+    async def test_native_comparison_refuses_a_pair_if_the_second_identity_moves(self):
+        self.comparison_pair()
+        self.fixture.later_pipeline = {"sha": "c" * 40}
+        with self.assertRaisesRegex(ConnectorError, "another acceptance pipeline identity"):
+            await self.compare_pipelines()
+
+    async def test_native_comparison_rechecks_first_pipeline_after_the_second_inventory(self):
+        self.comparison_pair()
+        self.fixture.later_base_pipeline = {"updated_at": "2026-01-02T01:01:00Z"}
+        with self.assertRaisesRegex(ConnectorError, "pipeline changed during observation"):
+            await self.compare_pipelines()
+
+    async def test_native_comparison_requires_evidence_when_no_required_job_matches(self):
+        self.comparison_pair()
+        self.fixture.base_jobs[0]["allow_failure"] = True
+        self.fixture.current_jobs[0]["allow_failure"] = True
+        result = await self.compare_pipelines()
+        self.assertEqual(result["a"]["timing"]["jobs"]["required"]["count"], 0)
+        self.assertEqual(result["b"]["timing"]["jobs"]["required"]["count"], 0)
+        self.assertEqual(result["measurement_state"], "needs_job_evidence")
+        self.assertIsNone(result["a"]["timing"]["last_required_result"])
+        self.assertIsNone(result["a"]["timing"]["matched_required_attempt"])
+        self.assertIsNone(result["b"]["timing"]["matched_required_attempt"])
+        self.assertIn("Identify the latest required attempts", result["next_measurement"])
+
+    async def test_native_comparison_does_not_match_names_across_refs(self):
+        self.comparison_pair()
+        self.fixture.current_pipeline["ref"] = "another-ref"
+        self.fixture.current_jobs[0]["pipeline"]["ref"] = "another-ref"
+        result = await self.compare_pipelines()
+        self.assertEqual(result["measurement_state"], "needs_job_evidence")
+
+    async def test_native_comparison_finds_required_matches_with_different_longest_jobs(self):
+        self.comparison_pair()
+        self.fixture.base_jobs.append(
+            check(3, "test", "success", pipeline_value=self.fixture.base_pipeline,
+                  finished="2026-01-02T00:00:40Z") | {"queued_duration": 0},
+        )
+        self.fixture.current_jobs.append(
+            check(4, "test", "success", pipeline_value=self.fixture.current_pipeline,
+                  finished="2026-01-02T00:08:10Z") | {"queued_duration": 29.5},
+        )
+        result = await self.compare_pipelines()
+        self.assertEqual(result["a"]["timing"]["observed_max_required_job_elapsed"]["name"], "build")
+        self.assertEqual(result["b"]["timing"]["observed_max_required_job_elapsed"]["name"], "test")
+        self.assertEqual(result["measurement_state"], "same_name_candidate")
+        self.assertIn("attempts #3 and #4 share a job name", result["next_measurement"])
+        self.assertEqual(result["a"]["timing"]["matched_required_attempt"], {
+            "id": 3, "name": "test", "queued_seconds": 0, "execution_seconds": 40.0,
+        })
+        self.assertEqual(result["b"]["timing"]["matched_required_attempt"], {
+            "id": 4, "name": "test", "queued_seconds": 29.5, "execution_seconds": 490.0,
+        })
+
+    async def test_exact_pipeline_keeps_jobs_and_bridge_evidence_separate(self):
+        fixture = self.fixture
+        parent = pipeline(
+            PIPELINE, SHA, SOURCE, "schedule", "failed", "2026-01-02T01:00:00+00:00",
+        )
+        fixture.current_pipeline = parent | {
+            "created_at": "2026-01-02T00:00:00+00:00", "finished_at": "2026-01-02T00:04:10+00:00",
+            "duration": 240, "queued_duration": 5,
+        }
+        child = {"id": 101, "status": "failed", "sha": SHA, "ref": SOURCE}
+        fixture.current_jobs = [
+            check(1, "build", "success", pipeline_value=parent, started="2026-01-02T00:00:10+00:00")
+            | {"unrelated": "not part of the receipt", "queued_duration": 12.5},
+            check(2, "lint", "failed", pipeline_value=parent, allow_failure=True,
+                  finished="2026-01-02T00:04:00+00:00"),
+        ]
+        fixture.current_triggers = [
+            check(3, "launch-child", "failed", pipeline_value=parent, finished="2026-01-02T00:02:00+00:00")
+            | {"downstream_pipeline": child, "queued_duration": 9000},
+        ]
+        result = await self.observe_exact_pipeline()
+        self.assertEqual(result["pipeline"], parent)
+        self.assertEqual((result["jobs_state"], result["required_state"]), ("ready", "failed"))
+        self.assertEqual(result["required_jobs"], [{"id": 1, "name": "build", "status": "success"}])
+        self.assertEqual(result["advisory_jobs"], [{"id": 2, "name": "lint", "status": "failed"}])
+        self.assertEqual(result["bridges"], [{
+            "id": 3, "name": "launch-child", "status": "failed", "allow_failure": False,
+            "downstream_pipeline": child,
+        }])
+        self.assertEqual(result["coverage"], {"complete": True, "include_retried": False})
+        timing = result["timing"]
+        self.assertEqual(timing["pipeline"], {
+            "created_at": "2026-01-02T00:00:00+00:00", "finished_at": "2026-01-02T00:04:10+00:00",
+            "reported_duration_seconds": 240, "reported_queue_seconds": 5, "wall_seconds": 250.0,
+        })
+        self.assertEqual(timing["jobs"], {
+            "required": {"count": 1, "statuses": {"success": 1}},
+            "advisory": {"count": 1, "statuses": {"failed": 1}},
+        })
+        self.assertEqual(timing["bridges"]["required"], {"count": 1, "statuses": {"failed": 1}})
+        self.assertEqual(timing["last_required_result"], {
+            "kind": "bridge", "id": 3, "name": "launch-child", "status": "failed",
+            "finished_at": "2026-01-02T00:02:00+00:00", "seconds_from_created": 120.0,
+        })
+        self.assertEqual(timing["job_queue"], {
+            "observed": 1, "total": 2, "observed_max": {"id": 1, "name": "build", "seconds": 12.5},
+        })
+        self.assertEqual(timing["observed_max_required_job_elapsed"], {"id": 1, "name": "build", "seconds": 50.0})
+        self.assertEqual(timing["observed_max_advisory_job_elapsed"], {"id": 2, "name": "lint", "seconds": 240.0})
+        path = f"/api/v4/projects/{PROJECT}/pipelines/{PIPELINE}"
+        self.assertEqual(fixture.calls, [
+            ("GET", path, {}),
+            ("GET", path + "/jobs", {"include_retried": "false", "page": "1", "per_page": "100"}),
+            ("GET", path + "/trigger_jobs", {"page": "1", "per_page": "100"}),
+            ("GET", path, {}),
+        ])
+
+    async def test_exact_pipeline_does_not_invent_missing_times_or_a_pending_required_result(self):
+        fixture = self.fixture
+        parent = fixture.current_pipeline = pipeline(
+            PIPELINE, SHA, SOURCE, "schedule", "running", "2026-01-02T01:00:00+00:00",
+        )
+        fixture.current_jobs = [
+            check(1, "build", "success", pipeline_value=parent) | {"queued_duration": True},
+            check(2, "test", "pending", pipeline_value=parent, started=None, finished=None)
+            | {"queued_duration": -1},
+        ]
+        result = await self.observe_exact_pipeline()
+        timing = result["timing"]
+        self.assertEqual(result["required_state"], "pending")
+        self.assertTrue(all(value is None for value in timing["pipeline"].values()))
+        self.assertIsNone(timing["last_required_result"])
+        self.assertEqual(timing["job_queue"], {"observed": 0, "total": 2, "observed_max": None})
+
+    async def test_exact_pipeline_refuses_wrong_revision_before_inventory(self):
+        fixture = self.fixture
+        fixture.current_pipeline["source"] = "schedule"
+        fixture.current_pipeline["ref"] = SOURCE
+        with self.assertRaisesRegex(ConnectorError, "another acceptance pipeline identity"):
+            await self.observe_exact_pipeline(sha=BASE)
+        self.assertEqual([(method, path) for method, path, _ in fixture.calls],
+                         [("GET", f"/api/v4/projects/{PROJECT}/pipelines/{PIPELINE}")])
+
+    async def test_exact_pipeline_refuses_unknown_bridge_coverage_and_changed_readback(self):
+        fixture = self.fixture
+        fixture.current_pipeline = pipeline(
+            PIPELINE, SHA, SOURCE, "schedule", "success", "2026-01-02T01:00:00+00:00",
+        )
+        fixture.current_jobs = [check(1, "unit-tests", "success", pipeline_value=fixture.current_pipeline)]
+        fixture.trigger_pagination_headers = {}
+        with self.assertRaisesRegex(ConnectorError, "pagination coverage is unknown"):
+            await self.observe_exact_pipeline()
+        fixture.trigger_pagination_headers = {"x-next-page": ""}
+        fixture.pipeline_reads = 0
+        fixture.later_pipeline = {"updated_at": "2026-01-02T01:01:00+00:00"}
+        with self.assertRaisesRegex(ConnectorError, "pipeline changed during observation"):
+            await self.observe_exact_pipeline()
+        fixture.pipeline_reads = 0
+        fixture.later_pipeline = {"queued_duration": 2}
+        with self.assertRaisesRegex(ConnectorError, "pipeline changed during observation"):
+            await self.observe_exact_pipeline()
+
+    async def test_exact_pipeline_timeout_does_not_confirm_inventory(self):
+        with patch.object(GitLab, "exact_pipeline_checks", side_effect=TimeoutError), self.assertRaisesRegex(
+                ConnectorError, "exceeded its time budget"):
+            await self.observe_exact_pipeline()
 
     async def test_exact_mr_check_distinguishes_required_failure_from_advisory_failure(self):
         fixture = self.fixture

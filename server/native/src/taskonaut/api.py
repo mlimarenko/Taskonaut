@@ -24,7 +24,9 @@ from pydantic_ai.run import AgentRunResultEvent
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, ask_user_result
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import load_only
+from starlette.routing import Route
 
+from . import product_mcp_tokens
 from .acceptance_evidence import routes as acceptance_evidence_routes
 from .agent_graph_api import routes as agent_graph_routes
 from .api_views import (
@@ -45,7 +47,7 @@ from .api_views import (
     QueuedTurnCancelResult,
     QueuedTurnUpdateResult,
     ReleaseUpdate,
-    SavedActivity,
+    SessionActivity,
     SessionDeleteResult,
     SessionDetail,
     SessionFile,
@@ -99,7 +101,9 @@ from .models import (
 )
 from .presentation import public_event, redact
 from .product_identity import ProductAuthorityBusy
+from .product_mcp import PersonalMcp
 from .product_requester import answer_actor, can_answer
+from .product_skill_catalog import MAX_SKILL_OFFSET, MAX_SKILL_QUERY
 from .pull_requests import routes as pull_request_routes
 from .release_monitor import ReleaseMonitor
 from .runner_probe import RUNNER_PROBE_PATH, runner_probe_routes
@@ -143,7 +147,6 @@ class ConnectionInput(BaseModel):
         return value
 
 
-SAVED_ACTIVITY = TypeAdapter(list[SavedActivity])
 SESSION_MESSAGES = TypeAdapter(list[SessionMessage])
 
 
@@ -164,13 +167,16 @@ def session_view(session: Session) -> dict[str, Any]:
     }
 
 
+def turn_evidence(turn: Turn) -> dict[str, Any]:
+    return {"id": turn.id, "model": turn.model, "status": turn.status, "usage": json.loads(turn.usage)}
+
+
 def turn_view(turn: Turn) -> dict[str, Any]:
     return {
-        "id": turn.id, "session_id": turn.session_id, "actor_id": turn.actor_id,
-        "model": turn.model, "status": turn.status, "mode": turn.mode,
+        **turn_evidence(turn), "session_id": turn.session_id, "actor_id": turn.actor_id, "mode": turn.mode,
         "parent_turn": turn.parent_turn, "enqueue_id": turn.enqueue_id,
         "connections": json.loads(turn.connections),
-        "accepted_at": turn.accepted_at, "usage": json.loads(turn.usage),
+        "accepted_at": turn.accepted_at,
         "error": turn.error, "created_at": turn.created_at, "finished_at": turn.finished_at,
     }
 
@@ -190,6 +196,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     runtime = runtime or Runtime(Settings())
     work_progress = runtime.work_progress
     release_monitor = ReleaseMonitor()
+    mcp = PersonalMcp(runtime)
     role = runtime_role(runtime)
     config = runtime.product_config
     reporter = (
@@ -211,7 +218,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             tasks.append(asyncio.create_task(slack_dispatcher(runtime)))
             tasks.append(asyncio.create_task(runtime.slack_activity.watch()))
         try:
-            yield
+            async with mcp.manager.run():
+                yield
         finally:
             for task in tasks:
                 task.cancel()
@@ -349,6 +357,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         from .product_machine_routes import routes as machine_delegation_routes
         app.include_router(machine_delegation_routes(runtime.product_identity, actor))
     app.include_router(settings_routes(runtime, actor))
+    app.include_router(product_mcp_tokens.routes(runtime, actor))
+    app.router.routes.append(Route(mcp.path, mcp, include_in_schema=False))
     app.include_router(agent_graph_routes(runtime, actor))
     from .swarm_routes import routes as swarm_routes
     app.include_router(swarm_routes(runtime, actor))
@@ -357,8 +367,9 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
 
     @app.get("/api/skills", operation_id="listInvocableSkills")
     async def invocable_skills(
-        shared: bool = False, offset: int = Query(0, ge=0, le=10000),
-        limit: int = Query(100, ge=1, le=100), user: User = Depends(actor), session_id: str | None = None,
+        shared: bool = False, offset: int = Query(0, ge=0, le=MAX_SKILL_OFFSET),
+        limit: int = Query(100, ge=1, le=100), q: str = Query("", max_length=MAX_SKILL_QUERY),
+        user: User = Depends(actor), session_id: str | None = None,
     ) -> InvocableSkillPage:
         if session_id is not None:
             await runtime.database.prefetch_session_audiences(user, [session_id])
@@ -369,7 +380,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                     return InvocableSkillPage(skills=[], has_more=False, next_offset=None)
                 shared = context.visibility != "private"
         return InvocableSkillPage.model_validate(
-            await runtime.skill_invocations.listing(user, shared=shared, offset=offset, limit=limit)
+            await runtime.skill_invocations.listing(user, shared=shared, offset=offset, limit=limit, q=q)
         )
 
     @app.middleware("http")
@@ -382,7 +393,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             if origin and origin.rstrip("/") != expected:
                 return Response("Origin is not allowed.", status_code=403)
         if runtime.product is not None and (
-            request.url.path not in {"/health", "/healthz", RUNNER_PROBE_PATH}
+            request.url.path not in {"/health", "/healthz", RUNNER_PROBE_PATH, mcp.path}
             and not request.url.path.startswith(("/hooks/", "/broker/native/"))
         ):
             from .product_access import access_session
@@ -407,6 +418,13 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 response.headers["Cache-Control"] = "no-store"
                 return response
         response = await call_next(request)
+        if request.url.path == mcp.path and response.status_code < 400:
+            try:
+                await product_mcp_tokens.require_current(
+                    runtime, request.state.mcp_reader, request.state.mcp_token_id,
+                )
+            except HTTPException as error:
+                response = mcp.denied(error.status_code)
         from .settings_api import authentication_policy_committed
         if (
             runtime.product_identity is not None
@@ -567,7 +585,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
 
     @app.get("/api/sessions/{session_id}", operation_id="getSession")
     async def session(
-        session_id: str, request: Request, resolve: bool = False, include_activity: bool = True,
+        session_id: str, request: Request, response: Response, resolve: bool = False, include_activity: bool = True,
         include_messages: bool = False,
         user: User = Depends(actor),
     ) -> SessionDetail:
@@ -596,7 +614,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         async with runtime.database.sessions() as db:
             turns = list((await db.scalars(select(Turn).where(
                 Turn.session_id == session_id
-            ).options(turn_columns).order_by(Turn.created_at.desc()).limit(100))).all())
+            ).options(turn_columns).order_by(Turn.created_at.desc(), Turn.id.desc()).limit(100))).all())
             if row.active_turn and not any(turn.id == row.active_turn for turn in turns):
                 active_turn = await db.get(Turn, row.active_turn, options=[turn_columns])
                 if active_turn is not None:
@@ -695,18 +713,6 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 "id": effect.id, "turn_id": effect.turn_id, "tool_name": effect.tool_name,
                 "arguments": json.loads(runtime.security.unseal(effect.arguments)),
             } for effect in unsettled if await runtime.database.same_person(db, user, effect.actor_id)]
-        if include_activity and turns and turns[0].status != "running":
-            from .progress import turn_activity
-            async with runtime.database.sessions() as db:
-                latest = await db.get(Turn, turns[0].id, options=[load_only(Turn.id, Turn.preparation)])
-            if latest is not None:
-                result["activity"] = await turn_activity(runtime, latest)
-            fresh = await runtime.database.user(user.id)
-            if fresh.auth_version != user.auth_version:
-                raise HTTPException(401, "Your session expired.")
-            if runtime.product_identity is not None:
-                await runtime.product_identity.require_request_current(request)
-            await runtime.database.session(user, session_id)
         if row.status == "waiting" and row.conversation and active_turn is not None:
             # Requester-link checks take their own transaction. Do not hold a
             # native connection while awaiting them (including one-slot pools).
@@ -735,6 +741,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             result['transcript_version'] += ':' + hashlib.sha256(
                 json.dumps(mention_names, sort_keys=True).encode(),
             ).hexdigest()
+        if include_activity:
+            result["activity"] = await read_session_activity(session_id, request, response, user)
         return SessionDetail.model_validate(result)
 
     @app.get("/api/sessions/{session_id}/progress/{turn_id}", operation_id="getTurnProgress")
@@ -816,23 +824,39 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         response.headers["Cache-Control"] = "no-store"
         return TurnFailureDetails.model_validate(details)
 
-    @app.get("/api/sessions/{session_id}/activity", operation_id="getSessionActivity")
-    async def session_activity(session_id: str, request: Request, user: User = Depends(actor)) -> list[SavedActivity]:
+    async def read_session_activity(
+        session_id: str, request: Request, response: Response, user: User,
+    ) -> SessionActivity:
         from .progress import turn_activity
 
-        await runtime.database.session(user, session_id)
+        current = await runtime.database.session(user, session_id, metadata_only=True)
         async with runtime.database.sessions() as db:
-            turn = await db.scalar(select(Turn).where(
-                Turn.session_id == session_id,
-            ).options(load_only(Turn.id, Turn.status, Turn.preparation)).order_by(Turn.created_at.desc()).limit(1))
+            query = select(Turn).where(Turn.session_id == session_id).options(
+                load_only(Turn.id, Turn.model, Turn.status, Turn.usage, Turn.preparation, raiseload=True),
+            )
+            # A queued message can be newer than the turn producing the live stream.
+            if current.active_turn:
+                query = query.where(Turn.id == current.active_turn)
+            else:
+                query = query.order_by(Turn.created_at.desc(), Turn.id.desc())
+            turn = await db.scalar(query.limit(1))
         result = await turn_activity(runtime, turn) if turn is not None and turn.status != "running" else []
         fresh = await runtime.database.user(user.id)
         if fresh.auth_version != user.auth_version:
             raise HTTPException(401, "Your session expired.")
         if runtime.product_identity is not None:
             await runtime.product_identity.require_request_current(request)
-        await runtime.database.session(user, session_id)
-        return SAVED_ACTIVITY.validate_python(result)
+        await runtime.database.session(user, session_id, metadata_only=True)
+        response.headers["Cache-Control"] = "no-store"
+        return SessionActivity.model_validate({
+            "session_id": session_id, "turn": turn_evidence(turn) if turn else None, "events": result,
+        })
+
+    @app.get("/api/sessions/{session_id}/activity", operation_id="getSessionActivity")
+    async def session_activity(
+        session_id: str, request: Request, response: Response, user: User = Depends(actor),
+    ) -> SessionActivity:
+        return await read_session_activity(session_id, request, response, user)
 
     @app.get("/api/sessions/{session_id}/debug-trace")
     async def session_debug_trace(session_id: str, user: User = Depends(actor)):
@@ -1160,9 +1184,15 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     @app.get("/api/connections", operation_id="listConnections")
     async def connections(
         user: User = Depends(actor), session_id: str | None = None, shared: bool = False,
-        read_only: bool = False,
+        read_only: bool = False, agent_catalog: bool = False,
     ) -> list[ConnectionView]:
         surface = "web"
+        if agent_catalog:
+            from .settings_api import admin
+
+            admin(user)
+            if session_id is not None or not shared or read_only:
+                raise HTTPException(422, "Agent authoring requires the shared connection catalog.")
         if session_id is not None:
             await runtime.database.prefetch_session_audiences(user, [session_id])
             async with runtime.database.sessions() as db:
@@ -1171,7 +1201,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 shared, surface = context.visibility == "shared", context.surface
         if runtime.product_connections is not None:
             return [ConnectionView.model_validate(item) for item in await runtime.product_connections.catalog(
-                user.id, shared_session=shared, surface=surface, read_only=read_only,
+                user.id, shared_session=shared, surface=surface, read_only=read_only, agent_catalog=agent_catalog,
             )]
         async with runtime.database.sessions() as db:
             rows = await db.scalars(select(Connection).where(

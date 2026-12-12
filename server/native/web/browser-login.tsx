@@ -1,6 +1,6 @@
 import { useId } from "react"
 import { Monitor } from "lucide-react"
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
 import { useI18n } from "./i18n"
 
 export type LoginOutcome = "signed_in" | "cancelled"

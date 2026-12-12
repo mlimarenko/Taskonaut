@@ -750,7 +750,7 @@ class FreshInstallLifecycleTests(unittest.TestCase):
         with psycopg.connect(self.url) as connection:
             self.assertEqual(connection.execute(
                 'SELECT version FROM "taskonaut_native".taskonaut_schema_versions',
-            ).fetchone()[0], "taskonaut-baseline-v2")
+            ).fetchone()[0], "taskonaut-baseline-v3")
             self.assertEqual(connection.execute(
                 'SELECT revision,dirty FROM "taskonaut".schema_state',
             ).fetchone(), (SCHEMA_REVISION, 0))

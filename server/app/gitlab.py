@@ -5,23 +5,27 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import re
 import unicodedata
+from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Annotated, Literal, TypedDict
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
 from pydantic import (
     MISSING,
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
     StrictBool,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
@@ -39,6 +43,7 @@ from .context_budget import (
     admit_source_page,
     admit_source_request,
 )
+from .kubernetes_service import MAX_SERVICE_MANIFEST_BYTES, manifest_service_routing
 from .project_connections import GitLabConnection, gitlab_connection
 from .remediation import (
     ADMISSION_OPERATION,
@@ -55,6 +60,13 @@ if TYPE_CHECKING:
     from .context_contracts import ContextRequirements
 
 _CONTEXT_BUDGETS: ContextVar[tuple[SourceContextBudget, ...]] = ContextVar('gitlab_context_budgets', default=())
+
+
+def _unique_json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('Duplicate JSON object field.')
+    return result
 
 
 class Args(BaseModel):
@@ -111,13 +123,9 @@ class Commits(Page):
     ref: str = Field(min_length=1, max_length=1024)
 
 
-class File(Args):
+class RepositoryFile(Args):
     ref: str = Field(min_length=1, max_length=1024)
     file_path: str = Field(min_length=1, max_length=4096)
-    # Large source files cannot cross one model result. A caller may request an
-    # inclusive line range and continue from next_arguments without guessing.
-    start_line: int = Field(default=1, ge=1)
-    end_line: int | None = Field(default=None, ge=1)
 
     @field_validator('file_path')
     @classmethod
@@ -126,11 +134,24 @@ class File(Args):
             raise ValueError('Use a repository-relative file path without traversal.')
         return value
 
+
+class File(RepositoryFile):
+    # Large source files cannot cross one model result. A caller may request an
+    # inclusive line range and continue from next_arguments without guessing.
+    start_line: int = Field(default=1, ge=1)
+    end_line: int | None = Field(default=None, ge=1)
+
     @model_validator(mode='after')
     def ordered_line_range(self):
         if self.end_line is not None and self.end_line < self.start_line:
             raise ValueError('end_line must not precede start_line.')
         return self
+
+
+class ServiceManifest(RepositoryFile):
+    project_id: str = Field(pattern=r'^[1-9][0-9]*$', max_length=20, strict=True)
+    ref: str = Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
+    service_name: str = Field(pattern=r'^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$', strict=True)
 
 
 class MergeRequests(Page):
@@ -139,6 +160,12 @@ class MergeRequests(Page):
 
 class MergeRequest(Args):
     iid: int = Field(gt=0, strict=True)
+
+
+class MergeRequestRead(MergeRequest):
+    require_repair_branch: bool = Field(
+        default=False, strict=True, description='Require an isolated Taskonaut source branch for repair.',
+    )
 
 
 class MergeRequestCI(MergeRequest):
@@ -169,6 +196,21 @@ class AcceptanceScope(Args):
         return value
 
 
+class PipelineCI(AcceptanceScope):
+    pipeline_id: int = Field(gt=0, strict=True)
+
+
+class PipelineCIComparison(Args):
+    pipeline_a: int = Field(gt=0, strict=True)
+    pipeline_b: int = Field(gt=0, strict=True)
+
+    @model_validator(mode='after')
+    def distinct_pipelines(self):
+        if self.pipeline_a == self.pipeline_b:
+            raise ValueError('Select two distinct pipeline IDs.')
+        return self
+
+
 class Pipeline(Args):
     pipeline_id: int = Field(gt=0, strict=True)
 
@@ -191,6 +233,19 @@ class Jobs(Pipeline, Page):
 
 class Job(Args):
     job_id: int = Field(gt=0, strict=True)
+
+
+class PromotionJob(Job):
+    pipeline_id: int = Field(gt=0, strict=True)
+    sha: str = Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
+    ref: str = Field(min_length=1, max_length=1024, pattern=r'^\S+$', strict=True)
+    job_name: str = Field(min_length=1, max_length=128, pattern=r'^\S+$', strict=True)
+    artifact_key: str = Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$', strict=True)
+    release_ref: str = Field(
+        max_length=512, strict=True,
+        pattern=r'^[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?(?:/[a-z0-9][a-z0-9._-]*)+:[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$',
+        description='Expected registry/repository:tag in the single-tag batch promotion receipt.',
+    )
 
 
 class ReviewEnvironment(Job):
@@ -363,6 +418,19 @@ class ExactCommitAction(CommitAction):
         return super().input_texts() if edit is None else (edit.anchor, edit.replacement)
 
 
+def _isolated_commit_branch(value: str) -> str:
+    if (not value.startswith('taskonaut/') or '\\' in value
+            or any(part in {'', '.', '..'} for part in value.split('/'))
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        raise ValueError('A repair commit requires an isolated taskonaut branch.')
+    return value
+
+
+IsolatedCommitBranch = Annotated[str, Field(min_length=1, max_length=1024, strict=True),
+                                 AfterValidator(_isolated_commit_branch)]
+_ISOLATED_COMMIT_BRANCH = TypeAdapter(IsolatedCommitBranch)
+
+
 class FilePatch(Args):
     """One bounded line-range replacement without repeating a large file in context."""
     start_sha: str = Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
@@ -371,17 +439,12 @@ class FilePatch(Args):
     end_line: int = Field(ge=1, strict=True)
     replacement: str = Field(default="", max_length=200000, strict=True)
     commit_message: str = Field(min_length=1, max_length=2000, pattern=r'\S', strict=True)
-    branch: str | None = Field(default=None, min_length=1, max_length=1024, strict=True)
+    branch: IsolatedCommitBranch | None = None
 
     @field_validator('file_path')
     @classmethod
     def repository_path(cls, value):
         return File.repository_path(value)
-
-    @field_validator('branch')
-    @classmethod
-    def isolated_branch(cls, value):
-        return CreateCommit.isolated_branch(value)
 
     @model_validator(mode='after')
     def ordered_range(self):
@@ -409,18 +472,7 @@ class CreateCommit(Args, CommitPatch):
     actions: list[ExactCommitAction] = Field(min_length=1, max_length=20)
     # One delivery may repair its own isolated branch after a failed CI run.
     # A first commit omits the branch and receives a fresh ``taskonaut/`` one.
-    branch: str | None = Field(default=None, min_length=1, max_length=1024, strict=True)
-
-    @field_validator('branch')
-    @classmethod
-    def isolated_branch(cls, value):
-        if value is None:
-            return value
-        if (not value.startswith('taskonaut/') or '\\' in value
-                or any(part in {'', '.', '..'} for part in value.split('/'))
-                or any(ord(char) < 32 or ord(char) == 127 for char in value)):
-            raise ValueError('A repair commit requires an isolated taskonaut branch.')
-        return value
+    branch: IsolatedCommitBranch | None = None
 
 
 class RemediationCommit(CommitPatch):
@@ -435,6 +487,72 @@ class RemediationMergeRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     title: str = Field(min_length=1, max_length=255, pattern=r'\S', strict=True)
     description: str = Field(default='', max_length=MR_DESCRIPTION_CHARS, strict=True)
+
+
+class PreparedCommitBundle(CreateCommit):
+    title: str = Field(min_length=1, max_length=255, pattern=r'\S', strict=True)
+    description: str = Field(max_length=MR_DESCRIPTION_CHARS, strict=True)
+
+    @model_validator(mode='after')
+    def exact_updates_only(self):
+        if ('branch' in self.model_fields_set or any(action.replace_exact is None for action in self.actions)
+                or any('\0' in text for text in (self.commit_message, self.title, self.description))):
+            raise ValueError('A prepared patch must contain only exact updates and no branch.')
+        return self
+
+
+class PreparedCommitMergeRequest(BaseModel):
+    model_config = ConfigDict(strict=True)
+    project_id: int = Field(gt=0)
+    state: Literal['opened']
+    title: str
+    description: str | None
+    source_branch: str
+
+
+PREPARE_COMMIT_OPERATION = 'gitlab_prepare_commit'
+PIPELINE_CI_COMPARISON_OPERATION = 'gitlab_pipeline_ci_compare'
+ACCEPTANCE_TIMEOUT_SECONDS = 90
+
+
+class PrepareCommit(Args):
+    start_sha: str = Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
+    issue_key: str = Field(min_length=1, max_length=64, strict=True)
+    prepared_patch: str = Field(min_length=1, max_length=65536, strict=True)
+    open_merge_requests: list[PreparedCommitMergeRequest] = Field(max_length=100)
+
+    def prepared(self):
+        if len(self.prepared_patch.encode('utf-8')) > 65536:
+            raise ValueError('Prepared patches are limited to 65536 UTF-8 bytes.')
+        value = json.loads(self.prepared_patch, object_pairs_hook=_unique_json_object)
+        bundle = PreparedCommitBundle.model_validate(value)
+        issue = self.issue_key.upper()
+        if (re.fullmatch(r'[1-9][0-9]*', self.project_id) is None
+                or (bundle.project_id, bundle.start_sha) != (self.project_id, self.start_sha)
+                or any(str(mr.project_id) != self.project_id for mr in self.open_merge_requests)
+                or _TASK_KEY.fullmatch(self.issue_key) is None
+                or len(bundle.title.splitlines()) != 1
+                or any(_task_subject(text)[0] != issue for text in (bundle.commit_message, bundle.title))):
+            raise ValueError('The prepared patch does not match the project, base or issue.')
+        existing_issue = re.compile(r'(?<!\w)' + re.escape(issue) + r'(?!\w)', re.IGNORECASE)
+        if any(existing_issue.search(text) for mr in self.open_merge_requests
+               for text in (mr.title, mr.description or '', mr.source_branch)):
+            raise ConnectorError(
+                'An open GitLab merge request already names the issue.', code='existing_issue_merge_request',
+                dispatched=False,
+            )
+        return bundle.model_dump(
+            mode='json', include={'actions', 'commit_message', 'title', 'description'}, exclude_none=True,
+        )
+
+
+def prepare_commit(arguments):
+    try:
+        return PrepareCommit.model_validate(arguments).prepared()
+    except (ValueError, RecursionError):
+        raise ConnectorError(
+            'The prepared GitLab patch is invalid.', code='invalid_prepared_patch', dispatched=False,
+        ) from None
 
 
 class Merge(AcceptanceScope, MergeRequest, Pipeline):
@@ -488,14 +606,43 @@ TOOLS = {
     'gitlab_repository_tree': CapabilityDescriptor('gitlab', False, Tree, 'Read a repository tree at an explicit ref; follow next_arguments.', operation='gitlab_repository_tree', remote_inference=False),
     'gitlab_repository_commits': CapabilityDescriptor('gitlab', False, Commits, 'Read repository commit history at an explicit ref; follow next_arguments.', operation='gitlab_repository_commits', remote_inference=False),
     'gitlab_repository_file': CapabilityDescriptor('gitlab', False, File, 'Read one repository file at an explicit ref as UTF-8 text; optionally pass an inclusive start_line/end_line for a large file and follow next_arguments. The observed commit, blob, size and content digest identify the whole file; a non-text body is reported unavailable.', operation='gitlab_repository_file', remote_inference=False),
+    'gitlab_service_manifest': CapabilityDescriptor(
+        'gitlab', False, ServiceManifest,
+        'Read one named selector-backed v1 Service with named ports from a bounded static YAML file at an '
+        'exact GitLab commit. Returns source identity, the declared namespace (null if absent) and only the '
+        'type, selector and named ports. Does not render overlays or return manifest text.',
+        operation='gitlab_service_manifest', remote_inference=False,
+    ),
     'gitlab_merge_requests': CapabilityDescriptor('gitlab', False, MergeRequests, 'List project merge requests; follow next_arguments.', operation='gitlab_merge_requests', remote_inference=False),
-    'gitlab_merge_request': CapabilityDescriptor('gitlab', False, MergeRequest, 'Read current merge request state and head SHA.', operation='gitlab_merge_request', remote_inference=False),
+    'gitlab_merge_request': CapabilityDescriptor('gitlab', False, MergeRequestRead, 'Read current merge request state and head SHA.', operation='gitlab_merge_request', remote_inference=False),
     'gitlab_merge_request_ci': CapabilityDescriptor('gitlab', False, MergeRequestCI, 'Read complete required and advisory CI for an exact open merge request head. Pending, failed, ready, manual and blocked are separate outcomes. No job is played or retried.', operation='gitlab_merge_request_ci', remote_inference=False),
     'gitlab_merge_request_diffs': CapabilityDescriptor('gitlab', False, Diffs, 'Read merge request diffs; follow next_arguments. Provider diff limits apply.', operation='gitlab_merge_request_diffs', remote_inference=False),
     'gitlab_pipelines': CapabilityDescriptor('gitlab', False, Pipelines, 'List pipelines for an exact commit SHA; follow next_arguments.', operation='gitlab_pipelines', remote_inference=False),
     'gitlab_pipeline': CapabilityDescriptor('gitlab', False, Pipeline, 'Read a project pipeline.', operation='gitlab_pipeline', remote_inference=False),
+    'gitlab_pipeline_ci': CapabilityDescriptor(
+        'gitlab', False, PipelineCI,
+        'Read the complete latest-attempt job and bridge inventory of one exact pipeline, bound to project, '
+        'pipeline ID, source, ref and SHA. Separate ordinary required/advisory jobs, bridge states and '
+        'observed downstream identities. The timing summary separates pipeline wall time, reported queue '
+        'and observed job queues. Does not read downstream checks, run CI or authorize delivery.',
+        operation='gitlab_pipeline_ci', remote_inference=False,
+    ),
+    PIPELINE_CI_COMPARISON_OPERATION: CapabilityDescriptor(
+        'gitlab', False, PipelineCIComparison,
+        'Host-only read of two exact pipelines in one project. Returns complete latest-attempt timing '
+        'summaries and a next measurement without model inference, downstream reads or CI mutations.',
+        operation=PIPELINE_CI_COMPARISON_OPERATION, timeout_seconds=ACCEPTANCE_TIMEOUT_SECONDS, remote_inference=False,
+    ),
     'gitlab_pipeline_jobs': CapabilityDescriptor('gitlab', False, Jobs, 'List current pipeline jobs, or request prior attempts with include_retried=true. Follow next_arguments.', operation='gitlab_pipeline_jobs', remote_inference=False),
     'gitlab_job': CapabilityDescriptor('gitlab', False, Job, 'Read exactly one CI job by project ID and job ID: name, pipeline ID, ref, status, commit SHA and web link. Reads metadata only, never the trace.', operation='gitlab_job', remote_inference=False),
+    'gitlab_promotion_receipt': CapabilityDescriptor(
+        'gitlab', False, PromotionJob,
+        ('Read one single-tag batch promotion receipt at .ci/promotions/<artifact_key>.json. Requires the '
+         'successful non-tag job to match the exact project, pipeline, job name, ref and source SHA, and the '
+         'artifact to match the expected release_ref. Returns the recorded OCI digest and a checksum of the '
+         'receipt, not evidence of registry availability, overall CI acceptance or deployment.'),
+        operation='gitlab_promotion_receipt', remote_inference=False,
+    ),
     'gitlab_review_environment': CapabilityDescriptor('gitlab', False, ReviewEnvironment, 'Observe the selected review environment for the exact successful job and deployment. The HTTPS URL is observed data only, not authority to fetch it.', operation='gitlab_review_environment', remote_inference=False),
     REVIEW_JOB_OPERATION: CapabilityDescriptor('gitlab', True, ReviewJobRequest, 'Host-only play of the exact admitted manual review job.', operation=REVIEW_JOB_OPERATION, effect='deploy', remote_inference=False),
     'gitlab_job_logs': CapabilityDescriptor('gitlab', False, Logs, 'Read bounded job log lines. Pin revision on continuation.', operation='gitlab_job_logs', remote_inference=False),
@@ -504,6 +651,14 @@ TOOLS = {
     COMMIT_OPERATION: CapabilityDescriptor('gitlab', True, RemediationCommit, 'Host-only remediation commit on the one branch derived from the admitted finding: the saved current-default report supplies the project, base SHA and branch, and the exact approved patch proposal supplies the bounded text changes. Model calls, predicate waits, a second commit and a changed default head are refused; never repeat an uncertain mutation.', operation=COMMIT_OPERATION, remote_inference=False),
     MERGE_REQUEST_OPERATION: CapabilityDescriptor('gitlab', True, RemediationMergeRequest, 'Host-only remediation merge request for human review: the saved confirmed commit on the admitted finding branch and the exact current default head are re-read before dispatch. Model calls, predicate waits, a foreign branch or project and an existing merge request send no mutation; never merge or deploy.', operation=MERGE_REQUEST_OPERATION, remote_inference=False),
     'gitlab_trivy_current_default_intake': CapabilityDescriptor('gitlab', False, TrivyCurrentDefaultIntake, 'Read the same bounded Trivy image report only when it belongs to the current default head: the numeric project, default branch name and head SHA are confirmed before and after the artifact, the exact job must carry expected_job_name and show the branch ref, a non-tag job and the head commit, and only a terminal success or failed job qualifies. After the download the full latest job list must still select exactly that job id under the same name. The report is normalized by the same reader; use it for a remediation candidate, not for historical analysis. Advisory evidence only; required and advisory CI policy is unchanged.', operation='gitlab_trivy_current_default_intake', remote_inference=False),
+    PREPARE_COMMIT_OPERATION: CapabilityDescriptor(
+        'gitlab', False, PrepareCommit,
+        'Validate a supplied JSON patch with project_id, start_sha, actions, commit_message, title and description '
+        'in a deterministic host visit. Use type(ISSUE): change for the commit subject and MR title. '
+        'Each action is an exact update with last_commit_id. Bind the open merge requests from a verified inventory. '
+        'This operation does not load credentials, read GitLab or authorize a write.',
+        operation=PREPARE_COMMIT_OPERATION, remote_inference=False,
+    ),
     'gitlab_create_commit': CapabilityDescriptor('gitlab', True, CreateCommit, 'Create bounded text-file changes on an isolated branch from an exact start_sha. Supply last_commit_id for update/delete. For an ordinary small update use replace_exact with anchor and replacement; the host checks the full pinned file and requires exactly one match. Terminal delivery uses explicit content instead. All actions commit together. Returns branch and commit for an MR; never repeat an uncertain mutation.', operation='gitlab_create_commit', remote_inference=False),
     'gitlab_repository_file_patch': CapabilityDescriptor('gitlab', True, FilePatch, 'Replace an inclusive line range in one UTF-8 repository file at an exact start_sha and create the isolated commit. Use this for large files instead of repeating the whole body; returns the branch and commit for an MR. Never repeat an uncertain mutation.', operation='gitlab_repository_file_patch', remote_inference=False),
     'gitlab_create_merge_request': CapabilityDescriptor('gitlab', True, Create, 'Create an MR from an existing source branch. A taskonaut/remediation branch requires the exact current default head and its confirmed commit. Never retry an uncertain creation.', operation='gitlab_create_merge_request', remote_inference=False),
@@ -513,12 +668,13 @@ TOOLS = {
     'gitlab_release': CapabilityDescriptor('gitlab', False, Release, 'Read the exact existing tag release identity.', operation='gitlab_release', remote_inference=False),
     'gitlab_create_release': CapabilityDescriptor('gitlab', True, CreateRelease, 'Publish an existing tag at the observed default head with successful exact CI and verified bounded job artifact. Never retry uncertain publication.', operation='gitlab_create_release', remote_inference=False),
 }
-READS = frozenset(name for name, spec in TOOLS.items() if not spec[1])
+READS = frozenset(name for name, spec in TOOLS.items() if not spec[1] and name != PREPARE_COMMIT_OPERATION)
 SOURCE_KINDS = dict.fromkeys(READS, "read")
 SOURCE_KINDS['gitlab_context_read'] = 'read'
 RETRY_SAFE_READS = READS
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
+MAX_PROMOTION_RECEIPT_BYTES = 16 * 1024
 # Delivery CI comparison reads are bounded; a failed check beyond this count is
 # reported as unverifiable instead of widening the artifact-read budget.
 MAX_DELIVERY_FAILED_CHECKS = 20
@@ -635,7 +791,25 @@ def repository_file_text(value):
             f"Size: {value.get('size')} bytes\n"
             f"Content SHA-256: {value.get('content_sha256')}\n"
             f"{lines}{continuation}"
-            f"---\n{value['content']}")
+         f"---\n{value['content']}")
+
+
+def repository_service_manifest(value, args, token):
+    if (getattr(value, 'redacted', False) or type(value.get('size')) is not int
+            or not 1 <= value['size'] <= MAX_SERVICE_MANIFEST_BYTES
+            or ('project_id' in value
+                and (type(value['project_id']) is not int or str(value['project_id']) != args['project_id']))):
+        raise ConnectorError('GitLab did not confirm the source of the bounded Service manifest.', dispatched=True)
+    file = repository_file(value, args, token)
+    text = file.get('content')
+    if not isinstance(text, str) or hashlib.sha256(text.encode()).hexdigest() != file['content_sha256']:
+        raise ConnectorError('GitLab did not return intact Service manifest text.', dispatched=True)
+    namespace, routing = manifest_service_routing(text, args['service_name'])
+    return {
+        'project_id': int(args['project_id']), 'commit_id': file['commit_id'], 'file_path': file['file_path'],
+        'content_sha256': file['content_sha256'], 'service_name': args['service_name'], 'namespace': namespace,
+        'service_routing': routing,
+    }
 
 
 def source_capture(name, value):
@@ -662,7 +836,23 @@ def source_capture(name, value):
             metadata["field_coverage"] = "repository_file_content"
         else:
             value["content"] = None
-    elif name == "gitlab_job":
+    elif name == "gitlab_service_manifest":
+        metadata["readability"] = "readable"
+        metadata["source_completeness"] = "partial"
+        metadata["field_coverage"] = "service_routing"
+        metadata["source_coordinates"] = {
+            key: value[key] for key in ("content_sha256", "service_name", "namespace")
+        }
+    elif name == "gitlab_pipeline_ci":
+        pipeline = value["pipeline"]
+        metadata["observed_scope"] = {
+            "project_id": pipeline["project_id"], "pipeline_id": pipeline["id"], "web_url": pipeline["web_url"],
+        }
+        metadata["source_revision"] = pipeline["sha"]
+        metadata["readability"] = "readable"
+        metadata["source_completeness"] = "partial"
+        metadata["field_coverage"] = "pipeline_ci_inventory"
+    elif name in {"gitlab_job", "gitlab_promotion_receipt"}:
         pipeline = value.get("pipeline") if isinstance(value.get("pipeline"), dict) else {}
         # The observed job identity is the job payload, never a guessed URL or a
         # character window over the API response.
@@ -675,9 +865,13 @@ def source_capture(name, value):
         }
         metadata["readability"] = "readable"
         metadata["source_completeness"] = "partial"
+        if name == "gitlab_promotion_receipt":
+            promotion = value["promotion"]
+            metadata["source_coordinates"] = {
+                key: promotion[key] for key in ("artifact_path", "artifact_sha256")
+            }
     return value, metadata
 MAX_ACCEPTANCE_PAGES = 20
-ACCEPTANCE_TIMEOUT_SECONDS = 90
 MR_PIPELINE_SOURCE = 'merge_request_event'
 CI_STATES = frozenset({'created', 'waiting_for_resource', 'preparing', 'pending', 'running',
                        'success', 'failed', 'canceled', 'canceling', 'skipped', 'manual', 'scheduled'})
@@ -844,7 +1038,7 @@ def delivery_head_pipeline(mr, project_id, iid, sha, source, *, expected_id=None
     raise ConnectorError('GitLab did not confirm the exact delivery head pipeline.', dispatched=False)
 
 
-def acceptance_check(value, scope, pipeline_id):
+def acceptance_check(value, scope, pipeline_id, *, with_job_queue=False):
     if not isinstance(value, dict):
         raise ConnectorError('GitLab returned an invalid acceptance check.', dispatched=True)
     owner = value.get('pipeline')
@@ -863,6 +1057,8 @@ def acceptance_check(value, scope, pipeline_id):
     result = {key: value[key] for key in ('id', 'name', 'stage', 'status', 'allow_failure',
                                          'started_at', 'finished_at')}
     result['pipeline'] = {key: owner[key] for key in ('id', 'project_id', 'sha', 'ref')}
+    if with_job_queue:
+        result['queued_seconds'] = ci_observed_seconds(value.get('queued_duration'))
     reason = value.get('failure_reason')
     if value['status'] == 'failed' and isinstance(reason, str) and re.fullmatch(r'[a-z_]{1,64}', reason):
         result['failure_reason'] = reason
@@ -883,12 +1079,175 @@ def acceptance_check(value, scope, pipeline_id):
     return result
 
 
+def required_ci_state(checks, pipeline_status):
+    statuses = {row['status'] for row in checks if not row['allow_failure']}
+    if statuses & DELIVERY_CI_PENDING or (not checks and pipeline_status in DELIVERY_CI_PENDING):
+        return 'pending'
+    if 'canceled' in statuses:
+        return 'blocked'
+    if 'failed' in statuses:
+        return 'failed'
+    if 'manual' in statuses:
+        return 'manual'
+    if statuses == {'success'}:
+        return 'ready'
+    if not statuses and checks:
+        return 'advisory_only'
+    return 'blocked'
+
+
 def delivery_ci_instant(value):
     """One validated provider timestamp as an aware datetime, or None."""
     if value is None:
         return None
     ci_timestamp(value)
     return datetime.fromisoformat(value)
+
+
+def ci_observed_seconds(value):
+    if type(value) not in (int, float) or value < 0:
+        return None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
+def ci_pipeline_clock(value):
+    created, finished = value.get('created_at'), value.get('finished_at')
+    ci_timestamp(created)
+    ci_timestamp(finished)
+    return {
+        'created_at': created,
+        'finished_at': finished,
+        'reported_duration_seconds': ci_observed_seconds(value.get('duration')),
+        'reported_queue_seconds': ci_observed_seconds(value.get('queued_duration')),
+    }
+
+
+def ci_elapsed_seconds(start, finish):
+    if start is None or finish is None:
+        return None
+    elapsed = (delivery_ci_instant(finish) - delivery_ci_instant(start)).total_seconds()
+    return elapsed if elapsed >= 0 else None
+
+
+def ci_timing_summary(clock, jobs, bridges):
+    def counts(rows, allow_failure):
+        statuses = Counter(row['status'] for row in rows if row['allow_failure'] == allow_failure)
+        return {'count': statuses.total(), 'statuses': dict(statuses)}
+
+    def measured(row, seconds):
+        return {'id': row['id'], 'name': row['name'], 'seconds': seconds}
+
+    def longest(measurements):
+        return max(measurements, key=lambda row: (row['seconds'], row['id']), default=None)
+
+    required_results = []
+    checks = ((kind, row) for kind, rows in (('job', jobs), ('bridge', bridges)) for row in rows)
+    for kind, row in checks:
+        if row['allow_failure']:
+            continue
+        elapsed = ci_elapsed_seconds(clock['created_at'], row['finished_at'])
+        if elapsed is None or row['status'] not in DELIVERY_CI_TERMINAL or row['status'] == 'manual':
+            required_results.clear()
+            break
+        required_results.append({
+            'kind': kind, 'id': row['id'], 'name': row['name'], 'status': row['status'],
+            'finished_at': row['finished_at'], 'seconds_from_created': elapsed,
+        })
+    latest = max(required_results, key=lambda row: (row['seconds_from_created'], row['id']), default=None)
+
+    queues = [measured(row, row['queued_seconds']) for row in jobs if row['queued_seconds'] is not None]
+    executions = {False: [], True: []}
+    for row in jobs:
+        seconds = ci_elapsed_seconds(row['started_at'], row['finished_at'])
+        if seconds is not None:
+            executions[row['allow_failure']].append(measured(row, seconds))
+    return {
+        'pipeline': {**clock, 'wall_seconds': ci_elapsed_seconds(clock['created_at'], clock['finished_at'])},
+        'jobs': {'required': counts(jobs, False), 'advisory': counts(jobs, True)},
+        'bridges': {'required': counts(bridges, False), 'advisory': counts(bridges, True)},
+        'last_required_result': latest,
+        'job_queue': {'observed': len(queues), 'total': len(jobs), 'observed_max': longest(queues)},
+        'observed_max_required_job_elapsed': longest(executions[False]),
+        'observed_max_advisory_job_elapsed': longest(executions[True]),
+    }
+
+
+def pipeline_ci_summary(observed):
+    pipeline = observed['pipeline']
+    return {
+        'pipeline': pipeline,
+        'required_state': required_ci_state(observed['jobs'] + observed['trigger_jobs'], pipeline['status']),
+        'coverage': {'complete': True, 'include_retried': False},
+        'timing': observed['timing'],
+    }
+
+
+class MatchedRequiredAttempt(TypedDict):
+    id: int
+    name: str
+    queued_seconds: float | None
+    execution_seconds: float
+
+
+def matched_required_attempts(left, right) -> tuple[MatchedRequiredAttempt, MatchedRequiredAttempt] | None:
+    a, b = left['pipeline'], right['pipeline']
+    if (a['ref'], a['source']) != (b['ref'], b['source']):
+        return None
+
+    def timed_required(observed) -> dict[str, MatchedRequiredAttempt]:
+        attempts = {}
+        for job in observed['jobs']:
+            if job['allow_failure'] or job['status'] not in {'success', 'failed', 'canceled'}:
+                continue
+            elapsed = ci_elapsed_seconds(job['started_at'], job['finished_at'])
+            if elapsed is not None:
+                attempts[job['name']] = {
+                    'id': job['id'], 'name': job['name'], 'queued_seconds': job['queued_seconds'],
+                    'execution_seconds': elapsed,
+                }
+        return attempts
+
+    first, second = timed_required(left), timed_required(right)
+    name = max(first.keys() & second.keys(), default=None,
+               key=lambda name: (max(first[name]['execution_seconds'], second[name]['execution_seconds']), name))
+    return (first[name], second[name]) if name is not None else None
+
+
+def ci_comparison_report(comparison):
+    def seconds(value):
+        return 'unknown' if value is None else f'{value} s'
+
+    def counts(timing, kind):
+        return '/'.join(str(timing[kind][policy]['count']) for policy in ('required', 'advisory'))
+
+    lines = []
+    for key in ('a', 'b'):
+        receipt = comparison[key]
+        pipeline, timing = receipt['pipeline'], receipt['timing']
+        clock, queues, last = timing['pipeline'], timing['job_queue'], timing['last_required_result']
+        maximum = queues['observed_max']
+        lines += [
+            f"**#{pipeline['id']}** (project {pipeline['project_id']}, `{pipeline['sha']}`)",
+            f"- Required/advisory: {counts(timing, 'jobs')} jobs, {counts(timing, 'bridges')} bridges. "
+            f"Required state: {receipt['required_state']}.",
+            f"- Last required {last['kind']} #{last['id']} ({last['status']}) at "
+            f"{seconds(last['seconds_from_created'])} from creation." if last else "- Last required result: unknown.",
+            f"- Wall: {seconds(clock['wall_seconds'])}; reported duration: "
+            f"{seconds(clock['reported_duration_seconds'])}; reported pipeline queue: "
+            f"{seconds(clock['reported_queue_seconds'])}.",
+            f"- Job queues observed: {queues['observed']}/{queues['total']}; largest individual queue: "
+            f"{seconds(maximum['seconds'] if maximum else None)}.",
+        ]
+        attempt = timing['matched_required_attempt']
+        if attempt is not None:
+            lines.append(f"- Matched required job #{attempt['id']}: queue: {seconds(attempt['queued_seconds'])}; "
+                         f"execution: {seconds(attempt['execution_seconds'])}.")
+        lines.append("")
+    lines += [f"**Next measurement:** {comparison['next_measurement']}", comparison['limitation']]
+    return '\n'.join(lines)
 
 
 def delivery_ci_check_status(check):
@@ -1133,14 +1492,21 @@ def _branch_slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", ascii_text.lower()).strip("-")[:48].rstrip("-")
 
 
-def _new_task_branch(message: str, file_path: str, identity: str) -> str:
+def _task_subject(message: str) -> tuple[str | None, str]:
     subject = next((line.strip() for line in message.splitlines() if line.strip()), "")
     conventional = _COMMIT_SUBJECT.fullmatch(subject)
-    summary = conventional[2] if conventional else subject
-    issue = conventional[1] if conventional else None
-    prefix = issue.upper() if issue and len(issue) <= 64 and _TASK_KEY.fullmatch(issue) else "change"
+    if conventional is None:
+        return None, subject
+    issue, summary = conventional.groups()
+    if issue is None or len(issue) > 64 or _TASK_KEY.fullmatch(issue) is None:
+        return None, summary
+    return issue.upper(), summary
+
+
+def _new_task_branch(message: str, file_path: str, identity: str) -> str:
+    issue, summary = _task_subject(message)
     purpose = _branch_slug(summary) or _branch_slug(PurePosixPath(file_path).stem) or "patch"
-    return f"taskonaut/{prefix}-{purpose}-{identity[:16]}"
+    return f"taskonaut/{issue or 'change'}-{purpose}-{identity[:16]}"
 
 
 class GitLab:
@@ -1583,6 +1949,118 @@ class GitLab:
                 raise ConnectorError('GitLab returned an empty nonterminal acceptance page.', dispatched=True)
         raise ConnectorError('GitLab acceptance pagination exceeds its bounded budget.', dispatched=True)
 
+    async def collect_pipeline_checks(self, scope, config, identity, *, with_timing=False, first=None):
+        path = f'/projects/{scope.project_id}/pipelines/{identity}'
+        if first is None:
+            first, _ = await self.request('GET', path, credentials=config)
+        pipeline = pipeline_identity(first, scope, identity, full=True)
+        clock = ci_pipeline_clock(first) if with_timing else None
+        result = {'pipeline': pipeline}
+        for kind in ('jobs', 'trigger_jobs'):
+            rows = await self.acceptance_pages(path + '/' + kind, credentials=config,
+                                              params={'include_retried': 'false'} if kind == 'jobs' else {})
+            if kind == 'trigger_jobs' and any('downstream_pipeline' not in row for row in rows):
+                raise ConnectorError('GitLab did not return complete trigger job evidence.', dispatched=True)
+            result[kind] = [
+                acceptance_check(row, scope, identity, with_job_queue=with_timing and kind == 'jobs')
+                for row in rows
+            ]
+        checks = result['jobs'] + result['trigger_jobs']
+        if (len({row['id'] for row in checks}) != len(checks)
+                or len({row['name'] for row in checks}) != len(checks)):
+            raise ConnectorError('GitLab returned duplicate current acceptance checks.', dispatched=True)
+        if clock is not None:
+            result['timing'] = ci_timing_summary(clock, result['jobs'], result['trigger_jobs'])
+        return result
+
+    async def confirm_pipeline_checks(self, scope, config, observed):
+        # A retry can change the inventory without changing the pipeline ID or SHA.
+        pipeline = observed['pipeline']
+        identity = pipeline['id']
+        path = f'/projects/{scope.project_id}/pipelines/{identity}'
+        current, _ = await self.request('GET', path, credentials=config)
+        stable = pipeline_identity(current, scope, identity, full=True) == pipeline
+        if stable and 'timing' in observed:
+            clock = ci_pipeline_clock(current)
+            stable = all(value == observed['timing']['pipeline'][key] for key, value in clock.items())
+        if not stable:
+            raise ConnectorError('GitLab acceptance pipeline changed during observation.',
+                                 dispatched=True, retryable=True)
+
+    async def exact_pipeline_checks(self, scope, config, identity, *, with_timing=False):
+        observed = await self.collect_pipeline_checks(scope, config, identity, with_timing=with_timing)
+        await self.confirm_pipeline_checks(scope, config, observed)
+        return observed
+
+    async def pipeline_ci(self, scope, config):
+        try:
+            async with asyncio.timeout(ACCEPTANCE_TIMEOUT_SECONDS):
+                observed = await self.exact_pipeline_checks(scope, config, scope.pipeline_id, with_timing=True)
+        except TimeoutError:
+            raise ConnectorError('GitLab pipeline CI observation exceeded its time budget.',
+                                 dispatched=True, retryable=True) from None
+        pipeline, jobs, bridges = (observed[key] for key in ('pipeline', 'jobs', 'trigger_jobs'))
+
+        def compact(row, *fields):
+            return {key: row[key] for key in ('id', 'name', 'status', 'failure_reason', *fields) if key in row}
+
+        return {
+            **pipeline_ci_summary(observed),
+            'jobs_state': required_ci_state(jobs, pipeline['status']),
+            'required_jobs': [compact(row) for row in jobs if not row['allow_failure']],
+            'advisory_jobs': [compact(row) for row in jobs if row['allow_failure']],
+            'bridges': [compact(row, 'allow_failure', 'downstream_pipeline') for row in bridges],
+        }
+
+    async def pipeline_ci_compare(self, args, config):
+        pair = {}
+        try:
+            async with asyncio.timeout(ACCEPTANCE_TIMEOUT_SECONDS):
+                for key, identity in (('a', args.pipeline_a), ('b', args.pipeline_b)):
+                    first, _ = await self.request('GET', f'/projects/{args.project_id}/pipelines/{identity}',
+                                                  credentials=config)
+                    if not isinstance(first, dict):
+                        raise ConnectorError('GitLab did not return a pipeline identity.', dispatched=True)
+                    try:
+                        scope = PipelineCI(project_id=args.project_id, pipeline_id=identity,
+                                           **{field: first.get(field) for field in ('sha', 'ref', 'source')})
+                    except ValidationError:
+                        raise ConnectorError('GitLab did not return a valid pipeline identity.', dispatched=True) from None
+                    observed = await self.collect_pipeline_checks(scope, config, identity, with_timing=True, first=first)
+                    if not (observed['jobs'] or observed['trigger_jobs']):
+                        raise ConnectorError('GitLab did not return checks to compare.', dispatched=True)
+                    pair[key] = scope, observed
+                # Check both after the last page. B's observation window
+                # sits inside A's; this is not an atomic provider snapshot.
+                for scope, observed in reversed(pair.values()):
+                    await self.confirm_pipeline_checks(scope, config, observed)
+        except TimeoutError:
+            raise ConnectorError('GitLab pipeline comparison exceeded its time budget.',
+                                 dispatched=True, retryable=True) from None
+        comparisons = {key: pipeline_ci_summary(observed) for key, (_, observed) in pair.items()}
+        candidate = matched_required_attempts(pair['a'][1], pair['b'][1])
+        a, b = candidate if candidate is not None else (None, None)
+        comparisons['a']['timing']['matched_required_attempt'] = a
+        comparisons['b']['timing']['matched_required_attempt'] = b
+        if a is not None and b is not None:
+            measurement_state = 'same_name_candidate'
+            measurement = (
+                f"Required attempts #{a['id']} and #{b['id']} share a job name. Verify their configuration "
+                "and runner identity, including any overlapping advisory jobs, before comparing their times."
+            )
+        else:
+            measurement_state = 'needs_job_evidence'
+            measurement = (
+                "Identify the latest required attempts of a matching job on a common ref and pipeline source. "
+                "Record job configuration, start, finish and individual queue for each before comparing runtime."
+            )
+        return {
+            **comparisons,
+            'measurement_state': measurement_state,
+            'next_measurement': measurement,
+            'limitation': 'Two pipelines do not establish a weekly median, cache effects, runner contention or a critical path.',
+        }
+
     async def observe_acceptance(self, project_id, sha, ref, pipeline_source, *,
                                  credentials, merge_request_iid=None):
         """Read one finite current observation; the caller owns policy and authority guards."""
@@ -1612,22 +2090,8 @@ class GitLab:
         if not pipelines:
             return result
         identity = max(row['id'] for row in pipelines)
-        path = root + '/' + str(identity)
-        value, _ = await self.request('GET', path, credentials=config)
-        pipeline = pipeline_identity(value, scope, identity, full=True)
-        for kind in ('jobs', 'trigger_jobs'):
-            rows = await self.acceptance_pages(path + '/' + kind, credentials=config,
-                                              params={'include_retried': 'false'} if kind == 'jobs' else {})
-            if kind == 'trigger_jobs' and any('downstream_pipeline' not in row for row in rows):
-                raise ConnectorError('GitLab did not return complete trigger job evidence.', dispatched=True)
-            result[kind] = [acceptance_check(row, scope, identity) for row in rows]
-        checks = result['jobs'] + result['trigger_jobs']
-        if (len({row['id'] for row in checks}) != len(checks)
-                or len({row['name'] for row in checks}) != len(checks)):
-            raise ConnectorError('GitLab returned duplicate current acceptance checks.', dispatched=True)
-        current, _ = await self.request('GET', path, credentials=config)
-        if pipeline_identity(current, scope, identity, full=True) != pipeline:
-            raise ConnectorError('GitLab acceptance pipeline changed during observation.', dispatched=True, retryable=True)
+        result.update(await self.exact_pipeline_checks(scope, config, identity))
+        pipeline = result['pipeline']
         latest, next_page = await self.request('GET', root, credentials=config,
                                                params={**selection, 'page': 1, 'per_page': 1})
         if next_page is None:
@@ -1642,7 +2106,6 @@ class GitLab:
         head, _ = await self.request('GET', ref_path, credentials=config)
         if not isinstance(head, dict) or head.get('id') != scope.sha:
             raise ConnectorError('GitLab acceptance ref changed during observation.', dispatched=True, retryable=True)
-        result['pipeline'] = pipeline
         return result
 
     async def observe_delivery_ci(self, project_id, sha, source_branch, target_branch, base_sha,
@@ -1738,21 +2201,7 @@ class GitLab:
             for row in observation[key]
         ]
         required = [row for row in checks if not row['allow_failure']]
-        statuses = {row['status'] for row in required}
-        if statuses & DELIVERY_CI_PENDING or (not checks and pipeline['status'] in DELIVERY_CI_PENDING):
-            state = 'pending'
-        elif 'canceled' in statuses:
-            state = 'blocked'
-        elif 'failed' in statuses:
-            state = 'failed'
-        elif 'manual' in statuses:
-            state = 'manual'
-        elif statuses == {'success'}:
-            state = 'ready'
-        elif not required and checks:
-            state = 'advisory_only'
-        else:
-            state = 'blocked'
+        state = required_ci_state(checks, pipeline['status'])
         # A caller's named job criterion uses this exact inventory, not the
         # pipeline's policy, a trigger status or a second inspection.
         job_states = {row['name']: {'id': row['id'], 'status': row['status']} for row in observation['jobs']}
@@ -2020,6 +2469,43 @@ class GitLab:
             },
         }
 
+    async def read_job(self, args, root, config):
+        path = root + '/jobs/' + str(args['job_id'])
+        raw, _ = await self.request('GET', path, credentials=config)
+        return raw, job_image(raw, args['project_id'], args['job_id'], config.base_url)
+
+    async def promotion_receipt(self, args, root, config):
+        raw_job, job = await self.read_job(args, root, config)
+        if (job['status'] != 'success' or raw_job.get('tag') is not False
+                or job['name'] != args['job_name']
+                or any(job[key] != args[key] for key in ('pipeline_id', 'sha', 'ref'))):
+            raise ConnectorError('GitLab did not confirm the requested successful promotion job.', dispatched=True)
+        path = f'.ci/promotions/{args["artifact_key"]}.json'
+        body, _ = await self.request(
+            'GET', root + '/jobs/' + str(job['id']) + '/artifacts/' + quote(path, safe=''),
+            credentials=config, raw='bytes', max_bytes=MAX_PROMOTION_RECEIPT_BYTES,
+        )
+
+        try:
+            receipt = json.loads(body.decode('utf-8'), object_pairs_hook=_unique_json_object) if isinstance(body, bytes) else None
+        except (ValueError, RecursionError):
+            raise ConnectorError('GitLab returned an invalid promotion receipt.', dispatched=True) from None
+        release_ref = args['release_ref']
+        repository, tag = release_ref.rsplit(':', 1)
+        if (not isinstance(receipt, dict) or set(receipt) != {'repository', 'digest', 'release_ref', 'promoted_tags'}
+                or receipt['repository'] != repository or receipt['release_ref'] != release_ref
+                or receipt['promoted_tags'] != tag or not isinstance(receipt['digest'], str)
+                or re.fullmatch(r'sha256:[0-9a-f]{64}', receipt['digest']) is None
+                or redact_credential(receipt, config.token) != receipt):
+            raise ConnectorError('GitLab did not confirm the expected promotion receipt.', dispatched=True)
+        return {
+            **job,
+            'promotion': {
+                'artifact_path': path, 'artifact_sha256': hashlib.sha256(body).hexdigest(),
+                'repository': repository, 'release_ref': release_ref, 'digest': receipt['digest'],
+            },
+        }
+
     async def trivy_report(self, args, root, config):
         """The one bounded pipeline-job artifact read both intake intents share."""
         pipeline_path = root + '/pipelines/' + str(args['pipeline_id'])
@@ -2259,6 +2745,8 @@ class GitLab:
     async def call(self, name, arguments, *, instance_id: str, run=None, credentials=None):
         if name not in TOOLS:
             raise ConnectorError('Unsupported GitLab operation.', dispatched=False)
+        if name == PREPARE_COMMIT_OPERATION:
+            raise ConnectorError('Patch preparation requires a deterministic host visit.', dispatched=False)
         _, write, schema, _ = TOOLS[name]
         validated = schema.model_validate(arguments)
         args = validated.model_dump(exclude_unset=True)
@@ -2281,8 +2769,16 @@ class GitLab:
         root = '/projects/' + project
         if name == 'gitlab_merge_request_ci':
             return await self.merge_request_ci(args, config)
+        if name == 'gitlab_pipeline_ci':
+            return await self.pipeline_ci(validated, config)
+        if name == PIPELINE_CI_COMPARISON_OPERATION:
+            return await self.pipeline_ci_compare(validated, config)
         if name == 'gitlab_review_environment':
             return await self.review_environment(args, root, config)
+        if name == 'gitlab_job':
+            return (await self.read_job(args, root, config))[1]
+        if name == 'gitlab_promotion_receipt':
+            return await self.promotion_receipt(args, root, config)
         if name == 'gitlab_trivy_intake':
             return await self.trivy_intake(args, root, config)
         if name == 'gitlab_trivy_current_default_intake':
@@ -2300,7 +2796,7 @@ class GitLab:
         elif name == 'gitlab_repository_commits':
             path += '/repository/commits'
             params = {'ref_name': args['ref']}
-        elif name == 'gitlab_repository_file':
+        elif name in {'gitlab_repository_file', 'gitlab_service_manifest'}:
             path += '/repository/files/' + quote(args['file_path'], safe='')
             params = {'ref': args['ref']}
         elif name in {'gitlab_merge_requests', 'gitlab_create_merge_request'}:
@@ -2333,8 +2829,6 @@ class GitLab:
             if name == 'gitlab_pipeline_jobs':
                 path += '/jobs'
                 params['include_retried'] = 'true' if args.get('include_retried', False) else 'false'
-        elif name == 'gitlab_job':
-            path += '/jobs/' + str(args['job_id'])
         elif name == 'gitlab_job_logs':
             path += '/jobs/' + str(args['job_id']) + '/trace'
         if 'page' in args:
@@ -2357,10 +2851,10 @@ class GitLab:
                 raise ConnectorError('GitLab returned an invalid operation receipt.', dispatched=True)
             if name == 'gitlab_repository_file':
                 return repository_file(value, args, config.token)
+            if name == 'gitlab_service_manifest':
+                return repository_service_manifest(value, args, config.token)
             if name == 'gitlab_project' and (type(value.get('id')) is not int or str(value['id']) != project):
                 raise ConnectorError('GitLab returned another project identity.', dispatched=True)
-            if name == 'gitlab_job':
-                return job_image(value, project, args['job_id'], config.base_url)
             if write and (type(value.get('id')) is not int or value['id'] <= 0):
                 raise ConnectorError('GitLab returned an invalid write receipt. Verify the destination before retrying.',
                                      dispatched=True)
@@ -2368,6 +2862,14 @@ class GitLab:
                 raise ConnectorError('GitLab returned another project identity.', dispatched=True)
             if name == 'gitlab_merge_request':
                 image = mr_image(value, project, args['iid'])
+                if args.get('require_repair_branch'):
+                    try:
+                        _ISOLATED_COMMIT_BRANCH.validate_python(value.get('source_branch'))
+                    except ValidationError:
+                        raise ConnectorError(
+                            'The merge request source is not an isolated Taskonaut repair branch.',
+                            code='invalid_repair_branch', dispatched=True,
+                        ) from None
                 return {**value, 'before_image': mr_fingerprint(image)}
             if name == 'gitlab_repository_branch' and (
                 value.get('name') != args['branch'] or not isinstance(value.get('commit'), dict)

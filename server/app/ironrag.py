@@ -1,27 +1,44 @@
-"""Library-scoped IronRAG source access.
+"""IronRAG source access and explicitly selected, token-scoped MCP tools.
 
-Grounded answers are deliberately absent: they need an execution/budget contract.
+Typed source operations stay library-scoped. The dynamic MCP operation mirrors
+the selected token's own catalog and never widens it.
 Every wire request, including SDK handshake and cleanup, enters request().
 """
 
 import asyncio
+import hashlib
+import json
 import re
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx2
+from mcp import types
 from mcp.client import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import Field, model_validator
 
 from .capabilities import CapabilityDescriptor
 from .connector_errors import ConnectorError
 from .connector_schemas import UUID, Args
+from .mcp_tools import (
+    MAX_CATALOG_PAGES,
+    MAX_CURSOR_LENGTH,
+    MAX_TOOL_NAME_LENGTH,
+    MCP_OPERATIONS,
+    MCPToolArgs,
+    catalog_names,
+)
 
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_REQUESTS = 12
+# Initialize, the initialized notification, every page and the DELETE cleanup.
+MAX_CATALOG_REQUESTS = MAX_CATALOG_PAGES + 4
+MCP_PATH = "/v1/mcp"
 MAX_WINDOW_CHARS = 16_000
 # Discovery traverses every visible library before a search can resolve its
 # scope, so the whole operation owns one bound instead of a shorter per-message
@@ -127,23 +144,39 @@ class ReadTextRevision(Args):
     length: int = Field(ge=1, le=MAX_WINDOW_CHARS, strict=True)
 
 
+MCP_OPERATION = MCP_OPERATIONS["ironrag"]
 TOOLS = {
-    "ironrag_search_documents": (
+    "ironrag_search_documents": CapabilityDescriptor(
         "ironrag", False, SearchDocuments,
         "Find source candidates in one allowed library. Hits are not complete body evidence or an exhaustive inventory.",
+        operation="ironrag_search_documents", remote_inference=True,
     ),
-    "ironrag_read_document": (
+    "ironrag_read_document": CapabilityDescriptor(
         "ironrag", False, ReadDocument,
         "Read one revision-pinned source window. Follow next_arguments while has_more; full mode may still be partial.",
+        operation="ironrag_read_document", remote_inference=True,
     ),
     READ_TEXT_REVISION: CapabilityDescriptor(
         "ironrag", False, ReadTextRevision,
         "Read up to length characters of stored Markdown from the start of an exact, currently readable revision. "
         "No inference or continuation. Fails if the revision changed or the stored response is too large.",
-        operation=READ_TEXT_REVISION, remote_inference=False,
+        operation=READ_TEXT_REVISION, remote_inference=False, timeout_seconds=OPERATION_TIMEOUT_SECONDS,
+    ),
+    MCP_OPERATION: CapabilityDescriptor(
+        "ironrag", True, MCPToolArgs,
+        "Use the selected IronRAG MCP connection. Call with method tools/list to get IronRAG's tool names and input "
+        "schemas; if nextCursor is present, pass it as cursor for the next page. Call a tool with method tools/call, "
+        "its exact name, and arguments matching its inputSchema. IronRAG authorizes every call with the selected "
+        "connection's token and accounts for its own consumption.",
+        operation=MCP_OPERATION, approval="never", replayable=False, remote_inference=False,
+        timeout_seconds=OPERATION_TIMEOUT_SECONDS, max_bytes=MAX_RESPONSE_BYTES,
     ),
 }
-READS = frozenset(TOOLS)
+# IronRAG reserves and settles its own query embedding and document vision calls.
+PROVIDER_METERED = frozenset(name for name, tool in TOOLS.items() if tool.inference_classification == "inference")
+# Only the typed source operations retain captures; the dynamic catalog is a
+# token-scoped transport, not source evidence.
+READS = frozenset(TOOLS) - {MCP_OPERATION}
 SOURCE_KINDS = {"ironrag_search_documents": "search", "ironrag_read_document": "read", READ_TEXT_REVISION: "read"}
 
 
@@ -171,6 +204,36 @@ RETRY_SAFE_READS = READS
 
 def identity(value):
     return isinstance(value, str) and re.fullmatch(UUID_PATTERN, value)
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def _is_trace_context(meta):
+    """Only ignore metadata the SDK's W3C propagator can reproduce exactly."""
+    if not isinstance(meta, dict) or not meta or not all(isinstance(value, str) for value in meta.values()):
+        return False
+    propagator = TraceContextTextMapPropagator()
+    canonical = {}
+    propagator.inject(canonical, context=propagator.extract(meta))
+    return canonical == meta
+
+
+def local_schema(value):
+    """Refuse provider schemas whose refs would resolve outside the document."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            for key, nested in item.items():
+                if key in {"$ref", "$dynamicRef", "$recursiveRef"} and (
+                        not isinstance(nested, str) or not nested.startswith("#")):
+                    return False
+                stack.append(nested)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return True
 
 
 def scoped(value, library, *, document_id=None):
@@ -255,6 +318,8 @@ class _BoundedStream(httpx2.AsyncByteStream):
 class IronRAG:
     def __init__(self, connectors):
         self.connectors = connectors
+        # Duck-typed ConnectorEffect installed for the selected admission.
+        self.lifecycle: Any = None
 
     async def request(self, method, path, *, credentials, headers=None, content=None, params=None):
         """Only network owner; CanonicalConnectorExecution must guard this method.
@@ -264,7 +329,7 @@ class IronRAG:
         bounded buffered response; redirects are never followed.
         """
         config = ironrag_connection(credentials)
-        mcp = path == "/v1/mcp" and method in {"POST", "GET", "DELETE"}
+        mcp = path == MCP_PATH and method in {"POST", "GET", "DELETE"}
         membership = method == "GET" and re.fullmatch(r"/v1/content/libraries/[a-f0-9-]{36}/documents", path)
         stored_text = (method == "GET" and re.fullmatch(rf"/v1/content/documents/{UUID_PATTERN}/source", path)
                        and isinstance(params, dict) and set(params) == {"revisionId", "representation"}
@@ -312,8 +377,11 @@ class IronRAG:
             if not streamed:
                 await client.aclose()
 
-    async def _operation(self, credentials, operation):
+    @asynccontextmanager
+    async def _session(self, credentials, *, limit=MAX_REQUESTS, before_send=None, guard=None):
+        """Open one bounded MCP session; the SDK never bypasses request()."""
         config = ironrag_connection(credentials)
+        endpoint = config.base_url + MCP_PATH
         requests = 0
         denied = None
 
@@ -321,22 +389,30 @@ class IronRAG:
             nonlocal requests, denied
             if denied is not None:
                 raise denied
-            stream = request.method == "GET"
+            # The SDK's server-initiated GET stream and DELETE cleanup are
+            # auxiliary: their failures must not consume a tool-call denial or
+            # invalidate a payload that its own POST already returned.
+            auxiliary = request.method in {"GET", "DELETE"}
             try:
-                # The SDK's server-initiated GET stream is auxiliary: its retries
-                # must not consume the tool-call budget or poison later POSTs.
-                if not stream:
+                # GET retries are unbounded by the tool budget; the DELETE
+                # cleanup is bounded like every other non-GET request.
+                if request.method != "GET":
                     requests += 1
-                    if requests > MAX_REQUESTS:
+                    if requests > limit:
                         raise failure("IronRAG request budget exceeded.", code="request_limit")
-                if str(request.url) != config.base_url + "/v1/mcp":
+                if str(request.url) != endpoint:
                     raise failure("IronRAG transport attempted an unexpected endpoint.", code="scope_denied", dispatched=False)
-                return await self.request(request.method, "/v1/mcp", credentials=credentials,
-                                          headers=request.headers, content=await request.aread())
+                if before_send is not None:
+                    await before_send()
+                content = await request.aread()
+                if guard is not None:
+                    await guard(request.method, content)
+                return await self.request(request.method, MCP_PATH, credentials=credentials,
+                                          headers=request.headers, content=content)
             except Exception as error:
                 # The SDK can consume background GET/cleanup errors. Preserve
                 # authority denial and never return a payload after that denial.
-                if not stream:
+                if not auxiliary:
                     denied = error
                 raise
 
@@ -344,36 +420,74 @@ class IronRAG:
             async with (
                 asyncio.timeout(OPERATION_TIMEOUT_SECONDS),
                 httpx2.AsyncClient(transport=httpx2.MockTransport(send), timeout=15) as client,
-                streamable_http_client(config.base_url + "/v1/mcp", http_client=client,
+                streamable_http_client(endpoint, http_client=client,
                                        max_sse_event_size=MAX_RESPONSE_BYTES) as streams,
                 ClientSession(*streams, read_timeout_seconds=OPERATION_TIMEOUT_SECONDS) as session,
             ):
                 initialized = await session.initialize()
                 if initialized.protocol_version != PROTOCOL_VERSION:
                     raise failure("IronRAG negotiated an unsupported protocol.", code="protocol_error")
-                listing = await session.list_tools()
-                names = {tool.name for tool in listing.tools}
-                required = {"list_libraries", "search_documents", "read_document"}
-                if not required <= names or listing.next_cursor is not None:
-                    raise failure("IronRAG key lacks a finite source tool catalog.", code="scope_denied")
-                # The current canonical descriptors have no outputSchema. Do not
-                # let an untrusted schema cause the SDK's validator to fetch $refs
-                # outside request(). A changed contract needs explicit review.
-                if any(tool.output_schema is not None for tool in listing.tools if tool.name in required):
-                    raise failure("IronRAG source output contract changed.", code="protocol_error")
-                result = await operation(session, config)
+                yield session, config
                 if denied is not None:
                     raise denied
-                return result
         except BaseException as error:
             if denied is not None:
                 raise denied from None
             known = preserved_failure(error)
             if known is not None:
                 raise known from None
+            if isinstance(error, TimeoutError):
+                raise failure("IronRAG did not answer within the allotted time.", code="timeout", dispatched=False) from None
             if not isinstance(error, Exception):
                 raise
             raise failure("IronRAG source protocol failed.", code="protocol_error") from None
+
+    async def _operation(self, credentials, operation):
+        async with self._session(credentials) as (session, config):
+            # The typed source contract stays strict: a changed catalog needs
+            # explicit review rather than silent reinterpretation.
+            listing = await session.list_tools()
+            names = {tool.name for tool in listing.tools}
+            required = {"list_libraries", "search_documents", "read_document"}
+            if not required <= names or listing.next_cursor is not None:
+                raise failure("IronRAG key lacks a finite source tool catalog.", code="scope_denied")
+            # The current canonical descriptors have no outputSchema. Do not
+            # let an untrusted schema cause the SDK's validator to fetch $refs
+            # outside request(). A changed contract needs explicit review.
+            if any(tool.output_schema is not None for tool in listing.tools if tool.name in required):
+                raise failure("IronRAG source output contract changed.", code="protocol_error")
+            return await operation(session, config)
+
+    @staticmethod
+    def _catalog_page(listing, api_key):
+        """Raw provider names and input schemas from one bounded tools/list page."""
+        cursor = listing.next_cursor
+        if cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_CURSOR_LENGTH):
+            raise failure("IronRAG returned an invalid tool catalog cursor.", code="invalid_response")
+        page = []
+        for tool in listing.tools:
+            if (not isinstance(tool.name, str) or not 1 <= len(tool.name) <= MAX_TOOL_NAME_LENGTH
+                    or not isinstance(tool.input_schema, dict) or not local_schema(tool.input_schema)
+                    or (tool.output_schema is not None and not local_schema(tool.output_schema))):
+                raise failure("IronRAG returned an invalid tool catalog.", code="invalid_response")
+            page.append(tool.model_dump(by_alias=True, exclude_none=True))
+        if api_key.encode() in encode({"tools": page, "nextCursor": cursor}):
+            raise failure("IronRAG returned credential material.", code="invalid_response")
+        return page, cursor
+
+    async def _validated_page(self, session, cursor, config):
+        listing = await session.list_tools(
+            params=None if cursor is None else types.PaginatedRequestParams(cursor=cursor),
+        )
+        return self._catalog_page(listing, config.api_key)
+
+    async def _catalog(self, session, config):
+        """Current token catalog names; pages stay the shared helper's concern."""
+        async def page(cursor):
+            tools, cursor = await self._validated_page(session, cursor, config)
+            return [tool["name"] for tool in tools], cursor
+
+        return await catalog_names(page)
 
     async def _tool(self, session, name, arguments):
         result = await session.call_tool(name, arguments)
@@ -454,6 +568,88 @@ class IronRAG:
             "sliceEndOffset": len(content), "totalContentLength": len(text), "hasMore": more,
         }, "scope": {"library": args.library}, "coverage": {"has_more": more}, "next_arguments": None}
 
+    async def tool_names(self, credentials, *, before_send):
+        """Every exact tool name the selected token may call, across bounded pages."""
+        async with self._session(credentials, limit=MAX_CATALOG_REQUESTS, before_send=before_send) as (session, config):
+            return await self._catalog(session, config)
+
+    @staticmethod
+    def _mcp_result(result, api_key):
+        if result.is_error is True:
+            raise ConnectorError(
+                "IronRAG MCP did not confirm the tool call. Inspect its state in IronRAG before repeating it.",
+                code="provider_rejected", dispatched=True,
+            )
+        payload = result.model_dump(by_alias=True, exclude_none=True)
+        payload.pop("resultType", None)
+        if not isinstance(payload.get("content"), list) or api_key.encode() in encode(payload):
+            raise failure("IronRAG MCP returned an invalid tool result.", code="invalid_response")
+        return payload
+
+    async def _mcp_page(self, session, request, config):
+        page, cursor = await self._validated_page(session, request.cursor, config)
+        return {"tools": page, **({"nextCursor": cursor} if cursor is not None else {})}
+
+    async def _mcp(self, credentials, request, lifecycle):
+        """One admitted MCP command: prepare, claim the exact POST, then observe."""
+        config = ironrag_connection(credentials)
+        if request.method == "tools/list":
+            params = {} if request.cursor is None else {"cursor": request.cursor}
+        else:
+            params = {"name": request.name, "arguments": request.arguments or {}}
+        try:
+            encoded = encode(params)
+        except (TypeError, ValueError):
+            raise failure("IronRAG MCP arguments are not finite JSON.", code="invalid_response", dispatched=False) from None
+        if len(encoded) > MAX_RESPONSE_BYTES or config.api_key.encode() in encoded:
+            raise failure("IronRAG MCP arguments are too large or contain credential material.",
+                          code="invalid_response", dispatched=False)
+        receipt = {"method": request.method, "parameters_sha256": hashlib.sha256(encoded).hexdigest()}
+        sent = False
+
+        async def claim(method, content):
+            nonlocal sent
+            if method != "POST":
+                return
+            try:
+                message = json.loads(content)
+            except ValueError:
+                raise failure("IronRAG MCP request is not valid JSON.", code="protocol_error",
+                              dispatched=False) from None
+            if not isinstance(message, dict) or message.get("method") != request.method:
+                return
+            remote = message.get("params", {})
+            if isinstance(remote, dict) and _is_trace_context(remote.get("_meta")):
+                del remote["_meta"]
+            if sent or remote != params:
+                raise failure("IronRAG MCP would dispatch an unexpected request.", code="protocol_error",
+                              dispatched=False)
+            await lifecycle.claim("POST", config.base_url + MCP_PATH, receipt)
+            sent = True
+
+        try:
+            async with self._session(credentials, limit=MAX_CATALOG_REQUESTS, guard=claim) as (session, config):
+                if request.method == "tools/list":
+                    await lifecycle.prepare(None, receipt)
+                    payload = await self._mcp_page(session, request, config)
+                else:
+                    # Name admission is the token's current catalog in this session,
+                    # never a cached or previously granted list.
+                    names = await self._catalog(session, config)
+                    if request.name not in names:
+                        raise failure("IronRAG MCP tool is not in the token's current catalog.",
+                                      code="scope_denied", dispatched=False)
+                    await lifecycle.prepare(None, receipt)
+                    result = await session.call_tool(request.name, request.arguments or {})
+                    payload = self._mcp_result(result, config.api_key)
+            if not sent:
+                raise failure("IronRAG MCP did not dispatch the selected request.", code="protocol_error", dispatched=False)
+            await lifecycle.observe("confirmed", "acknowledged_identity", None)
+            return payload
+        except ConnectorError as error:
+            error.dispatched = sent
+            raise
+
     async def verify(self, credentials):
         async def verify(session, config):
             await self._libraries(session, config)
@@ -461,6 +657,13 @@ class IronRAG:
         return await self._operation(credentials, verify)
 
     async def call(self, name, arguments, *, instance_id: str, run=None):
+        if name == MCP_OPERATION:
+            if self.lifecycle is None:
+                raise failure("IronRAG MCP requires an admitted tool call.",
+                              code="unsupported_operation", dispatched=False)
+            lifecycle = self.lifecycle
+            request = MCPToolArgs.model_validate(arguments)
+            return await self._mcp(await self.connectors.credentials(instance_id), request, lifecycle)
         if name not in TOOLS:
             raise failure("Unsupported IronRAG source operation.", code="unsupported_operation", dispatched=False)
         args = TOOLS[name][2].model_validate(arguments)

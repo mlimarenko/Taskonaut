@@ -1,5 +1,6 @@
 """A retried settled root completion returns its receipt without new writes."""
 
+import json
 import unittest
 from dataclasses import replace
 
@@ -9,7 +10,7 @@ from sqlalchemy import func, select
 
 from taskonaut.agent_graph_contracts import NodeResult
 from taskonaut.agent_graph_models import AgentGraphReservation
-from taskonaut.models import Session, User
+from taskonaut.models import Event, Session, User
 
 TURN = "root"
 
@@ -64,6 +65,29 @@ class SettledCompletionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(second)
         self.assertEqual(await self.snapshot(), before)
+
+    async def test_completion_records_one_bound_finish_receipt(self):
+        start, result, conversation = await self.settled_start()
+        identity = f"graph_visit_finished:{TURN}:{start.scope.graph.visit}"
+        async with self.database.sessions() as db:
+            before = list((await db.scalars(select(Event).where(Event.identity == identity))).all())
+
+        self.assertEqual(len(before), 1)
+        binding = json.loads(self.security.unseal(before[0].content))
+        self.assertEqual((binding["run_id"], binding["ordinal"]), (TURN, start.scope.graph.visit))
+        self.assertEqual(binding["finished_at"], before[0].created_at)
+        self.assertEqual(set(binding), {"run_id", "ordinal", "finished_at"})
+        self.assertNotIn(result.summary, json.dumps(binding))
+
+        self.assertFalse(await self.graphs.complete(
+            start.scope, result, conversation, self.objects,
+        ))
+        async with self.database.sessions() as db:
+            after = list((await db.scalars(select(Event).where(Event.identity == identity))).all())
+        self.assertEqual(
+            [(row.created_at, row.content) for row in after],
+            [(row.created_at, row.content) for row in before],
+        )
 
     async def test_changed_result_is_refused_without_writing(self):
         start, result, conversation = await self.settled_start()

@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import warnings
 from contextlib import nullcontext
 from itertools import pairwise
 from uuid import UUID, uuid4
@@ -33,6 +34,33 @@ from .deployment_config import (
     state_path,
     write_state,
 )
+
+
+def read_recovery_password(password_stdin: bool) -> str:
+    """Read a new administrator password without echo or a terminal fallback."""
+    if password_stdin:
+        if sys.stdin.isatty():
+            raise InstallationError(
+                "--password-stdin requires redirected standard input; do not type the password in a terminal."
+            )
+        value = sys.stdin.readline(4098)
+        if not value:
+            raise InstallationError("Password input is empty.")
+        value = value.removesuffix("\n").removesuffix("\r")
+    else:
+        if not sys.stdin.isatty():
+            raise InstallationError("Use --password-stdin for redirected password input.")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                value = getpass.getpass("New administrator password: ")
+        except (getpass.GetPassWarning, EOFError, OSError):
+            raise InstallationError("Hidden password input is unavailable; use --password-stdin.") from None
+    if not value or len(value) > 4096:
+        raise InstallationError("Password input is empty or too long.")
+    if len(value) < 16:
+        raise InstallationError("Use an administrator password of at least 16 characters.")
+    return value
 
 
 async def initialize(environment: dict[str, str]) -> dict:
@@ -415,57 +443,79 @@ def installed_schema_receipt(state: dict) -> str | None:
         raise InstallationError("The protected native schema receipt is invalid.") from None
 
 
+def resuming_mcp_upgrade(state: dict) -> bool:
+    from .product_schema import MCP_UPGRADE_SOURCE, PRODUCT_SCHEMA_VERSION
+
+    upgrade = state.get("upgrade")
+    return (
+        state["phase"] == "upgrading" and isinstance(upgrade, dict)
+        and upgrade.get("phase") == "migrating" and upgrade.get("native_target") == PRODUCT_SCHEMA_VERSION
+        and installed_schema_receipt(state) == MCP_UPGRADE_SOURCE
+    )
+
+
+async def upgrade_mcp_storage(environment: dict, state: dict, values: dict, *, resuming: bool) -> None:
+    from .postgres import create_engine
+    from .product_schema import MCP_UPGRADE_SOURCE, PRODUCT_SCHEMA_VERSION, upgrade_mcp_schema
+
+    if installed_schema_receipt(state) != MCP_UPGRADE_SOURCE:
+        raise InstallationError("The protected installation does not identify the native upgrade source.")
+
+    def record_intent() -> None:
+        state["phase"] = "upgrading"
+        state["upgrade"].update(phase="migrating", native_target=PRODUCT_SCHEMA_VERSION)
+        write_state(environment, state)
+
+    engine = create_engine(deployment_checks.settings(values).sqlalchemy_url)
+    try:
+        await upgrade_mcp_schema(
+            engine, schema=values["TASKONAUT_NATIVE_DATABASE_SCHEMA"],
+            source_schema=values["TASKONAUT_DATABASE_SCHEMA"] if values["TASKONAUT_PRODUCT_MODE"] == "existing" else None,
+            resuming=resuming, record_intent=record_intent,
+        )
+    finally:
+        await engine.dispose()
+
+
 async def apply_upgrade(
     environment: dict[str, str], state: dict, values: dict[str, str], *, verify_only: bool = False,
 ) -> dict:
     """Prepare the drained upgrade, or only verify an already matching target."""
     from .deployment_guard import recorded_upgrade_pause, split_guard
-    from .product_schema import INFERENCE_BUDGET_SCHEMA_VERSION, PRODUCT_SCHEMA_VERSION
+    from .product_schema import MCP_UPGRADE_SOURCE, PRODUCT_SCHEMA_VERSION
 
-    pin = recorded_upgrade_pause(state, values)
+    installed = installed_schema_receipt(state)
+    transition = installed == MCP_UPGRADE_SOURCE
+    resuming = resuming_mcp_upgrade(state)
+    if transition and verify_only:
+        raise InstallationError("--verify-only cannot upgrade the native schema.")
+    pin = recorded_upgrade_pause(state, values, resuming=resuming)
     upgrade = state["upgrade"]
     ingress(environment, ready=False)
-    async with deployment_bootstrap.installation_lock(values):
-        installed_version = None
-        async with split_guard(values, pin.generation, pin.fingerprint, inspect_installed=True,
-                                expected_version=installed_schema_receipt(state)) as version:
-            installed_version = version
-            source_current = (version == PRODUCT_SCHEMA_VERSION and
-                              await asyncio.to_thread(deployment_bootstrap.source_upgrade_state, values) == "current")
-            if verify_only and not source_current:
-                # Restrict this delivery to an already matching target: never
-                # begin a migration, provision or state write it forbids.
-                raise InstallationError(
-                    "--verify-only requires the source schemas and native manifest to match the target; "
-                    "no migration was started."
-                )
-            if source_current:
-                schemas = state.get("schemas")
-                if (not isinstance(schemas, dict) or not isinstance(schemas.get("product"), dict)
-                        or schemas["product"].get("status") != "ready"):
-                    raise InstallationError("The protected product schema receipt is missing or invalid.")
-                native = await deployment_bootstrap.verify(values)
-                native["app_schema"] = version
-                schemas = {**schemas, "native": native}
-                state.update(phase="initialized", revision=values["TASKONAUT_BUILD_SHA"], schemas=schemas)
-                await catalog_provisioning.materialize(
-                    state, deployment_checks.settings(values), revision=values["TASKONAUT_BUILD_SHA"],
-                )
-                upgrade["phase"] = "awaiting_resume"
-                write_state(environment, state)
-                return {"upgrade": "prepared", "revision": state["revision"], "execution": "paused"}
-            await catalog_provisioning.materialize(
-                state, deployment_checks.settings(values), revision=values["TASKONAUT_BUILD_SHA"],
-            )
-            upgrade["phase"] = "migrating"
-            write_state(environment, state)
-        # The migrator reacquires the native-owner and writer locks on its own
-        # transaction. Holding the predecessor locks here would deadlock it.
-        schemas = await deployment_bootstrap.provision(
-            values, fresh=False, expected_pause=pin,
-            predecessor=installed_version == INFERENCE_BUDGET_SCHEMA_VERSION,
+    # During the transition the old receipt and structure are checked in
+    # the DDL transaction, still inside the owner lock and pinned pause.
+    async with (
+        deployment_bootstrap.installation_lock(values),
+        split_guard(values, pin.generation, pin.fingerprint, inspect_installed=not transition,
+                    expected_version=installed),
+    ):
+        if await asyncio.to_thread(deployment_bootstrap.source_upgrade_state, values) != "current":
+            raise InstallationError("The source schema is not current; --verify-only and upgrade require it.")
+        schemas = state.get("schemas")
+        if (not isinstance(schemas, dict) or not isinstance(schemas.get("product"), dict)
+                or schemas["product"].get("status") != "ready"):
+            raise InstallationError("The protected product schema receipt is missing or invalid.")
+        if transition:
+            if read_state(environment) != state:
+                raise InstallationError("The installation state changed.")
+            await upgrade_mcp_storage(environment, state, values, resuming=resuming)
+        native = await deployment_bootstrap.verify(values)
+        native["app_schema"] = PRODUCT_SCHEMA_VERSION
+        state.update(phase="initialized", revision=values["TASKONAUT_BUILD_SHA"],
+                     schemas={**schemas, "native": native})
+        await catalog_provisioning.materialize(
+            state, deployment_checks.settings(values), revision=values["TASKONAUT_BUILD_SHA"],
         )
-        state.update(phase="initialized", revision=values["TASKONAUT_BUILD_SHA"], schemas=schemas)
         upgrade["phase"] = "awaiting_resume"
         write_state(environment, state)
     return {"upgrade": "prepared", "revision": state["revision"], "execution": "paused"}
@@ -501,31 +551,40 @@ async def standalone_unsettled(values: dict[str, str]) -> dict[str, int]:
 async def standalone_upgrade(
     args: argparse.Namespace, environment: dict[str, str], state: dict, values: dict[str, str],
 ) -> dict:
+    from .product_schema import MCP_UPGRADE_SOURCE, PRODUCT_SCHEMA_VERSION
+
+    resuming = resuming_mcp_upgrade(state)
+    installed = installed_schema_receipt(state)
     if (
-        values["TASKONAUT_PRODUCT_MODE"] != "standalone" or state["phase"] != "initialized"
-        or state.get("upgrade") or state["revision"] != args.source_revision
+        values["TASKONAUT_PRODUCT_MODE"] != "standalone" or state["revision"] != args.source_revision
+        or installed not in {MCP_UPGRADE_SOURCE, PRODUCT_SCHEMA_VERSION}
+        or (not resuming and (state["phase"] != "initialized" or state.get("upgrade")))
+        or (resuming and (state["upgrade"].get("source") != args.source_revision
+                          or state["upgrade"].get("target") != values["TASKONAUT_BUILD_SHA"]))
         or state["revision"] == values["TASKONAUT_BUILD_SHA"] or state.get("standalone_lock_protocol") != 1
     ):
         raise InstallationError("Standalone upgrades require the original stopped installation and a new image revision.")
-    await catalog_provisioning.materialize(
-        state, deployment_checks.settings(values), revision=values["TASKONAUT_BUILD_SHA"],
-    )
     with standalone_lock(environment):
         async with deployment_bootstrap.installation_lock(values):
+            if read_state(environment) != state:
+                raise InstallationError("The installation state changed.")
             counts = await standalone_unsettled(values)
             if any(counts.values()):
                 raise InstallationError(
                     "Unfinished standalone work remains. Restart the old image and finish or reconcile it before upgrading."
                 )
-            state.update(phase="upgrading", upgrade={
-                "source": state["revision"], "target": values["TASKONAUT_BUILD_SHA"], "phase": "migrating",
-            })
-            write_state(environment, state)
-            schemas = await deployment_bootstrap.provision(values, fresh=False)
-            state.update(phase="initialized", revision=values["TASKONAUT_BUILD_SHA"], schemas=schemas)
-            state["last_upgrade"] = state.pop("upgrade")
-            state["last_upgrade"]["phase"] = "completed"
-            write_state(environment, state)
+            await catalog_provisioning.materialize(
+                state, deployment_checks.settings(values), revision=values["TASKONAUT_BUILD_SHA"],
+            )
+            if not resuming:
+                state["upgrade"] = {"source": state["revision"], "target": values["TASKONAUT_BUILD_SHA"]}
+            if installed == MCP_UPGRADE_SOURCE:
+                await upgrade_mcp_storage(environment, state, values, resuming=resuming)
+            native = await deployment_bootstrap.verify(values)
+            native["app_schema"] = PRODUCT_SCHEMA_VERSION
+            state["schemas"]["native"] = native
+            state.update(phase="initialized", revision=values["TASKONAUT_BUILD_SHA"])
+            finish_upgrade(environment, state)
     return {"upgrade": "prepared", "revision": state["revision"]}
 
 
@@ -807,6 +866,57 @@ async def ready(environment: dict[str, str], state: dict, values: dict[str, str]
     }
 
 
+async def reset_administrator_password(
+    args: argparse.Namespace, environment: dict[str, str], state: dict, values: dict[str, str],
+) -> dict:
+    """Reset the existing standalone administrator without changing the installation seed."""
+    from pydantic import SecretStr
+    from sqlalchemy import select
+
+    from .database import Database
+    from .local_account import change_local_account
+    from .models import User
+    from .product_schema import PRODUCT_SCHEMA_VERSION
+    from .security import Security, check_password
+
+    if values["TASKONAUT_PRODUCT_MODE"] != "standalone":
+        raise InstallationError(
+            "Local administrator recovery is supported only for the standalone installation; "
+            "split local sign-in uses its own workspace password and remains unchanged."
+        )
+    if (
+        state["phase"] != "initialized" or state["revision"] != values["TASKONAUT_BUILD_SHA"]
+        or state.get("upgrade") or state.get("activation_pending")
+        or state.get("standalone_lock_protocol") != 1
+        or installed_schema_receipt(state) != PRODUCT_SCHEMA_VERSION
+    ):
+        raise InstallationError(
+            "Administrator recovery requires the initialized standalone installation at the current image revision."
+        )
+    settings = deployment_checks.settings(values)
+    database = Database(settings, Security(settings.master_key))
+    try:
+        with standalone_lock(environment):
+            password = read_recovery_password(args.password_stdin)
+            async with deployment_bootstrap.installation_lock(values), database.sessions.begin() as db:
+                await deployment_bootstrap.verify(values)
+                row = await db.scalar(
+                    select(User).where(User.username == settings.administrator).with_for_update()
+                )
+                if row is None:
+                    raise InstallationError(
+                        "The configured local administrator does not exist; this command never creates one."
+                    )
+                if not row.enabled or row.role != "admin":
+                    raise InstallationError("The configured local administrator is not an enabled administrator.")
+                if await asyncio.to_thread(check_password, password, row.password):
+                    raise InstallationError("The new administrator password must differ from the current password.")
+                await change_local_account(database, db, row, {"password": SecretStr(password)})
+                return {"administrator": row.username, "password": "changed", "sessions": "revoked"}
+    finally:
+        await database.close()
+
+
 async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dict:
     if args.command == "validate":
         return validate_configuration(environment)
@@ -863,6 +973,8 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
     if args.command == "recover-maintenance-bootstrap":
         return await recover_maintenance_bootstrap(environment)
     values = configuration(environment, state, role="worker")
+    if args.command == "reset-administrator-password":
+        return await reset_administrator_password(args, environment, state, values)
     if args.command == "ready":
         return await ready(environment, state, values)
     if args.command == "begin-upgrade":
@@ -1187,6 +1299,8 @@ def main() -> None:
     serve = commands.add_parser("serve")
     serve.add_argument("role", choices=["standalone", "api", "coordinator", "broker", "worker"])
     commands.add_parser("password")
+    reset_admin = commands.add_parser("reset-administrator-password")
+    reset_admin.add_argument("--password-stdin", action="store_true")
     args = parser.parse_args()
     environment = dict(os.environ)
     try:

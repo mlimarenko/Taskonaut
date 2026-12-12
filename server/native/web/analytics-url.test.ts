@@ -59,8 +59,16 @@ test("parseAnalyticsUrlState supports custom date ranges, billing aliases, and r
   assert.equal(invalid.filters.status, "all")
 })
 
+test("the charge registry keeps its view in the URL", () => {
+  const now = new Date("2026-06-15T12:00:00Z")
+  const state = { view: "charges" as const, range: presetAnalyticsRange("7d", now), filters: ALL_ANALYTICS_FILTERS }
+  const restored = parseAnalyticsUrlState(parseRouteHash(`#${analyticsHashFor("usage", state)}`).params, "usage", now)
+  assert.equal(restored.view, "charges")
+  assert.equal(analyticsStatesEqual(state, restored), true)
+})
+
 test("analyticsExportLabelKey maps every dataset to explicit CSV labels in EN and RU", () => {
-  const kinds = ["daily", "users", "models", "turns"] as const
+  const kinds = ["daily", "users", "models", "sessions", "requests", "turns"] as const
   const seenEn = new Set<string>()
   const seenRu = new Set<string>()
   for (const kind of kinds) {

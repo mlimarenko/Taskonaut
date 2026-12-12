@@ -1,7 +1,7 @@
 import React, { useId, useRef } from "react"
 import { Check, Pencil } from "lucide-react"
 import { Checkbox as CheckboxPrimitive } from "radix-ui"
-import { Button, Textarea } from "@piping-space/ui"
+import { Button, Textarea } from "@/components/ui"
 import type { Question } from "./generated/api"
 import { useI18n } from "./i18n"
 

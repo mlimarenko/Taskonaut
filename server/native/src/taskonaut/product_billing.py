@@ -25,7 +25,7 @@ from decimal import MAX_EMAX, MIN_EMIN, Decimal, localcontext
 from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
-from sqlalchemy import MetaData, Table, Text, and_, any_, bindparam, false, inspect, or_, select
+from sqlalchemy import MetaData, Table, Text, and_, any_, bindparam, false, inspect, or_, select, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -199,8 +199,32 @@ class ObservationLink:
 
 @dataclass(frozen=True)
 class RecoveryPolicy:
-    enabled: bool = False
-    scope: GatewayKeyScope | None = None
+    scope_fingerprint: str = ""
+
+    def matches(self, scope: GatewayKeyScope) -> bool:
+        from app.spend_recovery import receipt_scope_fingerprint
+
+        return bool(self.scope_fingerprint
+                    and self.scope_fingerprint == receipt_scope_fingerprint(scope.gateway_scope, scope.key_hash))
+
+
+async def broker_recovery_policy(reader: BillingReader) -> RecoveryPolicy:
+    """Observe the effective broker scope without loading the origin or key."""
+    from app.broker_ownership import BROKER_MAINTENANCE_LOCK
+    from app.spend_recovery import RECEIPT_OWNER_PREFIX
+
+    if reader.schema is None or reader.connection.dialect.name != "postgresql":
+        return RecoveryPolicy()
+    label = (await reader.connection.execute(text("""
+        SELECT a.application_name
+        FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid AND a.datid=l.database
+        WHERE a.datname=current_database() AND l.locktype='advisory'
+          AND l.classid=:maintenance AND l.objid=CAST(to_regnamespace(:schema) AS oid)
+          AND l.objsubid=2 AND l.mode='ExclusiveLock' AND l.granted
+    """), {"schema": reader.schema, "maintenance": BROKER_MAINTENANCE_LOCK})).scalar_one_or_none()
+    if not label or not label.startswith(RECEIPT_OWNER_PREFIX):
+        return RecoveryPolicy()
+    return RecoveryPolicy(label.removeprefix(RECEIPT_OWNER_PREFIX))
 
 
 @dataclass(frozen=True)
@@ -334,14 +358,13 @@ def _source(engine: Engine, value: object) -> SourceRef | None:
 def _recovery(row: Mapping[str, Any], policy: RecoveryPolicy, clock: datetime) -> RecoveryState:
     """Expose the existing recovery poll's eligibility without running it."""
     next_at = utc(row.get("cost_next_attempt_at"))
-    scope = policy.scope
+    scope = GatewayKeyScope(row.get("gateway_scope") or "", row.get("key_hash") or "")
     reason = (
         "already_priced" if row.get("cost") is not None else
         "in_flight" if row.get("status") == "pending" else
-        "disabled" if not policy.enabled else
-        "missing_scope" if scope is None or not scope.complete else
-        "scope_changed" if (row.get("key_hash"), row.get("gateway_scope")) !=
-        (scope.key_hash, scope.gateway_scope) else
+        "disabled" if not policy.scope_fingerprint else
+        "missing_scope" if not scope.complete else
+        "scope_changed" if not policy.matches(scope) else
         "unscheduled" if not row.get("cost_next_attempt_at") else
         "invalid_schedule" if next_at is None else
         "due" if next_at <= clock else "backoff"
@@ -373,9 +396,9 @@ def legacy_observation(
         "gateway_scope": row.get("gateway_scope") or "", "key_hash": row.get("key_hash") or "",
     }
     scope = GatewayKeyScope(str(row.get("gateway_scope") or ""), str(row.get("key_hash") or ""))
+    recovery = _recovery(source_row, policy, clock)
     display = rules.cost_status(
-        source_row, key_hash=policy.scope.key_hash if policy.scope else "",
-        gateway_scope=policy.scope.gateway_scope if policy.scope else "", enabled=policy.enabled,
+        source_row, key_hash=scope.key_hash, gateway_scope=scope.gateway_scope, enabled=recovery.eligible,
     )
     parsed = rules.money(row.get("cost"))
     amount = Decimal(parsed) if parsed is not None else None
@@ -398,7 +421,7 @@ def legacy_observation(
         str(row["model"]), _time(row["created_at"]), "legacy_request_created_at",
         state, amount, _text(row.get("cost_source")) or ("legacy_ledger" if amount is not None else None),
         str(row["status"]), scope, tuple(identities), _text(row.get("gateway_id")),
-        _recovery(source_row, policy, clock),
+        recovery,
         input_tokens=integer(row.get("prompt_tokens")), output_tokens=integer(row.get("completion_tokens")),
         total_tokens=integer(row.get("total_tokens")), cache_read_tokens=integer(row.get("cache_read_input_tokens")),
         cache_write_tokens=integer(row.get("cache_creation_input_tokens")),

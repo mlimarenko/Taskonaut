@@ -5,25 +5,29 @@ export function sessionTree(sessions: SidebarSession[]) {
   const byKey = new Map(sessions.map(row => [sessionKey(row), row]))
   const parents = new Map<string, SidebarSession>()
   const children = new Map<string, SidebarSession[]>()
+  const roots: SidebarSession[] = []
   const orphans: SidebarSession[] = []
   const rank = new Map(sessions.map((row, index) => [sessionKey(row), index]))
-  const candidate = (row: SidebarSession) => {
-    if (sessionIsReadOnly(row) || row.pinned || row.folder || !row.parent_session_id) return undefined
+  const reachableParent = (row: SidebarSession) => {
+    if (sessionIsReadOnly(row)) return undefined
     const parent = byKey.get(`native:${row.parent_session_id}`)
-    return parent && !parent.deleted && !sessionIsReadOnly(parent) ? parent : undefined
-  }
-  for (const row of sessions) {
-    if (!row.parent_session_id) continue
-    const parent = candidate(row)
-    if (!parent) { orphans.push(row); continue }
     const seen = new Set([sessionKey(row)])
-    let cursor: SidebarSession | undefined = parent, cycle = false
+    let cursor = parent
     while (cursor) {
       const key = sessionKey(cursor)
-      if (seen.has(key)) { cycle = true; break }
-      seen.add(key); cursor = candidate(cursor)
+      if (seen.has(key) || cursor.deleted || cursor.deleting || sessionIsReadOnly(cursor)) return undefined
+      if (!cursor.parent_session_id) return parent
+      seen.add(key)
+      cursor = byKey.get(`native:${cursor.parent_session_id}`)
     }
-    if (cycle) { orphans.push(row); continue }
+  }
+  for (const row of sessions) {
+    if (row.deleted) continue
+    if (!row.parent_session_id) { roots.push(row); continue }
+    const parent = reachableParent(row)
+    if (!parent) { orphans.push(row); continue }
+    // Personal placement changes where the branch is drawn, not its ancestry.
+    if (row.pinned || row.folder) { roots.push(row); continue }
     parents.set(sessionKey(row), parent)
     const siblings = children.get(sessionKey(parent)) ?? []
     siblings.push(row); children.set(sessionKey(parent), siblings)
@@ -37,7 +41,6 @@ export function sessionTree(sessions: SidebarSession[]) {
       parent = parents.get(key)
     }
   }
-  const roots = sessions.filter(row => !row.deleted && !row.parent_session_id && !parents.has(sessionKey(row)))
-    .sort((a, b) => rank.get(sessionKey(a))! - rank.get(sessionKey(b))!)
+  roots.sort((a, b) => rank.get(sessionKey(a))! - rank.get(sessionKey(b))!)
   return { roots, children, parents, orphans }
 }

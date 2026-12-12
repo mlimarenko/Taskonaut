@@ -11,10 +11,11 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
+from uuid import uuid4
 
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
-from pydantic import TypeAdapter
+from pydantic import MISSING, TypeAdapter
 from pydantic_ai import ConversationTypeAdapter
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.usage import RunUsage
@@ -45,6 +46,7 @@ from .agent_graph_contracts import (
     GraphCapabilityState,
     GraphDefault,
     GraphDraft,
+    GraphImport,
     GraphLimits,
     GraphNode,
     GraphParameterRefusal,
@@ -56,6 +58,7 @@ from .agent_graph_contracts import (
     GraphRunLimit,
     GraphRunState,
     GraphRunStatus,
+    GraphRunTurn,
     GraphStep,
     GraphStepPlan,
     GraphSteps,
@@ -122,6 +125,9 @@ if TYPE_CHECKING:
 
 GRAPH_WEBHOOK_INPUT = "graph_webhook_input"
 SUBWORKFLOW_TERMINAL_EVENT = "graph_subworkflow_terminal"
+CHILD_STARTED_EVENT = "graph_child_started"
+VISIT_FINISHED_EVENT = "graph_visit_finished"
+MAX_RESPONSES_STREAM_HOLD = 4 * 1024 * 1024
 
 # Bounded rework may not replay an external write. Builtins outside this set
 # are treated as effectful even when a future tool happens to be read-only.
@@ -409,6 +415,8 @@ class AgentGraphs:
         from app.capabilities import descriptor_for
         from app.connectors import CONTEXT_OPERATIONS
 
+        from .connections import agent_connector_operation
+
         if definition.result_contract is not None:
             raise HTTPException(422, "DAG result contracts are not supported.")
         for node in definition.nodes:
@@ -424,10 +432,8 @@ class AgentGraphs:
                         if tool.name not in {"graph_write_file", "graph_read_file", "search_tools"}:
                             raise HTTPException(422, "This builtin is not safe for DAG execution.")
                         continue
-                    descriptor = descriptor_for(tool.operation)
-                    if (tool.grant_id is None or descriptor is None
-                            or descriptor.effect != "read" or descriptor.remote_inference):
-                        raise HTTPException(422, "DAG connectors require a pinned read-only operation.")
+                    if tool.grant_id is None or agent_connector_operation(tool.operation) is None:
+                        raise HTTPException(422, "DAG connectors require an explicitly pinned operation.")
             elif isinstance(node, DeterministicNode):
                 if node.operation in CONTEXT_OPERATIONS:
                     raise HTTPException(422, "DAG deterministic nodes do not support context collection.")
@@ -519,16 +525,23 @@ class AgentGraphs:
                         )
 
     @staticmethod
-    def _validate_piping_flow_binding(definitions: list[AgentGraphDefinition]) -> None:
-        from app.piping_mcp import MCP_OPERATION
+    def _validate_connector_bindings(definitions: list[AgentGraphDefinition], *, authoring: bool = False) -> None:
+        from app.mcp_tools import MCP_OPERATIONS
 
-        selected = {
-            tool.grant_id for definition in definitions for node in definition.nodes
-            if isinstance(node, AgentNode) for tool in node.tools
-            if tool.kind == "connector" and tool.operation == MCP_OPERATION
-        }
-        if None in selected or len(selected) > 1:
-            raise HTTPException(422, "Choose one explicit Piping MCP connection for this flow.")
+        from .connections import PINNED_CONNECTOR_OPERATIONS
+
+        for definition in definitions:
+            for node in definition.nodes:
+                if not isinstance(node, AgentNode):
+                    continue
+                for tool in node.tools:
+                    if tool.kind != "connector" or tool.operation not in PINNED_CONNECTOR_OPERATIONS:
+                        continue
+                    if tool.grant_id is None:
+                        raise HTTPException(422, f"Choose a connection for '{tool.operation}'.")
+                    # Previously published Piping revisions retain whole-token access.
+                    if authoring and tool.operation in MCP_OPERATIONS.values() and tool.mcp_tools is MISSING:
+                        raise HTTPException(422, "Choose the MCP tools for the connection.")
 
     def validate_pinned(self, definition: AgentGraphDefinition, actor: User) -> None:
         """Recheck current authority for a reply to an already admitted run."""
@@ -555,14 +568,14 @@ class AgentGraphs:
         authoring: bool = False,
     ) -> None:
         from app.connectors import TOOLS as CANONICAL_TOOLS
-        from app.piping_mcp import MCP_OPERATION
+        from app.mcp_tools import MCP_OPERATIONS
         from app.planfix import COMMENT_OPERATION
 
         from .agent_graph_evidence import is_evidence_decider
         from .planfix_comment_admission import planfix_comment_source
         from .remediation_admission import requires_host_only, validate_remediation_admission
 
-        self._validate_piping_flow_binding([definition])
+        self._validate_connector_bindings([definition], authoring=authoring)
         try:
             resolved_models: dict[str, set[tuple[str, str]]] = {}
             if definition.limits.model_steps > self.database.settings.model_request_limit:
@@ -625,8 +638,8 @@ class AgentGraphs:
                         if tool.operation not in CANONICAL_TOOLS:
                             raise ValueError("Unknown canonical connector operation.")
                 elif isinstance(node, DeterministicNode):
-                    if node.operation == MCP_OPERATION:
-                        raise ValueError("Piping MCP requires an explicit connector reference on an agent node.")
+                    if node.operation in MCP_OPERATIONS.values():
+                        raise ValueError("MCP requires an explicit connector reference on an agent node.")
                     if node.operation not in CANONICAL_TOOLS:
                         raise ValueError(f"Unknown deterministic operation '{node.operation}'.")
                     from app.capabilities import descriptor_for
@@ -685,11 +698,17 @@ class AgentGraphs:
     async def save(self, definition: AgentGraphDefinition, expected: int, actor: User, *, transaction: AsyncSession | None = None) -> GraphDraft:
         return await self._save(definition, definition.model_dump_json(), expected, actor, transaction=transaction)
 
-    async def import_document(self, document: GraphPortable, expected: int, actor: User) -> GraphDraft:
-        document = GraphPortable.model_validate(document.model_dump(mode="json"))
-        definition = AgentGraphDefinition.model_validate(document.definition)
-        serialized = json.dumps(document.definition, sort_keys=True, separators=(",", ":"))
-        return await self._save(definition, serialized, expected, actor)
+    async def import_document(self, request: GraphImport, actor: User) -> GraphDraft:
+        document = GraphPortable.model_validate(request.document.model_dump(mode="json"))
+        authored = document.definition
+        if request.as_copy:
+            graph_id = f"graph-{uuid4().hex}"
+            if graph_id == authored["id"]:
+                raise HTTPException(409, "The copy must have a different graph ID.")
+            authored = {**authored, "id": graph_id}
+        definition = AgentGraphDefinition.model_validate(authored)
+        serialized = json.dumps(authored, sort_keys=True, separators=(",", ":"))
+        return await self._save(definition, serialized, 0 if request.as_copy else request.expected_version, actor)
 
     async def _save(self, definition: AgentGraphDefinition, serialized: str, expected: int, actor: User, *, transaction: AsyncSession | None = None) -> GraphDraft:
         async with self.transaction(transaction) as db:
@@ -942,6 +961,37 @@ class AgentGraphs:
         if _persisted_digest(row.definition) != row.digest:
             raise PermissionError("The published graph content does not match its immutable digest.")
         return row
+
+    async def available_publications(self, db: AsyncSession, actor: User) -> list[GraphPublication]:
+        """List the publications this actor may select as a new process."""
+        result: list[GraphPublication] = []
+        current: dict[str, bool] = {}
+        await self.lock_selection(db)
+        rows = await db.execute(
+            select(AgentGraphPublication, AgentGraphDraft).join(
+                AgentGraphDraft, AgentGraphDraft.id == AgentGraphPublication.graph_id
+            ).where(
+                AgentGraphPublication.published.is_(True), AgentGraphPublication.listed.is_(True),
+            ).order_by(AgentGraphPublication.graph_id)
+        )
+        for row, draft in rows:
+            value = self.publication(row)
+            draft_definition = self.draft(draft).definition
+            if (
+                value.definition.internal or value.definition.retired
+                or draft_definition.internal or draft_definition.retired
+            ):
+                continue
+            try:
+                if not await self.issue_scope_available(db, row, draft, current=current):
+                    continue
+                self.validate(value.definition, actor)
+            except HTTPException as error:
+                if error.status_code not in {403, 422}:
+                    raise
+                continue  # A graph with an unavailable route is not an admissible choice.
+            result.append(value)
+        return result
 
     async def retained(self, db: AsyncSession, reference: GraphReference) -> AgentGraphPublicationRow:
         """Resolve an exact execution pin, current or retained, never the new head.
@@ -1517,7 +1567,7 @@ class AgentGraphs:
         state keeps its own authority digest pin and exact grant revision.
         """
         from app.connectors import TOOLS
-        from app.piping_mcp import MCP_OPERATION
+        from app.mcp_tools import MCP_OPERATIONS
 
         from .connection_policy import ConnectionPolicy
         from .connections import SelectedConnection, admitted_catalog_operation
@@ -1531,7 +1581,7 @@ class AgentGraphs:
                 continue
             connection = SelectedConnection(grant, policy)
             for name, spec in TOOLS.items():
-                if spec[0] != grant.kind or name == MCP_OPERATION:
+                if spec[0] != grant.kind or name in MCP_OPERATIONS.values():
                     continue
                 descriptor = admitted_catalog_operation(
                     connection, name, reads_only=node.connector_reads_only,
@@ -1595,16 +1645,16 @@ class AgentGraphs:
             ), (self._runner_mode(ref.name) if ref.name in COMPUTER_TOOLS else None)
 
         from app.capabilities import descriptor_for
-        from app.piping_mcp import MCP_OPERATION
 
         from .connection_policy import ConnectionPolicy
+        from .connections import PINNED_CONNECTOR_OPERATIONS
 
         descriptor = descriptor_for(ref.operation)
-        if ref.operation == MCP_OPERATION and ref.grant_id is None:
+        if ref.operation in PINNED_CONNECTOR_OPERATIONS and ref.grant_id is None:
             return GraphCapabilityState(
                 graph_id=definition.id, revision=revision, node_id=node.id, kind="connector",
                 operation=ref.operation, required=ref.required, admissible=False, reason="missing_grant",
-                detail="Choose the Piping MCP connection explicitly.",
+                detail="Choose the connection explicitly.",
             ), None
         if descriptor is None:
             return GraphCapabilityState(
@@ -2357,7 +2407,7 @@ class AgentGraphs:
         await walk(manifest, (manifest.id,), 1, entry)
         if len(dependencies) > SUBWORKFLOW_MAX_DEPENDENCIES:
             raise HTTPException(422, "Pinned subworkflows exceed the distinct dependency limit.")
-        self._validate_piping_flow_binding([manifest, *definitions.values()])
+        self._validate_connector_bindings([manifest, *definitions.values()])
         ordered = tuple(sorted(dependencies.values(), key=lambda item: (item.graph.id, item.graph.revision)))
         closure = PinnedGraphClosure(digest=_closure_digest(ordered), dependencies=ordered)
         if closure.total_content > SUBWORKFLOW_MAX_CLOSURE_BYTES:
@@ -2835,6 +2885,28 @@ class AgentGraphs:
             raise PermissionError("The child invocation inputs failed integrity verification.")
         return value
 
+    async def root_input_values(
+        self, db: AsyncSession, run_id: str, definition: AgentGraphDefinition, keys: set[str],
+    ) -> dict[str, Any]:
+        """Resolve the same admitted root inputs for visits and terminal contracts."""
+        if not keys - {"prompt"}:
+            return {}
+        parameters = tuple(parameter for parameter in definition.parameters if parameter.key in keys)
+        admitted: dict[str, Any] = {}
+        try:
+            if parameters:
+                from .agent_graph_instance import admitted_parameters
+
+                recorded = await admitted_parameters(self.database, db, run_id)
+                # Defaults are resolved at admission. An omitted key is not evidence.
+                present = tuple(parameter for parameter in parameters if parameter.key in recorded)
+                bound = definition.model_copy(update={"parameters": present})
+                admitted = resolve_launch_parameters(bound, {p.key: recorded[p.key] for p in present})
+            incoming = await self.webhook_inputs(db, run_id)
+            return merge_launch_parameter_inputs(incoming, admitted)
+        except GraphParameterRefusal as error:
+            raise PermissionError("The admitted launch parameters are invalid.") from error
+
     async def resolve_node_inputs(
         self, db: AsyncSession, scope: RunScope, node: GraphNode, context_data: dict[str, Any],
         definition: AgentGraphDefinition,
@@ -2845,38 +2917,10 @@ class AgentGraphs:
         incoming: dict[str, Any] = {}
         if root:
             assert scope.graph is not None
-            parameter_keys = {parameter.key for parameter in getattr(definition, "parameters", ())}
-            bound_parameters = {
-                binding.key
-                for binding in node.inputs.values()
-                if binding.kind == "input" and binding.key in parameter_keys
-            }
-            admitted: dict[str, Any] = {}
-            try:
-                if bound_parameters:
-                    from .agent_graph_instance import admitted_parameters
-
-                    recorded = await admitted_parameters(self.database, db, scope.graph.run_id)
-                    # Revalidate only this visit's immutable subset: an external
-                    # entry may legitimately omit unrelated chat declarations.
-                    bound_definition = definition.model_copy(update={
-                        "parameters": tuple(
-                            parameter for parameter in getattr(definition, "parameters", ())
-                            if parameter.key in bound_parameters
-                        ),
-                    })
-                    admitted = resolve_launch_parameters(
-                        bound_definition,
-                        {key: value for key, value in recorded.items() if key in bound_parameters},
-                    )
-                if any(
-                    binding.kind == "input" and binding.key != "prompt"
-                    for binding in node.inputs.values()
-                ):
-                    incoming = await self.webhook_inputs(db, scope.graph.run_id)
-                incoming = merge_launch_parameter_inputs(incoming, admitted)
-            except GraphParameterRefusal as error:
-                raise PermissionError("The admitted launch parameters are invalid.") from error
+            incoming = await self.root_input_values(
+                db, scope.graph.run_id, definition,
+                {binding.key for binding in node.inputs.values() if binding.kind == "input"},
+            )
         if definition.uses_dag:
             from .agent_graph_artifacts import resolve_needs
 
@@ -4538,6 +4582,85 @@ class AgentGraphs:
         self.verified_settled_output(visit, digest)
         return visit.next_visit is None
 
+    async def record_child_start(self, db: AsyncSession, session_id: str, binding: GraphBinding) -> None:
+        """Preparation holds the session lock. A retry retains the first pickup."""
+        identity = f"{CHILD_STARTED_EVENT}:{binding.run_id}:{binding.visit}"
+        if await db.scalar(select(Event.id).where(Event.identity == identity)) is not None:
+            return
+        stamp = now()
+        db.add(Event(
+            session_id=session_id, turn_id=binding.run_id, kind=CHILD_STARTED_EVENT,
+            identity=identity, created_at=stamp,
+            content=self.database.security.seal(json.dumps({
+                "run_id": binding.run_id, "ordinal": binding.visit,
+                "invocation_id": binding.invocation_id, "started_at": stamp,
+            })),
+        ))
+
+    async def _child_starts(self, db: AsyncSession, visits: list[AgentGraphVisit]) -> dict[int, str]:
+        # Planning allocates every sibling before the concurrency limit admits it.
+        children = {
+            f"{CHILD_STARTED_EVENT}:{visit.turn_id}:{visit.ordinal}": visit
+            for visit in visits if visit.invocation_id is not None
+        }
+        if not children:
+            return {}
+        starts = {}
+        for row in await db.scalars(select(Event).where(
+            Event.kind == CHILD_STARTED_EVENT, Event.identity.in_(tuple(children)),
+        )):
+            visit = children[row.identity]
+            if self._visit_time_matches(row, visit, invocation_id=visit.invocation_id, started_at=row.created_at):
+                starts[visit.ordinal] = row.created_at
+        return starts
+
+    @staticmethod
+    def _visit_finished_identity(visit: AgentGraphVisit) -> str:
+        return f"{VISIT_FINISHED_EVENT}:{visit.turn_id}:{visit.ordinal}"
+
+    def _record_visit_output(
+        self,
+        db: AsyncSession,
+        scope: RunScope,
+        visit: AgentGraphVisit,
+        digest: str,
+        output: NodeResult,
+        reference: str,
+    ) -> None:
+        """Store the finish with the result, including for a resumed or nested turn."""
+        visit.output_digest = digest
+        visit.output = self.database.security.seal(output.model_dump_json())
+        visit.conversation_ref = reference
+        stamp = now()
+        db.add(Event(
+            session_id=scope.session_id,
+            turn_id=visit.turn_id,
+            kind=VISIT_FINISHED_EVENT,
+            identity=self._visit_finished_identity(visit),
+            content=self.database.security.seal(json.dumps({
+                "run_id": visit.turn_id,
+                "ordinal": visit.ordinal,
+                "finished_at": stamp,
+            })),
+            created_at=stamp,
+        ))
+
+    def _visit_time_matches(self, row: Event, visit: AgentGraphVisit, **fields: str | None) -> bool:
+        try:
+            value = json.loads(self.database.security.unseal(row.content))
+            instant = datetime.fromisoformat(row.created_at)
+        except (InvalidToken, ValueError, TypeError):
+            return False
+        return row.turn_id == visit.turn_id and instant.tzinfo is not None and value == {
+            "run_id": visit.turn_id, "ordinal": visit.ordinal, **fields,
+        }
+
+    def _visit_finished_at(self, row: Event | None, visit: AgentGraphVisit) -> str | None:
+        if (row is None or row.kind != VISIT_FINISHED_EVENT or not visit.output_digest
+                or not self._visit_time_matches(row, visit, finished_at=row.created_at)):
+            return None
+        return row.created_at
+
     async def _complete(
         self,
         scope: RunScope,
@@ -4705,9 +4828,7 @@ class AgentGraphs:
                     await self.settle_output(db, scope, identity, fingerprint=fingerprint,
                                              actual_bytes=len(encoded), result_digest=fingerprint)
                 reference = await objects.put(conversation.encode())
-                visit.output_digest = digest
-                visit.output = self.database.security.seal(output.model_dump_json())
-                visit.conversation_ref = reference
+                self._record_visit_output(db, scope, visit, digest, output, reference)
                 run.transitions += 1
                 if isinstance(node, EvidenceGateNode) and node.rework is not None:
                     from .agent_graph_rework import record_attempt
@@ -4767,8 +4888,9 @@ class AgentGraphs:
                 inputs: dict[str, Any] = {}
                 if result_contract.inputs:
                     if invocation is None:
-                        if any(item.name != "prompt" for item in result_contract.inputs):
-                            inputs = await self.webhook_inputs(db, scope.graph.run_id)
+                        inputs = await self.root_input_values(
+                            db, scope.graph.run_id, definition, {item.name for item in result_contract.inputs},
+                        )
                         turn = await db.get(Turn, scope.turn_id)
                         if turn is not None and turn.prompt:
                             try:
@@ -4831,11 +4953,7 @@ class AgentGraphs:
             elif invocation is None:
                 run.state = "completed" if receipt is None or receipt.state == "satisfied" else "blocked"
             reference = await objects.put(conversation.encode())
-            visit.output_digest, visit.output, visit.conversation_ref = (
-                digest,
-                self.database.security.seal(output.model_dump_json()),
-                reference,
-            )
+            self._record_visit_output(db, scope, visit, digest, output, reference)
             if invocation is None:
                 run.transitions += 1
             elif edge.target_node_id is None:
@@ -5120,8 +5238,10 @@ class AgentGraphs:
         await db.flush()
         return row
 
-    async def output_allowance(self, db: AsyncSession, scope: RunScope) -> int:
-        """Remaining output under every ancestor; caller holds the graph root lock."""
+    async def output_allowance(
+        self, db: AsyncSession, scope: RunScope, *, max_bytes: int = MAX_OUTPUT_HOLD,
+    ) -> int:
+        """Bound one dispatch by every ancestor's remaining output; caller holds the root lock."""
         if scope.graph is None or scope.authority_id is None:
             raise PermissionError("Output allowance requires retained graph authority.")
         authorities = {row.id: row for row in (await db.scalars(select(AgentGraphAuthority).where(
@@ -5133,7 +5253,7 @@ class AgentGraphs:
         ancestor = authorities.get(scope.authority_id)
         if ancestor is None:
             raise PermissionError("Unknown graph authority.")
-        available = MAX_OUTPUT_HOLD
+        available = max_bytes
         while True:
             policy = GraphAuthorityPolicy.model_validate_json(ancestor.policy)
             used = 0
@@ -5312,55 +5432,100 @@ class AgentGraphs:
         row.result_digest = result_digest
 
     @staticmethod
-    async def latest_lineage_turn(db: AsyncSession, root_turn_id: str, turn_id: str) -> Turn | None:
-        root = await db.get(Turn, root_turn_id)
-        requested = await db.get(Turn, turn_id)
-        if root is None or requested is None:
-            return None
-        query = (
-            select(Turn)
+    async def lineage_turns(db: AsyncSession, admission: AgentGraphAdmission) -> tuple[GraphRunTurn, ...]:
+        requested = await db.get(Turn, admission.turn_id)
+        if requested is None:
+            raise PermissionError("The admitted turn is unavailable.")
+        rows = await db.execute(
+            select(Turn.id, Turn.status, Turn.created_at, Turn.finished_at)
             .join(AgentGraphAdmission, AgentGraphAdmission.turn_id == Turn.id)
-            .where(AgentGraphAdmission.root_turn_id == root_turn_id)
+            .where(
+                Turn.session_id == requested.session_id,
+                AgentGraphAdmission.root_turn_id == admission.root_turn_id,
+                AgentGraphAdmission.manifest_digest == admission.manifest_digest,
+            )
+            .order_by(Turn.created_at, Turn.id)
         )
-        # A child admission is not a continuation of the owning conversation.
-        if requested.session_id == root.session_id:
-            query = query.where(Turn.session_id == root.session_id)
-        return await db.scalar(query.order_by(Turn.created_at.desc(), Turn.id.desc()).limit(1))
+        return tuple(GraphRunTurn.model_validate(row) for row in rows.mappings())
+
+    async def _active_children(
+        self, db: AsyncSession, run_id: str, parent: int, instant: datetime,
+    ) -> list[int]:
+        rows = (await db.execute(
+            select(AgentGraphVisit, AgentGraphInvocation.parent_visit, AgentGraphInvocation.deadline,
+                   AgentGraphInvocation.graph_id, AgentGraphInvocation.revision)
+            .join(AgentGraphInvocation, AgentGraphInvocation.id == AgentGraphVisit.invocation_id)
+            .where(
+                AgentGraphVisit.turn_id == run_id,
+                AgentGraphInvocation.root_turn_id == run_id,
+                AgentGraphInvocation.cursor == AgentGraphVisit.ordinal,
+                AgentGraphInvocation.authority_id == AgentGraphVisit.authority_id,
+                AgentGraphInvocation.state.in_(("queued", "active")),
+                AgentGraphInvocation.result_digest.is_(None),
+                AgentGraphVisit.output.is_(None), AgentGraphVisit.output_digest.is_(None),
+            )
+            .order_by(AgentGraphVisit.ordinal)
+        )).all()
+        starts = await self._child_starts(db, [row[0] for row in rows])
+        if not starts:
+            return []
+        closure = await self.pinned_closure(db, run_id)
+        deadlines = {
+            (item.graph.id, item.graph.revision, node.id): node.limits.deadline_seconds
+            for item in closure.dependencies for node in AgentGraphDefinition.model_validate(item.definition).nodes
+        }
+        # A nested invocation can run only while its own caller is still open.
+        live = {parent}
+        for visit, caller, deadline, graph_id, revision in rows:
+            seconds = deadlines.get((graph_id, revision, visit.node_id))
+            if (caller in live and visit.ordinal in starts and seconds is not None
+                    and instant < datetime.fromisoformat(deadline)
+                    and instant < datetime.fromisoformat(visit.started_at) + timedelta(seconds=seconds)):
+                live.add(visit.ordinal)
+        return sorted(live - {parent})
 
     async def status(self, db: AsyncSession, turn_id: str) -> GraphRunStatus:
-        binding, node = await self.binding(db, turn_id)
+        binding, _ = await self.binding(db, turn_id)
         run = await db.get(AgentGraphRun, binding.run_id)
         admission = await db.get(AgentGraphAdmission, turn_id)
-        turn = await self.latest_lineage_turn(db, binding.run_id, turn_id)
-        assert run is not None and admission is not None and turn is not None
-        # The run row's cursor can lag behind a failed child visit. The newest
-        # recorded root visit is the only honest source for the node deadline;
-        # using the stale root visit would mark a live child as exhausted.
-        current = await db.scalar(
-            select(AgentGraphVisit)
+        assert run is not None and admission is not None
+        turns = await self.lineage_turns(db, admission)
+        turn = turns[-1]
+        manifest = _persisted_manifest(admission.manifest)
+        # A later branch can settle first. Only root deadlines can exhaust the whole run.
+        query = (
+            select(
+                AgentGraphVisit.ordinal, AgentGraphVisit.node_id, AgentGraphVisit.started_at,
+                (AgentGraphVisit.output.is_(None) & AgentGraphVisit.output_digest.is_(None)).label("pending"),
+            )
             .where(
                 AgentGraphVisit.turn_id == binding.run_id,
                 AgentGraphVisit.invocation_id.is_(None),
             )
             .order_by(AgentGraphVisit.ordinal.desc())
-            .limit(1)
         )
-        if current is None:
-            current = await db.get(AgentGraphVisit, (binding.run_id, binding.visit))
-        if current is None:
+        visits = (await db.execute(query if manifest.uses_dag else query.limit(1))).all()
+        if not visits:
             raise PermissionError("The graph visit cursor has no durable registration.")
-        visit_number, visit_node_id = current.ordinal, current.node_id
-        if current.node_id != node.id:
-            _, definition, _ = await self.definition_for(db, turn_id)
-            node = definition.node(current.node_id)
+        pending = [row for row in visits if row.pending]
+        current = (pending or visits)[0]
+        node = manifest.node(current.node_id)
         state = TypeAdapter(GraphRunState).validate_python(run.state)
         if state in {"active", "completed"} and turn.status in {"stopped", "failed"}:
             state = "stopped" if turn.status == "stopped" else "blocked"
-        if state == "active":
-            if now() >= admission.deadline or datetime.now(UTC) >= datetime.fromisoformat(
-                current.started_at
-            ) + timedelta(seconds=node.limits.deadline_seconds):
-                state = "exhausted"
+        instant = datetime.now(UTC)
+        if state == "active" and (instant >= datetime.fromisoformat(admission.deadline) or any(
+            instant >= datetime.fromisoformat(row.started_at)
+            + timedelta(seconds=manifest.node(row.node_id).limits.deadline_seconds)
+            for row in pending
+        )):
+            state = "exhausted"
+        active = [row.ordinal for row in reversed(pending)] if state == "active" else []
+        visit_count, transitions = visits[0].ordinal, run.transitions
+        if any(isinstance(item, SubworkflowNode) for item in manifest.nodes):
+            visit_count, transitions = await self.consumption(db, binding.run_id)
+            if active and isinstance(node, SubworkflowNode):
+                active.extend(await self._active_children(db, binding.run_id, current.ordinal, instant))
         model_steps = await db.scalar(
             select(func.count())
             .select_from(AgentGraphReservation)
@@ -5410,14 +5575,13 @@ class AgentGraphs:
         selection = getattr(node, "selection", None)
         tools = getattr(node, "tools", ())
         capability = await self.capability_report(db, binding.run_id)
-        manifest = _persisted_manifest(admission.manifest)
         limits = manifest.limits
         remaining_seconds = max(
             0, int((datetime.fromisoformat(admission.deadline) - datetime.now(UTC)).total_seconds())
         )
         run_limits = (
-            self._run_limit("visits", limits.visits, visit_number),
-            self._run_limit("transitions", limits.transitions, run.transitions),
+            self._run_limit("visits", limits.visits, visit_count),
+            self._run_limit("transitions", limits.transitions, transitions),
             self._run_limit("model_steps", limits.model_steps, model_steps or 0),
             self._run_limit("tool_calls", limits.tool_calls, tool_calls or 0),
             GraphRunLimit(
@@ -5441,13 +5605,15 @@ class AgentGraphs:
         return GraphRunStatus(
             turn_id=turn_id,
             run_id=binding.run_id,
+            turns=turns,
+            active_visits=tuple(active),
             graph=binding.graph,
             manifest_digest=binding.manifest_digest,
-            node_id=visit_node_id,
+            node_id=current.node_id,
             selection=selection,
             tools=tools,
-            visit=visit_number,
-            transitions=run.transitions,
+            visit=current.ordinal,
+            transitions=transitions,
             model_steps=model_steps or 0,
             tool_calls=tool_calls or 0,
             inference_requests=physical or 0,
@@ -5584,10 +5750,12 @@ class AgentGraphs:
         ).order_by(AgentGraphVisit.ordinal).limit(limit + 1))).all())
         more = len(visits) > limit
         visits = visits[:limit]
-        terminal_ids = [self._subworkflow_terminal_identity(visit) for visit in visits if visit.plan and visit.output]
-        terminals = {row.identity: row for row in await db.scalars(
-            select(Event).where(Event.identity.in_(terminal_ids))
-        )} if terminal_ids else {}
+        child_starts = await self._child_starts(db, visits)
+        receipt_ids = [self._subworkflow_terminal_identity(visit) for visit in visits if visit.plan and visit.output]
+        receipt_ids.extend(self._visit_finished_identity(visit) for visit in visits if visit.output_digest)
+        receipts = {row.identity: row for row in await db.scalars(
+            select(Event).where(Event.identity.in_(receipt_ids))
+        )} if receipt_ids else {}
         from .inference_usage import InferenceUsage
 
         # Run totals cover every durable visit, so a later page never changes them.
@@ -5614,9 +5782,17 @@ class AgentGraphs:
             reservations.setdefault(ordinal, {})[kind] = count
             reserved_units[kind] = reserved_units.get(kind, 0) + count
         steps = []
+        from .agent_graph_artifacts import handoff_sources
+        from .agent_graph_rework import history as rework_history
         from .agent_graph_wait import GraphWaits
 
         waits = GraphWaits(self.database)
+        consumers = {need.node_id for need in definition.needs if need.artifact_ids}
+        root = await db.get(Turn, binding.run_id) if consumers else None
+        try:
+            rework = await rework_history(db, self.database, binding.run_id, definition)
+        except PermissionError:
+            rework = None
         definitions: dict[str | None, AgentGraphDefinition] = {None: definition}
         for index, visit in enumerate(visits):
             if visit.invocation_id is not None and visit.invocation_id not in definitions:
@@ -5626,6 +5802,12 @@ class AgentGraphs:
                 definitions[visit.invocation_id] = child_definition
             visit_definition = definitions[visit.invocation_id]
             node = visit_definition.node(visit.node_id)
+            handoffs = {}
+            if visit.invocation_id is None and node.id in consumers and root is not None:
+                scope = RunScope(
+                    root.session_id, root.id, root.actor_id, root.model, graph=self.pin(admission, node, visit.ordinal),
+                )
+                handoffs = await handoff_sources(db, self.database, scope, definition, visit, history, rework)
             rows = attempts.get(visit.ordinal, [])
             assessment = visit_usage(rows)
             costs = [row.amount for row in rows if row.amount is not None]
@@ -5640,6 +5822,7 @@ class AgentGraphs:
             missing_output = False
             missing_terminal = False
             if visit.output:
+                parsed = None
                 try:
                     unsealed = self.database.security.unseal(visit.output).decode()
                     parsed = NodeResult.model_validate_json(unsealed)
@@ -5649,9 +5832,9 @@ class AgentGraphs:
                 except (InvalidToken, ValueError, KeyError, TypeError):
                     missing_output = True
                 if isinstance(node, SubworkflowNode):
-                    event = terminals.get(self._subworkflow_terminal_identity(visit))
+                    event = receipts.get(self._subworkflow_terminal_identity(visit))
                     try:
-                        if event is None or missing_output or content_digest(parsed) != visit.output_digest:
+                        if event is None or parsed is None or content_digest(parsed) != visit.output_digest:
                             raise PermissionError("The subworkflow terminal receipt is unavailable.")
                         terminal = self._subworkflow_terminal_receipt(event, visit)
                     except PermissionError:
@@ -5706,7 +5889,9 @@ class AgentGraphs:
                 response_models=tuple(sorted({row.response_model for row in rows if row.response_model})),
                 reasoning_tokens=sum(reasoning) if reasoning else None,
                 plan=plan,
-                started_at=visit.started_at,
+                registered_at=visit.started_at if visit.invocation_id is not None else None,
+                started_at=child_starts.get(visit.ordinal) if visit.invocation_id is not None else visit.started_at,
+                finished_at=self._visit_finished_at(receipts.get(self._visit_finished_identity(visit)), visit),
                 output_digest=visit.output_digest, conversation_ref=visit.conversation_ref,
                 next_visit=visit.next_visit,
                 model_reservations=reservations.get(visit.ordinal, {}).get("model", 0),
@@ -5726,6 +5911,7 @@ class AgentGraphs:
                 outcome=outcome,
                 summary=summary,
                 output_data=output_data,
+                handoffs=handoffs,
                 **({"effect_id": effect_id} if effect_id is not None else {}),
                 artifacts=artifacts,
                 error=error,
@@ -6113,7 +6299,7 @@ class AgentGraphs:
         if grant is None:
             raise PermissionError("The selected connector grant is unavailable.")
         from .connections import scoped_operation_name
-        from .product_connector_execution import HostInvocation
+        from .product_connector_execution import HostInvocation, HostReadRefusal
         from .runtime import current
         from .source_captures import host_call_id
 
@@ -6127,22 +6313,34 @@ class AgentGraphs:
             arguments=inputs,
             publication_source_sha=publication_source_sha,
         )
-        if recover:
-            result = await product_connections.execution.recover_host_result(
-                scope, grant, node.operation, inputs, host_invocation=host_invocation,
-            )
-        else:
-            try:
+        try:
+            if recover:
+                result = await product_connections.execution.recover_host_result(
+                    scope, grant, node.operation, inputs, host_invocation=host_invocation,
+                )
+            else:
                 result = await product_connections.execution.tool(
                     scope, grant, node.operation, inputs, host_invocation=host_invocation,
                 )
-            except PermissionError:
+        except PermissionError:
+            raise
+        except Exception as error:  # Connector failures must not leak provider details.
+            if recover:
                 raise
-            except Exception:  # noqa: BLE001 - connector failures must not leak provider details.
-                if node.error_outcome is not None:
-                    return NodeResult(outcome=node.error_outcome, summary="Operation failed.", error="Operation failed.")
+            if node.error_outcome is None:
                 raise RuntimeError("Operation failed.") from None
-        output = self.deterministic_result(node, result)
+            reason = error.reason if isinstance(error, HostReadRefusal) else None
+            data: dict[str, Any] = {"failure_reason": reason} if reason is not None else {}
+            if isinstance(error, HostReadRefusal) and error.status_code is not None:
+                data["failure_status"] = error.status_code
+            output = NodeResult(
+                outcome=node.error_outcome, summary="Operation failed.", error="Operation failed.",
+                data=data,
+            )
+            if reason is None:
+                return output
+        else:
+            output = self.deterministic_result(node, result)
         if scope.authority_id is not None:
             assert output_identity is not None and fingerprint is not None and output_hold is not None
             encoded = output.model_dump_json().encode()
@@ -6178,13 +6376,17 @@ class AgentGraphs:
 
     @staticmethod
     def deterministic_result(node: DeterministicNode, result: Any) -> NodeResult:
+        from app.gitlab import PIPELINE_CI_COMPARISON_OPERATION, ci_comparison_report
+
         from .agent_graph_predicates import validate_json_value
 
         data = result if isinstance(result, dict) else {"result": result}
         validate_json_value(data)
         if any(field not in data for field in node.outputs):
             raise ValueError("Connector output is missing a declared field.")
-        return NodeResult(outcome=node.success_outcome, summary=f"Executed {node.operation}", data=data)
+        summary = (ci_comparison_report(data) if node.operation == PIPELINE_CI_COMPARISON_OPERATION
+                   else f"Executed {node.operation}")
+        return NodeResult(outcome=node.success_outcome, summary=summary, data=data)
 
     async def execute_condition(self, scope: RunScope, input_id: str | None = None) -> NodeResult:
         if scope.graph is None or not input_id:
@@ -6511,7 +6713,8 @@ class AgentGraphs:
             if not isinstance(physical_key, str) or not physical_key:
                 raise PermissionError("Retained inference requires its physical request identity.")
             output_identity = f"{reservation_identity}:output:{physical_key}"
-            hold = await self.output_allowance(db, scope)
+            maximum = MAX_RESPONSES_STREAM_HOLD if responses and body.get("stream") is True else MAX_OUTPUT_HOLD
+            hold = await self.output_allowance(db, scope, max_bytes=maximum)
             await self.reserve(db, scope, "output", output_identity, fingerprint=fingerprint, units=hold)
         else:
             output_identity = None

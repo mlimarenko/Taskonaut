@@ -1,16 +1,66 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Archive, ChevronDown, FolderPlus, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, Inbox, Pencil, Pin, Trash2 } from "lucide-react"
-import { Button, Popover, PopoverContent, PopoverTrigger } from "@piping-space/ui"
+import { Button, Popover, PopoverContent, PopoverTrigger } from "@/components/ui"
 import { ActionItem, ActionMenu, SessionMenu, sessionHash, sessionIsReadOnly, sessionKey, useSessionActions } from "./session-actions"
 import type { SessionFolder, SidebarSession } from "./session-actions"
 import { currentDragSession, movableSession, SESSION_DRAG_TYPE, sessionCreatedByMe, sessionDrop, sessionPlacement } from "./sidebar-drag"
 import type { SessionDrag, SessionDropTarget, SidebarDragContext } from "./sidebar-drag"
 import { sessionTree } from "./session-tree"
+import { useLoadMoreFocus } from "./use-load-more-focus"
+import { historyNoticeView, type HistorySourceStates } from "./history-notice"
 import { useI18n, t as translate, formatNumber, formatAge } from "./i18n"
 import slackLogo from "./assets/slack-logo.svg"
 import "./sidebar-layout.css"
 export type { SessionFolder, SidebarSession } from "./session-actions"
 export type SessionListView = "active" | "archived" | "deleted"
+
+// Folders and ancestors can put new sessions anywhere in the rendered tree.
+function nextSessionAction(list: HTMLElement, previous: Set<string>, pageKeys: ReadonlySet<string>, hasMore: boolean) {
+  let last: HTMLElement | null = null
+  for (const row of list.querySelectorAll<HTMLElement>("[data-session-key]")) {
+    if (!row.getClientRects().length) continue
+    const action = row.querySelector<HTMLElement>("a[href], .session-menu-trigger")
+    if (!action) continue
+    const key = row.dataset.sessionKey!
+    if (pageKeys.has(key) && !previous.has(key)) return action
+    last = action
+  }
+  if (hasMore) return null
+  return last ?? list.querySelector<HTMLElement>(".session-group-toggle") ?? list
+}
+
+function navigateSessions(event: React.KeyboardEvent<HTMLElement>) {
+  const link = event.target
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+      !(link instanceof HTMLAnchorElement) || !link.matches(".session-row > a[href]")) return
+  const row = link.parentElement!
+  const toggle = row.querySelector<HTMLButtonElement>(".session-children-toggle")
+  const expanded = toggle?.getAttribute("aria-expanded") === "true"
+  let destination: HTMLElement | null | undefined
+  switch (event.key) {
+    case "ArrowLeft":
+      if (expanded) toggle?.click()
+      else destination = row.closest(".session-children")?.previousElementSibling?.querySelector("a[href]")
+        ?? row.closest(".session-group")?.querySelector(".session-group-toggle")
+      break
+    case "ArrowRight":
+      if (!toggle) return
+      if (!expanded) toggle.click()
+      else destination = row.nextElementSibling?.querySelector("a[href]")
+      break
+    case "ArrowUp":
+    case "ArrowDown": {
+      const links = Array.from(event.currentTarget.querySelectorAll<HTMLAnchorElement>(".session-row > a[href]"))
+        .filter(item => item.getClientRects().length)
+      destination = links[links.indexOf(link) + (event.key === "ArrowUp" ? -1 : 1)]
+      break
+    }
+    default: return
+  }
+  event.preventDefault()
+  destination?.focus()
+}
+
 export function sessionStatusLabel(status: string): string {
   switch (status) {
     case 'waiting': return translate('nav.needsInput')
@@ -95,11 +145,24 @@ function PullRequestIndicators({ session, onOpen }: { session: SidebarSession; o
     seen.add(pr.url)
     groups.set(state, [...(groups.get(state) ?? []), pr])
   }
-  return [...groups].map(([state, requests], index) => <React.Fragment key={state}>
-    {index > 0 && <span className="session-meta-separator" aria-hidden="true">·</span>}
-    <PullRequestIndicator session={session} state={state} requests={requests} onOpen={onOpen} />
-  </React.Fragment>)
+  return [...groups].map(([state, requests]) =>
+    <PullRequestIndicator key={state} session={session} state={state} requests={requests} onOpen={onOpen} />)
 }
+
+const touchHoldMilliseconds = 480
+const touchSlopPixels = 10
+type TouchGesture = { id: number; x: number; y: number; timer: number; frame: number; moved: boolean }
+
+function dropTargetAt(x: number, y: number, list: HTMLElement | null): { key: string; target: SessionDropTarget } | null {
+  const element = document.elementFromPoint(x, y)
+  if (!element || !list?.contains(element)) return null
+  const group = element.closest<HTMLElement>(".session-group")
+  const key = group ? group.dataset.dropKey : element.closest("button") ? null : "unfiled"
+  if (!key) return null
+  return { key, target: key.startsWith("folder:") ? { kind: "folder", folderId: key.slice(7) } : { kind: "unfiled" } }
+}
+
+const groupExpansionVersion = 4
 
 function readExpansion(key: string, version: number, fallback: string[]): string[] {
   try {
@@ -113,12 +176,13 @@ function readExpansion(key: string, version: number, fallback: string[]): string
   return fallback
 }
 
-export function SessionSidebar({ sessions, folders, selected, userId, view, onViewChange, onOpenPullRequest, onOpenSideChat, hasMore, loading, loaded, failed, notice, onLoadMore }: {
+export function SessionSidebar({ sessions, folders, selected, userId, view, onViewChange, onOpenPullRequest, onOpenSideChat, pageKeys, hasMore, loading, loaded, failed, notice, partial, sources, onLoadMore, onRetry }: {
   sessions: SidebarSession[]; folders: SessionFolder[]; selected: string; userId: string
   view: SessionListView; onViewChange: (view: SessionListView) => void
   onOpenPullRequest?: OpenPullRequest
   onOpenSideChat?: (session: SidebarSession) => void
-  hasMore?: boolean; loading?: boolean; loaded: boolean; failed: boolean; notice?: string; onLoadMore?: () => void
+  pageKeys: ReadonlySet<string>; hasMore: boolean; loading: boolean; loaded: boolean; failed: boolean; notice: string
+  partial: boolean; sources: HistorySourceStates; onLoadMore: () => void; onRetry: () => void
 }) {
   const { t } = useI18n()
   const { openEditor, edit, busy, userId: actionsUserId } = useSessionActions()
@@ -129,31 +193,58 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
   const [dragging, setDragging] = useState<string | null>(null)
   const [dropTarget, setDropTarget] = useState<string | null>(null)
   const [dropNotice, setDropNotice] = useState<string | (() => string)>("")
-  const clearDrag = useCallback(() => {
-    activeDrag.current = null; setDragging(null); setDropTarget(null)
+  const list = useRef<HTMLElement>(null)
+  const touch = useRef<TouchGesture | null>(null)
+  const suppressClick = useRef(false)
+  const clearTouch = useCallback(() => {
+    const gesture = touch.current
+    if (!gesture) return
+    window.clearTimeout(gesture.timer)
+    cancelAnimationFrame(gesture.frame)
+    touch.current = null
   }, [])
+  const clearDrag = useCallback(() => {
+    clearTouch()
+    activeDrag.current = null; setDragging(null); setDropTarget(null)
+  }, [clearTouch])
   useEffect(() => {
+    const rail = list.current
+    const interrupt = (event: PointerEvent) => {
+      if (touch.current && touch.current.id !== event.pointerId) clearDrag()
+      if (event.isPrimary) suppressClick.current = false
+    }
+    // Keep native scrolling up to the hold threshold; React's passive listener cannot stop a later pan.
+    const preventPan = (event: TouchEvent) => {
+      if (touch.current && activeDrag.current && event.cancelable) event.preventDefault()
+    }
+    rail?.addEventListener("touchmove", preventPan, { passive: false })
+    window.addEventListener("pointerdown", interrupt, true)
     const cancel = () => clearDrag()
     const escape = (event: KeyboardEvent) => { if (event.key === "Escape") clearDrag() }
     const hidden = () => { if (document.hidden) clearDrag() }
     window.addEventListener("dragend", cancel)
     window.addEventListener("drop", cancel)
     window.addEventListener("blur", cancel)
+    window.addEventListener("pagehide", cancel)
     window.addEventListener("keydown", escape)
     window.addEventListener("taskonaut:access-changed", cancel)
     window.addEventListener("taskonaut:signed-out", cancel)
     document.addEventListener("visibilitychange", hidden)
     return () => {
+      clearTouch()
       activeDrag.current = null
+      rail?.removeEventListener("touchmove", preventPan)
+      window.removeEventListener("pointerdown", interrupt, true)
       window.removeEventListener("dragend", cancel)
       window.removeEventListener("drop", cancel)
       window.removeEventListener("blur", cancel)
+      window.removeEventListener("pagehide", cancel)
       window.removeEventListener("keydown", escape)
       window.removeEventListener("taskonaut:access-changed", cancel)
       window.removeEventListener("taskonaut:signed-out", cancel)
       document.removeEventListener("visibilitychange", hidden)
     }
-  }, [clearDrag])
+  }, [clearDrag, clearTouch])
   useEffect(clearDrag, [userId, actionsUserId, view, busy, clearDrag])
   useEffect(() => {
     if (activeDrag.current && !currentDragSession(activeDrag.current, current.current)) clearDrag()
@@ -161,16 +252,24 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
   useEffect(() => {
     if (dropTarget?.startsWith("folder:") && !folders.some(folder => `folder:${folder.id}` === dropTarget)) setDropTarget(null)
   }, [folders, dropTarget])
+  const groupExpansionKey = `taskonaut-native-folders:${userId}`
   const [expandedGroups, setExpandedGroups] = useState(() =>
-    readExpansion(`taskonaut-native-folders:${userId}`, 4, ["recent", "participated", "shared"]))
-  const toggle = (key: string) => setExpandedGroups(previous => {
-    const next = previous.includes(key) ? previous.filter(item => item !== key) : [...previous, key]
-    try { localStorage.setItem(`taskonaut-native-folders:${userId}`, JSON.stringify({ version: 4, expanded: next })) } catch {}
+    readExpansion(groupExpansionKey, groupExpansionVersion, ["pinned", "recent", "participated", "shared"]))
+  const updateExpandedGroups = (update: (previous: string[]) => string[]) => setExpandedGroups(previous => {
+    const next = update(previous)
+    if (next !== previous) {
+      try { localStorage.setItem(groupExpansionKey, JSON.stringify({ version: groupExpansionVersion, expanded: next })) } catch {}
+    }
     return next
   })
+  const toggle = (key: string) => updateExpandedGroups(previous =>
+    previous.includes(key) ? previous.filter(item => item !== key) : [...previous, key])
+  const expandGroup = (key: string) => updateExpandedGroups(previous =>
+    previous.includes(key) ? previous : [...previous, key])
   const tree = useMemo(() => sessionTree(sessions), [sessions])
-  const list = useRef<HTMLElement>(null)
-  const revealedSelection = useRef(false)
+  const captionActions = useRef<HTMLDivElement>(null)
+  const pinFocus = useRef<string | null>(null)
+  const revealedSelection = useRef<string | null>(null)
   // Returning from the empty archive focuses the list immediately. Rows may
   // arrive later; move to the first one only while focus is still on the list,
   // so a user who already reached the composer keeps it.
@@ -189,39 +288,68 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
     try { localStorage.setItem(`taskonaut-subagents:${userId}`, JSON.stringify({ version: 1, expanded: next })) } catch {}
     return next
   }
-  // A selected child must be reachable even when its parent was collapsed:
-  // open the exact ancestor chain before the scroll effect looks for the row.
-  useEffect(() => {
-    if (!selected) return
-    const selectedRow = sessions.find(row => row.id === selected || sessionHash(row) === selected
-      || (row.source === "legacy" && selected === `run=${row.id}`))
-    if (!selectedRow) return
-    const ancestors: SidebarSession[] = []
-    let parent = tree.parents.get(sessionKey(selectedRow))
-    while (parent) {
-      const key = sessionKey(parent)
-      if (ancestors.some(row => sessionKey(row) === key)) break
-      ancestors.push(parent)
-      parent = tree.parents.get(key)
+  // Reveal the actual rendered path once. Background reads must not undo a
+  // manual collapse or scroll the list back while the user is browsing it.
+  React.useLayoutEffect(() => {
+    const key = pinFocus.current
+    const row = key ? sessionElement(key) : list.current?.querySelector<HTMLElement>(".session-row.selected")
+    const rowKey = row?.dataset.sessionKey
+    if (!row || !rowKey) {
+      if (!key) revealedSelection.current = null
+      return
     }
-    if (!ancestors.length) return
-    setExpandedAgents(previous => {
-      const missing = ancestors.map(sessionKey).filter(key => !previous.includes(key))
-      return missing.length ? saveExpandedAgents([...previous, ...missing]) : previous
-    })
-  }, [selected, sessions, tree])
-  // Reopening the rail (or a phone drawer) resumes at the current conversation
-  // instead of the top of the list; later navigation never moves the user's scroll.
-  useEffect(() => {
-    if (revealedSelection.current || !selected || !sessions.length) return
-    const row = list.current?.querySelector<HTMLElement>(".session-row.selected")
-    if (!row || row.offsetParent === null) return
-    revealedSelection.current = true
-    row.scrollIntoView({ block: "nearest", inline: "nearest" })
-  }, [selected, sessions, expandedAgents])
+    const group = row.closest<HTMLElement>(".session-group")?.dataset.groupKey
+    const ancestors: string[] = []
+    for (let parent = tree.parents.get(rowKey); parent; parent = tree.parents.get(sessionKey(parent))) {
+      ancestors.push(sessionKey(parent))
+    }
+    const path = JSON.stringify([view, group, ...ancestors, rowKey])
+    if (!key && revealedSelection.current === path) return
+    if (group && !expandedGroups.includes(group)) expandGroup(group)
+    const missing = ancestors.filter(id => !expandedAgents.includes(id))
+    if (missing.length) setExpandedAgents(saveExpandedAgents([...expandedAgents, ...missing]))
+    if (!key && row.getClientRects().length) {
+      revealedSelection.current = path
+      row.scrollIntoView({ block: "nearest", inline: "nearest" })
+    }
+  }, [selected, tree, folders, view, expandedGroups, expandedAgents])
+  React.useLayoutEffect(() => {
+    const key = pinFocus.current
+    if (!key) return
+    const button = sessionElement(key)?.querySelector<HTMLButtonElement>(".session-menu-trigger")
+    if (button && !button.getClientRects().length) return
+    pinFocus.current = null
+    const target = button ?? listAction()
+    target?.focus()
+  }, [sessions, expandedAgents, expandedGroups])
   const hiddenOrphanKeys = new Set(tree.orphans.map(sessionKey))
   const deletedRoots = sessions.filter(row => !row.parent_session_id)
   const displaySessions = view === "deleted" ? deletedRoots : sessions.filter(row => !hiddenOrphanKeys.has(sessionKey(row)))
+  const historyNotice = historyNoticeView({ partial, sources, notice })
+  const complete = loaded && !loading && !failed && !hasMore && !historyNotice
+  const noRows = !displaySessions.length
+  const retry = failed || historyNotice?.retry
+  // The retry action re-reads the same listing through the shared refresh. If
+  // the missing part is still unavailable focus stays on the button; once the
+  // notice clears, focus returns to the list instead of the unmounted control.
+  const retryFocus = useLoadMoreFocus({
+    loading,
+    snapshot: () => view,
+    resolve: before => before === view && !retry ? list.current : null,
+    onMore: onRetry,
+  })
+  const { buttonProps } = useLoadMoreFocus({
+    loading,
+    snapshot: () => ({ view, keys: new Set(displaySessions.map(sessionKey)) }),
+    resolve: before => {
+      if (before.view !== view || !loaded) return null
+      // A failed page unmounts the load-more control and renders the retry
+      // action in its place, so the pending focus belongs to that action.
+      if (failed) return retryFocus.buttonProps.ref.current
+      return list.current ? nextSessionAction(list.current, before.keys, pageKeys, hasMore) : null
+    },
+    onMore: onLoadMore,
+  })
   const roots = view === "deleted" ? deletedRoots : tree.roots
   const nativeRows = roots.filter(row => !sessionIsReadOnly(row))
   const placements = new Map(nativeRows.map(row => [row, sessionPlacement(row, folders, userId)]))
@@ -236,17 +364,69 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
   // Readable shared conversations are not "mine" and need no participation;
   // they still belong in the rail instead of disappearing behind the palette.
   const shared = unfiled.filter(row => !sessionIsReadOnly(row) && placements.get(row)?.kind === "shared")
-  function startDrag(event: React.DragEvent<HTMLDivElement>, row: SidebarSession) {
-    if (busy || view === "deleted" || userId !== actionsUserId || !movableSession(row) ||
-      (event.target instanceof Element && event.target.closest("button, input, textarea, select, [role='menuitem']"))) {
-      event.preventDefault(); return
+  function dragSource(event: React.SyntheticEvent<HTMLDivElement>, row: SidebarSession): SessionDrag | null {
+    if (!event.currentTarget.draggable || activeDrag.current ||
+      (event.target instanceof Element && event.target.closest("button, input, textarea, select, [role='menuitem']"))) return null
+    return { version: 1, userId, sessionId: row.id, nonce: crypto.randomUUID() }
+  }
+  function beginDrag(drag: SessionDrag) {
+    activeDrag.current = drag
+    setDragging(drag.sessionId); setDropTarget(null); setDropNotice("")
+  }
+  function startTouchHold(event: React.PointerEvent<HTMLDivElement>, row: SidebarSession) {
+    if (event.pointerType !== "touch" || !event.isPrimary) return
+    const drag = dragSource(event, row)
+    if (!drag) return
+    const gesture = { id: event.pointerId, x: event.clientX, y: event.clientY, timer: 0, frame: 0, moved: false }
+    touch.current = gesture
+    gesture.timer = window.setTimeout(() => {
+      if (touch.current !== gesture) return
+      if (!currentDragSession(drag, current.current)) return clearTouch()
+      beginDrag(drag)
+      suppressClick.current = true
+    }, touchHoldMilliseconds)
+  }
+  function previewTouch() {
+    const gesture = touch.current, rail = list.current
+    if (!gesture || !rail) return
+    const bounds = rail.getBoundingClientRect()
+    const { x, y } = gesture
+    if (x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom) {
+      const before = rail.scrollTop
+      if (y < bounds.top + 24) rail.scrollTop -= 7
+      else if (y > bounds.bottom - 24) rail.scrollTop += 7
+      if (rail.scrollTop !== before) gesture.frame = requestAnimationFrame(previewTouch)
     }
-    const drag: SessionDrag = { version: 1, userId, sessionId: row.id, nonce: crypto.randomUUID() }
+    setDropTarget(dropTargetAt(x, y, rail)?.key ?? null)
+  }
+  function moveTouch(event: React.PointerEvent) {
+    const gesture = touch.current
+    if (gesture?.id !== event.pointerId) return
+    if (!gesture.moved) {
+      if (Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) <= touchSlopPixels) return
+      if (!activeDrag.current) return clearTouch()
+      gesture.moved = true
+    }
+    gesture.x = event.clientX
+    gesture.y = event.clientY
+    cancelAnimationFrame(gesture.frame)
+    gesture.frame = requestAnimationFrame(previewTouch)
+  }
+  function endTouch(event: React.PointerEvent) {
+    const gesture = touch.current, drag = activeDrag.current
+    if (gesture?.id !== event.pointerId) return
+    if (!drag) return clearTouch()
+    const found = gesture.moved && dropTargetAt(event.clientX, event.clientY, list.current)
+    if (found) applyDrop(JSON.stringify(drag), found.target)
+    else clearDrag()
+  }
+  function startDrag(event: React.DragEvent<HTMLDivElement>, row: SidebarSession) {
+    const drag = dragSource(event, row)
+    if (!drag || touch.current) { event.preventDefault(); return }
     event.dataTransfer.clearData()
     event.dataTransfer.setData(SESSION_DRAG_TYPE, JSON.stringify(drag))
     event.dataTransfer.effectAllowed = "move"
-    activeDrag.current = drag
-    setDragging(row.id); setDropTarget(null); setDropNotice("")
+    beginDrag(drag)
   }
   function accepts(event: React.DragEvent, target: SessionDropTarget): boolean {
     return event.dataTransfer.types.includes(SESSION_DRAG_TYPE) &&
@@ -265,26 +445,36 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
     if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
     setDropTarget(previous => previous === key ? null : previous)
   }
-  function drop(event: React.DragEvent, target: SessionDropTarget) {
-    if (!accepts(event, target)) return
-    event.preventDefault(); event.stopPropagation()
-    const raw = event.dataTransfer.getData(SESSION_DRAG_TYPE), drag = activeDrag.current, context = current.current
+  // Mouse drops and touch release share one validated write path.
+  function applyDrop(raw: string, target: SessionDropTarget) {
+    const drag = activeDrag.current, context = current.current
+    if (!drag) return
     const move = sessionDrop(raw, drag, context, target)
     clearDrag()
     if (!move) { setDropNotice(() => () => translate('nav.moveChanged')); return }
-    setExpandedGroups(previous => {
-      const next = previous.includes(move.expand) ? previous : [...previous, move.expand]
-      try { localStorage.setItem(`taskonaut-native-folders:${userId}`, JSON.stringify({ version: 3, expanded: next })) } catch {}
-      return next
-    })
+    expandGroup(move.expand)
     const message = () => sessionDrop(raw, drag, context, target)?.message ?? ""
     if (!move.changed) { setDropNotice(() => message); return }
     setDropNotice("")
     // SessionActions applies the move immediately and rolls it back if saving fails.
     void edit(move.row, move.body, message)
   }
+  function drop(event: React.DragEvent, target: SessionDropTarget) {
+    if (!accepts(event, target)) return
+    event.preventDefault(); event.stopPropagation()
+    applyDrop(event.dataTransfer.getData(SESSION_DRAG_TYPE), target)
+  }
   function onListBackground(event: React.DragEvent<HTMLElement>): boolean {
     return !(event.target instanceof Element && event.target.closest(".session-group, button"))
+  }
+  function sessionElement(key: string) {
+    return list.current?.querySelector<HTMLElement>(`[data-session-key="${CSS.escape(key)}"]`)
+  }
+  function listAction() {
+    return captionActions.current?.querySelector<HTMLButtonElement>(".session-menu-trigger") ?? null
+  }
+  function focusAfterEdit(key: string) {
+    return sessionElement(key)?.closest(".session-group")?.querySelector<HTMLButtonElement>(".session-group-toggle") ?? listAction()
   }
   function rows(items: SidebarSession[], depth = 0): React.ReactNode {
     return items.map(row => {
@@ -313,9 +503,17 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
         ? () => onOpenSideChat(row) : undefined
       const offset = titleOffsets.get(row.title)
       const dotState = !readOnly && !row.deleted ? indicatorState || (row.unread ? "unread" : "") : ""
-      return <div key={key} className={`session-branch ${depth ? "session-branch-step" : ""}`}>
+      // A PR control is a real action, not part of the title link. Keep it in a
+      // sibling meta line so the chat link and the MR target never nest.
+      const pullRequestMeta = Boolean(!metaStatus && hasVisiblePullRequests)
+      const meta = (dotState || metaItems.length > 0) ? <span className="session-row-meta">
+        {dotState && <span className={`session-indicator ${dotState}`} aria-hidden="true" />}
+        {metaItems.map((item, index) => <React.Fragment key={index}>{item}</React.Fragment>)}
+      </span> : null
+      return <div key={key} className="session-branch">
       <div data-session-key={key} draggable={!busy && view !== "deleted" && userId === actionsUserId && movableSession(row)}
         onDragStart={event => startDrag(event, row)} onDragEnd={clearDrag}
+        onPointerDown={event => startTouchHold(event, row)}
         className={`session-row ${depth ? "session-child" : ""} ${descendants.length ? "session-parent" : ""} ${active ? "selected" : ""} ${row.unread ? "unread" : ""} ${dragging === row.id ? "session-dragging" : ""}`}>
       <span className="session-lead">
         {descendants.length > 0 ? <Button type="button" variant="ghost" size="icon-xs" className="session-children-toggle"
@@ -331,15 +529,12 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
              <span>{row.title.slice(0, offset).trimEnd()}…</span>
              <span>… {row.title.slice(offset).trimStart()}</span>
            </span>}
-         {(dotState || metaItems.length > 0) && <span className="session-row-meta">
-           {dotState && <span className={`session-indicator ${dotState}`} aria-hidden="true" />}
-           {metaItems.map((item, index) => <span className="session-meta-item" key={index}>
-             {index > 0 && <span className="session-meta-separator" aria-hidden="true">·</span>}{item}
-           </span>)}
-         </span>}
+         {!pullRequestMeta && meta}
       </a>
+      {pullRequestMeta && meta}
       <div className="session-row-actions">
-        <SessionMenu session={row} onOpenSideChat={openAside} />
+         <SessionMenu session={row} onOpenSideChat={openAside} onPinChange={() => { pinFocus.current = key }}
+           fallbackFocus={() => focusAfterEdit(key)} />
       </div>
     </div>
     {descendants.length > 0 && <div id={`subagents-${encodeURIComponent(key)}`} className="session-children" role="group" aria-label={t('nav.subagentsOf', { name: row.title })} hidden={!expanded}>{rows(descendants, depth + 1)}</div>}
@@ -350,17 +545,18 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
     const target: SessionDropTarget | null = folder ? { kind: "folder", folderId: folder.id }
       : ["recent", "participated", "shared"].includes(key) ? { kind: "unfiled" } : null
     const dropKey = folder ? `folder:${folder.id}` : key
-    return <section key={key} className={`session-group ${dropTarget === dropKey ? "session-drop-target" : ""}`}
+    return <section key={key} data-group-key={key} className={`session-group ${dropTarget === dropKey ? "session-drop-target" : ""}`}
+      data-drop-key={target ? dropKey : undefined}
       onDragOver={event => { if (target) dragOver(event, target, dropKey) }}
       onDragLeave={event => leaveDrop(event, dropKey)}
       onDrop={event => { if (target) drop(event, target) }}>
-      <div className="session-group-heading"><Button variant="ghost" className="session-group-toggle" aria-expanded={expanded} aria-controls={`sessions-${encodeURIComponent(key)}`} onClick={() => toggle(key)}><ChevronDown className={expanded ? "" : "closed"} size={12} /><span className="session-group-label">{label}</span><small className="session-group-count">{formatNumber(items.length)}</small></Button>
+      <div className="session-group-heading"><Button variant="ghost" className="session-group-toggle" aria-expanded={expanded} aria-controls={`sessions-${encodeURIComponent(key)}`} onClick={() => toggle(key)}><ChevronDown className={expanded ? "" : "closed"} size={12} /><span className="session-group-label">{label}</span>{(items.length > 0 || complete) && <small className="session-group-count">{formatNumber(items.length)}</small>}</Button>
         {folder && <ActionMenu label={t('nav.folderActions', { name: folder.name })}>{close => <>
           <ActionItem disabled={busy} onClick={() => { close(); openEditor({ action: "folder-rename", folder }) }}><Pencil />{t('nav.renameFolder')}</ActionItem>
-          <ActionItem disabled={busy} onClick={() => { close(); openEditor({ action: "folder-remove", folder }) }}><Trash2 />{t('nav.removeFolder')}</ActionItem>
+          <ActionItem disabled={busy} onClick={() => { close(); openEditor({ action: "folder-remove", folder, fallbackFocus: listAction }) }}><Trash2 />{t('nav.removeFolder')}</ActionItem>
         </>}</ActionMenu>}
       </div>
-      <div id={`sessions-${encodeURIComponent(key)}`} hidden={!expanded}>{rows(items)}{!items.length && <p className="folder-empty">{loading && !sessions.length ? t('nav.loadingSessions') : folder ? t('nav.folderEmpty') : t('nav.sectionEmpty')}</p>}</div>
+      <div id={`sessions-${encodeURIComponent(key)}`} hidden={!expanded}>{rows(items)}{complete && !items.length && <p className="folder-empty">{folder ? t('nav.folderEmpty') : t('nav.sectionEmpty')}</p>}</div>
     </section>
   }
   function showActive() {
@@ -368,20 +564,20 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
     onViewChange("active")
     list.current?.focus()
   }
-  function archivedEmpty() {
-    if (loading) return <p className="empty-rail muted" role="status">{t('nav.loadingSessions')}</p>
-    if (failed) return <p className="empty-rail muted" role="alert">{t('nav.searchFailed')}</p>
-    if (!loaded) return <p className="empty-rail muted" role="status">{t('nav.loadingSessions')}</p>
-    return <div className="session-empty">
-      <p role="status">{t('nav.archiveEmpty')}</p>
-      <Button type="button" variant="outline" size="sm" onClick={showActive}>{t('nav.showActive')}</Button>
-    </div>
+  const empty = noRows && complete && (view !== "active" || !folders.length)
+  function listStatus() {
+    if (failed) return t(loading ? 'nav.loadingSessions' : 'nav.searchFailed')
+    if (historyNotice) return historyNotice.text
+    if (noRows && (!loaded || loading)) return t('nav.loadingSessions')
+    if (empty) return t(view === "archived" ? 'nav.archiveEmpty' : view === "deleted" ? 'nav.noDeleted' : 'nav.sectionEmpty')
+    return null
   }
+  const status = listStatus()
   return <>
     <div className="rail-caption">
       <span className="rail-caption-title">{view === "archived" ? t('nav.archived') : view === "deleted" ? t('nav.deleted') : t('nav.sessions')}</span>
-      <small className="rail-caption-count">{formatNumber(displaySessions.length)}{hasMore ? "+" : ""}</small>
-      <div className="rail-caption-actions">
+      {(!noRows || complete) && <small className="rail-caption-count">{formatNumber(displaySessions.length)}{hasMore ? "+" : ""}</small>}
+      <div ref={captionActions} className="rail-caption-actions">
         <ActionMenu label={t('nav.sessions')} header>{close => <>
           <ActionItem disabled={busy} onClick={() => { close(); openEditor({ action: "folder-create" }) }}><FolderPlus />{t('nav.newFolder')}</ActionItem>
           <ActionItem onClick={() => { close(); onViewChange(view === "archived" ? "active" : "archived") }}>
@@ -394,13 +590,16 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
       </div>
     </div>
     {dropNotice && <p className="sidebar-drop-notice" role="status">{typeof dropNotice === 'function' ? dropNotice() : dropNotice}</p>}
-    <nav ref={list} tabIndex={-1} aria-label={t('nav.conversations')} className={`session-list ${dropTarget === "unfiled" ? "session-drop-target" : ""}`}
+    <nav ref={list} tabIndex={-1} aria-label={t('nav.conversations')} onKeyDown={navigateSessions} className={`session-list ${dropTarget === "unfiled" ? "session-drop-target" : ""}`}
+      onPointerMove={moveTouch} onPointerUp={endTouch}
+      onPointerCancel={event => { if (touch.current?.id === event.pointerId) clearDrag() }}
+      onLostPointerCapture={event => { if (touch.current?.id === event.pointerId) clearDrag() }}
+      onContextMenu={event => { if (touch.current) event.preventDefault() }}
+      onClickCapture={event => { if (event.detail && suppressClick.current) { event.preventDefault(); event.stopPropagation() } }}
       onDragOver={event => { if (onListBackground(event)) dragOver(event, { kind: "unfiled" }, "unfiled") }}
       onDragLeave={event => leaveDrop(event, "unfiled")}
       onDrop={event => { if (onListBackground(event)) drop(event, { kind: "unfiled" }) }}>
-      {view === "archived" && !sessions.length
-        ? archivedEmpty()
-        : view === "deleted" ? <>{rows(displaySessions)}{!displaySessions.length && <p className="empty-rail muted">{t('nav.noDeleted')}</p>}</> : <>
+      {view === "deleted" ? rows(displaySessions) : (view === "active" || !noRows) && <>
         {pinned.length > 0 && section("pinned", t('nav.pinned'), pinned)}
         {folders.map(folder => section(folder.id, folder.name, nativeRows.filter(row =>
           placements.get(row)?.key === folder.id).sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))), folder))}
@@ -409,14 +608,17 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
         {participated.length > 0 && section("participated", t('nav.participated'), participated)}
         {recent.length > 0 && section("recent", t('nav.recent'), recent)}
         {shared.length > 0 && section("shared", t('nav.sharedSessions'), shared)}
-        {/* An empty group repeats one message per heading; the list states the
-            empty workspace once instead. Folders keep their own hint because
-            they are a drop target with a real action behind the prose. */}
-        {!pinned.length && !folders.length && !legacyFolders.length && !participated.length && !recent.length && !shared.length &&
-          <p className="empty-rail muted">{loading && !sessions.length ? t('nav.loadingSessions') : t('nav.sectionEmpty')}</p>}
+        {dragging && !unfiled.length && sessions.some(row => row.id === dragging && row.folder) &&
+          <p className="session-unfile-target">{t("nav.noFolder")}</p>}
       </>}
-      {notice && <p className="empty-rail muted" role="status">{notice}</p>}
-      {hasMore && onLoadMore && <Button className="sidebar-load-more" variant="ghost" disabled={loading} onClick={onLoadMore}>{loading ? t('nav.loading') : t('nav.showMore')}</Button>}
+      {status && <div className="sidebar-history-status" role={failed && !loading ? "alert" : "status"}>
+        <p>{status}</p>
+        {retry && <Button type="button" variant="outline" size="sm" {...retryFocus.buttonProps}>{t('nav.retryHistory')}</Button>}
+        {empty && view === "archived" && <Button type="button" variant="outline" size="sm" onClick={showActive}>{t('nav.showActive')}</Button>}
+      </div>}
+      {hasMore && !failed && <Button type="button" className="sidebar-load-more" variant="ghost" {...buttonProps}>
+        {t(loading ? 'nav.loading' : 'nav.showMore')}
+      </Button>}
     </nav>
   </>
 }

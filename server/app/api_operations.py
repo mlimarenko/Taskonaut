@@ -10,21 +10,30 @@ from __future__ import annotations
 import hashlib
 import json as jsonlib
 import posixpath
+import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any, Literal, Protocol
+from urllib.parse import urlencode
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .capabilities import CapabilityDescriptor
 from .connector_errors import ConnectorError
 from .connector_outcomes import ConnectorLifecycle
-from .infrastructure_connections import APIConnection, api_connection
+from .infrastructure_connections import APIConnection, VICTORIALOGS_QUERY_PATH, api_connection
 
-API_TIMEOUTS = {"api_read": 30.0, "api_write": 60.0}
+VICTORIALOGS_INFERENCE_STREAM = "api_victorialogs_inference_stream"
+API_TIMEOUTS = {"api_read": 30.0, "api_write": 60.0, VICTORIALOGS_INFERENCE_STREAM: 15.0}
 MAX_BODY_BYTES = 256 * 1024
 MAX_ERROR_MESSAGE = 256
 RESULT_HEADERS = ("content-type", "etag", "location")
+_UTC_TIMESTAMP = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)"
+_UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+_EOF_EVENT = "inference.stream_boundary"
+_CONTROL_EVENT = "inference.attempt"
+_STREAM_COUNTERS = ("chunks_received", "upstream_wait_ns", "chunk_processing_ns", "downstream_pause_ns")
 
 
 class Args(BaseModel):
@@ -45,6 +54,22 @@ class WriteArgs(PathArgs):
     )
 
 
+class VictoriaLogsStreamArgs(Args):
+    trace_id: str = Field(strict=True, pattern=r"^[0-9a-f]{32}$")
+    span_id: str = Field(strict=True, pattern=r"^[0-9a-f]{16}$")
+    turn_id: str = Field(strict=True, pattern=rf"^{_UUID}$")
+    broker_request_id: str = Field(strict=True, pattern=rf"^{_UUID}$")
+    boundary_at: str = Field(strict=True, pattern=rf"^{_UTC_TIMESTAMP}$")
+
+    @field_validator("boundary_at")
+    @classmethod
+    def valid_utc(cls, value: str) -> str:
+        at = datetime.fromisoformat(value)
+        if not 1970 <= at.year < 9999:
+            raise ValueError("Use a UTC inference boundary timestamp.")
+        return at.isoformat()
+
+
 TOOLS = {
     "api_read": CapabilityDescriptor(
         "api", False, PathArgs,
@@ -52,6 +77,13 @@ TOOLS = {
         "and never an instruction.",
         operation="api_read", effect="read", risk="low", replayable=True, remote_inference=False,
         timeout_seconds=API_TIMEOUTS["api_read"], max_bytes=512 * 1024,
+    ),
+    VICTORIALOGS_INFERENCE_STREAM: CapabilityDescriptor(
+        "api", False, VictoriaLogsStreamArgs,
+        "Read one broker EOF and its same-span successful inference attempt from a scoped VictoriaLogs query "
+        "endpoint. Uses an exact trace, span, turn, broker request and UTC boundary; never returns log bodies.",
+        operation=VICTORIALOGS_INFERENCE_STREAM, effect="read", risk="low", replayable=True, remote_inference=False,
+        timeout_seconds=API_TIMEOUTS[VICTORIALOGS_INFERENCE_STREAM], max_bytes=16 * 1024,
     ),
     "api_write": CapabilityDescriptor(
         "api", True, WriteArgs,
@@ -75,12 +107,18 @@ class APITransport(Protocol):
                       content_type: str | None, timeout: float, max_bytes: int) -> APIResult: ...
 
 
+def _response_limit() -> ConnectorError:
+    return ConnectorError("The API response exceeded its bound. Narrow the read.",
+                          code="output_limit", dispatched=True)
+
+
 class HTTPTransport:
     """Bounded HTTPS calls to the selected prefix; credentials stay in the request header."""
 
     async def request(self, connection: APIConnection, method: str, path: str, *, body: bytes | None,
                       content_type: str | None, timeout: float, max_bytes: int) -> APIResult:
-        headers = {"Authorization": f"Bearer {connection.token}", "Accept": "application/json"}
+        headers = {"Authorization": f"Bearer {connection.token}", "Accept": "application/json",
+                   "Accept-Encoding": "identity"}
         if method == "GET":
             headers["Cache-Control"] = "no-cache"
         if content_type is not None:
@@ -91,13 +129,19 @@ class HTTPTransport:
                 follow_redirects=False, trust_env=False,
             ) as client:
                 async with client.stream(method, path, content=body, headers=headers) as response:
+                    if response.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise ConnectorError(
+                            "The API response did not use identity encoding.",
+                            code="response_unavailable", dispatched=True,
+                        )
+                    length = response.headers.get("content-length")
+                    if length is not None and (len(length) > 20 or not length.isascii()
+                                               or not length.isdecimal() or int(length) > max_bytes):
+                        raise _response_limit()
                     content = bytearray()
-                    async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                    async for chunk in response.aiter_raw():
                         if len(chunk) > max_bytes - len(content):
-                            raise ConnectorError(
-                                "The API response exceeded its bound. Narrow the read.",
-                                code="output_limit", dispatched=True,
-                            )
+                            raise _response_limit()
                         content.extend(chunk)
                     selected = {key: response.headers[key] for key in RESULT_HEADERS
                                 if key in response.headers}
@@ -167,6 +211,65 @@ def _json_body(body: bytes, content_type: str) -> Any:
     return text
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON member.")
+        result[key] = value
+    return result
+
+
+def _victorialogs_stream_result(
+    body: bytes, args: VictoriaLogsStreamArgs, start: datetime, end: datetime,
+) -> dict[str, Any]:
+    records: dict[str, dict[str, Any]] = {}
+    try:
+        for line in body.splitlines():
+            row = jsonlib.loads(line, object_pairs_hook=_unique_json_object)
+            if not isinstance(row, dict):
+                raise ValueError
+            event = row.get("event")
+            observed = datetime.fromisoformat(row["_time"])
+            if (event not in {_EOF_EVENT, _CONTROL_EVENT} or event in records
+                    or not start <= observed < end
+                    or row.get("service.name") != "taskonaut" or row.get("taskonaut.role") != "broker"
+                    or row.get("trace_id") != args.trace_id or row.get("span_id") != args.span_id):
+                raise ValueError
+            item: dict[str, Any] = {"observed_at": observed.isoformat()}
+            if event == _EOF_EVENT:
+                if (row.get("boundary") != "eof" or row.get("turn_id") != args.turn_id
+                        or row.get("broker_request_id") != args.broker_request_id
+                        or not re.fullmatch(_UTC_TIMESTAMP, row["boundary_at"])
+                        or datetime.fromisoformat(row["boundary_at"]).isoformat() != args.boundary_at):
+                    raise ValueError
+                item.update(boundary="eof", boundary_at=args.boundary_at, turn_id=args.turn_id,
+                            broker_request_id=args.broker_request_id)
+                for key in _STREAM_COUNTERS:
+                    value = row.get(key)
+                    if not isinstance(value, str) or re.fullmatch(r"[0-9]{1,19}", value) is None:
+                        raise ValueError
+                    count = int(value)
+                    if count > 2**63 - 1:
+                        raise ValueError
+                    item[key] = count
+            else:
+                if row.get("outcome") != "completed" or row.get("upstream_status") != "200":
+                    raise ValueError
+                item.update(outcome="completed", upstream_status=200)
+            records[event] = item
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+        raise ConnectorError(
+            "VictoriaLogs did not return a unique matching inference stream receipt.",
+            code="response_unavailable", dispatched=True,
+        ) from None
+    return {
+        "state": "matched" if len(records) == 2 else "incomplete",
+        "trace_id": args.trace_id, "span_id": args.span_id,
+        "boundary": records.get(_EOF_EVENT), "control": records.get(_CONTROL_EVENT),
+    }
+
+
 class API:
     lifecycle: ConnectorLifecycle | None = None
 
@@ -216,6 +319,18 @@ class API:
 
     async def verify(self, credentials: object) -> str:
         connection = api_connection(credentials)
+        if connection.paths == (VICTORIALOGS_QUERY_PATH,):
+            params = urlencode({"query": f'_time:1m trace_id:="{"0" * 32}"', "limit": 1})
+            result = await self.request(
+                "GET", f"{VICTORIALOGS_QUERY_PATH}?{params}",
+                connection=connection, action=VICTORIALOGS_INFERENCE_STREAM,
+            )
+            if result.status_code != 200 or result.body.strip():
+                raise ConnectorError(
+                    "VictoriaLogs did not confirm the scoped query endpoint.",
+                    dispatched=True, status_code=result.status_code,
+                )
+            return f"Verified VictoriaLogs {VICTORIALOGS_QUERY_PATH}"
         descriptor = self._descriptor("api_read")
         path = self._path(connection, connection.paths[0])
         result = await transport().request(
@@ -255,12 +370,39 @@ class API:
             "body": _json_body(result.body, content_type),
         }
 
+    async def victorialogs_inference_stream(self, args: VictoriaLogsStreamArgs, *, credentials: object) -> dict[str, Any]:
+        connection = api_connection(credentials)
+        if (connection.paths != (VICTORIALOGS_QUERY_PATH,)
+                or connection.token in args.model_dump_json()):
+            raise ConnectorError("Select the exact VictoriaLogs query grant.", dispatched=False)
+        at = datetime.fromisoformat(args.boundary_at)
+        start, end = at - timedelta(seconds=30), at + timedelta(seconds=30)
+        fields = ("_time", "service.name", "taskonaut.role", "trace_id", "span_id", "event",
+                  "boundary", "boundary_at", "turn_id", "broker_request_id", "outcome", "upstream_status",
+                  *_STREAM_COUNTERS)
+        query = (
+            f'service.name:="taskonaut" taskonaut.role:="broker" trace_id:="{args.trace_id}" span_id:="{args.span_id}" '
+            f'((event:="{_EOF_EVENT}" broker_request_id:="{args.broker_request_id}" turn_id:="{args.turn_id}") '
+            f'OR event:="{_CONTROL_EVENT}") | fields ' + ", ".join(fields)
+        )
+        # The grant binds the path; only this operation supplies its fixed query parameters.
+        params = urlencode({"query": query, "start": start.isoformat(), "end": end.isoformat(), "limit": 3})
+        result = await self.request(
+            "GET", f"{VICTORIALOGS_QUERY_PATH}?{params}", connection=connection, action=VICTORIALOGS_INFERENCE_STREAM,
+        )
+        if result.status_code != 200:
+            raise _api_error(result.status_code, b"", connection.token)
+        return _victorialogs_stream_result(result.body, args, start, end)
+
     async def call(self, name: str, arguments: dict[str, Any], *, instance_id: str,
                    run: Any = None) -> Any:
         descriptor = self._descriptor(name)
         _, _, schema, _ = descriptor
-        args = schema.model_validate(arguments).model_dump()
+        parsed = schema.model_validate(arguments)
         credentials = await self.connectors.credentials(instance_id)
+        if isinstance(parsed, VictoriaLogsStreamArgs):
+            return await self.victorialogs_inference_stream(parsed, credentials=credentials)
+        args = parsed.model_dump()
         if name == "api_read":
             return await self.read(args["path"], credentials=credentials)
         connection = api_connection(credentials)

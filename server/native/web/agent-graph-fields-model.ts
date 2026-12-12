@@ -1,4 +1,4 @@
-import type { AgentGraphDefinitionOutput, GraphPublication, ModelSelectionInput, SubworkflowTerminalMapOutput, TerminalGateDeliveryOutput } from "./generated/api"
+import type { AgentGraphDefinitionOutput, ConnectionView, ConnectorToolRefOutput, GraphPublication, ModelSelectionInput, SubworkflowTerminalMapOutput, TerminalGateDeliveryOutput } from "./generated/api"
 import { externalDecision, goalPolicyDeadline } from "./goal-policy"
 import { toolLabel } from "./tool-labels"
 
@@ -21,7 +21,7 @@ export function eligibleDeliveryRevision(item: GraphPublication, grant: string):
     || graph.result_contract || graph.artifact_outputs.length || graph.needs.length
     || graph.edges.some(edge => edge.target_node_id !== null)
     || new Set(graph.edges.map(edge => `${edge.source_node_id}:${edge.on_outcome}`)).size !== graph.edges.length) return false
-  return node.tools.every(tool => tool.kind === "builtin" ? tool.name === "submit_acceptance_candidate" : deliveryOperations.has(tool.operation) && tool.grant_id === grant)
+  return node.tools.every(tool => tool.kind === "builtin" ? ["submit_acceptance_candidate", "get_goal", "search_tools"].includes(tool.name) : deliveryOperations.has(tool.operation) && tool.grant_id === grant)
     && node.tools.some(tool => tool.kind === "builtin" && tool.name === "submit_acceptance_candidate" && tool.required)
     && ["gitlab_create_commit", "gitlab_create_merge_request"].every(operation => node.tools.some(tool => tool.kind === "connector" && tool.operation === operation && tool.required))
 }
@@ -235,42 +235,88 @@ export function setNodeToolGrant<T extends GraphNode>(node: T, tool: NodeTool, g
     .filter(item => { const key = toolRefKey(item); if (seen.has(key)) return false; seen.add(key); return true }) } as T
 }
 
-/** The all-connector switch and explicit connector refs are one contract: never both. */
-export function setConnectorToolsDefault<T extends GraphNode>(node: T, value: boolean): T {
-  if (node.kind !== "agent") return node
-  return { ...node, connector_tools_default: value, connector_reads_only: value && node.connector_reads_only === true, tools: node.tools.filter(tool => tool.kind !== "connector") } as T
+export function connectorInstances(
+  grants: readonly ConnectionView[], nodes: readonly GraphNode[], used: readonly NodeTool[],
+  catalogs: ReadonlyMap<string, string[] | null>,
+) {
+  const saved = new Map(used.flatMap(ref => ref.kind === "connector" ? [[toolRefKey(ref), ref] as const] : []))
+  const reserved = new Set(nodes.flatMap(node => node.kind === "evidence_gate" && node.delivery ? [node.delivery.grant_id] : []))
+  const enabled = grants.filter(grant => grant.enabled)
+  const gitlab = enabled.filter(grant => grant.kind === "gitlab")
+  const mcpInstances = new Set(enabled.filter(grant => grant.mcp_operation).map(grant => grant.instance_id))
+  const libraries = enabled.filter(grant => grant.policy.product?.library_ref && mcpInstances.has(grant.instance_id))
+  return enabled.flatMap(grant => {
+    if (libraries.includes(grant)) return []
+    const sibling = grant.kind === "gitlab" && gitlab.find(other =>
+      other.instance_id === grant.instance_id && other.read_only !== grant.read_only)
+    if (sibling && (grant.read_only ? !reserved.has(sibling.id) : reserved.has(grant.id))) return []
+    const names = grant.mcp_operation ? catalogs.get(grant.id) : undefined
+    // Keep each scoped action pinned to its library, even when the same
+    // connection also exposes an MCP catalog with token-wide authority.
+    const scoped = libraries.filter(item => item.instance_id === grant.instance_id)
+    const tools = [grant, ...scoped].flatMap(source => source.agent_operations.flatMap(operation => {
+      const ref: ConnectorToolRefOutput = { kind: "connector", operation, grant_id: source.id, required: false }
+      if (operation === source.mcp_operation) {
+        if (!names?.length) return []
+        ref.mcp_tools = names
+      } else if (sibling && sibling.agent_operations.includes(operation) && !reserved.has(sibling.id)
+        && saved.has(toolRefKey({ ...ref, grant_id: sibling.id })) && !saved.has(toolRefKey(ref))) {
+        ref.grant_id = sibling.id
+      }
+      const current = saved.get(toolRefKey(ref))
+      ref.required = current?.required ?? false
+      return [ref]
+    }).sort((a, b) => graphToolLabel(a).localeCompare(graphToolLabel(b))))
+    const rows = tools.flatMap(ref => {
+      const current = saved.get(toolRefKey(ref))
+      const selected = new Set(current?.mcp_tools ?? (current ? ref.mcp_tools : []))
+      const names: (string | undefined)[] = ref.mcp_tools ?? [undefined]
+      const library = scoped.find(item => item.id === ref.grant_id)?.policy.product?.library_ref
+      return names.map(name => ({ ref, name, library, checked: name === undefined ? !!current : selected.has(name) }))
+    })
+    const wholeToken = tools.find(ref => {
+      const current = saved.get(toolRefKey(ref))
+      return ref.mcp_tools && current && !current.mcp_tools
+    })
+    return [{ grant, tools, rows, wholeToken, loading: !!grant.mcp_operation && names === undefined, failed: names === null }]
+  })
 }
 
-/** Select or clear every tool of one connected instance as one pinned group. */
-export function setConnectorGrantTools<T extends GraphNode>(node: T, grantId: string, tools: readonly NodeTool[], selected: boolean): T {
-  if (node.kind !== "agent") return node
-  const refs = tools.flatMap(tool => tool.kind === "connector" ? [{ ...tool, grant_id: grantId }] : [])
-  if (!refs.length) return node
-  const refKeys = new Set(refs.map(toolRefKey))
+/** Bulk changes affect the current catalog, not saved names missing from this server version. */
+export function setConnectorSelection(node: AgentNode, refs: readonly ConnectorToolRefOutput[], selected: boolean): AgentNode {
+  const replacements = new Map(refs.map(ref => [toolRefKey(ref), ref]))
   const operations = new Set(refs.map(ref => ref.operation))
-  const retained = node.tools.filter(item => {
-    if (refKeys.has(toolRefKey(item))) return false
-    if (item.kind !== "connector" || !operations.has(item.operation)) return true
-    return item.grant_id != null && item.grant_id !== grantId
+  const retained = node.tools.flatMap<NodeTool>(item => {
+    if (item.kind === "builtin") return [item]
+    const key = toolRefKey(item)
+    const ref = replacements.get(key)
+    if (!ref) return item.grant_id || !operations.has(item.operation) ? [item] : []
+    if (!ref.mcp_tools) return []
+    if (selected) {
+      replacements.set(key, item.mcp_tools
+        ? { ...item, mcp_tools: [...new Set([...item.mcp_tools, ...ref.mcp_tools])] }
+        : item)
+      return []
+    }
+    const visible = new Set(ref.mcp_tools)
+    const missing = item.mcp_tools?.filter(name => !visible.has(name))
+    return missing?.length ? [{ ...item, mcp_tools: missing }] : []
   })
-  const merged = selected ? [...retained, ...refs] : retained
-  const seen = new Set<string>()
+  // Typed connector tools are deferred. Without search_tools the agent cannot
+  // discover a newly selected action. MCP grants expose their own tools/list.
+  if (selected && refs.some(ref => !ref.mcp_tools) && !retained.some(item => item.kind === "builtin" && item.name === "search_tools")) {
+    retained.push({ kind: "builtin", name: "search_tools", required: false })
+  }
   return { ...node, connector_tools_default: false, connector_reads_only: false,
-    tools: merged.filter(item => { const key = toolRefKey(item); if (seen.has(key)) return false; seen.add(key); return true }) } as T
+    tools: selected ? [...retained, ...replacements.values()] : retained }
 }
 
-/** Replace default-all with an explicit snapshot of the connected connector tools. */
-export function materializeConnectorTools<T extends GraphNode>(node: T, tools: readonly NodeTool[]): T {
-  if (node.kind !== "agent") return node
-  const seen = new Set<string>()
-  const connectors = tools.filter(tool => tool.kind === "connector").filter(tool => {
-    const key = toolRefKey(tool)
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-  return { ...node, connector_tools_default: false, connector_reads_only: false,
-    tools: [...node.tools.filter(tool => tool.kind === "builtin"), ...connectors] } as T
+export function toggleConnectorRow(node: AgentNode, ref: ConnectorToolRefOutput, name: string | undefined, checked: boolean): AgentNode {
+  if (name === undefined) return setConnectorSelection(node, [ref], checked)
+  const current = node.tools.find(tool => tool.kind === "connector" && toolRefKey(tool) === toolRefKey(ref))
+  const names = new Set(current?.kind === "connector" ? current.mcp_tools ?? ref.mcp_tools : [])
+  if (checked) names.add(name); else names.delete(name)
+  return toggleNodeTool(node, { ...ref, mcp_tools: [...names] }, names.size > 0)
 }
 
 /** Selecting a connector tool under the all switch narrows atomically to an explicit subset. */

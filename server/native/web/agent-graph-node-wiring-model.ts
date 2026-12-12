@@ -278,6 +278,50 @@ export function outcomeTargetWouldViolateCycle(definition: AgentGraphDefinitionO
   return introducesCycleViolation(definition, setOutcomeTargets(definition, nodeId, outcome, targets, nextEdgeId))
 }
 
+/** The `AgentGraphDefinition.edges` ceiling from the server contract. */
+export const maxGraphEdges = 2048
+
+export const linkErrorKeys = {
+  missing: "editor.linkMissing", self: "editor.linkSelf", duplicate: "editor.linkDuplicate",
+  cycle: "editor.linkCycle", result: "editor.linkResult", limit: "editor.linkLimit",
+  delivery: "editor.linkDelivery", lastEnd: "editor.linkLastEnd",
+} as const
+
+export function protectedEndReason(definition: AgentGraphDefinitionOutput, node: GraphNode, outcome: string) {
+  if (node.kind === "evidence_gate" && node.delivery && node.success_outcome === outcome) return "delivery"
+  const end = outcomeEdges(definition, node.id, outcome).find(edge => edge.target_node_id === null)
+  if (!end) return null
+  if (definition.result_contract?.terminal_edges.includes(end.id)) return "result"
+  if (!definition.edges.some(edge => edge !== end && edge.target_node_id === null)) return "lastEnd"
+  return null
+}
+
+export type GraphOutcomeConnection =
+  | { next: AgentGraphDefinitionOutput; error: null }
+  | { next: null; error: keyof typeof linkErrorKeys }
+
+/** A new branch keeps existing destinations and can only replace an unprotected end. */
+export function connectGraphOutcome(
+  definition: AgentGraphDefinitionOutput,
+  source: string,
+  outcome: string,
+  target: string,
+  nextEdgeId: () => string = newGraphEdgeId,
+): GraphOutcomeConnection {
+  const nodes = new Map(definition.nodes.map(node => [node.id, node]))
+  const sourceNode = nodes.get(source)
+  if (!sourceNode || !nodes.has(target) || !sourceNode.outcomes.includes(outcome)) return { next: null, error: "missing" }
+  if (source === target) return { next: null, error: "self" }
+  const group = outcomeEdges(definition, source, outcome)
+  if (group.some(edge => edge.target_node_id === target)) return { next: null, error: "duplicate" }
+  const protectedEnd = protectedEndReason(definition, sourceNode, outcome)
+  if (protectedEnd) return { next: null, error: protectedEnd }
+  const targets = outcomeTargets(definition, source, outcome)
+  if (definition.edges.length - group.length + targets.length + 1 > maxGraphEdges) return { next: null, error: "limit" }
+  if (outcomeTargetWouldViolateCycle(definition, source, outcome, [...targets, target], () => "")) return { next: null, error: "cycle" }
+  return { next: setOutcomeTargets(definition, source, outcome, [...targets, target], nextEdgeId), error: null }
+}
+
 export function needWouldViolateCycle(definition: AgentGraphDefinitionOutput, need: GraphNeed): boolean {
   return introducesCycleViolation(definition, upsertNeed(definition, need))
 }
@@ -360,7 +404,7 @@ export function nextOutcomeName(node: GraphNode): string {
 
 export function addNodeOutcome(definition: AgentGraphDefinitionOutput, nodeId: string, nextEdgeId: () => string = newGraphEdgeId): AgentGraphDefinitionOutput {
   const node = definition.nodes.find(item => item.id === nodeId)
-  if (!node || node.outcomes.length >= 32) return definition
+  if (!node || node.outcomes.length >= 32 || definition.edges.length >= maxGraphEdges) return definition
   const name = nextOutcomeName(node)
   return {
     ...definition,
@@ -372,7 +416,7 @@ export function addNodeOutcome(definition: AgentGraphDefinitionOutput, nodeId: s
 /** Mapped outcomes and the last declared outcome stay, so the graph keeps a valid result shape. */
 export function removeNodeOutcome(definition: AgentGraphDefinitionOutput, nodeId: string, outcome: string): AgentGraphDefinitionOutput {
   const node = definition.nodes.find(item => item.id === nodeId)
-  if (!node || !node.outcomes.includes(outcome) || node.outcomes.length <= 1 || outcomeIsMapped(node, outcome)) return definition
+  if (!node || !node.outcomes.includes(outcome) || node.outcomes.length <= 1 || outcomeIsMapped(node, outcome) || protectedEndReason(definition, node, outcome)) return definition
   return {
     ...definition,
     nodes: definition.nodes.map(item => item.id === nodeId ? { ...item, outcomes: item.outcomes.filter(value => value !== outcome) } : item),

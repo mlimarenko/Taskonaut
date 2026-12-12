@@ -40,6 +40,7 @@ from taskonaut.context.preparation import MANIFEST_PREFIX
 from taskonaut.inference_usage import InferenceUsage
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.models import Artifact, Effect, Event, Turn
+from taskonaut.work_progress import confirm_tool_provenance
 
 
 def definition():
@@ -116,6 +117,7 @@ class StepProjectionTests(unittest.IsolatedAsyncioTestCase):
             protocol="responses", decision_bound=None,
         )
         self.graphs = AgentGraphs(SimpleNamespace(
+            product_mode="standalone",
             settings=SimpleNamespace(route_for=lambda _alias: self.route),
             security=SimpleNamespace(unseal=lambda value: value),
         ))
@@ -287,6 +289,92 @@ class StepProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.usage, second.usage)
         self.assertEqual(first.usage.attempts, 1)
         self.assertIn("attempt_phase_not_recorded", first.gaps)
+
+    async def test_run_turns_include_continuations_but_never_another_conversation(self):
+        async with self.sessions.begin() as db:
+            first = await db.get(Turn, "turn")
+            first.created_at = "2026-01-01T00:00:00+00:00"
+            original = await db.get(AgentGraphAdmission, "turn")
+            for index, (identity, session) in enumerate([("continued", "session"), ("child", "elsewhere")], 1):
+                db.add(Turn(
+                    id=identity, session_id=session, actor_id="actor", request_key=identity,
+                    request_fingerprint="f", prompt="fixture", model="test", status="completed",
+                    workflow_id=f"taskonaut-turn-{identity}", created_at=f"2026-01-01T00:0{index}:00+00:00",
+                    finished_at=f"2026-01-01T00:0{index}:30+00:00",
+                ))
+                db.add(AgentGraphAdmission(
+                    turn_id=identity, root_turn_id="turn", graph_id="graph", revision=1,
+                    revision_digest=original.revision_digest, manifest=original.manifest, routes=original.routes,
+                    manifest_digest=original.manifest_digest, deadline=original.deadline,
+                ))
+        async with self.sessions() as db:
+            status = await self.graphs.status(db, "continued")
+            self.assertEqual([row.id for row in status.turns], ["turn", "continued"])
+            self.assertEqual(status.turns[-1].finished_at, "2026-01-01T00:01:30+00:00")
+            self.assertEqual(status.active_visits, ())
+            self.assertEqual((await self.graphs.status(db, "turn")).turns, status.turns)
+            self.assertEqual([row.id for row in (await self.graphs.status(db, "child")).turns], ["child"])
+
+    async def test_only_admitted_turns_can_link_calls_to_recorded_root_visits(self):
+        async with self.sessions.begin() as db:
+            admission = await db.get(AgentGraphAdmission, "turn")
+            db.add(AgentGraphAdmission(
+                turn_id="continued", root_turn_id="turn", graph_id="graph", revision=1,
+                revision_digest=admission.revision_digest, manifest=admission.manifest,
+                routes=admission.routes, manifest_digest=admission.manifest_digest, deadline=admission.deadline,
+            ))
+        calls = [
+            {"source_turn_id": turn_id, "source_step_ordinal": ordinal}
+            for turn_id, ordinal in [("turn", 1), ("continued", 2), ("continued", 3), ("other", 1)]
+        ]
+        await confirm_tool_provenance(SimpleNamespace(sessions=self.sessions), calls)
+        self.assertEqual(
+            [(call["source_turn_id"], call["source_step_ordinal"]) for call in calls],
+            [("turn", 1), ("turn", 2), (None, None), (None, None)],
+        )
+
+    async def test_finished_at_comes_from_the_bound_completion_event(self):
+        async with self.sessions.begin() as db:
+            db.add(Event(
+                session_id="session", turn_id="turn", kind="graph_visit_finished",
+                identity="graph_visit_finished:turn:1",
+                created_at="2026-01-01T00:00:02+00:00",
+                content=json.dumps({
+                    "run_id": "turn", "ordinal": 1, "finished_at": "2026-01-01T00:00:02+00:00",
+                }),
+            ))
+        async with self.sessions() as db:
+            page = await self.graphs.steps(db, "turn", after=0, limit=2)
+
+        self.assertEqual(page.steps[0].finished_at, "2026-01-01T00:00:02+00:00")
+        self.assertIsNone(page.steps[1].finished_at)
+
+    async def test_unbound_or_unreadable_completion_is_not_an_end(self):
+        async with self.sessions.begin() as db:
+            visit = await db.get(AgentGraphVisit, ("turn", 2))
+            visit.output_digest = "c" * 64
+            db.add(Event(
+                session_id="session", turn_id="turn", kind="graph_visit_finished",
+                identity="graph_visit_finished:turn:1",
+                created_at="2026-01-01T00:00:02+00:00",
+                content=json.dumps({
+                    "run_id": "other", "ordinal": 1, "finished_at": "2026-01-01T00:00:02+00:00",
+                }),
+            ))
+            db.add(Event(
+                session_id="session", turn_id="turn", kind="graph_visit_finished",
+                identity="graph_visit_finished:turn:2", content="not json",
+            ))
+        async with self.sessions() as db:
+            page = await self.graphs.steps(db, "turn", after=0, limit=2)
+
+        first, second = page.steps
+        self.assertIsNone(first.finished_at)
+        self.assertIsNone(second.finished_at)
+        # The only nearby time facts are the visit's own ledger update and the
+        # next visit's start; neither becomes a substituted end.
+        self.assertEqual(first.updated_at, "2026-01-01T00:00:01+00:00")
+        self.assertEqual(second.started_at, "2026-01-01T00:01:00+00:00")
 
     async def test_missing_catalog_rows_are_not_invented(self):
         async with self.sessions.begin() as db:

@@ -275,6 +275,7 @@ class PlanEndpointTests(unittest.IsolatedAsyncioTestCase):
         direct = graph([node("start", ["done"])], [edge("end", "start", "done", None)])
         direct["nodes"][0]["tools"] = [
             {"kind": "connector", "operation": "piping_mcp", "grant_id": "grant-piping"},
+            {"kind": "connector", "operation": "ironrag_mcp", "grant_id": "grant-ironrag", "mcp_tools": ["read"]},
             {"kind": "builtin", "name": "shell"},
         ]
         rows = self.rows(await self.plan(direct))

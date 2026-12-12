@@ -3,9 +3,10 @@ import unittest
 
 import anyio
 from fastapi import HTTPException
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 
 from taskonaut.live_stream import authorized_events
+from taskonaut.product_machine import MachineOutputDenied
 from taskonaut.telemetry import SafeTracer
 
 
@@ -80,11 +81,13 @@ class LiveStreamTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(source.finished.is_set())
         self.assertTrue(source.closed.is_set())
+        assert isinstance(span.span, ReadableSpan)
+        attributes = span.span.attributes or {}
         if exhausted:
             self.assertTrue(authority_closed.is_set())
-            self.assertIs(span.span.attributes.get("taskonaut.sse.authority_cleanup"), True)
+            self.assertIs(attributes.get("taskonaut.sse.authority_cleanup"), True)
         else:
-            self.assertNotIn("taskonaut.sse.authority_cleanup", span.span.attributes)
+            self.assertNotIn("taskonaut.sse.authority_cleanup", attributes)
 
     async def test_authority_is_rechecked_before_a_buffered_event_is_delivered(self):
         closed = asyncio.Event()
@@ -106,6 +109,25 @@ class LiveStreamTests(unittest.IsolatedAsyncioTestCase):
         frames = [event async for event in authorized_events(source(), authorize, disconnected)]
         self.assertEqual(frames, ['event: access_revoked\ndata: {}\n\n'])
         self.assertTrue(closed.is_set())
+
+    async def test_revocation_scope_does_not_depend_on_the_error_message(self):
+        for error, event in (
+            (HTTPException(404), "conversation_revoked"),
+            (MachineOutputDenied(), "conversation_revoked"),
+            (HTTPException(401), "access_revoked"),
+            (HTTPException(403), "access_revoked"),
+            (HTTPException(503), "refresh"),
+        ):
+            with self.subTest(error=type(error), status=error.status_code):
+                source = EventReader(exhausted=False)
+
+                async def deny(reason=error):
+                    raise reason
+
+                frames = [frame async for frame in authorized_events(source, deny, disconnected)]
+                self.assertEqual(frames, [f"event: {event}\ndata: {{}}\n\n"])
+                self.assertFalse(source.pulling.is_set())
+                self.assertTrue(source.closed.is_set())
 
     async def test_reconnect_closes_source_without_advancing_the_cursor(self):
         source = EventReader(exhausted=False)

@@ -70,6 +70,7 @@ from .models import (
 from .postgres import create_engine
 from .product_automation_models import ProductAutomationTurn
 from .product_identity import ProductGrant, ProductIdentityAdapter
+from .product_machine import MachineOutputDenied, live_sessions
 from .security import Security, password_hash
 from .settings import Settings
 from .swarm_models import SwarmMember
@@ -93,6 +94,21 @@ def grant_fingerprint(grants: list[Grant]) -> str:
 # Read projections and authorization do not need the agent's private checkpoint.
 # Fail explicitly if a caller accidentally tries to use an omitted field.
 SESSION_METADATA = (defer(Session.conversation, raiseload=True), defer(Session.snapshot, raiseload=True))
+
+
+def conversation_entry(*, direct_read: bool = False) -> ColumnElement[bool]:
+    """Keep delivery and review reachable by direct links, but out of conversation lists."""
+    from .acceptance_models import AcceptanceDispatch
+    from .agent_graph_delivery_return import CHILD as DELIVERY_CHILD
+    from .agent_graph_evidence_session import EVENT_KIND as EVIDENCE_VISIT
+
+    # An isolated evidence visit has no chat transcript, even for its owner.
+    kinds = (EVIDENCE_VISIT,) if direct_read else (EVIDENCE_VISIT, DELIVERY_CHILD)
+    conversation = ~select(Event.id).where(Event.session_id == Session.id, Event.kind.in_(kinds)).exists()
+    if direct_read:
+        return conversation
+    review = select(AcceptanceDispatch.submission_id).where(AcceptanceDispatch.reviewer_session_id == Session.id)
+    return and_(conversation, ~review.exists())
 
 
 @dataclass(frozen=True)
@@ -394,8 +410,6 @@ class Database:
         principal = getattr(actor, "product_principal", None)
         if principal is None or not getattr(principal, "machine", False) or not session_ids:
             return set(session_ids)
-        from .product_machine import live_sessions
-
         return await live_sessions(db, actor.id, session_ids)
 
     async def allowed_session(
@@ -404,7 +418,7 @@ class Database:
         """Authorize a fresh reader or input, including its current source audience."""
         session = await self.execution_session(db, session_id, actor, metadata_only=metadata_only)
         if metadata_only and session_id not in await self.machine_readable(db, actor, [session_id]):
-            raise HTTPException(403, "The admitted execution authority no longer permits this output.")
+            raise MachineOutputDenied()
         await self.check_source_audience(db, session, actor, metadata_only=metadata_only)
         member = await db.get(SwarmMember, session_id)
         if member is not None and member.mission_id != session_id:
@@ -507,6 +521,7 @@ class Database:
         async with self.sessions() as db:
             query = select(Session).where(
                 Session.deleted.is_(deleted),
+                conversation_entry(),
                 or_(Session.owner_id == actor.id, Session.visibility == "shared"),
             ).order_by(Session.updated_at.desc()).limit(100)
             if not deleted:
@@ -543,7 +558,7 @@ class Database:
         async with self.sessions() as db:
             session = await self.allowed_session(db, session_id, actor, metadata_only=metadata_only)
             if session_id not in await self.machine_readable(db, actor, [session_id]):
-                raise HTTPException(403, "The admitted execution authority no longer permits this output.")
+                raise MachineOutputDenied()
             return session
 
     async def messages(self, actor: User, session_id: str, *, after: int = 0) -> list[dict[str, Any]]:
@@ -553,7 +568,7 @@ class Database:
         async with self.sessions() as db:
             await self.allowed_session(db, session_id, actor, metadata_only=True)
             if session_id not in await self.machine_readable(db, actor, [session_id]):
-                raise HTTPException(403, "The admitted execution authority no longer permits this output.")
+                raise MachineOutputDenied()
             rows = list((await db.scalars(select(Message).where(
                 Message.session_id == session_id, Message.id > after
             ).order_by(Message.id).limit(200))).all())
@@ -1638,6 +1653,7 @@ class Database:
         if isinstance(node, AgentNode) and node.outputs:
             child_definition = (await self.graphs.definition_for(db, turn.id, invocation_id=invocation_id))[1]
             contract_outcomes = child_definition.contract_outcomes(node)
+        await self.graphs.record_child_start(db, session.id, binding)
         # The root turn row belongs to the caller; siblings must never share it.
         return PreparedTurn(
             scope=scope,

@@ -26,7 +26,8 @@ from weakref import WeakValueDictionary
 
 from app.connectors import ACCOUNT_SCOPED_ADAPTERS, INFRASTRUCTURE_PROVIDERS, PROVIDERS, Provider
 from app.db import database as source_database
-from app.piping_mcp import MCP_OPERATION, PipingMCPArgs, piping_mcp_connection
+from app.mcp_tools import MCP_OPERATIONS, MCPToolArgs
+from app.piping_mcp import piping_mcp_connection
 from app.planfix import PlanfixConnection, planfix_connection
 from app.project_connections import ProjectConnection, SonarQubeConnection
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -222,7 +223,7 @@ class ProductConnections:
         self, actor_id: str, *, shared_session: bool, surface: str,
         source_store: Any = None, source_connectors: Any = None, selected_ids: Sequence[str] = (),
         sign_in_policy: Callable[[], Any] | None = None,
-        read_only_catalog: bool = False,
+        read_only_catalog: bool = False, agent_catalog: bool = False,
     ) -> list[tuple[str, Grant]]:
         """One same-snapshot pass over actual named instances.
 
@@ -304,6 +305,9 @@ class ProductConnections:
                     reference["read_only"] = True
                 digest = hashlib.sha256(json.dumps(reference, sort_keys=True).encode()).hexdigest()
                 identity = str(uuid5(NAMESPACE_URL, "taskonaut/canonical-connection/" + digest))
+                token_scope = provider == "ironrag" and account_config is not None
+                if token_scope and not agent_catalog and identity not in selected_ids:
+                    continue
                 if projection and not read_only_catalog and identity not in selected_ids:
                     continue
                 if instance_id:
@@ -319,6 +323,7 @@ class ProductConnections:
                     id=identity, kind=provider, revision=int(digest[:7], 16) + 1,
                     credential="", read_only=reference["read_only"],
                     policy={"require_approval": False,
+                            **({"allowed_tools": [MCP_OPERATIONS[provider]]} if token_scope else {}),
                             "excluded_tools": list(policy["excluded_tools"]),
                             "product": {
                         "provider": provider, "personal_owner": grant_owner, "access": access,
@@ -436,6 +441,10 @@ class ProductConnections:
                     emit(instance_id, provider, row, credentials, None, "organization", policy,
                          revisions.get(instance_id), scopes, account_config=account_config,
                          projection=True)
+                if library_config is not None and (agent_catalog or selected_ids):
+                    # The token-wide MCP grant must never reuse a library grant.
+                    emit(instance_id, provider, row, credentials, None, "organization", policy,
+                         revisions.get(instance_id), [None], account_config=library_config)
                 continue
             bot = credentials.get("bot") if isinstance(credentials.get("bot"), dict) else {}
             installed = bool(bot.get("access_token"))
@@ -696,6 +705,16 @@ class ProductConnections:
         await authorize()
         return value
 
+    async def mcp_tool_names(
+        self, grant: Grant, *, authorize: Callable[[], Awaitable[None]],
+    ) -> list[str]:
+        """List names using this instance's authenticated MCP transport."""
+        if grant.kind not in MCP_OPERATIONS:
+            raise PermissionError("Select an MCP connection.")
+        credentials = await self.credentials_for_grant(grant, authorize=authorize)
+        adapter = getattr(self.connectors, grant.kind)
+        return await adapter.tool_names(credentials, before_send=authorize)
+
     async def _load_credentials(
         self, grant: Grant, *, write: bool, instance_id: str, authorize: Callable[[], Awaitable[None]],
     ) -> dict[str, Any]:
@@ -764,8 +783,9 @@ class ProductConnections:
             library_config = ironrag_connection(value)
             if library_config.base_url != reference["base_url"]:
                 raise PermissionError("The selected library connection changed.")
-            selected = library_config.narrowed([reference["library_ref"]])
-            value = {**value, "base_url": selected.base_url, "library_refs": list(selected.library_refs)}
+            if reference.get("account_scope") != "full":
+                selected = library_config.narrowed([reference["library_ref"]])
+                value = {**value, "base_url": selected.base_url, "library_refs": list(selected.library_refs)}
         if grant.kind == "glitchtip":
             from app.glitchtip import glitchtip_connection
 
@@ -883,7 +903,7 @@ class ProductConnections:
 
     async def catalog(
         self, actor_id: str, *, shared_session: bool = False, surface: str = "web",
-        read_only: bool = False,
+        read_only: bool = False, agent_catalog: bool = False,
     ) -> list[dict[str, Any]]:
         metadata = {row["id"]: row for row in await self.accounts()}
         personal_rows: dict[str, dict[str, Any]] = {}
@@ -897,7 +917,7 @@ class ProductConnections:
                 }
         pairs = await source_database(
             self._grant_pairs, actor_id, shared_session=shared_session, surface=surface,
-            read_only_catalog=read_only and surface == "web",
+            read_only_catalog=(read_only or agent_catalog) and surface == "web", agent_catalog=agent_catalog,
         )
         result = []
         for instance_id, grant in pairs:
@@ -1076,7 +1096,7 @@ class ProductConnections:
         connection = SelectedConnection(grant, policy)
         tools = []
         for operation_name in TOOLS:
-            if operation_name == MCP_OPERATION and (scope.graph is None or scope.authority_id is None):
+            if operation_name in MCP_OPERATIONS.values() and (scope.graph is None or scope.authority_id is None):
                 continue
             desc = admitted_catalog_operation(connection, operation_name)
             if desc is None:
@@ -1085,7 +1105,7 @@ class ProductConnections:
             if desc.provider == "slack" and operation_name not in {"slack_search", "slack_channel", "slack_thread", "slack_me", "slack_send"}:
                 continue
 
-            if operation_name == MCP_OPERATION:
+            if operation_name in MCP_OPERATIONS.values():
                 def build_model(tool_name: str):
                     async def invoke(
                         ctx: RunContext[RunScope], method: Literal["tools/list", "tools/call"],
@@ -1094,7 +1114,7 @@ class ProductConnections:
                     ) -> Any:
                         if ctx.deps != scope:
                             raise PermissionError("The registered connector scope changed.")
-                        request = PipingMCPArgs(
+                        request = MCPToolArgs(
                             method=method, cursor=cursor, name=name, arguments=arguments,
                         )
                         try:

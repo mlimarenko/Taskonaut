@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react"
-import { Button, Input } from "@piping-space/ui"
+import { Button, Input } from "@/components/ui"
 import { getAgentGraphConnections, type GraphReference, type NewMessage } from "./generated/api"
 import { useResource } from "./settings-state"
 import { useI18n } from "./i18n"

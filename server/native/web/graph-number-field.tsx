@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react"
 import { Label } from "@/components/ui/label"
-import { Input } from "@piping-space/ui"
+import { Input } from "@/components/ui"
 import { parseGraphInteger } from "./agent-graph-fields-model"
 import { usePendingField, type PendingChange } from "./agent-graph-pending-fields"
 

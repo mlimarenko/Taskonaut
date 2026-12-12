@@ -44,22 +44,19 @@
   --workspace-overlay-edge: 0px;
   --workspace-overlay-offscreen: calc(100% + var(--workspace-overlay-edge));
   position: absolute;
+  inset: auto;
   inset-block-start: var(--workspace-overlay-edge);
   inset-inline-end: var(--workspace-overlay-edge);
-  box-sizing: border-box;
+  translate: none;
+  display: block;
   inline-size: 100%;
   max-block-size: min(560px, 100%);
   min-inline-size: 0;
-  overflow: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--ui-control-border) transparent;
   padding: 10px 12px;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--ui-radius-surface);
-  background: var(--ui-glass-elevated);
-  background-image: var(--ui-glass-sheen); -webkit-backdrop-filter: var(--ui-glass-blur); backdrop-filter: var(--ui-glass-blur);
-  color: var(--ui-foreground);
+  border-color: var(--ui-border);
   box-shadow: var(--ui-elevated-shadow);
   pointer-events: auto;
 }

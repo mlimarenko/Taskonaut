@@ -27,7 +27,10 @@ from taskonaut.agent_graph_contracts import (
     AgentGraphDefinition,
     GraphResultReceipt,
     NodeResult,
+    parameters_for_entry,
+    resolve_launch_parameters,
 )
+from taskonaut.agent_graph_instance import LaunchInputs, record_inputs
 from taskonaut.agent_graph_models import (
     AgentGraphAdmission,
     AgentGraphRevision,
@@ -134,16 +137,19 @@ class ResultContractHarness:
     async def asyncTearDown(self):
         await self.engine.dispose()
 
-    async def seed(self, definition, *, turn_id="turn", session_id="session", artifacts=(), goal=None):
+    async def seed(self, definition, *, turn_id="turn", session_id="session", artifacts=(), goal=None, parameters=None):
         manifest = AgentGraphDefinition.model_validate(definition)
         routes = self.graphs.route_pins(manifest)
         actor_id = f"actor-{turn_id}"
         async with self.sessions.begin() as db:
             db.add(User(id=actor_id, username=actor_id, display_name="Actor", password="p", role="admin",
                         enabled=True, auth_version="v1"))
-            db.add(Turn(id=turn_id, session_id=session_id, actor_id=actor_id, request_key=turn_id,
+            turn = Turn(id=turn_id, session_id=session_id, actor_id=actor_id, request_key=turn_id,
                         request_fingerprint="f", prompt=self.security.seal("fixture"), model="test",
-                        status="running", workflow_id=f"taskonaut-turn-{turn_id}"))
+                        status="running", workflow_id=f"taskonaut-turn-{turn_id}")
+            db.add(turn)
+            if parameters is not None:
+                record_inputs(self.database, db, turn, LaunchInputs(parameters=parameters), start_instance=False)
             db.add(AgentGraphAdmission(
                 turn_id=turn_id, root_turn_id=turn_id, graph_id=manifest.id, revision=1,
                 revision_digest="a" * 64, manifest=manifest.model_dump_json(), routes=routes,
@@ -180,6 +186,55 @@ class ResultContractHarness:
             return (await db.get(AgentGraphRun, turn_id)).state
 
 class ResultContractExecutionTests(ResultContractHarness, unittest.IsolatedAsyncioTestCase):
+    async def test_terminal_comparison_checks_the_admitted_pipeline_pair(self):
+        names = ("project_id", "pipeline_a", "pipeline_b")
+        authored = graph(contract(
+            inputs=[{"name": name, "type": "integer"} for name in names],
+            outputs=[{"name": name, "type": "integer"} for name in names],
+            predicate=" and ".join(f"outputs['{name}'] == inputs['{name}']" for name in names),
+        ), node_outputs=names)
+        authored["parameters"] = [
+            {"key": name, "label": name, "type": "integer", "required": True} for name in names
+        ]
+        node = authored["nodes"][0]
+        del node["selection"]
+        node.update(kind="deterministic", operation="gitlab_pipeline_ci_compare", grant_id="gitlab-fixture",
+                    success_outcome="done", inputs={name: {"kind": "input", "key": name} for name in names})
+        parameters = dict(zip(names, (5, 14, 17), strict=True))
+        for key, observed, expected in (("matching", parameters, "satisfied"),
+                                         ("foreign", parameters | {"pipeline_b": 18}, "unsatisfied")):
+            with self.subTest(case=key):
+                scope = await self.seed(authored, turn_id=key, parameters=parameters)
+                self.assertTrue(await self.complete(scope, NodeResult(outcome="done", summary="Compared", data=observed)))
+                receipt = await self.receipt(key)
+                self.assertEqual(receipt.state, expected)
+                self.assertIs(receipt.predicate_result, expected == "satisfied")
+                self.assertEqual([reason.code for reason in receipt.reasons],
+                                 [] if expected == "satisfied" else ["predicate_false"])
+
+    async def test_terminal_contract_reports_parameters_omitted_at_external_admission(self):
+        for case, declaration in (("defaulted", {"default": 7}), ("required", {"required": True})):
+            with self.subTest(case=case):
+                authored = graph(contract(
+                    inputs=[{"name": "threshold", "type": "integer"}],
+                    outputs=[{"name": "count", "type": "integer"}],
+                    predicate="outputs['count'] >= inputs['threshold']",
+                ), node_outputs=("count",))
+                authored["parameters"] = [
+                    {"key": "threshold", "label": "Threshold", "type": "integer", **declaration}
+                ]
+                manifest = AgentGraphDefinition.model_validate(authored)
+                parameters = resolve_launch_parameters(parameters_for_entry(manifest, "worker"))
+                self.assertNotIn("threshold", parameters)
+                scope = await self.seed(authored, turn_id=case, parameters=parameters)
+                self.assertTrue(await self.complete(
+                    scope, NodeResult(outcome="done", summary="Counted", data={"count": 7}),
+                ))
+                receipt = await self.receipt(case)
+                self.assertEqual(receipt.state, "unsatisfied")
+                self.assertIsNone(receipt.predicate_result)
+                self.assertEqual([reason.code for reason in receipt.reasons], ["input_missing", "predicate_missing"])
+
     async def test_authored_output_artifact_and_predicate_accept_the_terminal_result(self):
         scope = await self.seed(graph(contract(
             outputs=[{"name": "report", "type": "string"}],

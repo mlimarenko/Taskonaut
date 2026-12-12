@@ -1,4 +1,4 @@
-"""Opt-in canonical automation migration and native Temporal admission.
+"""Canonical automation lifecycle, opt-in migration and Temporal admission.
 
 No legacy executor is instantiated. The product definition and occurrence
 receipts remain canonical. A native binding stores routing/authority only.
@@ -26,7 +26,7 @@ with workflow.unsafe.imports_passed_through():
     from cryptography.fernet import InvalidToken
     from fastapi import APIRouter, HTTPException, Query, Request
     from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-    from sqlalchemy import func, or_, select, text, update
+    from sqlalchemy import column, func, or_, select, table, text, update
     from sqlalchemy.ext.asyncio import AsyncSession
     from temporalio.api.common.v1 import Payload
     from temporalio.client import (
@@ -70,6 +70,7 @@ with workflow.unsafe.imports_passed_through():
     from .product_identity import ProductGrant
 
 MAX_TRIGGERS = 16
+MAX_AUTOMATION_QUERY = 200
 RPC_TIMEOUT = timedelta(seconds=3)
 CATCHUP_WINDOW = timedelta(minutes=15)
 SCHEDULE_JITTER = timedelta(seconds=0)
@@ -78,6 +79,7 @@ OLD_TERMINAL = ("idle", "completed", "failed", "cancelled", "interrupted")
 AUTOMATION_ID = r"^[0-9a-f]{32}$"
 REQUEST_KEY = r"^[A-Za-z0-9_-]{8,80}$"
 Action = Literal["create", "update", "migrate", "enable", "pause", "retire"]
+ListingState = Literal["all", "unmigrated", "active", "paused", "blocked", "retired"]
 AUTOMATION_MUTATIONS = frozenset({
     f"automation_{action}" for action in (
         "create", "update", "migrate", "enable", "pause", "retire", "grant", "self_update", "claim_item", "webhook_setup",
@@ -984,7 +986,7 @@ class ProductAutomationService:
                     "pause": (owner or principal.role == "admin") and (
                         not row["paused"] or (binding is not None and binding.state == "active")
                     ),
-                    "retire": owner and binding is not None and binding.state != "deleted",
+                    "retire": owner and (bool(row["paused"]) if binding is None else binding.state != "deleted"),
                     "run": owner and binding is not None and binding.state != "deleted"
                     and binding.sync_state == "ready" and binding.source_revision == row["revision"],
                     "webhook": owner, "test_event": owner,
@@ -995,7 +997,7 @@ class ProductAutomationService:
 
     @staticmethod
     def _matches_listing_filters(
-        entry: dict[str, Any], term: str, state: Literal["all", "unmigrated", "active", "paused", "blocked"],
+        entry: dict[str, Any], term: str, state: ListingState,
     ) -> bool:
         if term:
             trigger_parts = []
@@ -1024,31 +1026,41 @@ class ProductAutomationService:
 
     async def listing(
         self, grant: ProductGrant, *, limit: int = 50, offset: int = 0, shared_library: bool = False,
-        q: str = "", state: Literal["all", "unmigrated", "active", "paused", "blocked"] = "all",
+        q: str = "", state: ListingState = "all",
     ) -> dict[str, Any]:
         if not 1 <= limit <= 50 or offset < 0:
             raise HTTPException(422, "Choose a bounded page.")
+        if len(q) > MAX_AUTOMATION_QUERY:
+            raise HTTPException(422, f"Search text must contain at most {MAX_AUTOMATION_QUERY} characters.")
         term = q.strip().lower()
-        if len(term) > 200:
-            raise HTTPException(422, "Search text must contain at most 200 characters.")
         principal = await self.identity.require_current(grant)
-        filtering = bool(term) or state != "all"
+        filtering = bool(term) or state not in {"all", "retired"}
+        canonical = table("automations", *(column(key) for key in (
+            "id", "revision", "owner_id", "paused", "definition", "updated_at",
+        )), schema=self.schema)
+        a = canonical.c
+        retired = Binding.state.is_not_distinct_from("deleted")
+        query = select(a.id, a.revision, a.owner_id, a.paused, a.definition, Binding).select_from(
+            canonical,
+        ).outerjoin(Binding, Binding.id == a.id).where(retired if state == "retired" else ~retired)
+        if not shared_library:
+            query = query.where(a.owner_id == principal.id)
+        query = query.order_by(a.updated_at.desc(), a.id)
+
+        def summarize(row):
+            identity, revision, owner, paused, raw_definition, binding = row
+            definition = _definition({"definition": raw_definition})
+            return {
+                "id": identity, "revision": revision, "name": definition.name,
+                "owner_id": owner, "owned": owner == principal.id, "legacy_paused": bool(paused),
+                "triggers": [trigger.model_dump(mode="json") for trigger in definition.triggers],
+                "native": self._binding_view(binding),
+            }
+
         async with self.database.sessions() as db:
             if not filtering:
-                rows = (await db.execute(text(
-                    f"SELECT * FROM {self._table('automations')} WHERE (:shared OR owner_id=:owner) "
-                    "ORDER BY updated_at DESC,id LIMIT :limit OFFSET :offset"
-                ), {"owner": principal.id, "shared": shared_library, "limit": limit + 1, "offset": offset})).mappings().all()
-                values = []
-                for row in rows[:limit]:
-                    definition = _definition(dict(row))
-                    values.append({
-                        "id": row["id"], "revision": row["revision"], "name": definition.name,
-                        "owner_id": row["owner_id"], "owned": row["owner_id"] == principal.id,
-                        "legacy_paused": bool(row["paused"]),
-                        "triggers": [trigger.model_dump(mode="json") for trigger in definition.triggers],
-                        "native": self._binding_view(await db.get(Binding, row["id"])),
-                    })
+                rows = (await db.execute(query.limit(limit + 1).offset(offset))).all()
+                values = [summarize(row) for row in rows[:limit]]
                 has_more = len(rows) > limit
             else:
                 values = []
@@ -1057,21 +1069,11 @@ class ProductAutomationService:
                 scan_offset = 0
                 batch_size = 200
                 while True:
-                    batch = (await db.execute(text(
-                        f"SELECT * FROM {self._table('automations')} WHERE (:shared OR owner_id=:owner) "
-                        "ORDER BY updated_at DESC,id LIMIT :limit OFFSET :offset"
-                    ), {"owner": principal.id, "shared": shared_library, "limit": batch_size, "offset": scan_offset})).mappings().all()
+                    batch = (await db.execute(query.limit(batch_size).offset(scan_offset))).all()
                     if not batch:
                         break
                     for row in batch:
-                        definition = _definition(dict(row))
-                        entry = {
-                            "id": row["id"], "revision": row["revision"], "name": definition.name,
-                            "owner_id": row["owner_id"], "owned": row["owner_id"] == principal.id,
-                            "legacy_paused": bool(row["paused"]),
-                            "triggers": [trigger.model_dump(mode="json") for trigger in definition.triggers],
-                            "native": self._binding_view(await db.get(Binding, row["id"])),
-                        }
+                        entry = summarize(row)
                         if not self._matches_listing_filters(entry, term, state):
                             continue
                         if matched >= offset:
@@ -1403,7 +1405,8 @@ class ProductAutomationService:
                     raise HTTPException(409, "This action succeeded earlier but the automation has since changed.")
                 result = json.loads(prior.result)
                 identity = prior.automation_id
-                touched_binding = await db.get(Binding, identity) is not None
+                binding = await db.get(Binding, identity)
+                touched_binding = binding is not None and not binding.retirement_complete
                 await self._confirm_effect(db, effect, scope, action, effect_attempt)
             else:
                 if repository_grants:
@@ -1438,12 +1441,18 @@ class ProductAutomationService:
                     definition = identified or _definition(row)
                 assert identity is not None
                 binding = await db.get(Binding, identity)
+                settled_retirement = binding is not None and binding.retirement_complete
+                local_retirement = binding is None and action == "retire"
+                if local_retirement and not row["paused"]:
+                    raise HTTPException(409, "Pause this automation before retiring it without native scheduling.")
+                if action == "retire" and binding is not None and binding.state == "deleted":
+                    raise HTTPException(409, "This automation is already retired.")
                 previous = _definition(row)
                 if action == "update":
                     if not isinstance(body, Save):
                         raise HTTPException(422, "An update requires a complete definition.")
                     definition = identified or self.normalize_definition(Definition.model_validate(body.definition.model_dump()), definition)
-                    definition.harness = CORE_IDENTITY if binding else previous.harness
+                    definition.harness = CORE_IDENTITY if binding and not settled_retirement else previous.harness
                     if self.events is not None:
                         await self.events.remove_receivers(db, identity, definition)
                 if action in {"migrate", "enable"}:
@@ -1480,11 +1489,26 @@ class ProductAutomationService:
                         await self.database.graphs.retain(db, definition.graph)
                 revision = row["revision"] + (action != "create")
                 if action != "create":
+                    values = {"revision": revision, "stamp": now(), "id": identity}
+                    definition_update = ""
+                    if action != "retire":
+                        values["definition"] = definition.model_dump_json()
+                        definition_update = "definition=:definition,"
                     await db.execute(text(
-                        f"UPDATE {self._table('automations')} SET definition=:definition,paused=1,"
+                        f"UPDATE {self._table('automations')} SET {definition_update}paused=1,"
                         "revision=:revision,updated_at=:stamp,sync_error='' WHERE id=:id"
-                    ), {"definition": definition.model_dump_json(), "revision": revision, "stamp": now(), "id": identity})
-                if binding is not None:
+                    ), values)
+                if local_retirement:
+                    # The canonical pause already fences old admission. There is
+                    # no native schedule or captured execution scope to reconcile.
+                    binding = Binding(
+                        id=identity, owner_id=principal.id, authority_version=grant.authority_version,
+                        source_revision=revision, generation=1, state="deleted",
+                        definition_digest=definition_digest(definition), schedule_ids="[]",
+                    )
+                    binding.acknowledge_retirement()
+                    db.add(binding)
+                elif binding is not None:
                     if binding.owner_id != row["owner_id"]:
                         raise HTTPException(409, "The migration binding owner changed.")
                     previous_generation = binding.generation or 0
@@ -1497,20 +1521,22 @@ class ProductAutomationService:
                             binding.state == "deleted" and action in {"pause", "update"}
                         ) else "paused"
                     )
-                    binding.sync_state, binding.last_error, binding.updated_at = "pending", "", now()
-                    await self._capture_context(
-                        db, binding, definition, principal,
-                        capture=action in {"migrate", "enable"}, previous_generation=previous_generation,
-                    )
-                    if self.events is not None:
-                        await self.events.capture_activation(db, binding, definition)
-                    touched_binding = True
-                elif action == "retire":
-                    raise HTTPException(409, "This automation has no native migration to retire.")
+                    binding.updated_at = now()
+                    if settled_retirement and binding.state == "deleted":
+                        binding.acknowledge_retirement()
+                    else:
+                        binding.sync_state, binding.last_error = "pending", ""
+                        await self._capture_context(
+                            db, binding, definition, principal,
+                            capture=action in {"migrate", "enable"}, previous_generation=previous_generation,
+                        )
+                        if self.events is not None:
+                            await self.events.capture_activation(db, binding, definition)
+                        touched_binding = True
                 result = {
                     "id": identity, "revision": revision, "outcome": "saved",
                     "legacy_paused": True, "native_state": binding.state if binding else "not_migrated",
-                    "sync_state": "pending" if binding else "not_migrated",
+                    "sync_state": binding.sync_state if binding else "not_migrated",
                     "previous_harness": previous.harness if action == "migrate" else None,
                 }
                 db.add(Operation(
@@ -1528,6 +1554,10 @@ class ProductAutomationService:
         return result
 
     async def request_sync(self, identity: str) -> bool:
+        async with self.database.sessions() as db:
+            binding = await db.get(Binding, identity)
+            if binding is None or binding.retirement_complete:
+                return False
         try:
             client = await self.connect()
             await client.start_workflow(
@@ -1576,7 +1606,7 @@ class ProductAutomationService:
                 raise
 
     async def reconcile(self, identity: str) -> dict[str, Any]:
-        client = await self.connect()
+        client = None
         async with self._sync_lock(identity):
             for _ in range(3):
                 async with self.database.sessions() as db:
@@ -1584,6 +1614,8 @@ class ProductAutomationService:
                     binding = await db.get(Binding, identity)
                     if binding is None:
                         return {"status": "unbound"}
+                    if binding.retirement_complete:
+                        return {"status": "ready", "generation": binding.generation}
                     definition = _definition(row)
                     generation, desired = binding.generation, binding.state
                     original = ProductGrant(binding.owner_id, binding.authority_version)
@@ -1605,6 +1637,8 @@ class ProductAutomationService:
                         and definition.harness == CORE_IDENTITY
                         and definition_digest(definition) == binding.definition_digest
                     )
+                if client is None:
+                    client = await self.connect()
                 authorized = True
                 try:
                     await self.identity.require_current(original)
@@ -2036,8 +2070,8 @@ def routes(service: ProductAutomationService | None) -> APIRouter:
     async def listing(
         request: Request, limit: int = Query(50, ge=1, le=50), offset: int = Query(0, ge=0),
         instance_events: bool = False,
-        q: str = Query("", max_length=200),
-        state: Literal["all", "unmigrated", "active", "paused", "blocked"] = "all",
+        q: str = Query("", max_length=MAX_AUTOMATION_QUERY),
+        state: ListingState = "all",
     ) -> ProductAutomationInventory:
         from .product_automation_events import CONNECTION_WEBHOOK_PROVIDERS, INSTANCE_EVENT_PROVIDERS
 

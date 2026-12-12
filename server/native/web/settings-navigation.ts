@@ -123,19 +123,32 @@ export function connectionViews(mode: "standalone" | "existing") {
   ] as const
 }
 
-/** Navigation visibility of one entry for one viewer; it neither grants nor withholds the page. */
-export function settingsSectionVisible(section: SettingsSection, role: string): boolean {
+export function settingsSectionVisible(
+  section: SettingsSection,
+  role: string,
+  productMode: "standalone" | "existing" = "standalone",
+  individual = false,
+): boolean {
+  if (section.id === "usage" && productMode === "existing") return role === "admin" || individual
   return !section.adminOnly || role === "admin"
 }
 
 /** Sections the viewer can see, in stored order. */
-export function visibleSettingsSections(role: string): SettingsSection[] {
-  return SETTINGS_SECTIONS.filter(section => settingsSectionVisible(section, role))
+export function visibleSettingsSections(
+  role: string,
+  productMode: "standalone" | "existing" = "standalone",
+  individual = false,
+): SettingsSection[] {
+  return SETTINGS_SECTIONS.filter(section => settingsSectionVisible(section, role, productMode, individual))
 }
 
 /** Visible sections in render order by group; a group without entries is omitted. */
-export function settingsNavigation(role: string): { group: SettingsGroup; sections: SettingsSection[] }[] {
-  const visible = visibleSettingsSections(role)
+export function settingsNavigation(
+  role: string,
+  productMode: "standalone" | "existing" = "standalone",
+  individual = false,
+): { group: SettingsGroup; sections: SettingsSection[] }[] {
+  const visible = visibleSettingsSections(role, productMode, individual)
   return SETTINGS_GROUPS.flatMap(group => {
     const sections = visible.filter(section => section.group === group.id && !section.entry)
     return sections.length ? [{ group, sections }] : []

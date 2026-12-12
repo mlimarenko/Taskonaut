@@ -2,17 +2,17 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { GraphStep, TurnWorkProgress } from "./generated/api"
 import {
-  buildRunTimeline, runWindowTiming, timelinePoint, timelinePosition, type ProductRunWindow,
+  buildRunTimeline, graphRunWindow, timelinePoint, timelinePosition, visitTiming,
 } from "./agent-graph-timeline-model.ts"
 
-const window: ProductRunWindow = {
+const window = {
   created_at: "2026-12-10T10:00:00.000Z",
   finished_at: "2026-12-10T10:10:00.000Z",
 }
 
 function step(overrides: Partial<GraphStep> & Pick<GraphStep, "ordinal" | "node_id" | "started_at">): GraphStep {
   return {
-    outcome: "ok", updated_at: null, error: null, wait: null, delegated: false,
+    outcome: "ok", updated_at: null, finished_at: null, error: null, wait: null, delegated: false,
     attempts: [], attempts_limited: false, ...overrides,
   } as unknown as GraphStep
 }
@@ -25,7 +25,7 @@ function attempt(overrides: Partial<GraphStep["attempts"][number]>) {
   } as GraphStep["attempts"][number]
 }
 
-const work = {
+const progress = {
   messages: [],
   subagents: [
     {
@@ -52,6 +52,7 @@ const work = {
   ],
   tools_limited: false,
 } as unknown as TurnWorkProgress
+const work = [{ turnId: "turn-1", data: progress }]
 
 const steps: GraphStep[] = [
   step({ ordinal: 1, node_id: "choose", started_at: "2026-12-10T10:00:01.000Z" }),
@@ -64,13 +65,9 @@ const steps: GraphStep[] = [
 ]
 
 test("completed scale is exactly the admitted and backend-finished window", () => {
-  const timing = runWindowTiming(window, false)
-  assert.deepEqual(timing, {
-    startedAt: "2026-12-10T10:00:00.000Z",
-    finishedAt: "2026-12-10T10:10:00.000Z",
-    durationMs: 600_000,
-  })
   const timeline = buildRunTimeline({ steps, work, turnId: "turn-1", window, open: false })
+  assert.equal(timeline.admittedAt, Date.parse(window.created_at))
+  assert.equal(timeline.finishedAt, Date.parse(window.finished_at!))
   assert.equal(timeline.durationMs, 600_000)
   assert.equal(timeline.domainStart, Date.parse(window.created_at))
   assert.equal(timeline.domainEnd, Date.parse(window.finished_at!))
@@ -80,10 +77,45 @@ test("updated_at is a recorded observation, never a visit finish", () => {
   const timeline = buildRunTimeline({ steps, work, turnId: "turn-1", window, open: false })
   const finished = timeline.visits[1]
   assert.equal(finished.observedAt, Date.parse("2026-12-10T10:05:00.000Z"))
-  assert.equal(Object.hasOwn(finished, "end"), false)
-  assert.equal(Object.hasOwn(finished, "endKnown"), false)
+  assert.equal(finished.end, null)
+  assert.equal(visitTiming(steps[1]).durationMs, null)
   const observed = timelinePoint(finished.observedAt, timeline.domainStart, timeline.domainEnd)
   assert.ok(observed !== null && observed > 0 && observed < 100)
+})
+
+test("a native finish measures one visit, even when another branch starts earlier", () => {
+  const measured = { ...steps[1], finished_at: "2026-12-10T10:05:12.025Z" }
+  const timeline = buildRunTimeline({ steps: [measured, steps[3]], turnId: "turn-1", window, open: false })
+  assert.equal(timeline.visits[0].end, Date.parse(measured.finished_at))
+  assert.equal(visitTiming(measured).durationMs, 252025)
+  assert.equal(visitTiming({ ...measured, finished_at: window.created_at }).durationMs, null)
+  assert.equal(visitTiming({ ...measured, finished_at: measured.started_at }).durationMs, 0)
+})
+
+test("only explicit tool provenance links the correct repeat; never the tool ID or clock", () => {
+  const tool = { ...progress.tools![0], source_step_ordinal: 3, source_turn_id: "turn-1" }
+  const tools = [tool, { ...tool, id: "foreign", source_turn_id: "turn-2" },
+    { ...tool, id: "not-loaded", source_step_ordinal: 5 }, { ...tool, id: "unknown", source_step_ordinal: null }]
+  const timeline = buildRunTimeline({ steps, work: [{ turnId: "turn-1", data: { ...progress, tools, subagents: [] } }], turnId: "turn-1", window, open: false })
+  assert.deepEqual(timeline.visits.map(item => item.operations.map(op => op.id)), [[], [], ["visit_2"], []])
+  assert.deepEqual(timeline.unlinked.map(item => item.id), ["foreign", "not-loaded", "unknown"])
+})
+
+test("resumed work spans both turns and keeps each action's address even for equal IDs", () => {
+  const turns = [
+    { id: "original", status: "resumed", created_at: window.created_at, finished_at: "2026-12-10T10:05:00Z" },
+    { id: "continued", status: "completed", created_at: "2026-12-10T10:06:00Z", finished_at: window.finished_at },
+  ]
+  const bounds = graphRunWindow({ turns, run_id: "original" })
+  assert.deepEqual(bounds, window)
+  const work = turns.map(({ id }, index) => ({ turnId: id, data: { ...progress, subagents: [], tools: [{
+    ...progress.tools![0], source_turn_id: "original", source_step_ordinal: 2 + index,
+  }] } }))
+  const timeline = buildRunTimeline({ steps, work, turnId: "original", window: bounds, open: false })
+  assert.deepEqual(timeline.visits.flatMap(row => row.operations.map(op => [row.ordinal, op.turnId, op.id])),
+    [[2, "original", "visit_2"], [3, "continued", "visit_2"]])
+  assert.equal(timeline.durationMs, 600_000)
+  assert.deepEqual(graphRunWindow({ turns: turns.slice(1), run_id: "original" }), { created_at: null, finished_at: null })
 })
 
 test("repeated visits are linked by ordinal and counted per node", () => {
@@ -154,9 +186,7 @@ test("an active run has no finish and a pending visit never claims one", () => {
   assert.equal(timeline.open, true)
   assert.equal(timeline.visits[0].observedAt, Date.parse("2026-12-10T10:01:00.000Z"))
   assert.equal(timeline.domainEnd, Date.parse("2026-12-10T10:01:00.000Z"))
-  assert.deepEqual(runWindowTiming({ created_at: window.created_at, finished_at: null }, true), {
-    startedAt: "2026-12-10T10:00:00.000Z", finishedAt: null, durationMs: null,
-  })
+  assert.equal(timeline.admittedAt, Date.parse(window.created_at))
 })
 
 test("invalid timestamps stay unknown instead of inventing bounds", () => {
@@ -169,7 +199,5 @@ test("invalid timestamps stay unknown instead of inventing bounds", () => {
   assert.equal(timeline.domainStart, null)
   assert.equal(timeline.domainEnd, null)
   assert.equal(timeline.visits[0].start, null)
-  assert.deepEqual(runWindowTiming({ created_at: "not-a-date", finished_at: "also-not-a-date" }, false), {
-    startedAt: null, finishedAt: null, durationMs: null,
-  })
+  assert.equal(timeline.durationMs, null)
 })

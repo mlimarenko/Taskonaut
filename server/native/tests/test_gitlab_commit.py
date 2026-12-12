@@ -7,11 +7,11 @@ import json
 import secrets
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from app.connector_errors import ConnectorError
-from app.gitlab import CreateCommit, GitLab, GitLabRunProvenance
+from app.gitlab import PREPARE_COMMIT_OPERATION, CreateCommit, GitLab, GitLabRunProvenance, prepare_commit
 from pydantic import ValidationError
 
 from taskonaut.contracts import Grant, RunScope
@@ -193,6 +193,36 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(caught.exception.dispatched, False)
         self.assertFalse(any(method == "POST" for method, _ in self.calls))
 
+    async def test_merge_request_read_can_require_an_isolated_repair_branch(self):
+        async def credentials(_):
+            return {"base_url": "https://git.example.test", "account_scope": "full", "token": "fixture-token"}
+
+        adapter = GitLab(SimpleNamespace(credentials=credentials))
+        for branch, require, allowed in (
+            ("fix/example", False, True),
+            ("fix/example", True, False),
+            ("taskonaut/example", True, True),
+            ("taskonaut/", True, False),
+            (None, True, False),
+        ):
+            with self.subTest(branch=branch, require=require):
+                args = {"project_id": "7", "iid": 8}
+                if require:
+                    args["require_repair_branch"] = True
+                body = {"id": 80, "iid": 8, "project_id": 7, "title": "Draft: example", "description": None,
+                        "updated_at": "2026-07-01T00:00:00Z", "source_branch": branch}
+                with patch.object(adapter, "request", AsyncMock(return_value=(body, None))) as request:
+                    if allowed:
+                        result = await adapter_call(adapter, "gitlab_merge_request", args)
+                        self.assertEqual(result["source_branch"], branch)
+                        self.assertIn("before_image", result)
+                    else:
+                        with self.assertRaises(ConnectorError) as error:
+                            await adapter_call(adapter, "gitlab_merge_request", args)
+                        self.assertEqual(error.exception.code, "invalid_repair_branch")
+                    self.assertEqual(request.await_count, 1)
+                    self.assertEqual(request.await_args.args[:2], ("GET", "/projects/7/merge_requests/8"))
+
     async def test_update_and_delete_use_exact_file_before_images(self):
         for action in [
             {"action": "update", "file_path": "deploy/service.yaml", "content": "replicas: 2\n", "last_commit_id": BASE},
@@ -219,9 +249,17 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
             "docs/ru.md": ("До\nold\nПосле\n", "До\nnew\nПосле\n"),
         }
         edits = [self.exact_edit(path) for path in files]
+        message = "docs(TSK-1114): Reuse the reviewed changes"
+        bundle = self.prepared_bundle(edits, message=message)
+        prepared = prepare_commit(self.prepare_args(bundle))
+        self.assertEqual(prepared, {
+            "actions": edits, "commit_message": message,
+            "title": bundle["title"], "description": bundle["description"],
+        })
         for mode in ("", "lost_ack"):
             with self.subTest(mode=mode):
-                result = await self.exercise(actions=edits, files=files, mode=mode)
+                result = await self.exercise(actions=prepared["actions"], message=prepared["commit_message"],
+                                             files=files, mode=mode)
                 self.assertEqual(result["id"], COMMIT)
                 self.assertEqual(self.created["start_sha"], BASE)
                 self.assertEqual(self.created["actions"], [
@@ -229,6 +267,80 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
                     for path, (_, after) in files.items()
                 ])
                 self.assertEqual(sum(method == "POST" for method, _ in self.calls), 1)
+
+    @staticmethod
+    def prepared_bundle(actions, *, message="fix(TSK-1114): Reuse the patch"):
+        return {
+            "project_id": 7, "start_sha": BASE, "actions": actions,
+            "commit_message": message, "title": message, "description": "Задача: TSK-1114",
+        }
+
+    @staticmethod
+    def prepare_args(bundle):
+        return {
+            "project_id": 7, "start_sha": BASE, "issue_key": "TSK-1114",
+            "prepared_patch": json.dumps(bundle, ensure_ascii=False), "open_merge_requests": [],
+        }
+
+    def test_invalid_prepared_patch_never_dispatches_or_echoes_input(self):
+        edit = self.exact_edit("docs/en.md")
+        bundle = self.prepared_bundle([edit])
+        args = self.prepare_args(bundle)
+        cases = {
+            "missing": {key: value for key, value in args.items() if key != "prepared_patch"},
+            "blank": {**args, "prepared_patch": " "},
+            "malformed": {**args, "prepared_patch": '"private-fixture'},
+            "duplicate_field": {**args, "prepared_patch": args["prepared_patch"][:-1] + ', "title": "TSK-1114"}'},
+            "duplicate_path": self.prepare_args({**bundle, "actions": [edit, edit]}),
+            "no_description": self.prepare_args({key: value for key, value in bundle.items() if key != "description"}),
+            "no_before_image": self.prepare_args({**bundle, "actions": [
+                {key: value for key, value in edit.items() if key != "last_commit_id"}
+            ]}),
+            "unchanged_anchor": self.prepare_args({**bundle, "actions": [
+                {**edit, "replace_exact": {"anchor": "same", "replacement": "same"}}
+            ]}),
+            "full_text": self.prepare_args({**bundle, "actions": [
+                {"action": "update", "file_path": "docs/en.md", "last_commit_id": BASE, "content": "new"}
+            ]}),
+            "branch": self.prepare_args({**bundle, "branch": "taskonaut/unrelated"}),
+            "project": self.prepare_args({**bundle, "project_id": 8}),
+            "base": self.prepare_args({**bundle, "start_sha": "c" * 40}),
+            "issue": self.prepare_args({**bundle, "title": "fix(TSK-11140): Wrong issue"}),
+            "mixed_commit_issues": self.prepare_args({
+                **bundle, "commit_message": "fix(TSK-999): Different task (TSK-1114)",
+            }),
+            "mixed_title_issues": self.prepare_args({
+                **bundle, "title": "fix(TSK-999): Different task (TSK-1114)",
+            }),
+            "utf8_bound": self.prepare_args({**bundle, "description": "\u044f" * 34000}),
+        }
+        for label, inputs in cases.items():
+            with self.subTest(label=label), self.assertRaises(ConnectorError) as caught:
+                prepare_commit(inputs)
+            self.assertEqual(caught.exception.code, "invalid_prepared_patch")
+            self.assertIs(caught.exception.dispatched, False)
+            self.assertEqual(str(caught.exception), "The prepared GitLab patch is invalid.")
+
+    def test_prepared_patch_refuses_the_same_issue_in_a_verified_open_merge_request(self):
+        args = self.prepare_args(self.prepared_bundle([self.exact_edit("docs/en.md")]))
+        opened = {"project_id": 7, "state": "opened", "title": "Another change",
+                  "description": None, "source_branch": "feat/tsk-11140-other"}
+        unrelated = prepare_commit({**args, "open_merge_requests": [opened]})
+        self.assertEqual(len(unrelated["actions"]), 1)
+        for matched in ({"source_branch": "feat/tsk-1114-delivery"}, {"title": "fix(TSK-1114): Existing"},
+                        {"description": "Задача: TSK-1114"}):
+            with self.subTest(field=next(iter(matched))), self.assertRaises(ConnectorError) as caught:
+                prepare_commit({**args, "open_merge_requests": [{**opened, **matched}]})
+            self.assertEqual(caught.exception.code, "existing_issue_merge_request")
+            self.assertIs(caught.exception.dispatched, False)
+
+    async def test_prepare_commit_refuses_legacy_adapter_dispatch_without_credentials(self):
+        credentials = AsyncMock(side_effect=AssertionError("Credential access"))
+        adapter = GitLab(SimpleNamespace(credentials=credentials))
+        with self.assertRaisesRegex(ConnectorError, "deterministic host visit") as caught:
+            await adapter_call(adapter, PREPARE_COMMIT_OPERATION, {})
+        self.assertIs(caught.exception.dispatched, False)
+        credentials.assert_not_awaited()
 
     async def test_refuses_entire_commit_if_one_exact_file_is_ambiguous_or_unusable(self):
         for unavailable in ("different", "oldold", "old\x00", None):

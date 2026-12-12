@@ -5,6 +5,7 @@ top level. The read stays a narrow metadata projection of the requested job, and
 the synthetic model fixture proves a final answer can use that saved source.
 """
 
+import hashlib
 import json
 import unittest
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from unittest.mock import patch
 import httpx
 import test_gitlab_account_authority
 from app.connector_errors import ConnectorError
+from app.gitlab import source_capture
 from native.tests.connection_instances import catalog_grants
 from pydantic import ValidationError
 from pydantic_ai import Agent
@@ -35,6 +37,10 @@ SHA = "a" * 40
 JOB = 275157
 PROJECT = 2
 LINK = "https://git.example.test/installation/group/project/-/jobs/275157"
+PROMOTION_PATH = ".ci/promotions/server.json"
+REPOSITORY = "registry.example.test:4567/group/project/server"
+RELEASE = REPOSITORY + ":1.2.3-rc.9"
+DIGEST = "sha256:" + "b" * 64
 
 
 class GitLabJobReadTests(unittest.IsolatedAsyncioTestCase):
@@ -43,6 +49,9 @@ class GitLabJobReadTests(unittest.IsolatedAsyncioTestCase):
         self.database.settings.artifact_bucket = ""
         self.client_patch.stop()
         self.job_mode = "valid"
+        self.promotion = json.dumps({
+            "repository": REPOSITORY, "digest": DIGEST, "release_ref": RELEASE, "promoted_tags": "1.2.3-rc.9",
+        }).encode()
 
         def respond(request):
             self.calls.append((request.method, request.url.path, dict(request.url.params)))
@@ -101,7 +110,13 @@ class GitLabJobReadTests(unittest.IsolatedAsyncioTestCase):
                 elif self.job_mode == "credential_in_message":
                     job["project"] = {"ci_job_token_scope_enabled": False}
                     job["commit"]["message"] = f"ref {self.credential} for review"
+                elif self.job_mode in ("promotion", "promotion_failed", "promotion_tag"):
+                    job.update(name="rc:promote", tag=self.job_mode == "promotion_tag")
+                    if self.job_mode == "promotion_failed":
+                        job["status"] = "failed"
                 return httpx.Response(200, json=job)
+            if path == f"/projects/{PROJECT}/jobs/{JOB}/artifacts/{PROMOTION_PATH}" and request.method == "GET":
+                return httpx.Response(200, content=self.promotion)
             raise AssertionError(f"Unexpected synthetic GitLab request: {request.method} {path}")
 
         transport = httpx.MockTransport(respond)
@@ -131,6 +146,67 @@ class GitLabJobReadTests(unittest.IsolatedAsyncioTestCase):
             ("GET", f"/installation/api/v4/projects/{PROJECT}/jobs/{JOB}", {}),
         ])
         self.assertFalse(any(call[1].endswith("/trace") for call in self.calls))
+
+    def promotion_args(self, **overrides):
+        return {
+            "project_id": str(PROJECT), "job_id": JOB, "job_name": "rc:promote",
+            "pipeline_id": 9, "sha": SHA, "ref": "main", "artifact_key": "server",
+            "release_ref": RELEASE, **overrides,
+        }
+
+    async def test_promotion_reads_exact_job_and_only_its_bounded_receipt(self):
+        self.job_mode = "promotion"
+        result = await self.service.connectors.gitlab.call(
+            "gitlab_promotion_receipt", self.promotion_args(), instance_id=self.gitlab)
+        self.assertEqual(self.job_calls(), [
+            ("GET", f"/installation/api/v4/projects/{PROJECT}/jobs/{JOB}", {}),
+            ("GET", f"/installation/api/v4/projects/{PROJECT}/jobs/{JOB}/artifacts/{PROMOTION_PATH}", {}),
+        ])
+        self.assertEqual((result["sha"], result["pipeline_id"], result["status"]), (SHA, 9, "success"))
+        self.assertEqual(result["promotion"], {
+            "artifact_path": PROMOTION_PATH,
+            "artifact_sha256": hashlib.sha256(self.promotion).hexdigest(),
+            "repository": REPOSITORY, "release_ref": RELEASE, "digest": DIGEST,
+        })
+        _, metadata = source_capture("gitlab_promotion_receipt", result)
+        self.assertEqual(metadata["source_revision"], SHA)
+        self.assertEqual(metadata["source_coordinates"], {
+            "artifact_path": PROMOTION_PATH, "artifact_sha256": hashlib.sha256(self.promotion).hexdigest(),
+        })
+
+    async def test_promotion_does_not_read_an_artifact_after_a_subject_mismatch(self):
+        self.job_mode = "promotion"
+        for change in ({"sha": "c" * 40}, {"pipeline_id": 8}, {"ref": "other"}, {"job_name": "another:promote"}):
+            with self.subTest(change=change), self.assertRaises(ConnectorError):
+                await self.service.connectors.gitlab.call(
+                    "gitlab_promotion_receipt", self.promotion_args(**change), instance_id=self.gitlab)
+        for mode in ("promotion_failed", "promotion_tag"):
+            self.job_mode = mode
+            with self.subTest(mode=mode), self.assertRaises(ConnectorError):
+                await self.service.connectors.gitlab.call(
+                    "gitlab_promotion_receipt", self.promotion_args(), instance_id=self.gitlab)
+        self.assertEqual(self.job_calls(), [("GET", f"/installation/api/v4/projects/{PROJECT}/jobs/{JOB}", {})] * 6)
+
+    async def test_promotion_refuses_ambiguous_mismatched_and_oversized_receipts(self):
+        self.job_mode = "promotion"
+        original = self.promotion
+        receipt = json.loads(original)
+        for body in (original[:-1] + f', "digest": "{DIGEST}"}}'.encode(),
+                     json.dumps(receipt | {"release_ref": REPOSITORY + ":latest"}).encode(),
+                     json.dumps(receipt | {"repository": "registry.example.test/other/server"}).encode(),
+                     json.dumps(receipt | {"promoted_tags": "1.2.3-rc.9 latest"}).encode(),
+                     original + b" " * 16385):
+            with self.subTest(bytes=len(body)), self.assertRaises(ConnectorError):
+                self.promotion = body
+                await self.service.connectors.gitlab.call(
+                    "gitlab_promotion_receipt", self.promotion_args(), instance_id=self.gitlab)
+
+    async def test_promotion_does_not_accept_an_arbitrary_artifact_path(self):
+        for change in ({"artifact_key": "../server"}, {"artifact_path": ".ci/promotions/server.json"}):
+            with self.subTest(change=change), self.assertRaises(ValidationError):
+                await self.service.connectors.gitlab.call(
+                    "gitlab_promotion_receipt", self.promotion_args(**change), instance_id=self.gitlab)
+        self.assertEqual(self.job_calls(), [])
 
     async def test_invalid_job_records_are_refused_before_the_result(self):
         for mode in ("wrong_job", "wrong_project", "string_project", "missing_pipeline",

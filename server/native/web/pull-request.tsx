@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
-import Markdown from "react-markdown"
+import Markdown, { type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import { ArrowLeft, ChevronRight, ExternalLink, GitMerge, GitPullRequest, RefreshCw } from "lucide-react"
-import { Button, Tabs, TabsList, TabsTrigger, TabsContent } from "@piping-space/ui"
+import { Button, Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui"
 import { Badge } from "@/components/ui/badge"
-import { Alert, AlertDescription } from "@/components/ui/alert"
+import { Card } from "@/components/ui/card"
+import { Notice } from "@/components/ui/alert"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { ApiError } from "./api"
+import { CodeBlock, DiffView } from "./code-block"
 import { closeLayerOnEscape } from "./disclosure"
 import { useI18n, t, formatDate, formatNumber, localizedError } from "./i18n"
 import {
@@ -24,13 +26,6 @@ type Sections = {
 type Tab = "description" | keyof Sections
 const tabIds: Tab[] = ["files", "description", "discussion", "commits", "checks"]
 type Props = { sessionId: string; url: string; onBack: () => void; onUpdated?: (summary: PRSummary) => void }
-
-function Notice({ children, error = false, role }: { children: ReactNode; error?: boolean; role?: "status" }) {
-  return <Alert className={`pr-notice${error ? " pr-error" : ""}`} variant={error ? "destructive" : "default"}
-    role={error ? "alert" : role ?? "note"}>
-    <AlertDescription>{children}</AlertDescription>
-  </Alert>
-}
 
 export function PullRequestPanel(props: Props) {
   // Route changes destroy the previous request state before the next paint.
@@ -51,13 +46,17 @@ function External({ url, children }: { url?: string | null; children: ReactNode 
   const href = safeLink(url)
   return href ? <a href={href} target="_blank" rel="noreferrer noopener">{children}<ExternalLink size={13} aria-label={t("workspace.opensNewTab")} /></a> : <span>{children}</span>
 }
+const reviewComponents: Components = {
+  pre: CodeBlock,
+  a: ({ href, children }) => <External key={href} url={href}>{children}</External>,
+  // No tracking images or remote embeds from PR Markdown.
+  img: function ReviewImage({ alt }) {
+    const { t } = useI18n()
+    return <span className="pr-muted">{t("workspace.markdownImage", { alt: alt || t("workspace.viewOnGithub") })}</span>
+  },
+}
 function Prose({ children }: { children: string }) {
-  const { t } = useI18n()
-  return <div className="pr-prose"><Markdown remarkPlugins={[remarkGfm]} components={{
-    a: ({ href, children }) => <External url={href}>{children}</External>,
-    // No tracking images or remote embeds from PR Markdown.
-    img: ({ alt }) => <span className="pr-muted">{t("workspace.markdownImage", { alt: alt || t("workspace.viewOnGithub") })}</span>,
-  }}>{children}</Markdown></div>
+  return <div className="pr-prose"><Markdown remarkPlugins={[remarkGfm]} components={reviewComponents}>{children}</Markdown></div>
 }
 function date(value?: string) {
   if (!value) return ""
@@ -82,7 +81,7 @@ function closeReviewDisclosure(event: KeyboardEvent<HTMLDivElement>) {
   const trigger = event.currentTarget.querySelector<HTMLButtonElement>('[data-slot="collapsible-trigger"][aria-expanded="true"]')
   if (trigger) closeLayerOnEscape(event, () => {
     trigger.click()
-    trigger.focus({ preventScroll: true })
+    trigger.focus()
   })
 }
 function Panel({ sessionId, url, onBack, onUpdated }: Props) {
@@ -192,7 +191,7 @@ function Panel({ sessionId, url, onBack, onUpdated }: Props) {
       </Collapsible>}
     </header>
     {loading && <Notice role="status">{t("workspace.loadingPullRequest")}</Notice>}
-    {Boolean(error || detail?.error) && <Notice error><p>{error ? localizedError(error) : detail?.error}</p><Button variant="outline" size="sm" disabled={loading} onClick={refresh}>{t("workspace.retry")}</Button></Notice>}
+    {Boolean(error || detail?.error) && <Notice error returnFocus={heading}>{error ? localizedError(error) : detail?.error}<Button variant="outline" size="sm" disabled={loading} onClick={refresh}>{t("workspace.retry")}</Button></Notice>}
     {detail?.accessible && !loading && <Tabs value={tab} onValueChange={value => { if (tabIds.some(id => id === value)) setTab(value as Tab) }}>
       <TabsList className="pr-tabs" aria-label={t("workspace.prSections")}>
         {tabs.map(item => <TabsTrigger key={item.id} value={item.id}>{item.label}</TabsTrigger>)}
@@ -204,7 +203,7 @@ function Panel({ sessionId, url, onBack, onUpdated }: Props) {
           {detail.description_limited && <Notice>{t("workspace.prDescriptionShort")}</Notice>}
         </> : <>
           {tab === item.id && sectionLoading && !active && <p role="status">{t("workspace.prLoadingSection", { section: item.label })}</p>}
-          {tab === item.id && Boolean(sectionError) && <Notice error>{localizedError(sectionError)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>}
+          {tab === item.id && Boolean(sectionError) && <Notice error returnFocus={heading}>{localizedError(sectionError)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>}
           {sections[item.id]?.error && <Notice error>{sections[item.id]?.error}</Notice>}
           {sections[item.id]?.limited && <Notice>{t("workspace.prLimited")}</Notice>}
           {item.id === "files" && sections.files && <Changes section={sections.files} expansion={expansion} />}
@@ -227,7 +226,7 @@ function Changes({ section, expansion }: { section: Sections["files"]; expansion
   const { t } = useI18n()
   return <div className="pr-files">
     {!section.items.length && !section.error && <p className="pr-muted">{t("workspace.prNoFiles")}</p>}
-     {section.items.map(file => <Collapsible className="pr-file" key={file.filename} onKeyDown={closeReviewDisclosure}
+    {section.items.map(file => <Card asChild key={file.filename}><Collapsible className="pr-file" onKeyDown={closeReviewDisclosure}
       open={expansion.values[`file:${file.filename}`] ?? section.items.length <= 3}
       onOpenChange={open => expansion.update(`file:${file.filename}`, open)}>
       <CollapsibleTrigger className="pr-file-trigger"><span className="pr-filename"><ChevronRight className="pr-chevron" aria-hidden="true" />{file.filename}{file.previous_filename && <small>{t("workspace.prRenamedFrom", { name: file.previous_filename })}</small>}</span>
@@ -235,11 +234,9 @@ function Changes({ section, expansion }: { section: Sections["files"]; expansion
       </CollapsibleTrigger>
       <CollapsibleContent className="pr-file-content">
       {file.patch_status !== "available" && <Notice>{file.patch_status === "partial" ? t("workspace.prPartialPatch") : t("workspace.prPatchUnavailable")} {t("workspace.prFullChange")}</Notice>}
-      {file.patch && <pre className="pr-diff" tabIndex={0} aria-label={t("workspace.prDiffFor", { name: file.filename })}><code>{file.patch.split("\n").map((line, index) =>
-        <span key={index} className={line.startsWith("@@") ? "pr-hunk" : line.startsWith("+") ? "pr-diff-added" : line.startsWith("-") ? "pr-diff-removed" : ""}>{line}{"\n"}</span>,
-      )}</code></pre>}
+      {file.patch && <DiffView text={file.patch} label={t("workspace.prDiffFor", { name: file.filename })} />}
       </CollapsibleContent>
-    </Collapsible>)}
+    </Collapsible></Card>)}
     {section.notice && <p className="pr-muted pr-section-note">{section.notice}</p>}
   </div>
 }

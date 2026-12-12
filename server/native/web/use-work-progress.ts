@@ -22,7 +22,7 @@ export function useWorkProgress(
       return { scope, entries: { ...entries, [turnId]: { ...entries[turnId], ...value } } }
     })
   }, [scope])
-  const load = useCallback((turn: Turn, signal?: AbortSignal): Promise<void> => {
+  const load = useCallback((turn: Pick<Turn, "id" | "status">, signal?: AbortSignal): Promise<void> => {
     const key = `${scope}:${turn.id}:${turn.status}`
     const existing = requests.current.get(key)
     if (existing) return existing.promise
@@ -72,3 +72,5 @@ export function useWorkProgress(
   }, [activeId, visible, load])
   return { entries: state.scope === scope ? state.entries : {}, load }
 }
+
+export type WorkProgress = ReturnType<typeof useWorkProgress>

@@ -7,6 +7,7 @@ export type LaneKey = "task" | "run" | "turn" | "step" | "acceptance" | "deliver
 
 export type TaskState = "none" | GoalView["status"]
 export type TurnState = "none" | "queued" | "starting" | "running" | "saving" | "waiting" | "stopping"
+  | "steering" | "signal_sent" | "accepted"
   | "completed" | "failed" | "stopped" | "interrupted" | "included" | "unknown"
 export type RunState = "idle" | "active" | Exclude<TurnState, "none">
 export type StepState = "none" | PlanStep["status"]
@@ -45,7 +46,7 @@ export type AdvertisedAction =
 export type PlanStepView = Pick<PlanStep, "id" | "status"> & Partial<Pick<PlanStep, "content" | "active_form">>
 
 export type WorkStatusInput = {
-  session: Pick<SessionDetail["session"], "status" | "active_turn">
+  session: Pick<SessionDetail["session"], "status" | "active_turn"> & Partial<Pick<SessionDetail["session"], "archived">>
   turns: readonly { id: string; status: string; created_at: string }[]
   goal?: Pick<GoalView, "status" | "acceptance" | "reason"> | null
   pending?: Pick<PendingRequests, "questions" | "approvals" | "calls"> | null
@@ -57,6 +58,8 @@ export type WorkStatus = {
   lanes: WorkLane[]
   reasons: FailureReason[]
   actions: AdvertisedAction[]
+  awaitingEffect: boolean
+  unresolvedEffects: NonNullable<WorkStatusInput["effects"]>
   /** The latest turn finished but nothing proves the task was accepted. */
   completedTurnNotAccepted: boolean
   /** A stop was requested and recorded; say so instead of implying silence. */
@@ -65,7 +68,8 @@ export type WorkStatus = {
 
 const turnStates: Record<string, TurnState> = {
   queued: "queued", starting: "starting", running: "running", saving: "saving", waiting: "waiting",
-  stopping: "stopping", completed: "completed", failed: "failed", stopped: "stopped",
+  stopping: "stopping", steering: "steering", signal_sent: "signal_sent", accepted: "accepted",
+  completed: "completed", failed: "failed", stopped: "stopped",
   interrupted: "interrupted", included: "included",
 }
 
@@ -181,8 +185,15 @@ export function advertisedActions(input: WorkStatusInput): AdvertisedAction[] {
   if (input.session.active_turn || input.goal?.status === "active") actions.push({ kind: "cancel_run" })
   if (input.goal?.status === "paused") actions.push({ kind: "resume_task" })
   if (input.goal?.status === "budget_limited") actions.push({ kind: "adjust_budget" })
-  for (const effect of input.effects ?? []) {
-    actions.push({ kind: "reconcile_effect", effectId: effect.id, tool: effect.tool_name })
+  if (!input.session.active_turn && !input.session.archived && input.effects?.length) {
+    const turns = new Map(input.turns.map(turn => [turn.id, turn]))
+    const latest = latestTurn(input.turns.filter(turn => turn.status !== "included"))
+    for (const effect of input.effects) {
+      const turn = turns.get(effect.turn_id)
+      if (turn && !["completed", "failed", "stopped"].includes(turn.status)) continue
+      if (turn && latest && Date.parse(latest.created_at) > Date.parse(turn.created_at)) continue
+      actions.push({ kind: "reconcile_effect", effectId: effect.id, tool: effect.tool_name })
+    }
   }
   return actions
 }
@@ -195,7 +206,10 @@ export function workStatus(input: WorkStatusInput): WorkStatus {
   const budget = goalReason(input.goal?.reason)
   if (input.goal?.status === "budget_limited" || budget === "budget_denial") reasons.push("budget_denial")
   if (input.goal?.status === "blocked" && budget && budget !== "budget_denial") reasons.push(budget)
-  if (input.effects?.length && !reasons.includes("unknown_effect")) reasons.push("unknown_effect")
+  // The pending list also contains calls still in flight on the active turn.
+  const effects = input.effects ?? []
+  const unresolvedEffects = effects.filter(effect => effect.turn_id !== input.session.active_turn)
+  if (unresolvedEffects.length && !reasons.includes("unknown_effect")) reasons.push("unknown_effect")
   return {
     lanes: [
       { key: "task", state: input.goal?.status ?? "none" },
@@ -207,8 +221,10 @@ export function workStatus(input: WorkStatusInput): WorkStatus {
     ],
     reasons,
     actions: advertisedActions(input),
+    awaitingEffect: effects.length !== unresolvedEffects.length,
+    unresolvedEffects,
     completedTurnNotAccepted: turn === "completed" && acceptance !== "accepted",
-    stopAcknowledged: turn === "stopped",
+    stopAcknowledged: !input.session.active_turn && turn === "stopped",
   }
 }
 
@@ -226,6 +242,7 @@ export function laneLabelKey(lane: WorkLane): LaneLabelKey {
 export function laneTone(lane: WorkLane): LaneTone {
   switch (lane.state) {
     case "running": case "starting": case "saving": case "stopping": case "active": return "active"
+    case "steering": case "signal_sent": case "accepted": return "active"
     case "queued": return "waiting"
     case "waiting": return "waiting"
     case "stopped": case "interrupted": case "cancelled": return "idle"

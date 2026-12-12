@@ -1,16 +1,19 @@
 # Taskonaut UI components
 
-The React application lives in `native/web`. The pinned `@piping-space/ui`
-release owns buttons, dialogs, popovers, inputs, textareas, tables and the
-responsive action group and dropdown menus; chat, sessions, the composer, the session title,
-Settings, analytics and the graph editor import that one release. Its native
-Checkbox is used across the product.
-`frontend/components/ui` keeps the remaining local primitives: Select, Label,
-Alert, Badge, Card, Collapsible, Switch and Tooltip.
-Remove a local primitive only when its last consumer has moved.
-`frontend/theme.css` maps the package's `--pui-*` variables
-to Taskonaut's semantic palette and owns typography and fonts; surface CSS keeps
-only layout-specific sizing instead of restyling a primitive's behaviour.
+The React application lives in `native/web`. The product owns its UI source in
+`frontend/components/ui`: buttons, dialogs, popovers, dropdown menus, inputs,
+textareas, checkboxes, tables, tabs, the action group and the data table are
+local shadcn/ui components on Radix. Chat, sessions, the composer, the session
+title, Settings, analytics and the graph editor import them from
+`@/components/ui`. There is no shared UI package, private registry or network
+generation in the build. `server/components.json` pins the `radix-nova` profile,
+`neutral` CSS variables and the optional `@reui` registry for new components.
+`frontend/components/ui` also keeps the local primitives that predate the
+migration: Select (Radix), Label, Alert, Badge, Card, Collapsible, Switch and
+Tooltip. Remove a local primitive only when its last consumer has moved.
+`frontend/theme.css` owns the semantic palette, component tokens and typography;
+surface CSS keeps only layout-specific sizing instead of restyling a primitive's
+behaviour.
 
 Taskonaut uses IronRAG's compact blue and neutral palette and Botron's corner
 scale. Action buttons and fields share the 8px control radius; list rows use
@@ -105,9 +108,11 @@ readable plain text, and long lines scroll within a focusable region. PR diffs a
 provider-limit guidance, with repository, author and commit metadata available
 through a keyboard-accessible Review details disclosure.
 
-The shared package is served by the public Design System registry configured in
-`server/.npmrc`; installing frontend dependencies needs no access token. Follow
-the [installation and build commands](verification.md) from the repository root.
+Installing frontend dependencies needs no registry token or private package.
+Follow the [installation and build commands](verification.md) from the
+repository root. New primitives come from shadcn/ui or ReUI through the local
+`components.json` profile and stay in `frontend/components/ui`; do not add a
+second primitive set or generate components during a build.
 
 Generated `native/src/taskonaut/static` assets are ignored by Git. Docker and package
 builds create them from source; wheels and source distributions carry the build

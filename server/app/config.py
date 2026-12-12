@@ -258,6 +258,25 @@ class Settings(BaseSettings):
     litellm_api_base: str = ""
     litellm_api_key: str = ""
     litellm_spend_recovery_enabled: bool = True
+    litellm_spend_recovery_base: str = ""
+
+    @field_validator("litellm_spend_recovery_base")
+    @classmethod
+    def validate_spend_recovery_base(cls, value: str) -> str:
+        if not value:
+            return ""
+        if (len(value) > 2048 or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)
+                or any(char in value for char in ("?", "#", "\\", "%"))):
+            raise ValueError("Spend recovery requires an explicit origin without credentials, path, query or fragment.")
+        parsed = urlsplit(value)
+        host, port = parsed.hostname, parsed.port
+        if (not host or parsed.username is not None or parsed.password is not None
+                or parsed.path not in ("", "/") or port == 0
+                or (parsed.scheme != "https"
+                    and not (parsed.scheme == "http" and host.endswith((".svc", ".svc.cluster.local"))))):
+            raise ValueError("Spend recovery requires an HTTPS origin or an HTTP Kubernetes service origin.")
+        return value.rstrip("/")
+
     model_context_limits: dict[str, ModelContextLimits] = Field(default_factory=dict)
     session_titles_enabled: bool = True
     session_title_model: str = Field(default="openai/gpt-4.1-nano", min_length=1, max_length=200)

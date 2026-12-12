@@ -13,6 +13,7 @@ from uuid import NAMESPACE_URL, uuid5
 import httpx
 import test_gitlab_account_authority as fixtures
 from app.connection_authority import authority, revoke_connection
+from app.connector_errors import ConnectorError
 from connection_instances import catalog_grants, connect, seed_instance
 from fastapi import HTTPException
 from pydantic import TypeAdapter
@@ -53,7 +54,7 @@ class DeterministicCaptureActionTests(fixtures.AccountAuthorityTests):
 
         connect(self.store, self.service.security, instance_id, credentials, label)
 
-    async def prepare(self, *, product=False, with_gitlab=False):
+    async def prepare(self, *, product=False, with_gitlab=False, failure=None):
         """Dispatch one deterministic SonarQube read and retain its capture."""
         self.sonar_instance = self.service.connectors.create_instance("sonarqube", "SonarQube")["instance_id"]
         self.save_instance(
@@ -92,13 +93,13 @@ class DeterministicCaptureActionTests(fixtures.AccountAuthorityTests):
             id="verify", label="Read SonarQube", operation="sonarqube_project_status",
             grant_id=grant.id,
             inputs={"project_key": LiteralBinding(value="taskonaut")},
-            outputs=("project", "source"), outcomes=("success",),
+            outputs=("project", "source"), outcomes=("success", "read_refused"), error_outcome="read_refused",
         )
         definition = AgentGraphDefinition(
             id="sonar-read", name="SonarQube read", entry_node_id="verify",
             nodes=(node,),
-            edges=(AgentEdge(id="end", source_node_id="verify", on_outcome="success",
-                             target_node_id=None),),
+            edges=tuple(AgentEdge(id=outcome, source_node_id="verify", on_outcome=outcome, target_node_id=None)
+                        for outcome in node.outcomes),
         )
         graphs = self.database.graphs
         routes = graphs.route_pins(definition)
@@ -132,6 +133,8 @@ class DeterministicCaptureActionTests(fixtures.AccountAuthorityTests):
             self.assertEqual(request.url.path, "/api/measures/component")
             self.assertEqual(request.url.params["component"], "taskonaut")
             self.assertEqual(request.headers["authorization"], f"Bearer {TOKEN}")
+            if failure is not None:
+                raise failure
             return httpx.Response(200, json=component())
 
         with patch(
@@ -141,6 +144,8 @@ class DeterministicCaptureActionTests(fixtures.AccountAuthorityTests):
         ), patch("taskonaut.runtime.current",
                  return_value=SimpleNamespace(product_connections=self.service)):
             output = await graphs.execute_deterministic(scope, "turn")
+        if failure is not None:
+            return output
         self.assertEqual(output.outcome, "success")
 
         async with self.database.sessions() as db:
@@ -174,11 +179,27 @@ class DeterministicCaptureActionTests(fixtures.AccountAuthorityTests):
             capture_id=capture_id, **kwargs,
         )
 
+    async def test_native_read_retains_known_reason_without_the_provider_message(self):
+        private_detail = f"synthetic provider body {TOKEN}"
+        result = await self.prepare(failure=ConnectorError(private_detail, code="source_changed"))
+        self.assertEqual((result.outcome, result.error), ("read_refused", "Operation failed."))
+        self.assertEqual(result.data, {"failure_reason": "source_changed"})
+        self.assertNotIn(private_detail, result.model_dump_json())
+        async with self.database.sessions() as db:
+            captures = await db.scalars(select(Artifact).where(Artifact.name.startswith(SOURCE_CAPTURE_PREFIX)))
+            self.assertEqual(captures.all(), [])
+
+    async def test_native_read_does_not_expose_a_reason_for_another_operation(self):
+        result = await self.prepare(failure=ConnectorError(TOKEN, code="article_lines_unavailable"))
+        self.assertEqual((result.outcome, result.error, result.data), ("read_refused", "Operation failed.", {}))
+        self.assertNotIn(TOKEN, result.model_dump_json())
+
     async def test_deterministic_host_read_is_served_from_its_retained_capture(self):
         await self.prepare()
         result, source_session = await self.action("visit_1", capture_id=self.capture.id)
         self.assertEqual(source_session, "session")
         self.assertEqual(result["status"], "completed")
+        self.assertEqual((result["source_turn_id"], result["source_step_ordinal"]), ("turn", 1))
         self.assertEqual(result["content_scope"], "original_source_capture")
         self.assertEqual(result["source_capture"]["id"], self.capture.id)
         self.assertEqual(result["source_capture"]["operation"], "sonarqube_project_status")

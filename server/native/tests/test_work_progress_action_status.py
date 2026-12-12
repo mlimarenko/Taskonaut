@@ -2,7 +2,7 @@
 
 import asyncio
 import unittest
-from contextlib import nullcontext
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -103,6 +103,12 @@ class SavedHostActionListTests(unittest.IsolatedAsyncioTestCase):
     """A saved deterministic host call enters the existing action list once."""
 
     def runtime(self, references, available):
+        @asynccontextmanager
+        async def sessions():
+            async def execute(_query):
+                return [(RUN, RUN, 1)]
+            yield SimpleNamespace(execute=execute)
+
         async def saved_host_calls(_db, _turn_id):
             return tuple(references)
 
@@ -117,7 +123,7 @@ class SavedHostActionListTests(unittest.IsolatedAsyncioTestCase):
 
         database = SimpleNamespace(
             graphs=SimpleNamespace(saved_host_calls=saved_host_calls),
-            sessions=nullcontext,
+            sessions=sessions,
         )
         return SimpleNamespace(
             database=database,
@@ -157,11 +163,65 @@ class SavedHostActionListTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["id"] for item in view["tools"]], ["current-call", "visit_1"])
         listed = next(item for item in view["tools"] if item["id"] == "visit_1")
         self.assertEqual((listed["status"], listed["name"]), ("completed", "gitlab_grant_repository_file"))
+        self.assertEqual((listed["source_turn_id"], listed["source_step_ordinal"]), (RUN, 1))
 
     async def test_call_without_a_committed_capture_is_not_offered(self):
         references = [SimpleNamespace(action_id="visit_1", name="gitlab_grant_repository_file", grant_id="grant")]
         view = await self.read(self.runtime(references, set()))
         self.assertEqual(view["tools"], [])
+
+    async def test_only_confirmed_own_visit_events_are_linked(self):
+        def event(call_id, run_id, name="read_file"):
+            return StepEvent(run_id=run_id, kind="tool_call_started", step_index=1,
+                             tool_call_id=call_id, tool_name=name, timestamp=T0)
+
+        view = await self.read(self.runtime([], set()), [
+            event("normal", f"{RUN}:visit:1"),
+            event("segmented", f"{RUN}:visit:1:segment:2"),
+            event("missing", f"{RUN}:visit:2"),
+            event("foreign", "other:visit:1"),
+            event("legacy", RUN),
+            event("collision", f"{RUN}:visit:1"),
+            event("collision", f"{RUN}:visit:1:segment:2"),
+            event("name-collision", f"{RUN}:visit:1"),
+            event("name-collision", f"{RUN}:visit:1", "other_tool"),
+        ])
+        items = {item["id"]: item for item in view["tools"]}
+        for call_id in ("normal", "segmented"):
+            self.assertEqual((items[call_id]["source_turn_id"], items[call_id]["source_step_ordinal"]), (RUN, 1))
+        for call_id in ("missing", "foreign", "legacy", "collision", "name-collision"):
+            self.assertEqual((items[call_id]["source_turn_id"], items[call_id]["source_step_ordinal"]), (None, None))
+
+    async def test_event_and_saved_id_collision_is_not_linked(self):
+        references = [SimpleNamespace(action_id="visit_1", name="read_file", grant_id="grant")]
+        event = StepEvent(run_id=f"{RUN}:visit:1", kind="tool_call_started", step_index=1,
+                          tool_call_id="visit_1", tool_name="read_file", timestamp=T0)
+        view = await self.read(self.runtime(references, {"visit_1"}), [event])
+        self.assertEqual(len(view["tools"]), 1)
+        self.assertIsNone(view["tools"][0]["source_turn_id"])
+        self.assertIsNone(view["tools"][0]["source_step_ordinal"])
+
+    async def test_detail_keeps_confirmed_segment_and_payload(self):
+        run_id = f"{RUN}:visit:1:segment:2"
+        event = StepEvent(run_id=run_id, kind="tool_call_completed", step_index=1,
+                          tool_call_id="call", tool_name="read_file", timestamp=T0)
+        runtime = self.runtime([], set())
+        async def latest_snapshot(**_kwargs):
+            return SimpleNamespace(messages=[
+                ModelResponse(parts=[ToolCallPart("read_file", {"path": "example"}, tool_call_id="call")],
+                              run_id=run_id),
+                ModelRequest(parts=[ToolReturnPart("read_file", "result", tool_call_id="call")]),
+            ])
+        runtime.stores.steps.latest_snapshot = latest_snapshot
+        runtime.product_connections = None
+        turn = SimpleNamespace(id=RUN, status="completed", session_id="session", actor_id="actor")
+        with patch.object(WorkProgress, "_events", return_value=[event]), \
+                patch.object(work_progress, "progress_secrets", lambda *_: []):
+            result, session = await WorkProgress(runtime).action(turn, "call", None)
+        from taskonaut.api_views import WorkActionDetail
+        validated = WorkActionDetail.model_validate(result)
+        self.assertEqual((validated.source_turn_id, validated.source_step_ordinal), (RUN, 1))
+        self.assertEqual((session, result["status"], result["output"]), ("session", "completed", "result"))
 
     async def test_busy_saved_source_fence_preserves_ordinary_progress(self):
         references = [SimpleNamespace(action_id="visit_1", name="sonarqube_grant_project_status", grant_id="grant")]

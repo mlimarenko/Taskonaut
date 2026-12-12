@@ -16,6 +16,7 @@ from sqlalchemy import or_, select
 from .contracts import ExecutionContext, RunScope
 from .models import User
 from .product_identity import ProductGrant
+from .product_skill_catalog import skill_search_term
 from .settings_models import SettingSkill
 from .skill_mentions import display_text, marker, mentions
 
@@ -79,14 +80,26 @@ class SkillInvocations:
             } for row in saved)
         return rows
 
-    async def listing(self, user: User, *, shared: bool, offset: int, limit: int) -> dict[str, Any]:
+    async def listing(
+        self, user: User, *, shared: bool, offset: int, limit: int, q: str = "",
+    ) -> dict[str, Any]:
         catalog = self.runtime.product_skill_catalog
         if catalog is not None:
             grant = getattr(user, "product_grant", None)
             if grant is None:
                 raise HTTPException(403, "Refresh your sign-in before selecting a skill.")
-            return await catalog.listing(grant, shared=shared, offset=offset, limit=limit)
+            return await catalog.listing(grant, shared=shared, offset=offset, limit=limit, q=q, order_by_name=True)
+        term = skill_search_term(q, offset, limit)
         rows = await self.native_rows(user.id, shared)
+        if term:
+            rows = [
+                row for row in rows
+                if any(term in row[key].lower() for key in ("name", "reference", "description"))
+            ]
+        rows.sort(key=lambda row: (
+            term not in (row["name"].lower(), row["reference"].lower()),
+            row["name"], row["scope"], row["id"],
+        ))
         return {
             "skills": [{key: row[key] for key in ("id", "name", "description", "scope", "reference", "icon")}
                        for row in rows[offset:offset + limit]],

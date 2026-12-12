@@ -295,7 +295,7 @@ class SubworkflowCoreTests(SubworkflowFixture):
             binding, _ = await self.graphs.binding(db, "root", invocation_id=invocation.id)
             child_scope = replace(scope, graph=binding, authority_id=invocation.authority_id)
             for kind in ("tool", "model"):
-                async def reserve(target, identity):
+                async def reserve(target, identity, kind=kind):
                     result = await self.graphs.reserve(db, target, kind, identity, fingerprint=identity)
                     await db.flush()
                     return result
@@ -991,6 +991,47 @@ class SubworkflowCoreTests(SubworkflowFixture):
                 replace(first.scope, authority_id="f" * 64), output, conversation, objects,
             )
 
+    async def test_nested_completion_records_bound_finish_without_child_payload(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node("child-graph", items=["a"])),
+        )
+        await self.plan(scope)
+        invocation = (await self.invocations())[0]
+        conversation = ConversationTypeAdapter.dump_json(
+            Conversation(conversation_id="child"),
+        ).decode()
+        objects = SimpleNamespace(
+            put=AsyncMock(return_value="ref-child"),
+            get=AsyncMock(return_value=conversation.encode()),
+        )
+        prepared = await self.database.prepare("root", invocation_id=invocation.id)
+        first = await self.graphs.begin(prepared, objects)
+        output = NodeResult(
+            outcome="done", summary="child secret summary", data={"draft": "payload-sentinel"},
+        )
+        self.assertTrue(await self.graphs.complete(first.scope, output, conversation, objects))
+
+        identity = f"graph_visit_finished:root:{first.scope.graph.visit}"
+        async with self.database.sessions() as db:
+            row = await db.scalar(select(Event).where(Event.identity == identity))
+            self.assertIsNotNone(row)
+            raw = self.security.unseal(row.content).decode()
+            binding_content = json.loads(raw)
+            self.assertEqual(
+                (binding_content["run_id"], binding_content["ordinal"]),
+                ("root", first.scope.graph.visit),
+            )
+            self.assertEqual(binding_content["finished_at"], row.created_at)
+            self.assertEqual(set(binding_content), {"run_id", "ordinal", "finished_at"})
+            self.assertNotIn("payload-sentinel", raw)
+            self.assertNotIn(output.summary, raw)
+
+        self.assertTrue(await self.graphs.complete(first.scope, output, conversation, objects))
+        async with self.database.sessions() as db:
+            count = await db.scalar(select(func.count()).select_from(Event).where(Event.identity == identity))
+        self.assertEqual(count, 1)
+
     async def test_unrelated_refusal_is_not_reported_as_budget(self):
         await self.publish(agent_graph("child-graph"))
         scope, _ = await self.new_turn(
@@ -1485,6 +1526,45 @@ class SubworkflowCoreTests(SubworkflowFixture):
             await self.plan(scope)
         self.assertEqual(error.exception.status_code, 403)
         self.assertIn("outside the root authority", error.exception.detail)
+
+    async def test_parallel_children_are_live_only_from_worker_pickup_to_settlement(self):
+        await self.publish(agent_graph("child-graph"))
+        caller = subworkflow_node("child-graph", items=["a", "b"], max_concurrency=2)
+        scope, _ = await self.new_turn("root", root_graph("root", caller))
+        plan = await self.plan(scope)
+        first, second = plan.items
+
+        async def progress(active):
+            async with self.database.sessions() as db:
+                status = await self.graphs.status(db, "root")
+                self.assertEqual((status.visit, status.node_id, status.active_visits), (1, "fan", active))
+                self.assertEqual(next(row.used for row in status.limits if row.name == "visits"), 3)
+                return (await self.graphs.steps(db, "root", after=1)).steps
+
+        queued = await progress((1,))
+        self.assertTrue(all(step.delegated and step.registered_at and not step.started_at for step in queued))
+        objects = SimpleNamespace(put=AsyncMock(return_value="ref"))
+        prepared = await self.database.prepare("root", invocation_id=first.invocation_id)
+        earlier = await self.graphs.begin(prepared, objects)
+        picked_up = await progress((1, first.visit))
+        self.assertIsNotNone(picked_up[0].started_at)
+        self.assertIsNone(picked_up[1].started_at)
+        await self.database.prepare("root", invocation_id=first.invocation_id)
+        prepared = await self.database.prepare("root", invocation_id=second.invocation_id)
+        later = await self.graphs.begin(prepared, objects)
+        both = await progress((1, first.visit, second.visit))
+        self.assertEqual(both[0].started_at, picked_up[0].started_at)
+        self.assertTrue(all(step.started_at >= step.registered_at and step.finished_at is None for step in both))
+        self.assertTrue(await self.graphs.complete(
+            later.scope, NodeResult(outcome="done", summary="B", data={"draft": "B"}),
+            ConversationTypeAdapter.dump_json(Conversation(conversation_id=later.scope.conversation_id)).decode(),
+            objects,
+        ))
+        remaining = await progress((1, first.visit))
+        self.assertIsNotNone(remaining[1].finished_at)
+        await self.graphs.cancel_invocation(earlier.scope)
+        cancelled = await progress((1,))
+        self.assertIsNone(cancelled[0].finished_at)
 
     async def test_invocation_cursor_is_local_and_unique(self):
         await self.publish(agent_graph("child-graph", outputs=("draft",)))

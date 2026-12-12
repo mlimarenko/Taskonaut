@@ -23,10 +23,15 @@ the response path. Parsing still takes CPU time proportional to the response.
 
 ## Recovering a missing cost
 
-With `LITELLM_SPEND_RECOVERY_ENABLED` enabled, the existing background recovery
-worker queries the recorded gateway/key scope for an exact request receipt.
-It accepts only validated, unambiguous charge evidence and never repeats
-inference to recover a cost.
+Set `LITELLM_SPEND_RECOVERY_BASE` to the explicit origin that serves
+`GET /spend/logs/v2`. Configure it on the broker in a distributed installation.
+Use HTTPS, or an HTTP Kubernetes service protected by a private mTLS route.
+With `LITELLM_SPEND_RECOVERY_ENABLED` enabled, the recovery worker uses that
+origin to read an exact receipt with the existing gateway key. An unset
+origin makes no remote receipt lookups. Recovery does not derive its URL from
+`LITELLM_API_BASE`; the generation URL and its recorded gateway/key scope stay
+unchanged. Only validated, unambiguous charge evidence can settle a receipt,
+and recovery never repeats inference.
 
 Receipt lookups denied with HTTP 401 or 403 now retry with exponential backoff
 from one minute to one hour. Requests previously parked with

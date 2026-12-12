@@ -60,7 +60,7 @@ const tailHeight = 60
 const captionAdvance = 7.2
 const captionLineHeight = 16
 const captionPad = 6
-const captionSidePad = 20
+const captionSidePad = 26
 /** Room between two captions that share a region. */
 const captionGap = 6
 /** Room between a caption and the cards around it. */
@@ -227,8 +227,8 @@ export type TopologyRoute = {
   path: string
   /** The stored transition returns to an earlier band, so the arrow is dashed. */
   loop: boolean
-  /** The selected block owns this route and carries the accent. */
-  current: boolean
+  /** Relative to the selected step, independent of the route's position on the canvas. */
+  direction: "incoming" | "outgoing" | "self" | undefined
   caption: TransitionCaption
   /** Room the caption keeps on the canvas, in canvas coordinates. */
   box: { left: number; top: number; right: number; bottom: number }
@@ -411,10 +411,12 @@ function routeDrafts(layout: TopologyLayout, input: TopologyPlanInput): { drafts
     // name their destination; the arrow alone would leave it ambiguous.
     const destination = edge.target === null ? input.endLabel : route.length > 1 ? labels.get(edge.target) ?? edge.target : null
     const caption = transitionCaption(outcomes, destination)
-    const current = edge.source === input.selected
+    const direction: TopologyRoute["direction"] = edge.source === input.selected
+      ? edge.target === edge.source ? "self" : "outgoing"
+      : edge.target === input.selected ? "incoming" : undefined
     const row = rowOf.get(edge.source) ?? 0
     const size = captionSize(caption.text, limit, touch)
-    const head = { key, source: edge.source, outcomes, current, caption, rotate: false, gutter: false, laneIndex: null as number | null }
+    const head = { key, source: edge.source, outcomes, direction, caption, rotate: false, gutter: false, laneIndex: null as number | null }
     const gapTop = from.y + nodeHeight
     const port = from.x + nodeWidth / 2
     if (!to) {

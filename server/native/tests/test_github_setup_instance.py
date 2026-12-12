@@ -216,6 +216,17 @@ class GitHubSetupInstanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(swapped.status_code, 400, swapped.text)
         self.assertFalse([call for call in self.calls if call[1] == "/app-manifests/x"])
 
+    async def test_registration_page_is_self_contained_and_accessible(self):
+        state = await self.registration_state()
+        page = await self.call("GET", "/auth/github/register", params={"state": state})
+        self.assertEqual(page.status_code, 200, page.text)
+        markup = page.text
+        self.assertIn('<html lang="en">', markup)
+        self.assertIn('<meta name="viewport" content="width=device-width, initial-scale=1">', markup)
+        self.assertIn('<style>', markup)
+        self.assertNotIn('/static/style.css', markup)
+        self.assertIn('Continue to GitHub', markup)
+
     async def test_registration_without_pending_owner_is_rejected_before_github(self):
         state = await self.registration_state()
         self.store.execute("DELETE FROM github_registration")

@@ -4,7 +4,7 @@ import type { AgentGraphDefinitionOutput } from "./generated/api"
 import { createGraphNode } from "./agent-graph-fields-model.ts"
 import {
   addNodeOutcome, artifactIdFor, artifactIsUsed, artifactNameTaken, artifactConsumers, artifactOutputWouldViolateCycle,
-  connectArtifactOutput, findGraphCycle, graphCycleViolation, mappedOutcomes, needWouldViolateCycle, outcomeTargets,
+  connectArtifactOutput, connectGraphOutcome, findGraphCycle, graphCycleViolation, mappedOutcomes, needWouldViolateCycle, outcomeTargets,
   outcomeTargetWouldViolateCycle, outcomeTransitionState, readGraphHandoff, removeArtifactOutput, removeNeed,
   removeNodeOutcome, renameNodeOutcome, setGateDeciders, setGateSubject, setOutcomeTargets, unconfiguredNodeOutcomes, upsertNeed,
 } from "./agent-graph-node-wiring-model.ts"
@@ -52,6 +52,13 @@ function serialLoop(): Definition {
     ],
   )
   return { ...loop, id: "loop", name: "Loop" }
+}
+
+function withResultContract(definition: Definition, terminalEdges: string[]): Definition {
+  return {
+    ...definition,
+    result_contract: { version: 1, terminal_edges: terminalEdges, inputs: [], outputs: [], predicate: null, required_artifacts: [], evidence: [] },
+  }
 }
 
 test("one outcome activates several targets by reusing its existing edges", () => {
@@ -279,4 +286,119 @@ test("unconfigured outcomes stay distinct from explicit terminal transitions", (
   const configuredAsTarget = setOutcomeTargets(def, "start", "missing_edge", ["next"])
   assert.equal(outcomeTransitionState(configuredAsTarget, "start", "missing_edge"), "targets")
   assert.deepEqual(unconfiguredNodeOutcomes(configuredAsTarget, "start"), [])
+})
+
+test("a canvas link adds its target beside existing branches and keeps their edge IDs", () => {
+  const before = graph()
+  const result = connectGraphOutcome(before, "left", "done", "right", () => "edge-new")
+  assert.equal(result.error, null)
+  const next = result.next
+  assert.ok(next)
+  if (!next) return
+  assert.deepEqual(outcomeTargets(next, "left", "done"), ["join", "right"])
+  assert.deepEqual(next.edges.filter(item => item.source_node_id === "left").map(item => item.id), ["left-join", "edge-new"])
+  assert.deepEqual(next.edges.find(item => item.id === "edge-new"), edge("edge-new", "left", "done", "right"))
+  assert.equal(next.edges.find(item => item.id === "start-left"), before.edges.find(item => item.id === "start-left"))
+  assert.equal(next.nodes, before.nodes)
+  assert.deepEqual(before, graph())
+})
+
+test("a canvas link replaces an unprotected explicit end instead of keeping two edges", () => {
+  const result = connectGraphOutcome(graph(), "right", "done", "join", () => "edge-new")
+  assert.equal(result.error, null)
+  const next = result.next
+  assert.ok(next)
+  if (!next) return
+  assert.deepEqual(outcomeTargets(next, "right", "done"), ["join"])
+  assert.deepEqual(next.edges.filter(item => item.source_node_id === "right"), [edge("edge-new", "right", "done", "join")])
+  assert.equal(outcomeTransitionState(next, "right", "done"), "targets")
+})
+
+test("an unconfigured outcome gains its first target and leaves the other outcomes alone", () => {
+  const start = { ...createGraphNode("agent", "start", "preview"), outcomes: ["done", "retry"] }
+  const definition = buildGraph(
+    [start, createGraphNode("agent", "right", "preview")],
+    [edge("start-end", "start", "done", null), edge("right-end", "right", "done", null)],
+  )
+  const result = connectGraphOutcome(definition, "start", "retry", "right", () => "edge-new")
+  assert.equal(result.error, null)
+  const next = result.next
+  assert.ok(next)
+  if (!next) return
+  assert.equal(outcomeTransitionState(next, "start", "retry"), "targets")
+  assert.deepEqual(unconfiguredNodeOutcomes(next, "start"), [])
+  assert.equal(outcomeTransitionState(next, "start", "done"), "end")
+  assert.deepEqual(next.edges.filter(item => item.source_node_id === "start").map(item => item.id), ["start-end", "edge-new"])
+})
+
+test("a link keeps at least one ending, including when a new step supplies that ending", () => {
+  const before = graph()
+  const singleEnd = setOutcomeTargets(before, "right", "done", ["join"])
+  assert.deepEqual(connectGraphOutcome(singleEnd, "join", "done", "start"), { next: null, error: "lastEnd" })
+  const withStep = buildGraph([...singleEnd.nodes, createGraphNode("agent", "complete", "preview")],
+    [...singleEnd.edges, edge("complete-end", "complete", "done", null)])
+  assert.equal(connectGraphOutcome(withStep, "join", "done", "complete").error, null)
+})
+
+test("an approval that starts delivery stays terminal", () => {
+  const draft = gateGraph()
+  const gate = draft.nodes.find(node => node.kind === "evidence_gate")
+  assert.ok(gate)
+  gate.delivery = {
+    artifact_id: "material", process_id: "delivery", process_revision: 1, follow_latest: false,
+    grant_id: "grant", project_id: "123", target_ref: "main", deadline: "2099-01-01T00:00:00Z",
+    external_decision: { kind: "gitlab_review", marker: "taskonaut-decision", approvers: [{ user_id: 7, username: "reviewer" }] },
+  }
+  assert.deepEqual(connectGraphOutcome(draft, "gate", "approved", "decider-b"), { next: null, error: "delivery" })
+})
+
+test("a result contract terminal edge is never replaced", () => {
+  const before = withResultContract(graph(), ["right-end"])
+  assert.deepEqual(connectGraphOutcome(before, "right", "done", "join", () => "edge-new"), { next: null, error: "result" })
+  assert.deepEqual(before, withResultContract(graph(), ["right-end"]))
+  const withSpare = addNodeOutcome(before, "right", () => "spare")
+  assert.equal(removeNodeOutcome(withSpare, "right", "done"), withSpare)
+  assert.deepEqual(removeNodeOutcome(withSpare, "right", "outcome"), before)
+})
+
+test("a result contract on another terminal edge does not block the link", () => {
+  const before = withResultContract(graph(), ["join-end"])
+  const result = connectGraphOutcome(before, "right", "done", "join", () => "edge-new")
+  assert.equal(result.error, null)
+  const next = result.next
+  assert.ok(next)
+  if (!next) return
+  assert.deepEqual(outcomeTargets(next, "right", "done"), ["join"])
+  assert.equal(next.result_contract, before.result_contract)
+})
+
+test("a canvas link refuses a self-link, a duplicate pair and a missing step or outcome", () => {
+  const before = graph()
+  assert.deepEqual(connectGraphOutcome(before, "join", "done", "join"), { next: null, error: "self" })
+  assert.deepEqual(connectGraphOutcome(before, "left", "done", "join"), { next: null, error: "duplicate" })
+  assert.deepEqual(connectGraphOutcome(before, "missing", "done", "join"), { next: null, error: "missing" })
+  assert.deepEqual(connectGraphOutcome(before, "left", "done", "missing"), { next: null, error: "missing" })
+  assert.deepEqual(connectGraphOutcome(before, "left", "missing", "join"), { next: null, error: "missing" })
+  assert.deepEqual(before, graph())
+})
+
+test("a canvas link that closes a cycle is refused without consuming an edge ID", () => {
+  const before = graph()
+  let issued = 0
+  const result = connectGraphOutcome(before, "join", "done", "start", () => `edge-${++issued}`)
+  assert.deepEqual(result, { next: null, error: "cycle" })
+  assert.equal(issued, 0)
+  assert.deepEqual(before, graph())
+})
+
+test("the server edge ceiling refuses a link that would outgrow it", () => {
+  const ids = Array.from({ length: 64 }, (_, index) => `node${index}`)
+  const node = (id: string) => ({ ...createGraphNode("agent", id, "preview"), outcomes: Array.from({ length: 32 }, (_, index) => `step${index}`) })
+  const full = buildGraph(
+    ids.map(node),
+    ids.flatMap((id, index) => Array.from({ length: 32 }, (_, step) =>
+      edge(`full-${id}-${step}`, id, `step${step}`, ids[(index + 1) % ids.length]))),
+  )
+  assert.equal(full.edges.length, 2048)
+  assert.deepEqual(connectGraphOutcome(full, "node0", "step0", "node2", () => "edge-new"), { next: null, error: "limit" })
 })

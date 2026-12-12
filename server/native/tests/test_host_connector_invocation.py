@@ -1,5 +1,6 @@
 """Host calls retain the same authority and durable connector identity as tools."""
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -15,7 +16,8 @@ import httpx
 import httpx2
 import test_gitlab_account_authority
 from app.capabilities import CapabilityDescriptor
-from app.connectors import TOOLS
+from app.connectors import TOOLS, Connectors, published_dispatch_authorization
+from app.gitlab import PREPARE_COMMIT_OPERATION
 from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
 from pydantic_ai.exceptions import ToolFailed
 from sqlalchemy import select, update
@@ -29,7 +31,9 @@ from taskonaut.agent_graph_contracts import (
     ConnectorToolRef,
     DeterministicNode,
     GraphLimits,
+    GraphParameter,
     GraphReference,
+    InputBinding,
     LiteralBinding,
     NodeLimits,
     PredicateWait,
@@ -43,6 +47,7 @@ from taskonaut.agent_graph_models import (
     AgentGraphVisit,
 )
 from taskonaut.agent_graph_service import GraphBudgetExceeded
+from taskonaut.connections import admitted_catalog_operation, selected_connections
 from taskonaut.connector_effects import load_evidence
 from taskonaut.contracts import NativeToolInvocation, NewMessage, PreparedTurn
 from taskonaut.inference_usage import (
@@ -288,13 +293,16 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         base, initial, repaired = ("a" * 40, "b" * 40, "c" * 40)
         project, target = "9876", "main"
         branch = head = None
-        contents = {initial: "broken\n", repaired: "valid\n"}
+        contents = {base: "original\n", initial: "broken\n", repaired: "valid\n"}
+        title = "fix(TSK-1): CI proof"
+        requested = []
         posted = []
         stamp = "2026-01-01T00:00:00Z"
 
         def respond(request):
             nonlocal branch, head
             path = request.url.path.removeprefix(f"/installation/api/v4/projects/{project}")
+            requested.append((request.method, path))
             response = lambda value: httpx.Response(200, json=value, headers={"x-next-page": ""})
             if request.method == "POST":
                 body = json.loads(request.content)
@@ -312,6 +320,7 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
                     return response(commit(head))
                 self.assertEqual((path, body["source_branch"], body["target_branch"]),
                                  ("/merge_requests", branch, target))
+                self.assertEqual((body["title"], body["description"]), (title, "Задача: TSK-1"))
                 return response(merge_request())
             if path == "":
                 return response({"id": int(project), "default_branch": target})
@@ -323,10 +332,13 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
                 return response(commit(path.rsplit("/", 1)[-1] if not path.endswith("/" + str(branch)) else head))
             if path == "/repository/files/probe.txt":
                 rev = request.url.params["ref"]
-                if rev == base:
-                    return httpx.Response(404)
-                return response({"file_path": "probe.txt", "last_commit_id": rev,
-                                 "content_sha256": hashlib.sha256(contents[rev].encode()).hexdigest()})
+                raw = contents[rev].encode()
+                return response({
+                    "file_path": "probe.txt", "last_commit_id": rev, "ref": rev, "commit_id": rev,
+                    "content_sha256": hashlib.sha256(raw).hexdigest(),
+                    "blob_id": "d" * 40, "size": len(raw), "encoding": "base64",
+                    "content": base64.b64encode(raw).decode(),
+                })
             if path == "/merge_requests":
                 return response([])
             if path == "/merge_requests/7":
@@ -345,7 +357,7 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
 
         def commit(sha):
             return {"id": sha, "parent_ids": [base if sha == initial else initial],
-                    "message": "fix(TSK-1): CI proof" if sha == initial else "fix(TSK-1): repair CI proof"}
+                    "message": title if sha == initial else "fix(TSK-1): repair CI proof"}
 
         def pipeline():
             return {"id": 31 if head == initial else 32, "project_id": int(project), "sha": head,
@@ -355,7 +367,7 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         def merge_request():
             return {"id": 741, "iid": 7, "project_id": int(project), "source_project_id": int(project),
                     "target_project_id": int(project), "source_branch": branch, "target_branch": target,
-                    "state": "opened", "title": "CI proof", "description": "", "sha": head,
+                    "state": "opened", "title": title, "description": "Задача: TSK-1", "sha": head,
                     "head_pipeline": pipeline(), "updated_at": stamp}
 
         def deterministic(node_id, operation, inputs, outputs):
@@ -365,13 +377,20 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         lit = lambda value: LiteralBinding(value=value)
         ref = lambda node, field: ReferenceBinding(node_id=node, field=field)
         commit_outputs = ("project_id", "id", "branch", "start_sha")
+        prepare = DeterministicNode(
+            id="prepare", label="Validate supplied patch", operation=PREPARE_COMMIT_OPERATION, grant_id=self.grant.id,
+            inputs={"project_id": lit(project), "start_sha": lit(base), "issue_key": lit("TSK-1"),
+                    "prepared_patch": InputBinding(key="prepared_patch"), "open_merge_requests": lit([])},
+            outputs=("actions", "commit_message", "title", "description"), outcomes=("success", "blocked"),
+            error_outcome="blocked",
+        )
         first = deterministic("commit", "gitlab_create_commit", {
-            "project_id": lit(project), "start_sha": lit(base), "commit_message": lit(commit(initial)["message"]),
-            "actions": lit([{"action": "create", "file_path": "probe.txt", "content": contents[initial]}]),
+            "project_id": lit(project), "start_sha": lit(base),
+            "commit_message": ref(prepare.id, "commit_message"), "actions": ref(prepare.id, "actions"),
         }, commit_outputs)
         publish = deterministic("publish", "gitlab_create_merge_request", {
             "project_id": ref("commit", "project_id"), "source_branch": ref("commit", "branch"),
-            "target_branch": lit(target), "title": lit("CI proof"),
+            "target_branch": lit(target), "title": ref(prepare.id, "title"), "description": ref(prepare.id, "description"),
         }, ("id", "iid", "project_id", "source_branch", "target_branch", "source_sha"))
         ci_inputs = {key: ref("publish", key) for key in ("project_id", "iid", "source_branch", "target_branch")}
         ci_inputs["mr_id"] = ref("publish", "id")
@@ -388,44 +407,86 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         }, commit_outputs)
         recheck = deterministic("recheck", "gitlab_merge_request_ci", {**ci_inputs, "sha": ref("repair", "id")},
                                 ("state", "complete", "sha", "pipeline"))
-        nodes = (first, publish, ci, gate, repair, recheck)
+        nodes = (prepare, first, publish, ci, gate, repair, recheck)
         edges = tuple(AgentEdge(id=f"next-{node.id}", source_node_id=node.id,
                                 on_outcome="true" if node is gate else "success",
                                 target_node_id=nodes[index + 1].id if index + 1 < len(nodes) else None)
                       for index, node in enumerate(nodes))
-        graph = AgentGraphDefinition(id="exact-publication", name="Exact publication", entry_node_id=first.id, nodes=nodes,
-                                     edges=(*edges, *(AgentEdge(id=f"end-{outcome}", source_node_id=gate.id,
-                                             on_outcome=outcome, target_node_id=None) for outcome in gate.outcomes[1:])))
+        graph = AgentGraphDefinition(
+            id="exact-publication", name="Exact publication", entry_node_id=prepare.id, nodes=nodes,
+            parameters=(GraphParameter(key="prepared_patch", label="Verified patch", type="string", required=True),),
+            edges=(*edges, AgentEdge(id="refuse-patch", source_node_id=prepare.id, on_outcome="blocked", target_node_id=None),
+                   *(AgentEdge(id=f"end-{outcome}", source_node_id=gate.id, on_outcome=outcome, target_node_id=None)
+                     for outcome in gate.outcomes[1:])),
+        )
         graphs = self.database.graphs
+        self.assertEqual(graphs.publication_commit_node(graph, publish), first)
         bad = publish.model_copy(update={"inputs": {**publish.inputs, "source_branch": lit("taskonaut/unrelated")}})
         with self.assertRaisesRegex(ValueError, "same commit receipt"):
             graphs.publication_commit_node(graph, bad)
+        foreign = publish.model_copy(update={"grant_id": "another-grant"})
+        with self.assertRaisesRegex(ValueError, "selected GitLab grant"):
+            graphs.publication_commit_node(graph, foreign)
         draft = await graphs.save(graph, 0, self.user)
         publication = await graphs.publish(graph.id, draft.version, self.user)
         async with self.database.engine.begin() as connection:
             await connection.run_sync(InferenceUsage.metadata.create_all)
-        async with self.database.sessions.begin() as db:
-            db.add(Session(id="publication", owner_id="actor", model=self.database.settings.default_model,
-                           visibility="private", surface="web"))
-        turn = await self.database.submit(self.user, "publication", NewMessage(
-            prompt="Verify one candidate", request_key="exact-publication", connections=[self.grant.id],
-            graph=publication.graph,
-        ))
-        async with self.database.sessions.begin() as db:
-            (await db.get(Turn, turn.id)).status = "starting"
-            session = await db.get(Session, "publication")
-            session.active_turn, session.status = turn.id, "queued"
-        prepared = await self.database.prepare(turn.id)
+
+        async def admit(session_id, bundle):
+            async with self.database.sessions.begin() as db:
+                db.add(Session(id=session_id, owner_id="actor", model=self.database.settings.default_model,
+                               visibility="private", surface="web"))
+            turn = await self.database.submit(self.user, session_id, NewMessage(
+                prompt="Verify one candidate", request_key=session_id, connections=[self.grant.id],
+                graph=publication.graph, parameters={"prepared_patch": json.dumps(bundle)},
+            ))
+            async with self.database.sessions.begin() as db:
+                (await db.get(Turn, turn.id)).status = "starting"
+                session = await db.get(Session, session_id)
+                session.active_turn, session.status = turn.id, "queued"
+            prepared = await self.database.prepare(turn.id)
+            conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id=turn.id)).decode()
+            return turn, prepared, conversation
+
+        async def execute_prepare(prepared, turn):
+            with (
+                patch.object(self.service, "credentials", AsyncMock(side_effect=AssertionError("Credential access"))) as credentials,
+                patch("taskonaut.product_connector_execution.source_database",
+                      AsyncMock(side_effect=AssertionError("Source adapter dispatch"))) as source_dispatch,
+            ):
+                result = await graphs.execute_deterministic(prepared.scope, turn.id)
+            credentials.assert_not_awaited()
+            source_dispatch.assert_not_awaited()
+            self.assertEqual(requested, [])
+            return result
+
         objects = SimpleNamespace(put=AsyncMock(return_value="a" * 64))
-        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id=turn.id)).decode()
         results = {}
         transport = httpx.MockTransport(respond)
         with (patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)),
               patch("app.gitlab.httpx.AsyncClient", side_effect=lambda **kw: self.original_client(transport=transport, **kw))):
+            turn, refused, conversation = await admit("incomplete", {"title": title})
+            connection = next(item for item in selected_connections(refused.scope) if item.grant.id == self.grant.id)
+            self.assertIsNone(admitted_catalog_operation(connection, PREPARE_COMMIT_OPERATION))
+            stopped = await execute_prepare(refused, turn)
+            self.assertEqual((stopped.outcome, stopped.data), ("blocked", {"failure_reason": "invalid_prepared_patch"}))
+            self.assertTrue(await graphs.complete(refused.scope, stopped, conversation, objects))
+
+            turn, prepared, conversation = await admit("publication", {
+                "project_id": project, "start_sha": base, "commit_message": title, "title": title,
+                "description": "Задача: TSK-1",
+                "actions": [{"action": "update", "file_path": "probe.txt", "last_commit_id": base,
+                             "replace_exact": {"anchor": contents[base], "replacement": contents[initial]}}],
+            })
             for node in nodes:
                 scope = prepared.scope
                 self.assertEqual(scope.graph.node_id, node.id)
-                result = await (graphs.execute_condition if node is gate else graphs.execute_deterministic)(scope, turn.id)
+                if node is prepare:
+                    result = await execute_prepare(prepared, turn)
+                elif node is gate:
+                    result = await graphs.execute_condition(scope, turn.id)
+                else:
+                    result = await graphs.execute_deterministic(scope, turn.id)
                 results[node.id] = result.data
                 finished = await graphs.complete(scope, result, conversation, objects)
                 if not finished:
@@ -1219,6 +1280,37 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
             await self.service.execution.tool(self.scope, self.grant, "gitlab_projects", args,
                                               host_invocation=self.identity("gitlab_projects", args))
         self.assertEqual(self.calls, [])
+
+    async def test_parallel_transport_checks_do_not_race_one_write_claim(self):
+        execution = self.service.execution
+        authorize = execution._authorize
+        call = Connectors.call
+        checking = False
+
+        async def verify(*args, **kwargs):
+            nonlocal checking
+            self.assertFalse(checking, "overlapping renewals of the same claim")
+            checking = True
+            try:
+                return await authorize(*args, **kwargs)
+            finally:
+                checking = False
+
+        async def concurrent_requests(bound, *args, **kwargs):
+            check = published_dispatch_authorization()
+            assert check is not None
+            before = checked.await_count
+            await asyncio.gather(check(), check())
+            self.assertEqual(checked.await_count, before + 2)
+            return await call(bound, *args, **kwargs)
+
+        args = self.write_args()
+        name = "gitlab_create_merge_request"
+        with patch.object(execution, "_authorize", side_effect=verify) as checked, patch.object(
+            Connectors, "call", concurrent_requests,
+        ):
+            await execution.tool(self.scope, self.grant, name, args, host_invocation=self.identity(name, args))
+        self.assertEqual(sum(method == "POST" for method, _, _ in self.calls), 1)
 
     async def test_host_write_retained_without_replay(self):
         self.database.settings.public_url = "https://taskonaut.example.test"

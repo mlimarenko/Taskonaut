@@ -1,4 +1,5 @@
-.home { height: 100%; overflow: auto; position: relative; display: flex; align-items: flex-start; padding: clamp(24px, 4dvh, 48px) var(--ui-chat-gutter) 24px; }
+.home { height: 100%; overflow: auto; container-type: size; position: relative; display: flex; align-items: flex-start; padding: clamp(24px, 4dvh, 48px) var(--ui-chat-gutter) 24px; }
+.home-form { --composer-limit: 100cqh; }
 .home-content { position: relative; width: 100%; max-width: var(--ui-chat-width); margin: 0 auto; container: chat-home / inline-size; }
 .home-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; margin-block-end: 8px; }
 .home-header h1 { margin: 0; font: 650 24px/1.25 var(--ui-font); letter-spacing: -.02em; }
@@ -22,6 +23,5 @@
   .home-starters > button, .home-privacy-toggle { min-height: 44px; }
 }
 @media (max-width: 600px) {
-  /* Clear the fixed mobile navigation trigger above the heading. */
-  .home { padding-block-start: 54px; }
+  .home { padding-block-start: var(--mobile-nav-reserve); }
 }

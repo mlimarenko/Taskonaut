@@ -315,7 +315,10 @@ def toolset(service: ProductAutomationService) -> FunctionToolset[RunScope]:
 
     @tools.tool(metadata=WRITE, sequential=True)
     async def automation_retire(ctx: RunContext[RunScope], request: TargetRequest) -> dict[str, Any]:
-        """Retire native scheduling when requested, retaining the canonical definition and history paused."""
+        """Retire an automation when requested, retaining its canonical definition and history.
+
+        A paused definition without native scheduling can retire without migration.
+        """
         return await mutate(ctx, "retire", request)
 
     return tools

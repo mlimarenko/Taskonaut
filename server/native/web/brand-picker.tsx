@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState, useSyncExternalStore } from "react"
 import { ArrowRight, Check, MessageSquare, Palette, RotateCcw, Search, Trash2, Upload, Workflow } from "lucide-react"
-import { Button, Input, TextField } from "@piping-space/ui"
+import { Button, Input, TextField } from "@/components/ui"
+import { Card } from "@/components/ui/card"
 import {
   appBrand, BrandMark, currentWorkspaceBranding, refreshWorkspaceBranding, resetWorkspaceBranding,
   saveWorkspaceBranding, setLiveBrandPreview, subscribeBrandPreview,
@@ -326,7 +327,7 @@ export function AppearancePage({ canEdit = true }: { canEdit?: boolean }) {
     {!canEdit && <p className="ns-notice" role="status">{t("shell.brandAdminOnly")}</p>}
 
     <div className="wl-top-grid">
-      <section className="wl-card" aria-labelledby="wl-identity-heading">
+      <Card asChild><section className="wl-card" aria-labelledby="wl-identity-heading">
         <h2 id="wl-identity-heading" className="wl-card-title">{t("shell.brandName")}</h2>
         <div className="wl-identity-fields">
           <TextField
@@ -356,9 +357,9 @@ export function AppearancePage({ canEdit = true }: { canEdit?: boolean }) {
             }}
           />
         </div>
-      </section>
+      </section></Card>
 
-      <section className="wl-card" aria-labelledby="wl-assets-heading">
+      <Card asChild><section className="wl-card" aria-labelledby="wl-assets-heading">
         <h2 id="wl-assets-heading" className="wl-card-title">{t("shell.brandAssetsTitle")}</h2>
         <div className="wl-assets-grid">
           <AssetUploadSlot
@@ -380,10 +381,10 @@ export function AppearancePage({ canEdit = true }: { canEdit?: boolean }) {
         </div>
         <p className="wl-hint">{t("shell.brandAssetsHint")}</p>
         {uploadError && <p className="wl-error" role="alert">{uploadError}</p>}
-      </section>
+      </section></Card>
     </div>
 
-    <section className="wl-card" aria-labelledby="wl-accent-heading">
+    <Card asChild><section className="wl-card" aria-labelledby="wl-accent-heading">
       <div className="wl-card-head">
         <h2 id="wl-accent-heading" className="wl-card-title">{t("shell.brandAccent")}</h2>
         <span className="wl-contrast-badge" title={t("shell.brandContrastHint")}>
@@ -454,7 +455,7 @@ export function AppearancePage({ canEdit = true }: { canEdit?: boolean }) {
         <DualThemePreviewCard mode="light" preview={preview} />
         <DualThemePreviewCard mode="dark" preview={preview} />
       </div>
-    </section>
+    </section></Card>
 
     <div className="wl-footer">
       {canEdit && <div className="wl-footer-actions">
@@ -474,18 +475,15 @@ export function AppearancePage({ canEdit = true }: { canEdit?: boolean }) {
 }
 
 /** Compact summary link used inside General settings, routing directly to `#settings/appearance`. */
-export function BrandPreview({ onOpen }: { onOpen?: () => void }) {
+export function BrandPreview({ onOpen }: { onOpen: () => void }) {
   const { t } = useI18n()
   const server = useSyncExternalStore(subscribeBrandPreview, currentWorkspaceBranding, () => null)
   const accent = server?.accent ?? appBrand.accent
   const palette = deriveBrandPalette(accent)
 
-  return <span className={`brand-preview-control${server?.customized ? " is-applied" : ""}`}>
-    <Button type="button" variant="outline" size="sm" className="brand-preview-trigger"
-      onClick={() => { if (onOpen) onOpen(); else window.location.hash = "settings/appearance" }}>
-      <span className="brand-preview-swatch" style={{ background: palette.baseHex }} aria-hidden="true" />
-      <span className="brand-preview-trigger-label">{server?.customized ? server.name : t("shell.brandCustomize")}</span>
-      <ArrowRight size={14} aria-hidden="true" />
-    </Button>
-  </span>
+  return <Button type="button" variant="outline" size="sm" onClick={onOpen}>
+    <span className="brand-preview-swatch" style={{ background: palette.baseHex }} aria-hidden="true" />
+    <span>{server?.customized ? server.name : t("shell.brandCustomize")}</span>
+    <ArrowRight size={14} aria-hidden="true" />
+  </Button>
 }

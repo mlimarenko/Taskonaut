@@ -1,5 +1,6 @@
 import React from "react"
-import { Button } from "@piping-space/ui"
+import { Button } from "@/components/ui"
+import type { SessionActivity } from "./generated/api"
 import { useI18n } from "./i18n"
 
 /** Independent read state for an auxiliary panel tab (Plan or Activity). */
@@ -13,6 +14,19 @@ export const initialAuxiliaryReadState: AuxiliaryReadState = {
   loaded: false,
   loading: false,
   error: null,
+}
+
+export type ActivityRead = AuxiliaryReadState & {
+  sessionId?: string
+  observedId?: string
+  snapshot?: SessionActivity
+}
+
+/** Keep an open row when the conversation catches up to its journal or the same turn finishes. */
+export function activityForTurn(read: ActivityRead, sessionId: string, observedId?: string): ActivityRead {
+  if (read.sessionId !== sessionId) return initialAuxiliaryReadState
+  if (read.observedId === observedId || (observedId && read.snapshot?.turn?.id === observedId)) return read
+  return initialAuxiliaryReadState
 }
 
 export type AuxiliaryPanelMode = "loading" | "error" | "stale" | "empty" | "ready"

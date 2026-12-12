@@ -1,8 +1,9 @@
-import React, { useEffect, useId, useRef, useState } from "react"
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { ArrowLeft, Copy, FolderPlus, LayoutGrid, MessageSquare, PanelLeft, Pencil, Pin, Plus, Search, Settings, X } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
-import { Button, Input, Dialog, DialogContent, DialogDescription, DialogTitle } from "@piping-space/ui"
+import { Button, Input, Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui"
 import { InterfaceError, useI18n } from "./i18n"
+import { historyNoticeView, mergeHistorySources, type HistorySourceStates } from "./history-notice"
 import { sessionStatusLabel } from "./sidebar"
 import "./command-palette.css"
 
@@ -17,7 +18,7 @@ export type PaletteSession = {
   capabilities?: { read?: boolean; rename?: boolean; move?: boolean; pin?: boolean }
 }
 export type PaletteCurrentSession = PaletteSession & { pinned?: boolean }
-export type PaletteSearchResult = { sessions: readonly PaletteSession[]; has_more?: boolean; next_cursor?: string | null; notice?: string }
+export type PaletteSearchResult = { sessions: readonly PaletteSession[]; has_more?: boolean; next_cursor?: string | null; notice?: string; partial?: boolean; sources?: HistorySourceStates }
 export type PaletteSearchAdapter = (query: string, options: { signal: AbortSignal; limit: number; cursor?: string | null }) => Promise<PaletteSearchResult>
 export type PaletteSearchSnapshot = {
   mode: PaletteMode
@@ -27,10 +28,12 @@ export type PaletteSearchSnapshot = {
   hasMore: boolean
   nextCursor: string | null
   notice?: string
+  partial?: boolean
+  sources?: HistorySourceStates
   activeKey: string | null
   scrollTop: number
 }
-export type PaletteDestination = { page: string; label: string; description?: string; adminOnly?: boolean; available?: boolean }
+export type PaletteDestination = { page: string; label: string; description?: string; available?: boolean }
 type ActionResult = void | Promise<void>
 export type CommandPaletteProps = {
   open: boolean; onOpenChange: (open: boolean) => void
@@ -53,12 +56,25 @@ export type CommandPaletteProps = {
 type PaletteRow = {
   key: string; label: string; description?: string; snippet?: string; shortcut?: string; keywords?: string
   Icon: LucideIcon; disabled?: boolean; keepOpen?: boolean
-  run: () => ActionResult; allowed: () => boolean
+  run: (scrollTop: number) => ActionResult; allowed: () => boolean
 }
 type Latest = React.MutableRefObject<CommandPaletteProps>
 const sessionKey = (session: PaletteSession) => session.key ?? `${session.source ?? session.source_format ?? "native"}:${session.id}`
+const sessionRowKey = (session: PaletteSession) => `session:${sessionKey(session)}`
 const sessionAvailable = (session: PaletteSession) => !session.deleted && !session.deleting && session.status !== "deleting" && session.capabilities?.read !== false
 const mutableSession = (session?: PaletteCurrentSession | null) => Boolean(session && sessionAvailable(session) && !session.read_only && !session.parent_session_id)
+
+function visibleSessions(page: readonly PaletteSession[], previous: readonly PaletteSession[] = []) {
+  const seen = new Set(previous.map(sessionKey))
+  return page.filter(session => {
+    const key = sessionKey(session)
+    if (!sessionAvailable(session) || seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+export const paletteModifier = () => /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl"
 
 /** Mount once with controlled open state; routing, writes and search stay in the parent. */
 export function CommandPalette(props: CommandPaletteProps) {
@@ -105,14 +121,17 @@ function PaletteContents(props: CommandPaletteProps & {
   const { latest, opener, isCurrent, scopeKey, restoredSearch } = props
   const [mode, setMode] = useState<PaletteMode>(() => restoredSearch?.mode ?? props.initialMode ?? "commands")
   const [input, setInput] = useState(() => restoredSearch?.input ?? ""), [query, setQuery] = useState(() => restoredSearch?.query ?? "")
-  const [activeKey, setActiveKey] = useState<string | null>(() => restoredSearch?.activeKey ?? null), [scrollTick, setScrollTick] = useState(0)
+  const [selection, setSelection] = useState<{ key: string; block?: ScrollLogicalPosition } | null>(
+    () => restoredSearch?.activeKey ? { key: restoredSearch.activeKey } : null,
+  )
   const [retry, setRetry] = useState(0)
   const [result, setResult] = useState<{
     query: string; sessions: readonly PaletteSession[]; loading: boolean; loadingMore: boolean
     failed: boolean; loadMoreFailed: boolean; hasMore: boolean; nextCursor: string | null; notice?: string
+    partial: boolean; sources: HistorySourceStates
   }>(() => restoredSearch ? {
     query: restoredSearch.query,
-    sessions: restoredSearch.sessions,
+    sessions: visibleSessions(restoredSearch.sessions),
     loading: false,
     loadingMore: false,
     failed: false,
@@ -120,16 +139,18 @@ function PaletteContents(props: CommandPaletteProps & {
     hasMore: restoredSearch.hasMore,
     nextCursor: restoredSearch.nextCursor,
     notice: restoredSearch.notice,
+    partial: restoredSearch.partial ?? false,
+    sources: restoredSearch.sources ?? {},
   } : {
-    query: "", sessions: props.recentSessions ?? [], loading: true, loadingMore: false, failed: false, loadMoreFailed: false, hasMore: false, nextCursor: null,
+    query: "", sessions: visibleSessions(props.recentSessions ?? []), loading: true, loadingMore: false, failed: false, loadMoreFailed: false, hasMore: false, nextCursor: null, partial: false, sources: {},
   })
   const inputRef = useRef<HTMLInputElement>(null), bodyRef = useRef<HTMLDivElement>(null), composing = useRef(false)
-  const pending = useRef<PaletteRow | null>(null), scrollRequested = useRef(false)
+  const moreRef = useRef<HTMLButtonElement>(null)
+  const pending = useRef<{ run: () => ActionResult; allowed: () => boolean } | null>(null)
   const generation = useRef(0), loadMoreController = useRef<AbortController | null>(null)
   const skipRestoredFetch = useRef(Boolean(restoredSearch))
   const restoredScrollTop = useRef<number | null>(restoredSearch ? restoredSearch.scrollTop : null)
   const prefix = useId(), listId = `${prefix}-results`, scopeId = `${prefix}-scope`
-  const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl"
   useEffect(() => {
     if (restoredScrollTop.current === null) return
     const targetTop = restoredScrollTop.current
@@ -147,20 +168,31 @@ function PaletteContents(props: CommandPaletteProps & {
     loadMoreController.current?.abort()
     loadMoreController.current = null
     const version = ++generation.current, controller = new AbortController(), term = query.trim()
-    setResult({ query: term, sessions: term ? [] : latest.current.recentSessions ?? [], loading: true, loadingMore: false, failed: false, loadMoreFailed: false, hasMore: false, nextCursor: null })
+    // A retry of the same query keeps its partial state visible while the read
+    // is in flight; it never turns a partial history into a complete one.
+    setResult(previous => {
+      const sameQuery = previous.query === term
+      return {
+        query: term, sessions: term ? [] : visibleSessions(latest.current.recentSessions ?? []), loading: true, loadingMore: false,
+        failed: false, loadMoreFailed: false, hasMore: false, nextCursor: null,
+        partial: sameQuery ? previous.partial : false, sources: sameQuery ? previous.sources : {},
+        notice: sameQuery ? previous.notice : undefined,
+      }
+    })
     const timer = setTimeout(async () => {
       try {
         const found = await latest.current.search(term, { signal: controller.signal, limit: term ? 20 : 6 })
         if (!controller.signal.aborted && version === generation.current && isCurrent()) {
           if (!found || !Array.isArray(found.sessions)) throw new InterfaceError('chat.invalidSessionSearchResponse')
           setResult({
-            query: term, sessions: found.sessions, loading: false, loadingMore: false, failed: false, loadMoreFailed: false,
+            query: term, sessions: visibleSessions(found.sessions), loading: false, loadingMore: false, failed: false, loadMoreFailed: false,
             hasMore: Boolean(found.has_more), nextCursor: found.next_cursor ?? null, notice: found.notice,
+            partial: Boolean(found.partial), sources: found.sources ?? {},
           })
         }
       } catch {
         if (!controller.signal.aborted && version === generation.current && isCurrent()) {
-          setResult({ query: term, sessions: [], loading: false, loadingMore: false, failed: true, loadMoreFailed: false, hasMore: false, nextCursor: null })
+          setResult({ query: term, sessions: [], loading: false, loadingMore: false, failed: true, loadMoreFailed: false, hasMore: false, nextCursor: null, partial: false, sources: {} })
         }
       }
     }, term ? 200 : 0)
@@ -168,8 +200,15 @@ function PaletteContents(props: CommandPaletteProps & {
     // Callback/inventory identity changes from sidebar polling must not reset the palette.
   }, [query, scopeKey, retry])
 
+  useLayoutEffect(() => {
+    const trigger = moreRef.current
+    if (trigger && trigger === document.activeElement) trigger.scrollIntoView({ block: "nearest" })
+  }, [result.loadingMore, result.loadMoreFailed])
+
   async function loadMore() {
-    if (!result.query || !result.hasMore || !result.nextCursor || result.loading || result.loadingMore) return
+    const trigger = moreRef.current
+    if (!trigger || !result.query || !result.hasMore || !result.nextCursor || result.loading || result.loadingMore) return
+    trigger.focus({ preventScroll: true })
     const version = generation.current, cursor = result.nextCursor, term = result.query
     loadMoreController.current?.abort()
     const controller = new AbortController()
@@ -179,26 +218,19 @@ function PaletteContents(props: CommandPaletteProps & {
       const found = await latest.current.search(term, { signal: controller.signal, limit: 20, cursor })
       if (!controller.signal.aborted && version === generation.current && isCurrent()) {
         if (!found || !Array.isArray(found.sessions)) throw new InterfaceError('chat.invalidSessionSearchResponse')
-        setResult(previous => {
-          if (previous.query !== term) return previous
-          const seenKeys = new Set(previous.sessions.map(sessionKey))
-          const appended = found.sessions.filter(item => {
-            const key = sessionKey(item)
-            if (seenKeys.has(key)) return false
-            seenKeys.add(key)
-            return true
-          })
-          const nextCursor = found.next_cursor && found.next_cursor !== cursor ? found.next_cursor : null
-          return {
-            ...previous,
-            sessions: [...previous.sessions, ...appended],
-            loadingMore: false,
-            loadMoreFailed: false,
-            hasMore: Boolean(found.has_more && nextCursor),
-            nextCursor,
-            notice: found.notice ?? previous.notice,
-          }
+        const appended = visibleSessions(found.sessions, result.sessions)
+        const nextCursor = found.next_cursor && found.next_cursor !== cursor ? found.next_cursor : null
+        const hasMore = Boolean(found.has_more && nextCursor)
+        setResult({
+          ...result, sessions: [...result.sessions, ...appended], loadingMore: false, loadMoreFailed: false,
+          hasMore, nextCursor, notice: found.notice ?? result.notice,
+          partial: result.partial || Boolean(found.partial), sources: mergeHistorySources(result.sources, found.sources),
         })
+        if (document.activeElement === trigger && (appended.length || !hasMore)) {
+          const target = appended[0] ?? result.sessions.at(-1)
+          if (target) setSelection({ key: sessionRowKey(target), block: appended.length ? "start" : "nearest" })
+          inputRef.current?.focus({ preventScroll: true })
+        }
       }
     } catch {
       if (!controller.signal.aborted && version === generation.current && isCurrent()) {
@@ -207,8 +239,20 @@ function PaletteContents(props: CommandPaletteProps & {
     }
   }
 
-  function setQueryValue(value: string) { latest.current.onClearRestoredSearch?.(); setInput(value); setQuery(value.trim()); setActiveKey(null) }
-  function switchMode(next: PaletteMode) { latest.current.onClearRestoredSearch?.(); setMode(next); setActiveKey(null); inputRef.current?.focus() }
+  function resetSelection() {
+    latest.current.onClearRestoredSearch?.()
+    setSelection(null)
+    if (bodyRef.current) bodyRef.current.scrollTop = 0
+  }
+  // Re-read the same query through the existing search effect. Unlike starting
+  // a new search this keeps the typed draft and the selected result.
+  function retryHistory() {
+    if (result.loading || result.loadingMore) return
+    setRetry(value => value + 1)
+    inputRef.current?.focus()
+  }
+  function setQueryValue(value: string) { resetSelection(); setInput(value); setQuery(value.trim()) }
+  function switchMode(next: PaletteMode) { resetSelection(); setMode(next); inputRef.current?.focus() }
   const enabled = () => isCurrent()
   const currentIs = (session: PaletteCurrentSession) => {
     const now = latest.current.currentSession
@@ -219,7 +263,7 @@ function PaletteContents(props: CommandPaletteProps & {
     return Boolean(currentIs(session) && mutableSession(now) && !latest.current.busy && now?.capabilities?.[capability] === true)
   }
   const commands: PaletteRow[] = [
-    { key: "command:new", label: t('nav.newSession'), keywords: "new session new chat новая сессия новый чат", Icon: Plus, shortcut: `${modifier} ⇧ O`, run: () => latest.current.onNewSession(), allowed: enabled },
+    { key: "command:new", label: t('nav.newSession'), keywords: "new session new chat новая сессия новый чат", Icon: Plus, shortcut: `${paletteModifier()} ⇧ O`, run: () => latest.current.onNewSession(), allowed: enabled },
     { key: "command:search", label: t('nav.searchSessions'), Icon: Search, keepOpen: true, run: () => switchMode("sessions"), allowed: enabled },
   ]
   const current = props.currentSession
@@ -237,32 +281,26 @@ function PaletteContents(props: CommandPaletteProps & {
     { key: "command:settings", label: t('nav.settings'), Icon: Settings, run: () => latest.current.onOpenSettings("overview"), allowed: enabled },
   )
   if (query) for (const destination of props.destinations ?? []) {
-    if (destination.available === false || (destination.adminOnly && props.role !== "admin")) continue
+    if (destination.available === false) continue
     commands.push({
       key: `settings:${destination.page}`, label: destination.label, description: destination.description, Icon: LayoutGrid,
       run: () => latest.current.onOpenSettings(destination.page),
-      allowed: () => isCurrent() && Boolean(latest.current.destinations?.some(item => item.page === destination.page && item.available !== false && (!item.adminOnly || latest.current.role === "admin"))),
+      allowed: () => isCurrent() && Boolean(latest.current.destinations?.some(item => item.page === destination.page && item.available !== false)),
     })
   }
   const needle = query.toLocaleLowerCase()
   const actions = mode === "commands" ? commands.filter(row => !query || `${row.label} ${row.description ?? ""} ${row.keywords ?? ""}`.toLocaleLowerCase().includes(needle)) : []
-  const seen = new Set<string>()
-  const filteredSessions = (result.query === query ? result.sessions : []).filter(session => {
-    const key = sessionKey(session)
-    if (!sessionAvailable(session) || seen.has(key)) return false
-    seen.add(key); return true
-  })
-  const sessions = query ? filteredSessions : filteredSessions.slice(0, 6)
+  const sessions = result.query !== query ? [] : query ? result.sessions : result.sessions.slice(0, 6)
   const sessionRows: PaletteRow[] = sessions.map(session => {
     const snippet = session.match?.snippet ?? session.snippet ?? (
       !session.search_query || session.search_query.trim().toLocaleLowerCase() === needle ? session.search_snippet : ""
     )
-    const key = `session:${sessionKey(session)}`
+    const key = sessionRowKey(session)
     return {
       key, label: session.title || t('chat.untitledSession'), Icon: MessageSquare,
       description: session.description ?? [session.parent_title, session.status ? sessionStatusLabel(session.status) : "", session.read_only ? t('nav.readOnlyHistory') : ""].filter(Boolean).join(" · "),
       snippet: query ? snippet : undefined,
-      run: () => {
+      run: scrollTop => {
         const snapshot: PaletteSearchSnapshot | undefined = (query || mode === "sessions") ? {
           mode,
           input,
@@ -271,8 +309,10 @@ function PaletteContents(props: CommandPaletteProps & {
           hasMore: result.hasMore,
           nextCursor: result.nextCursor,
           notice: result.notice,
+          partial: result.partial,
+          sources: result.sources,
           activeKey: key,
-          scrollTop: bodyRef.current?.scrollTop ?? 0,
+          scrollTop,
         } : undefined
         return latest.current.onOpenSession(session, snapshot)
       },
@@ -280,31 +320,33 @@ function PaletteContents(props: CommandPaletteProps & {
     }
   })
   const rows = [...actions, ...sessionRows]
-  const previousIndex = rows.findIndex(row => row.key === activeKey && !row.disabled)
+  const previousIndex = rows.findIndex(row => row.key === selection?.key && !row.disabled)
   const activeIndex = previousIndex >= 0 ? previousIndex : rows.findIndex(row => !row.disabled)
   const activeId = activeIndex < 0 ? undefined : `${prefix}-option-${activeIndex}`
-  useEffect(() => {
-    if (scrollRequested.current && activeId) document.getElementById(activeId)?.scrollIntoView({ block: "nearest" })
-    scrollRequested.current = false
-  }, [scrollTick, activeId])
+  useLayoutEffect(() => {
+    if (selection?.block) bodyRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: selection.block })
+  }, [selection])
   function selectNext(delta: number) {
     if (!rows.length) return
     for (let step = 1; step <= rows.length; step++) {
       const index = (Math.max(0, activeIndex) + delta * step + rows.length * 2) % rows.length
-      if (!rows[index].disabled) { setActiveKey(rows[index].key); scrollRequested.current = true; setScrollTick(value => value + 1); return }
+      if (!rows[index].disabled) { setSelection({ key: rows[index].key, block: "nearest" }); return }
     }
   }
   function activate(row?: PaletteRow) {
     if (!row || row.disabled || pending.current || !row.allowed()) return
-    if (row.keepOpen) { void row.run(); return }
-    pending.current = row
+    // The list unmounts before the deferred action runs.
+    const scrollTop = bodyRef.current?.scrollTop ?? 0
+    const run = () => row.run(scrollTop)
+    if (row.keepOpen) { void run(); return }
+    pending.current = { run, allowed: row.allowed }
     props.onOpenChange(false)
   }
   function group(label: string, items: PaletteRow[], start: number) {
     return items.length > 0 && <div role="group" aria-label={label}><p className="palette-group-title" aria-hidden="true">{label}</p>{items.map((row, index) => {
       const position = start + index
       return <div key={row.key} id={`${prefix}-option-${position}`} role="option" aria-selected={position === activeIndex} aria-disabled={row.disabled || undefined} data-palette-index={position} className="palette-option"
-        onPointerMove={() => { if (!row.disabled) setActiveKey(row.key) }} onPointerDown={event => { if (event.pointerType === "mouse") event.preventDefault() }} onClick={() => activate(row)}>
+        onPointerMove={event => { if (event.pointerType !== "touch" && !row.disabled && row.key !== selection?.key) setSelection({ key: row.key }) }} onPointerDown={event => { if (event.pointerType === "mouse") event.preventDefault() }} onClick={() => activate(row)}>
         <span className="palette-icon" aria-hidden="true"><row.Icon size={20} /></span><span className="palette-copy"><span className="palette-label">{row.label}</span>
           {row.description && <span className="palette-description">{row.description}</span>}{row.snippet && <span className="palette-snippet" title={row.snippet}>{row.snippet}</span>}
           {row.disabled && <span className="palette-description">{t('nav.waitChange')}</span>}</span>{row.shortcut && <kbd>{row.shortcut}</kbd>}
@@ -313,6 +355,7 @@ function PaletteContents(props: CommandPaletteProps & {
   }
   const loading = result.query !== query || result.loading
   const failed = result.query === query && result.failed
+  const noticeView = result.query === query ? historyNoticeView({ partial: result.partial, sources: result.sources, notice: result.notice }) : null
   const canLoadMore = Boolean(query && result.query === query && result.hasMore && result.nextCursor)
   const more = result.hasMore && !canLoadMore
   return <DialogContent data-slot="dialog-content" id={COMMAND_PALETTE_ID} className="native-command-palette"
@@ -351,7 +394,7 @@ function PaletteContents(props: CommandPaletteProps & {
       {mode === "sessions" && <Button type="button" size="icon-xs" variant="ghost" aria-label={t('nav.backCommands')} onClick={() => switchMode("commands")}><ArrowLeft size={18} /></Button>}
       <Search className="palette-search-icon" size={20} aria-hidden="true" />
       <Input ref={inputRef} role="combobox" aria-label={t(mode === "sessions" ? 'nav.searchSessionsLabel' : 'nav.searchCommands')} aria-autocomplete="list" aria-expanded="true" aria-controls={listId} aria-activedescendant={activeId} aria-describedby={scopeId}
-        autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={200} value={input} placeholder={mode === "sessions" ? t('nav.searchTitles') : t('nav.typeCommand')}
+        autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={200} value={input} placeholder={mode === "sessions" ? t('nav.searchSessionsLabel') : t('nav.typeCommand')}
         onCompositionStart={() => { composing.current = true }}
         onCompositionEnd={event => { composing.current = false; setQueryValue(event.currentTarget.value) }}
         onChange={event => { if (composing.current) setInput(event.target.value); else setQueryValue(event.target.value) }} />
@@ -360,13 +403,16 @@ function PaletteContents(props: CommandPaletteProps & {
     <div className="palette-body" ref={bodyRef}><p id={scopeId} className="palette-scope">{props.scopeLabel ?? t('nav.availableSessions')} · {t('nav.searchTitlesLabel')}</p>
       <div id={listId} role="listbox" aria-label={t('nav.commandsSessions')} aria-busy={loading || result.loadingMore}>{group(t('nav.actions'), actions, 0)}{group(query ? t('nav.matchingSessions') : t('chat.recentSessions'), sessionRows, actions.length)}</div>
       <div className="palette-status" role="status" aria-live="polite">
-        {loading ? query ? t('nav.searching') : t('chat.loadingRecent') : failed ? <>{t('nav.searchFailed')} <Button type="button" variant="outline" size="sm" onClick={() => setRetry(value => value + 1)}>{t('nav.retrySearch')}</Button></>
-          : !rows.length ? <>{query ? t('nav.noMatches') : t('nav.noSessions')}{query && <Button type="button" variant="outline" size="sm" onClick={() => { setQueryValue(""); inputRef.current?.focus() }}>{t('nav.clearSearch')}</Button>}</>
+        {loading && !noticeView ? query ? t('nav.searching') : t('chat.loadingRecent') : failed ? <>{t('nav.searchFailed')} <Button type="button" variant="outline" size="sm" onClick={() => { resetSelection(); setRetry(value => value + 1); inputRef.current?.focus() }}>{t('nav.retrySearch')}</Button></>
+          : !rows.length && !canLoadMore && !noticeView ? <>{query ? t('nav.noMatches') : t('nav.noSessions')}{query && <Button type="button" variant="outline" size="sm" onClick={() => { setQueryValue(""); inputRef.current?.focus() }}>{t('nav.clearSearch')}</Button>}</>
             : <>
-              {result.notice && <p>{result.notice}</p>}
+              {noticeView && <>
+                <p>{noticeView.text}</p>
+                {noticeView.retry && <Button type="button" variant="outline" size="sm" disabled={loading || result.loadingMore} onClick={retryHistory}>{t('nav.retryHistory')}</Button>}
+              </>}
               {canLoadMore && <>
                 {result.loadMoreFailed && <p>{t('nav.loadMoreFailed')}</p>}
-                <Button type="button" variant="outline" size="sm" disabled={result.loadingMore} onClick={() => void loadMore()}>
+                <Button ref={moreRef} type="button" variant="outline" size="sm" aria-disabled={result.loadingMore} onClick={() => void loadMore()}>
                   {result.loadingMore ? t('nav.loadingMoreResults') : t('nav.loadMoreResults')}
                 </Button>
               </>}

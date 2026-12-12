@@ -51,7 +51,7 @@ export function ConnectorPicker({ label, providers, value, onChange, disabled }:
     <legend>{label}</legend>
     <div className="ns-connector-grid">
       {providers.map(provider => <label className="ns-connector-card" key={provider}>
-        <input className="visually-hidden" type="radio" name={name} value={provider} checked={value === provider} onChange={() => onChange(provider)} />
+        <input type="radio" name={name} value={provider} checked={value === provider} onChange={() => onChange(provider)} />
         <ConnectorMark provider={provider} />
         <span>{connectionProviderLabel(provider)}</span>
         <span className="ns-connector-indicator" aria-hidden="true"><Check size={14} strokeWidth={2.5} /></span>

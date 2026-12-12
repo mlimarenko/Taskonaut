@@ -1,18 +1,25 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { GraphStep } from "./generated/api"
+import { ApiError } from "./api"
 import {
-  isUnsettledVisit, mergeVisits, needsFinalRefresh, parseStepSelection, readVisitCursor, resolveVisitSelection, visitRecoveryDelay,
+  isRetryableVisitError, isUnsettledVisit, mergeVisits, needsFinalRefresh, parseStepSelection, readVisitCursor, resolveVisitSelection, visitRecoveryDelay,
   visitState, withStepSelection, writeVisitCursor,
 } from "./agent-graph-step-state.ts"
 
+test("a transport failure can recover without retrying permission failures", () => {
+  assert.equal(isRetryableVisitError(new ApiError("", 0, "network")), true)
+  for (const status of [401, 403, 404]) assert.equal(isRetryableVisitError(new ApiError("", status)), false)
+  for (const status of [408, 429, 500]) assert.equal(isRetryableVisitError(new ApiError("", status)), true)
+})
+
 function step(ordinal: number, nodeId = "agent"): GraphStep {
   return {
-    ordinal, node_id: nodeId, started_at: `2026-01-01T00:0${ordinal}:00+00:00`,
+    ordinal, node_id: nodeId, registered_at: null, started_at: `2026-01-01T00:0${ordinal}:00+00:00`, finished_at: null,
     output_digest: null, conversation_ref: null, next_visit: null,
     model_reservations: 0, tool_reservations: 0, inference_requests: 0,
     input_tokens: null, output_tokens: null, cost_usd: null,
-    outcome: null, summary: null, output_data: null, artifacts: [], error: null,
+    outcome: null, summary: null, output_data: null, handoffs: {}, artifacts: [], error: null,
     wait: null, missing: [],
     node_kind: "agent", operation: null, selection: null, recorded_models: [], response_models: [],
     reasoning_tokens: null, plan: null, context: null,

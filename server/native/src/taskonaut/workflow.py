@@ -93,9 +93,11 @@ with workflow.unsafe.imports_passed_through():
     from .runtime import current
 
 
+CONTROL_START_TO_CLOSE = timedelta(seconds=60)
+CONTROL_SCHEDULE_TO_CLOSE = timedelta(minutes=3)
 CONTROL = {
-    "start_to_close_timeout": timedelta(seconds=60),
-    "schedule_to_close_timeout": timedelta(minutes=3),
+    "start_to_close_timeout": CONTROL_START_TO_CLOSE,
+    "schedule_to_close_timeout": CONTROL_SCHEDULE_TO_CLOSE,
     "retry_policy": RetryPolicy(maximum_attempts=3),
 }
 PREPARE = {
@@ -110,6 +112,7 @@ DETERMINISTIC = {
     # separate recovery activity can only read its canonical settled receipt.
     "retry_policy": RetryPolicy(maximum_attempts=1),
 }
+DETERMINISTIC_SETTLEMENT_ALLOWANCE = timedelta(seconds=30)
 DECISION = {
     # A paid Decisions answer is never retried by Temporal.
     "start_to_close_timeout": timedelta(minutes=10),
@@ -1452,10 +1455,19 @@ class TurnWorkflow(PydanticAIWorkflow):
         elif isinstance(node, (DeterministicNode, WorkspaceNode)):
             execution_policy = DETERMINISTIC
             if isinstance(node, WorkspaceNode):
-                timeout = timedelta(seconds=node.command.timeout_seconds + 30)
+                timeout = timedelta(seconds=node.command.timeout_seconds) + DETERMINISTIC_SETTLEMENT_ALLOWANCE
                 execution_policy = {
                     **DETERMINISTIC, "start_to_close_timeout": timeout, "schedule_to_close_timeout": timeout,
                 }
+            elif (
+                (capability := app.capabilities.descriptor_for(node.operation)) is not None
+                and capability.effect == "read" and not capability.remote_inference
+                and (adapter_timeout := timedelta(seconds=capability.timeout_seconds)) > CONTROL_START_TO_CLOSE
+            ):
+                # Leave room to retain the read receipt without extending the authored visit.
+                timeout = min(adapter_timeout + DETERMINISTIC_SETTLEMENT_ALLOWANCE,
+                              timedelta(seconds=node.limits.deadline_seconds), CONTROL_SCHEDULE_TO_CLOSE)
+                execution_policy = {**DETERMINISTIC, "start_to_close_timeout": timeout}
             try:
                 output = await workflow.execute_activity(
                     "taskonaut_execute_deterministic_node_v1",

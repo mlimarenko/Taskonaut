@@ -15,7 +15,6 @@ from pydantic_ai import RunContext
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, WrapperCapability
 from pydantic_ai.capabilities.abstract import WrapRunHandler
-from pydantic_ai.durable_exec.temporal import TemporalDurability
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import AgentStreamEvent, ToolCallPart
 from pydantic_ai.run import AgentRunResult
@@ -30,7 +29,7 @@ from .contracts import NativeToolInvocation, RunScope
 from .database import Database
 from .delegation import delegation_mode
 from .effects import EffectReceipts
-from .live_events import public_workflow_event, publish_workflow_event
+from .live_events import StreamReplayDurability, public_workflow_event, publish_workflow_event
 from .models import Event
 from .shell_recovery import RecoveringShell
 
@@ -85,7 +84,7 @@ class OnDemandAcquisition(WrapperCapability[RunScope]):
         return await self.wrapped.wrap_run(ctx, handler=handler)
 
 
-class OnDemandDurability(TemporalDurability[RunScope]):
+class OnDemandDurability(StreamReplayDurability):
     async def wrap_run(
         self, ctx: RunContext[RunScope], *, handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:

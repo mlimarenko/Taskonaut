@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -16,8 +18,10 @@ from taskonaut.product_automation_models import ProductAutomationBinding
 from taskonaut.product_automations import ProductAutomationService
 from taskonaut.product_config import CORE_IDENTITY
 from taskonaut.product_identity import ProductPrincipal
-from taskonaut.product_skill_catalog import ProductSkillCatalog
+from taskonaut.product_skill_catalog import MAX_SKILL_OFFSET, ProductSkillCatalog
+from taskonaut.product_skill_catalog import routes as skill_catalog_routes
 from taskonaut.settings import Settings
+from taskonaut.skill_invocations import SkillInvocations
 
 
 class FakeIdentity:
@@ -36,6 +40,9 @@ class FakeIdentity:
             yield db
 
     async def require_current(self, _grant):
+        return self.principal
+
+    async def authenticate(self, _request):
         return self.principal
 
 
@@ -97,6 +104,53 @@ class ProductSkillCatalogSearchTests(unittest.IsolatedAsyncioTestCase):
         found = await self.catalog.listing(self.grant, limit=10, offset=0, q="100%")
         self.assertEqual([s["name"] for s in found["skills"]], ["discount-100%-rule"])
 
+    async def test_bare_slash_orders_by_name_across_scopes_before_the_page_limit(self):
+        async with self.engine.begin() as conn:
+            await conn.execute(text("UPDATE skills SET name='a-mine' WHERE name='personal-needle'"))
+        invocations = SkillInvocations(SimpleNamespace(product_skill_catalog=self.catalog))
+        user = SimpleNamespace(product_grant=self.grant)
+        first = await invocations.listing(user, shared=False, offset=0, limit=1)
+        self.assertEqual(first["skills"][0]["reference"], "personal:a-mine")
+        shared = await invocations.listing(user, shared=True, offset=0, limit=1)
+        self.assertEqual(shared["skills"][0]["reference"], "org:alpha-one")
+        library = await self.catalog.listing(self.grant, limit=1)
+        self.assertEqual(library["skills"][0]["reference"], "org:alpha-one")
+
+    async def test_picker_ranks_exact_name_or_reference_before_paginating_visible_matches(self):
+        async with self.engine.begin() as conn:
+            await conn.execute(text("UPDATE skills SET description='See personal:personal-needle' WHERE name='alpha-one'"))
+        invocations = SkillInvocations(SimpleNamespace(product_skill_catalog=self.catalog))
+        user = SimpleNamespace(product_grant=self.grant)
+        for term in ("PERSONAL-needle", "personal:personal-needle"):
+            first = await invocations.listing(user, shared=False, offset=0, limit=1, q=term)
+            self.assertEqual([row["reference"] for row in first["skills"]], ["personal:personal-needle"])
+            more = await invocations.listing(user, shared=False, offset=first["next_offset"], limit=1, q=term)
+            self.assertEqual([row["reference"] for row in more["skills"]], ["org:alpha-one"])
+            self.assertFalse(more["has_more"])
+        shared = await invocations.listing(user, shared=True, offset=0, limit=10, q="needle")
+        self.assertEqual([row["name"] for row in shared["skills"]], ["alpha-one", "gamma-needle"])
+
+    async def test_skill_api_accepts_its_own_continuation_after_ten_thousand(self):
+        async with self.engine.begin() as conn:
+            await conn.execute(text(
+                "WITH RECURSIVE items(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM items WHERE n<10100) "
+                "INSERT INTO skills SELECT printf('%032x', n+8), 'item-' || n, description, scope, icon, "
+                "owner_id, revision, archived, created_at, updated_at, encrypted FROM skills, items WHERE name='alpha-one'"
+            ))
+        app = FastAPI()
+        app.include_router(skill_catalog_routes(self.catalog, None))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://synthetic") as client:
+            page = await client.get("/api/product/skills", params={"offset": 10000})
+            self.assertEqual(page.status_code, 200)
+            offset = page.json()["next_offset"]
+            self.assertEqual(offset, 10100)
+            tail = await client.get("/api/product/skills", params={"offset": offset})
+            self.assertEqual(tail.status_code, 200)
+            self.assertEqual(tail.json()["skills"][-1]["reference"], "personal:personal-needle")
+            self.assertIsNone(tail.json()["next_offset"])
+            beyond = await client.get("/api/product/skills", params={"offset": MAX_SKILL_OFFSET + 1})
+            self.assertEqual(beyond.status_code, 422)
+
 
 class ProductAutomationSearchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -142,10 +196,16 @@ class ProductAutomationSearchTests(unittest.IsolatedAsyncioTestCase):
             engine=SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
         )
         self.principal = SimpleNamespace(id="user-1", role="member")
-        self.service = ProductAutomationService(database, SimpleNamespace(schema="test"), SimpleNamespace(), AsyncMock())
-        self.service._table = lambda name: name
+        self.service = ProductAutomationService(database, SimpleNamespace(schema="main"), SimpleNamespace(), AsyncMock())
         self.service.identity = SimpleNamespace(require_current=AsyncMock(return_value=self.principal))
         self.grant = SimpleNamespace()
+
+    async def test_query_limit_counts_input_before_lowercase_expands_dotted_i(self):
+        page = await self.service.listing(self.grant, q="İ" * 200)
+        self.assertEqual(page["automations"], [])
+        with self.assertRaises(HTTPException) as rejected:
+            await self.service.listing(self.grant, q="İ" * 201)
+        self.assertEqual(rejected.exception.status_code, 422)
 
     async def test_search_and_state_filter_reach_beyond_first_page_and_respect_ownership(self):
         # Page 1 without search (limit=2) returns only top 2 by updated_at DESC
@@ -168,3 +228,34 @@ class ProductAutomationSearchTests(unittest.IsolatedAsyncioTestCase):
         # Owner-only library never exposes user-2's "Deploy secret"
         private_search = await self.service.listing(self.grant, limit=10, offset=0, shared_library=False, q="deploy")
         self.assertEqual([a["name"] for a in private_search["automations"]], ["Deploy canary"])
+
+
+class SkillInvocationsStandaloneSearchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_standalone_filters_before_page_and_ranks_exact_matches(self):
+        rows = [
+            {"id": "1", "name": "needle", "description": "Exact", "scope": "personal",
+             "reference": "personal:needle", "icon": "sparkles"},
+            {"id": "2", "name": "a-needle", "description": "Partial name", "scope": "personal",
+             "reference": "personal:a-needle", "icon": "sparkles"},
+            {"id": "3", "name": "a-guide", "description": "Mentions personal:needle", "scope": "shared",
+             "reference": "shared:a-guide", "icon": "sparkles"},
+            {"id": "4", "name": "special%_name", "description": "Literal specials", "scope": "personal",
+             "reference": "personal:special%_name", "icon": "sparkles"},
+        ]
+        invocations = SkillInvocations(SimpleNamespace(product_skill_catalog=None))
+        invocations.native_rows = AsyncMock(return_value=rows)
+        user = SimpleNamespace(id="user-1")
+
+        first = await invocations.listing(user, shared=False, offset=0, limit=1)
+        self.assertEqual(first["skills"][0]["reference"], "shared:a-guide")
+        found = await invocations.listing(user, shared=False, offset=0, limit=1, q="NEEDLE")
+        self.assertEqual([row["name"] for row in found["skills"]], ["needle"])
+        self.assertEqual(found["next_offset"], 1)
+        scoped = await invocations.listing(user, shared=False, offset=0, limit=10, q="personal:needle")
+        self.assertEqual([row["name"] for row in scoped["skills"]], ["needle", "a-guide"])
+        special = await invocations.listing(user, shared=False, offset=0, limit=10, q="special%_name")
+        self.assertEqual([row["name"] for row in special["skills"]], ["special%_name"])
+
+        with self.assertRaises(HTTPException) as rejected:
+            await invocations.listing(user, shared=False, offset=MAX_SKILL_OFFSET + 1, limit=100)
+        self.assertEqual(rejected.exception.status_code, 422)

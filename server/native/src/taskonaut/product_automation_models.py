@@ -1,4 +1,4 @@
-"""Native execution bindings; canonical automation definitions/history stay in the product."""
+"""Automation lifecycle and native execution; definitions and history stay in the product."""
 
 from __future__ import annotations
 
@@ -25,6 +25,17 @@ class ProductAutomationBinding(Base):
     last_error: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[str] = mapped_column(String(40), default=now)
     updated_at: Mapped[str] = mapped_column(String(40), default=now)
+
+    @property
+    def retirement_complete(self) -> bool:
+        return (
+            self.state == "deleted" and self.sync_state == "ready"
+            and self.synced_generation == self.generation and self.schedule_ids == "[]"
+        )
+
+    def acknowledge_retirement(self) -> None:
+        self.synced_generation, self.sync_state = self.generation, "ready"
+        self.last_error = ""
 
 
 class ProductAutomationOccurrence(Base):

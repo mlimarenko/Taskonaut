@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useState } from "react"
 import { Label } from "@/components/ui/label"
-import { Button, Checkbox, Input } from "@piping-space/ui"
+import { Button, Checkbox, Input } from "@/components/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import type { AgentGraphDefinitionOutput } from "./generated/api"
 import { useI18n } from "./i18n"
