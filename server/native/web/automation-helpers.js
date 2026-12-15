@@ -80,8 +80,8 @@ export function automationTiming(t) {
   return (t.frequency==='hourly'?tTranslate('automation.hourlyAt',{time:':'+t.time.slice(3)}):t.frequency==='weekdays'?tTranslate('automation.weekdaysAt',{time:t.time}):t.frequency==='weekly'?tTranslate('automation.weeklyAt',{day,time:t.time}):tTranslate('automation.dailyAt',{time:t.time}))+` · ${t.timezone}`;
 }
 export function automationHistoryMerge(first, second) {
-  return [...new Map([...first,...second].map(row=>[row.occurrence,row])).values()]
-    .sort((a,b)=>b.created_at.localeCompare(a.created_at)||String(b.occurrence).localeCompare(String(a.occurrence)));
+  // The cursor already orders equal timestamps. A browser collation can move a new run ahead of that boundary.
+  return [...new Map([...first, ...second].map(row => [row.occurrence, row])).values()];
 }
 export const automationRunStatus = r => {
   const status=r.status||r.outcome;

@@ -337,7 +337,7 @@ class YouTrackPollingTests(unittest.IsolatedAsyncioTestCase):
         # The production graph service over this test database: publishing,
         # availability, digest verification and entry resolution are real.
         self.graphs = AgentGraphs(SimpleNamespace(sessions=self.sessions, settings=self.settings))
-        self.actor = SimpleNamespace(id=OWNER, role="member")
+        self.actor = SimpleNamespace(id=OWNER, role="member", enabled=True)
         self.provider = ControlledYouTrack()
         patcher = patch("app.youtrack_tools.httpx.AsyncClient", provider_client(self.provider))
         patcher.start()

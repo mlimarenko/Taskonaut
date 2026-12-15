@@ -11,7 +11,7 @@ this module only names fixtures and reads them back.
 
 from uuid import UUID
 
-from app.connection_authority import connection_row, save_if_unchanged
+from app.connection_authority import connection_row, revoke_connection, save_if_unchanged
 from app.db import now
 
 
@@ -56,6 +56,11 @@ def instance_uuid(store, provider, name):
 
 def instance_row(store, instance_id):
     return connection_row(store, known_instance(instance_id))
+
+
+def revoke(store, instance_id):
+    generation = connection_row(store, instance_id)["generation"]
+    revoke_connection(store, instance_id, expected_generation=generation)
 
 
 def connect(store, security, instance_id, credentials, label, *, read_only=None):

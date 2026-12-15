@@ -1,8 +1,10 @@
 import { useEffect, useId, useRef, useState, type RefObject } from "react"
-import { RefreshCw, Terminal } from "lucide-react"
+import { Terminal } from "lucide-react"
 import { Button } from "@/components/ui"
+import { Card } from "@/components/ui/card"
+import { Notice } from "@/components/ui/alert"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { RefreshButton } from "./product-list"
 import { appendActionWindow, type ActionSide } from "./action-window"
 import { ApiError, csrfToken } from "./api"
 import { definitiveReadDenial } from "./conversation-read-state"
@@ -43,7 +45,7 @@ function ActionValue({ detail, page }: { detail: ActionDetail; page: ReturnType<
   const load = side === "input" ? t("workspace.loadMoreInput") : t("workspace.loadMoreOutput")
   return <section className="action-value" aria-label={label}>
     <h3>{label}</h3>
-    {value !== null && <pre className="paged-text" ref={text} tabIndex={0} aria-label={label} aria-busy={loading}>{value || t("workspace.emptyPayload")}</pre>}
+    {value !== null && <Card asChild><pre className="paged-text" ref={text} tabIndex={0} aria-label={label} aria-busy={loading}>{value || t("workspace.emptyPayload")}</pre></Card>}
     <p role="status">{loading ? t("workspace.loadingAction")
       : window.state === "restricted" ? t("workspace.payloadRestricted")
       : window.state === "unavailable" ? t("workspace.payloadUnavailable")
@@ -70,11 +72,10 @@ export function ActionPanel({ action, active, onDenied }: {
   const [capture, setCapture] = useState<{ owner: string; id: string } | null>(null)
   const versionId = useId()
   const request = useRef<((side: ActionSide) => void) | null>(null)
-  const retry = useRef<HTMLButtonElement>(null)
   const refresh = useRef<HTMLButtonElement>(null)
   const more = (side: ActionSide) => request.current?.(side)
-  const input = useActionPage("input", detail, pending, pageErrors.input, retry, more)
-  const output = useActionPage("output", detail, pending, pageErrors.output, retry, more)
+  const input = useActionPage("input", detail, pending, pageErrors.input, refresh, more)
+  const output = useActionPage("output", detail, pending, pageErrors.output, refresh, more)
   const denied = useRef(onDenied)
   denied.current = onDenied
   const token = csrfToken()
@@ -150,15 +151,10 @@ export function ActionPanel({ action, active, onDenied }: {
       {detail && <p role="status" className={detail.status === "failed" ? "error" : "muted"}>
         {status}{elapsed !== null && Number.isFinite(elapsed) ? ` · ${formatNumber(Math.max(0, Math.round(elapsed)), { style: "unit", unit: "second", unitDisplay: "narrow" })}` : ""}
       </p>}</div>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button ref={refresh} type="button" variant="ghost" size="icon-sm" aria-label={t("workspace.refreshAction")}
-            aria-disabled={!active || loading} onClick={reload}><RefreshCw size={15} aria-hidden="true" /></Button>
-        </TooltipTrigger>
-        <TooltipContent>{t("workspace.refreshAction")}</TooltipContent>
-      </Tooltip>
+      <RefreshButton ref={refresh} size="sm" loading={loading} disabled={!active} onClick={reload}
+        aria-label={error ? undefined : t("workspace.refreshAction")}>{t(error ? "workspace.retry" : "workspace.refresh")}</RefreshButton>
     </header>
-    {error ? <div className="panel-load-error" role="alert"><p className="error">{localizedError(error)}</p><Button ref={retry} type="button" variant="outline" onClick={reload}>{t("workspace.retry")}</Button></div>
+    {error ? <Notice error>{localizedError(error)}</Notice>
       : !detail ? <p className="muted" role="status">{active ? t("workspace.loadingAction") : t("workspace.openAction")}</p>
         : detail.restricted ? <p className="muted">{t("workspace.actionPrivate")}</p> : <>
            <p className="action-scope">{detail.content_scope === "original_source_capture" ? t("workspace.originalCapture") : t("workspace.retainedPayload")} {source} {t("workspace.privateRedacted")}</p>

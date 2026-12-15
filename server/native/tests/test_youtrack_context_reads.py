@@ -33,6 +33,7 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
         self.foreign = False
         self.drift = False
         self.rename_after = None
+        self.recheck_override = {}
         self.root_reads = 0
         original = httpx.AsyncClient
 
@@ -51,9 +52,15 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
                 row = issue('1-2', updated=11 if self.drift and self.root_reads > 1 else 10)
                 if self.rename_after is not None and self.root_reads > self.rename_after:
                     row['idReadable'] = 'ABC-4'
+                if request.url.params['fields'] == 'id,idReadable,project(id),updated':
+                    row = {key: row[key] for key in ('id', 'idReadable', 'project', 'updated')}
+                    row.update(self.recheck_override)
                 return httpx.Response(200, json=row)
             if path == 'issues/1-3':
-                return httpx.Response(200, json=issue('1-3'))
+                row = issue('1-3')
+                if request.url.params['fields'] == 'id,idReadable,project(id),updated':
+                    row = {key: row[key] for key in ('id', 'idReadable', 'project', 'updated')}
+                return httpx.Response(200, json=row)
             if path == 'issues/1-2/comments':
                 limit = int(request.url.params['$top'])
                 return httpx.Response(200, json=self.comments[skip:skip + limit])
@@ -84,6 +91,10 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
         subresource = [(path, params) for path, params in self.calls if path == 'issues/1-2/links/9-1/issues']
         self.assertEqual([item[1]['$skip'] for item in subresource], ['0', '1'])
         self.assertEqual([item[1]['$top'] for item in subresource], ['5', '5'])
+        self.assertIn('description', self.calls[0][1]['fields'])
+        for path, params in self.calls:
+            if path in ('issues/1-2', 'issues/1-3'):
+                self.assertEqual(params['fields'], 'id,idReadable,project(id),updated')
 
     async def test_returned_comment_continuation_does_not_read_links_or_custom_fields_again(self):
         self.comments = [{'id': '4-1', 'text': 'First'}, {'id': '4-2', 'text': 'Second'}]
@@ -131,6 +142,17 @@ class YouTrackContextReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['source_changed'])
         self.assertFalse(result['complete'])
         self.assertIsNone(result['issue_revision'])
+
+    async def test_recheck_rejects_changed_identity_project_and_missing_revision(self):
+        for override, code in (({'id': '1-9'}, 'project_out_of_scope'),
+                               ({'project': {'id': '0-2'}}, 'project_out_of_scope'),
+                               ({'updated': None}, 'invalid_response')):
+            with self.subTest(override=override):
+                self.root_reads = 0
+                self.recheck_override = override
+                with self.assertRaises(ConnectorError) as error:
+                    await adapter_call(self.adapter, 'youtrack_issue_read', {'issue_id': 'ABC-2'})
+                self.assertEqual(error.exception.code, code)
 
     async def test_comment_pages_report_distinct_receipts_after_a_revision_change_between_reads(self):
         self.comments = [{'id': '4-1', 'text': 'First'}]

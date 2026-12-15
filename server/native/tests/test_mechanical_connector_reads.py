@@ -122,6 +122,19 @@ class DefaultResearchCatalogTests(unittest.TestCase):
         grant = replace(product_grant("ironrag"), read_only=True)
         self.assertEqual({state.operation for state in self.states([grant])}, {"ironrag_read_text_revision"})
 
+    def test_selected_monitoring_and_documentation_reads_respect_exclusions(self):
+        from app.connectors import READ_SERVICES
+
+        for provider, service in READ_SERVICES.items():
+            with self.subTest(provider=provider):
+                operations = set(service.tools())
+                self.assertEqual(len(operations), 2)
+                excluded = next(iter(operations))
+                grant = replace(product_grant(provider, excluded=[excluded]), read_only=True)
+                states = self.states([grant])
+                self.assertEqual({state.operation for state in states}, operations - {excluded})
+                self.assertTrue(all(state.admissible and state.grant_id == grant.id for state in states))
+
     def test_empty_selection_admits_nothing(self):
         self.assertEqual(self.states([]), [])
 
@@ -305,6 +318,38 @@ class MechanicalReadDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def dispatch(self, kind, operation, arguments, call_id="call"):
         return await self.service.execution.tool(
             self.scope, self.grant(kind), operation, arguments, ctx=self.ctx(call_id))
+
+    async def test_metric_read_uses_the_admitted_instance_not_a_sibling_or_a_compatible_provider(self):
+        from connection_instances import catalog_grants
+
+        selected = secrets.token_urlsafe(24)
+        for tenant in ("first", "second"):
+            instance = connect_instance(self.service, "victoriametrics", {
+                "base_url": f"https://metrics.example.test/select/{tenant}/prometheus",
+                "account_scope": "full", "token": selected if tenant == "second" else secrets.token_urlsafe(24),
+            }, tenant)
+        grant, = await catalog_grants(self.service, "actor", instance)
+        self.assertTrue(grant.read_only)
+        self.grants = [grant]
+        self.scope = replace(self.scope, grants=self.grants)
+        async with self.database.sessions.begin() as db:
+            turn = await db.get(Turn, self.scope.turn_id)
+            turn.connections = json.dumps([grant.id])
+
+        def metrics(request):
+            self.calls.append(request.url.path)
+            self.assertTrue(request.headers["Authorization"] == f"Bearer {selected}")
+            self.assertEqual(request.url.params["query"], "up")
+            return httpx.Response(200, json={"status": "success", "data": {
+                "resultType": "vector", "result": [{"metric": {"job": "web"}, "value": [10, "1"]}],
+            }})
+
+        self.transport = httpx.MockTransport(metrics)
+        with self.assertRaises((ToolFailed, PermissionError)):
+            await self.dispatch("victoriametrics", "prometheus_query", {"query": "up"}, "wrong-provider")
+        result = await self.dispatch("victoriametrics", "victoriametrics_query", {"query": "up"})
+        self.assertEqual(result["result"][0]["value"], [10, "1"])
+        self.assertEqual(self.calls, ["/select/second/prometheus/api/v1/query"])
 
     async def test_default_research_admission_uses_the_selected_product_grants(self):
         definition, node = research_node()

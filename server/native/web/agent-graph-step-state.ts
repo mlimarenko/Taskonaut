@@ -47,8 +47,13 @@ export function mergeVisits(existing: readonly GraphStep[], incoming: readonly G
   return [...byOrdinal.values()].sort((left, right) => left.ordinal - right.ordinal)
 }
 
-export function isUnsettledVisit(step: Pick<GraphStep, "error" | "outcome">): boolean {
-  return !step.error && step.outcome === null
+export function isUnsettledVisit(step: Pick<GraphStep, "error" | "outcome" | "branch">): boolean {
+  return !step.error && step.outcome === null && !step.branch?.interruption
+}
+
+export function isRunningVisit(step: GraphStep, active: ReadonlySet<number>): boolean {
+  return active.has(step.ordinal) && isUnsettledVisit(step)
+    && (!step.delegated || Boolean(step.branch && step.started_at))
 }
 
 export function isPendingWait(wait: GraphStep["wait"]): boolean {
@@ -56,9 +61,13 @@ export function isPendingWait(wait: GraphStep["wait"]): boolean {
 }
 
 export function visitState(step: GraphStep, runState: GraphRunStatus["state"]) {
-  if (!isUnsettledVisit(step)) return step.error ? "error" : "finished"
-  if (runState === "stopped") return "stopped"
+  if (step.error) return "error"
+  if (step.outcome !== null) return "finished"
+  if (step.branch?.interruption === "cancelled") return "cancelled"
+  if (step.branch?.interruption === "failed") return "error"
+  if (runState === "stopped" && !step.delegated) return "stopped"
   if (runState === "active" && isPendingWait(step.wait)) return "waiting"
+  if (runState === "active" && step.branch && step.registered_at && !step.started_at) return "registered"
   return "unfinished"
 }
 

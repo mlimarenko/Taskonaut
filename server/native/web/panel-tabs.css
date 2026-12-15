@@ -18,11 +18,12 @@
 .conversation .topbar { min-height: var(--ui-toolbar-height); height: var(--ui-toolbar-height); padding: 6px 16px; background: var(--ui-canvas); gap: 12px; }
 .conversation .topbar .session-heading { display: flex; align-items: center; gap: 10px; }
 .conversation .topbar h1 { margin: 0; font-size: 16px; font-weight: 650; line-height: 1.35; }
-.conversation .topbar h1:has(.session-title-trigger, .session-title-input) { min-width: 0; padding: 3px; margin: -3px; }
+.conversation .topbar h1:has(.session-title-trigger, .session-title-input) { min-width: 0; }
 .conversation .topbar h1:has(.session-title-input) { flex: 1; }
-.session-title-trigger { max-width: 100%; height: 32px; padding: 0 4px; font: inherit; justify-content: flex-start; }
+.conversation .topbar :is(button, input):focus-visible { outline-offset: -2px; box-shadow: none; }
+.session-title-trigger { min-width: var(--ui-utility-size); max-width: 100%; height: var(--ui-utility-size); padding: 0 4px; font: inherit; justify-content: flex-start; }
 .session-title-trigger > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.session-title-input { min-block-size: 32px; height: 32px; padding: 0 4px; font: inherit; }
+.session-title-input { height: 32px; padding: 0 4px; font: inherit; }
 .conversation .topbar .privacy-icon { display: inline-flex; align-items: center; color: var(--ui-muted); flex: none; }
 .conversation .header-controls { gap: 2px; max-width: 70%; }
 .parent-chat-link { min-height: var(--ui-utility-size); max-width: 18rem; }
@@ -62,7 +63,7 @@
 .panel-tab-content { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 0; border: 0; border-radius: 0; }
 .panel-tab-content.tab-computer { padding: 0; overflow: hidden; }
 .panel-tab-content:is(.tab-activity, .tab-plan, .tab-subagent) { padding: 12px 16px; }
-.panel-tab-content.tab-side-chat { overflow: hidden; }
+.panel-tab-content.tab-side-chat:not(:has(> .side-chat-picker)) { overflow: hidden; }
 .panel-add-menu { padding: 8px; scroll-padding-block: 8px; width: min(280px, calc(100vw - 24px)); background: var(--ui-glass-elevated); color: var(--ui-foreground); border-color: var(--ui-border); }
 .panel-add-search {
   display: flex;
@@ -91,8 +92,7 @@
 .side-chat-picker h2 { font-size: 18px; font-weight: 500; }
 .side-chat-picker > p { margin: 8px 0 20px; color: var(--ui-muted); font-size: 13px; }
 .side-chat-picker .side-chat-new { width: 100%; margin-bottom: 24px; }
-.side-chat-picker .side-chat-search { display: flex; gap: 8px; align-items: center; color: var(--ui-muted); margin-bottom: 12px; }
-.side-chat-picker .side-chat-search input { min-width: 0; flex: 1; }
+.side-chat-picker .ns-search-field { margin-bottom: 12px; }
 .side-chat-picker .side-chat-choice { width: 100%; height: auto; min-height: 48px; text-align: left; justify-content: flex-start; padding: 8px; gap: 10px; }
 .side-chat-choice span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .side-chat-choice small { color: var(--ui-muted); font-size: var(--ui-text-meta); }
@@ -125,9 +125,7 @@
   .conversation > .workspace.with-panel > .chat { visibility: hidden; pointer-events: none; }
 }
 @media (max-width: 600px) {
-  .session-title-input { font-size: 16px; }
   .conversation .topbar h1 { font-size: 14px; }
-  .conversation .topbar .session-title-trigger { min-height: 44px; }
   .conversation .topbar { min-height: 56px; height: 56px; padding: 5px 8px 5px var(--mobile-nav-reserve); align-items: center; gap: 4px; }
   .conversation > .workspace { grid-template-rows: 56px minmax(0, 1fr); }
   .conversation .topbar .session-heading { gap: 4px; }
@@ -139,5 +137,4 @@
   .panel-tabbar > .ta-tabs__strip { flex: auto; }
   .panel-back { white-space: normal; text-align: start; }
   .panel-tab { max-width: min(200px, 85cqi); }
-  .panel-add-search input, .side-chat-search input { font-size: 16px; }
 }

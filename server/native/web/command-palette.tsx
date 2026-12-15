@@ -5,6 +5,7 @@ import { Button, Input, Dialog, DialogContent, DialogDescription, DialogTitle } 
 import { InterfaceError, useI18n } from "./i18n"
 import { historyNoticeView, mergeHistorySources, type HistorySourceStates } from "./history-notice"
 import { sessionStatusLabel } from "./sidebar"
+import { RefreshButton } from "./product-list"
 import "./command-palette.css"
 
 export const COMMAND_PALETTE_ID = "native-command-palette"
@@ -146,6 +147,7 @@ function PaletteContents(props: CommandPaletteProps & {
   })
   const inputRef = useRef<HTMLInputElement>(null), bodyRef = useRef<HTMLDivElement>(null), composing = useRef(false)
   const moreRef = useRef<HTMLButtonElement>(null)
+  const retryRef = useRef<HTMLButtonElement>(null)
   const pending = useRef<{ run: () => ActionResult; allowed: () => boolean } | null>(null)
   const generation = useRef(0), loadMoreController = useRef<AbortController | null>(null)
   const skipRestoredFetch = useRef(Boolean(restoredSearch))
@@ -174,7 +176,7 @@ function PaletteContents(props: CommandPaletteProps & {
       const sameQuery = previous.query === term
       return {
         query: term, sessions: term ? [] : visibleSessions(latest.current.recentSessions ?? []), loading: true, loadingMore: false,
-        failed: false, loadMoreFailed: false, hasMore: false, nextCursor: null,
+        failed: sameQuery && previous.failed, loadMoreFailed: false, hasMore: false, nextCursor: null,
         partial: sameQuery ? previous.partial : false, sources: sameQuery ? previous.sources : {},
         notice: sameQuery ? previous.notice : undefined,
       }
@@ -184,6 +186,7 @@ function PaletteContents(props: CommandPaletteProps & {
         const found = await latest.current.search(term, { signal: controller.signal, limit: term ? 20 : 6 })
         if (!controller.signal.aborted && version === generation.current && isCurrent()) {
           if (!found || !Array.isArray(found.sessions)) throw new InterfaceError('chat.invalidSessionSearchResponse')
+          if (retryRef.current === document.activeElement && !historyNoticeView(found)?.retry) inputRef.current?.focus()
           setResult({
             query: term, sessions: visibleSessions(found.sessions), loading: false, loadingMore: false, failed: false, loadMoreFailed: false,
             hasMore: Boolean(found.has_more), nextCursor: found.next_cursor ?? null, notice: found.notice,
@@ -248,8 +251,8 @@ function PaletteContents(props: CommandPaletteProps & {
   // a new search this keeps the typed draft and the selected result.
   function retryHistory() {
     if (result.loading || result.loadingMore) return
+    if (result.failed) resetSelection()
     setRetry(value => value + 1)
-    inputRef.current?.focus()
   }
   function setQueryValue(value: string) { resetSelection(); setInput(value); setQuery(value.trim()) }
   function switchMode(next: PaletteMode) { resetSelection(); setMode(next); inputRef.current?.focus() }
@@ -403,21 +406,21 @@ function PaletteContents(props: CommandPaletteProps & {
     <div className="palette-body" ref={bodyRef}><p id={scopeId} className="palette-scope">{props.scopeLabel ?? t('nav.availableSessions')} · {t('nav.searchTitlesLabel')}</p>
       <div id={listId} role="listbox" aria-label={t('nav.commandsSessions')} aria-busy={loading || result.loadingMore}>{group(t('nav.actions'), actions, 0)}{group(query ? t('nav.matchingSessions') : t('chat.recentSessions'), sessionRows, actions.length)}</div>
       <div className="palette-status" role="status" aria-live="polite">
-        {loading && !noticeView ? query ? t('nav.searching') : t('chat.loadingRecent') : failed ? <>{t('nav.searchFailed')} <Button type="button" variant="outline" size="sm" onClick={() => { resetSelection(); setRetry(value => value + 1); inputRef.current?.focus() }}>{t('nav.retrySearch')}</Button></>
-          : !rows.length && !canLoadMore && !noticeView ? <>{query ? t('nav.noMatches') : t('nav.noSessions')}{query && <Button type="button" variant="outline" size="sm" onClick={() => { setQueryValue(""); inputRef.current?.focus() }}>{t('nav.clearSearch')}</Button>}</>
-            : <>
-              {noticeView && <>
-                <p>{noticeView.text}</p>
-                {noticeView.retry && <Button type="button" variant="outline" size="sm" disabled={loading || result.loadingMore} onClick={retryHistory}>{t('nav.retryHistory')}</Button>}
-              </>}
-              {canLoadMore && <>
-                {result.loadMoreFailed && <p>{t('nav.loadMoreFailed')}</p>}
-                <Button ref={moreRef} type="button" variant="outline" size="sm" aria-disabled={result.loadingMore} onClick={() => void loadMore()}>
-                  {result.loadingMore ? t('nav.loadingMoreResults') : t('nav.loadMoreResults')}
-                </Button>
-              </>}
-              {query && more && <p>{t('nav.refineSearch')}</p>}
-            </>}
+        {noticeView ? <p>{noticeView.text}</p> : loading ? t(query ? 'nav.searching' : 'chat.loadingRecent')
+          : failed ? t('nav.searchFailed') : !rows.length && !canLoadMore && <>
+            {query ? t('nav.noMatches') : t('nav.noSessions')}
+            {query && <Button type="button" variant="outline" size="sm" onClick={() => { setQueryValue(""); inputRef.current?.focus() }}>{t('nav.clearSearch')}</Button>}
+          </>}
+        {(failed || noticeView?.retry) && <RefreshButton ref={retryRef} variant="outline" size="sm" loading={loading || result.loadingMore} onClick={retryHistory}>
+          {t(failed ? 'nav.retrySearch' : 'nav.retryHistory')}
+        </RefreshButton>}
+        {canLoadMore && <>
+          {result.loadMoreFailed && <p>{t('nav.loadMoreFailed')}</p>}
+          <Button ref={moreRef} type="button" variant="outline" size="sm" aria-disabled={result.loadingMore} onClick={() => void loadMore()}>
+            {result.loadingMore ? t('nav.loadingMoreResults') : t('nav.loadMoreResults')}
+          </Button>
+        </>}
+        {query && more && !loading && <p>{t('nav.refineSearch')}</p>}
       </div>
     </div>
     <div className="palette-footer"><span><kbd>↑</kbd><kbd>↓</kbd>{t('nav.navigate')}</span><span><kbd>↵</kbd>{t('nav.select')}</span><span><kbd>esc</kbd>{t('chat.close')}</span></div>

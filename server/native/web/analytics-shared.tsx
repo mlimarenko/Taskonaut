@@ -19,26 +19,32 @@ export function AnalyticsDatePicker({ value, onChange, disabled = false }: {
   const [open, setOpen] = useState(false), [custom, setCustom] = useState(value.preset === "custom")
   const [dates, setDates] = useState(() => rangeDates(value)), [error, setError] = useState<unknown>(null)
   const startInput = useRef<HTMLInputElement>(null)
+  const hintId = React.useId(), errorId = React.useId()
+  const dateProps = {
+    "aria-describedby": error ? `${hintId} ${errorId}` : hintId,
+    "aria-invalid": Boolean(error),
+  }
+  const label = rangeLabel(value)
   const commit = (range: AnalyticsRange) => { onChange(range); setOpen(false) }
   return <Popover open={open} onOpenChange={next => {
     if (next) { setDates(rangeDates(value)); setCustom(value.preset === "custom"); setError("") }
     setOpen(next)
   }}>
-    <PopoverTrigger asChild><Button className="native-analytics-date-trigger" type="button" variant="outline" disabled={disabled} aria-label={t("billing.dateRange", { range: rangeLabel(value) })} title={t("billing.dateRangeUtc", { start: value.start, end: value.end })}><CalendarDays size={16} /><span>{rangeLabel(value)}</span><ChevronDown size={14} /></Button></PopoverTrigger>
+    <PopoverTrigger asChild><Button className="native-analytics-date-trigger" type="button" variant="outline" disabled={disabled} aria-label={t("billing.dateRange", { range: label })} title={t("billing.dateRangeUtc", { start: value.start, end: value.end })}><CalendarDays size={16} /><span>{label}</span><ChevronDown size={14} /></Button></PopoverTrigger>
     <PopoverContent className="native-analytics-range" align="end" collisionPadding={12} aria-label={t("billing.chooseReportDates")}>
       <div className="native-analytics-presets" role="group" aria-label={t("billing.datePresets")}>{analyticsPresets.map(item => <Button key={item.value} variant="ghost" type="button" aria-pressed={item.value === "custom" ? custom : !custom && value.preset === item.value} onClick={() => {
         if (item.value === "custom") { setCustom(true); requestAnimationFrame(() => startInput.current?.focus()); return }
         commit(presetAnalyticsRange(item.value))
       }}><span>{t(item.key)}</span>{(item.value === "custom" ? custom : !custom && value.preset === item.value) && <Check size={15} aria-hidden="true" />}</Button>)}</div>
-      {custom && <form className="native-analytics-custom-dates" onSubmit={event => {
+      {custom && <form className="native-analytics-custom-dates" onChange={() => setError(null)} onSubmit={event => {
         event.preventDefault()
         try { commit(customAnalyticsRange(dates.start, dates.through)) }
         catch (error) { setError(error) }
       }}>
-        <label>{t("billing.from")}<Input ref={startInput} type="date" required value={dates.start} onChange={event => setDates(previous => ({ ...previous, start: event.target.value }))} /></label>
-        <label>{t("billing.through")}<Input type="date" required min={dates.start} value={dates.through} onChange={event => setDates(previous => ({ ...previous, through: event.target.value }))} /></label>
-        <p>{t("billing.dateLimit")}</p>
-        {error ? <p className="native-analytics-range-error" role="alert">{localizedError(error)}</p> : null}
+        <label>{t("billing.from")}<Input {...dateProps} ref={startInput} type="date" required value={dates.start} onChange={event => setDates(previous => ({ ...previous, start: event.target.value }))} /></label>
+        <label>{t("billing.through")}<Input {...dateProps} type="date" required min={dates.start} value={dates.through} onChange={event => setDates(previous => ({ ...previous, through: event.target.value }))} /></label>
+        <p id={hintId}>{t("billing.dateLimit")}</p>
+        {error ? <p id={errorId} className="native-analytics-range-error" role="alert">{localizedError(error)}</p> : null}
         <Button type="submit">{t("billing.applyDates")}</Button>
       </form>}
       {!custom && <p className="native-analytics-date-note">{t("billing.presetDescription")}</p>}

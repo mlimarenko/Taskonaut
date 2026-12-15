@@ -123,7 +123,7 @@ function AgentWork({ agent, now, onOpen, onOpenVisit, ...controls }: {
       : t("graphRun.spawnedByStepShort", { number: formatNumber(stepOrdinal) })
     : null
   const stepTurnId = agent.source_turn_id ?? controls.turnId
-  return <Card asChild><Collapsible open={open} onOpenChange={setOpen} className="work-agent" data-agent-id={agent.id} onKeyDown={event => {
+  return <Card asChild inset><Collapsible open={open} onOpenChange={setOpen} className="work-agent" data-agent-id={agent.id} onKeyDown={event => {
     if (open) closeLayerOnEscape(event, () => { setOpen(false); trigger.current?.focus() })
   }}>
     <div className="work-agent-heading">

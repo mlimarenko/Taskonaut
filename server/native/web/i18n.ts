@@ -9,7 +9,8 @@ import { en as parametersEn, ru as parametersRu } from "./locales/graph-paramete
 import { en as graphRunEn, ru as graphRunRu } from "./locales/graph-run.ts"
 import { en as usageEn, ru as usageRu } from "./locales/usage.ts"
 import { en as shellEn, ru as shellRu } from "./locales/shell.ts"
-import { isLocale, preferredLanguages, publicStorage, readPublicLocale, resolveLocale, type Locale } from "./locale-preference.ts"
+import { publicStorage } from "./browser-preferences.ts"
+import { isLocale, preferredLanguages, readPublicLocale, resolveLocale, type Locale } from "./locale-preference.ts"
 
 export const catalogs = {
   en: { ...commonEn, ...chatEn, ...settingsEn, ...workspaceEn, ...parametersEn, ...graphRunEn, ...usageEn, ...shellEn },

@@ -127,6 +127,20 @@ class IssueComment(Args):
     issue_id: ResourceID
     text: str = Field(min_length=1, max_length=65536)
 
+    @model_validator(mode="after")
+    def ordinary_comment(self):
+        # WorkClient also searches the entire body when deduplicating receipts.
+        if any(marker in self.text for marker in (
+            "## Взял", "## Перехват", "## Продолжаю", "## Остановился", "## Захват протух",
+            "## Освобождено владельцем", "## Сделано", "## Готово к проверке", "## Проверено",
+            "## Закрыто", "## Открыто заново", "## Отклонено", "## Ревью человека", "## Слито",
+        )):
+            raise ValueError("A regular comment cannot impersonate a workflow transition.")
+        return self
+
+
+EnumLabel = Annotated[str, Field(min_length=1, max_length=200)]
+
 
 class IssueFindOrCreate(Args):
     """One issue by an exact locator or a bounded literal search, else one creation."""
@@ -135,6 +149,7 @@ class IssueFindOrCreate(Args):
     description: str | None = Field(default=None, max_length=65536)
     issue_id: ResourceID | None = None
     query: str | None = Field(default=None, min_length=1, max_length=2000)
+    required_enums: dict[EnumLabel, EnumLabel] = Field(default_factory=dict, max_length=20)
 
     @model_validator(mode="after")
     def requires_a_bounded_finder(self):
@@ -143,7 +158,39 @@ class IssueFindOrCreate(Args):
         return self
 
 
+class IssueClaim(Args):
+    issue_id: str = Field(pattern=r"^[0-9]+-[0-9]+$")
+
+
+class IssueSettlement(IssueClaim):
+    submission_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+
+CLAIM_OPERATION = "youtrack_issue_claim"
+STOP_OPERATION = "youtrack_issue_stop"
+SETTLE_OPERATION = "youtrack_issue_settle"
+WORK_OPERATIONS = frozenset({CLAIM_OPERATION, STOP_OPERATION, SETTLE_OPERATION})
+
+
 TOOLS = {
+    SETTLE_OPERATION: CapabilityDescriptor(
+        "youtrack", True, IssueSettlement,
+        "Submit the claimed issue for review and apply the retained independent delivery decision. "
+        "Only a deterministic step in the original conversation can settle a delivery.",
+        operation=SETTLE_OPERATION, remote_inference=False,
+    ),
+    STOP_OPERATION: CapabilityDescriptor(
+        "youtrack", True, IssueClaim,
+        "Return this run's confirmed claim to Open without marking the issue done. "
+        "Only a deterministic step with the original project grant can release the claim.",
+        operation=STOP_OPERATION, remote_inference=False,
+    ),
+    CLAIM_OPERATION: CapabilityDescriptor(
+        "youtrack", True, IssueClaim,
+        "Claim the issue confirmed by this process for the current conversation. "
+        "Only a deterministic step with a dedicated project grant can claim an issue.",
+        operation=CLAIM_OPERATION, remote_inference=False,
+    ),
     "youtrack_issue_search": CapabilityDescriptor(
         "youtrack", False, Search,
         ("Search issue titles and full descriptions by case-insensitive literal text in the projects this connection authorizes. "
@@ -211,7 +258,10 @@ TOOLS = {
         "project name, key, URL or model-chosen project. An explicit issue_id is read and its project "
         "checked. Otherwise a bounded case-insensitive literal scan of that project's issues runs; "
         "exactly one match is reused, several are refused as ambiguous without a write, and only a "
-        "complete scan proving no match creates one issue with exact readback. Never repeat an "
+        "complete scan proving no match creates one issue with exact readback. The proposed summary "
+        "or description must match the query for creation. For required single enums, required_enums "
+        "maps exact field names to active project choices. Other required fields need confirmed "
+        "defaults; state and user fields are never set. Never repeat an "
         "uncertain POST."),
         operation="youtrack_issue_find_or_create", remote_inference=False,
     ),
@@ -222,7 +272,7 @@ ACCOUNT_WRITE_OPERATIONS = frozenset({
 })
 # The dedicated tracker path binds one explicit project; older issue writes keep
 # their existing account-wide consent.
-PROJECT_WRITE_OPERATIONS = frozenset({"youtrack_issue_find_or_create"})
+PROJECT_WRITE_OPERATIONS = frozenset({"youtrack_issue_find_or_create", *WORK_OPERATIONS})
 READS = frozenset(name for name, spec in TOOLS.items() if not spec[1])
 SOURCE_KINDS = {
     "youtrack_issue_search": "search", "youtrack_article_search": "search",
@@ -257,8 +307,10 @@ def source_capture(name, value):
 RETRY_SAFE_READS = READS
 ARTICLE_FIELDS = "id,idReadable,project(id),summary,content,updated"
 ISSUE_FIELDS = "id,idReadable,project(id),summary,description,created,updated,commentsCount"
+ISSUE_RECHECK_FIELDS = "id,idReadable,project(id),updated"
 COMMENT_FIELDS = "id,text,created,updated,deleted,author(id,name)"
 CUSTOM_ISSUE_FIELDS = ISSUE_FIELDS + ",customFields(id,name,value(id,name,text,login))"
+CREATE_ISSUE_FIELDS = ISSUE_FIELDS + ",customFields(name,$type,value(id))"
 LINK_FIELDS = "id,direction,linkType(id,name)"
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_ARTICLE_LINES = 200
@@ -312,7 +364,7 @@ def resource_url(config, value, *, article):
     return f"{config.base_url}/{'articles' if article else 'issue'}/{identity}"
 
 
-def scoped_resource(value, config, *, article):
+def scoped_resource(value, config, *, article, identity_only=False):
     body = "content" if article else "description"
     if (
         not isinstance(value, dict)
@@ -320,8 +372,10 @@ def scoped_resource(value, config, *, article):
         or not re.fullmatch(r"\d+-\d+", value["id"])
         or not isinstance(value.get("project"), dict)
         or not isinstance(value.get("updated"), int) or isinstance(value["updated"], bool)
-        or "summary" not in value or (value["summary"] is not None and not isinstance(value["summary"], str))
-        or body not in value or (value[body] is not None and not isinstance(value[body], str))
+        or (not identity_only and (
+            "summary" not in value or (value["summary"] is not None and not isinstance(value["summary"], str))
+            or body not in value or (value[body] is not None and not isinstance(value[body], str))
+        ))
     ):
         raise failure("YouTrack returned an incomplete resource; no complete read is available.")
     project_id = value["project"].get("id")
@@ -334,9 +388,11 @@ def scoped_resource(value, config, *, article):
                       code="project_out_of_scope")
     # Return only selected fields, never unexpected response data.
     resource = {"id": value["id"], "idReadable": value.get("idReadable"),
-                "project": {"id": value["project"]["id"]}, "summary": value["summary"],
-                body: value[body], "updated": value["updated"],
-                "url": resource_url(config, value, article=article)}
+                "project": {"id": project_id}, "updated": value["updated"]}
+    if identity_only:
+        return resource
+    resource.update({"summary": value["summary"], body: value[body],
+                     "url": resource_url(config, value, article=article)})
     created = value.get("created")
     if not article and isinstance(created, int) and not isinstance(created, bool):
         resource["created"] = created
@@ -353,6 +409,36 @@ def collection(value):
     if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
         raise failure("YouTrack returned an invalid collection.")
     return value
+
+
+def creation_fields_match(value, expected):
+    """Compare selected enum fields without projecting any other issue fields."""
+    if not expected:
+        return True
+    actual = value.get("customFields")
+    if not isinstance(actual, list):
+        return None
+    for wanted in expected:
+        matches = [item for item in actual if isinstance(item, dict) and item.get("name") == wanted["name"]]
+        if len(matches) != 1 or matches[0].get("$type") != wanted["$type"] or "value" not in matches[0]:
+            return None
+        observed = matches[0]["value"]
+        desired = wanted["value"]
+        if isinstance(desired, list):
+            if not isinstance(observed, list):
+                return False if observed is None else None
+            if any(not isinstance(item, dict) or not isinstance(item.get("id"), str) for item in observed):
+                return None
+            if sorted(item["id"] for item in observed) != sorted(item["id"] for item in desired):
+                return False
+        else:
+            if observed is None:
+                return False
+            if not isinstance(observed, dict) or not isinstance(observed.get("id"), str):
+                return None
+            if observed["id"] != desired["id"]:
+                return False
+    return True
 
 
 def comment_projection(value):
@@ -610,7 +696,7 @@ class YouTrack:
         return "YouTrack: " + ", ".join(config.project_ids)
 
     async def call(self, name, arguments, *, instance_id: str, run=None):
-        if name not in TOOLS:
+        if name not in TOOLS or name in WORK_OPERATIONS:
             raise failure("Unknown YouTrack operation.", dispatched=False)
         args = TOOLS[name][2].model_validate(arguments).model_dump(mode="json")
         # Capture the generation before the credential await so a concurrent
@@ -782,12 +868,17 @@ class YouTrack:
                 identity = acknowledgement.get("id") if isinstance(acknowledgement, dict) else None
                 if not isinstance(identity, str) or re.fullmatch(r"[0-9]+-[0-9]+", identity) is None:
                     return "unknown", "insufficient_evidence", None
+                expected_fields = desired.get("customFields", [])
                 value = await self.request("GET", f"issues/{identity}", credentials=credentials,
-                                           params={"fields": ISSUE_FIELDS})
+                                           params={"fields": CREATE_ISSUE_FIELDS if expected_fields else ISSUE_FIELDS})
                 after = scoped_resource(value, config, article=False)
                 if getattr(value, "redacted", False) or after["id"] != identity:
                     return "unknown", "insufficient_evidence", None
-                return ("confirmed" if all(after[k] == v for k, v in desired.items())
+                fields_match = creation_fields_match(value, expected_fields)
+                if fields_match is None:
+                    return "unknown", "insufficient_evidence", None
+                return ("confirmed" if fields_match and all(after[k] == v for k, v in desired.items()
+                                                            if k != "customFields")
                         else "conflict"), "current_state", after
             if not isinstance(before, dict):
                 return "unknown", "insufficient_evidence", None
@@ -848,7 +939,7 @@ class YouTrack:
         )
 
     async def _create_issue_once(self, name, project, summary, description, config, send,
-                                 *, project_checked=False):
+                                 *, project_checked=False, custom_fields=None):
         if not project_checked:
             await self._project_in_scope(project, config, send)
         desired = {"project": {"id": project}, "summary": summary}
@@ -860,6 +951,9 @@ class YouTrack:
         payload = {"project": {"id": project}, "summary": summary}
         if "description" in desired:
             payload["description"] = desired["description"]
+        if custom_fields:
+            payload["customFields"] = custom_fields
+            desired["customFields"] = custom_fields
         if self.lifecycle is not None:
             await self.lifecycle.prepare(None, desired)
         try:
@@ -878,7 +972,9 @@ class YouTrack:
             raise failure("Issue creation outcome is unknown; search the project before reconciling. "
                           "Do not repeat the POST.", code="outcome_unknown") from None
         try:
-            after, _ = await self._issue_resource(created["id"], config, send)
+            after, raw_after = await self._issue_resource(
+                created["id"], config, send, fields=CREATE_ISSUE_FIELDS if custom_fields else ISSUE_FIELDS,
+            )
         except ConnectorError:
             if self.lifecycle is not None:
                 await self.lifecycle.observe("unknown", "insufficient_evidence", None)
@@ -889,7 +985,13 @@ class YouTrack:
                 await self.lifecycle.observe("unknown", "insufficient_evidence", None)
             raise failure("Created issue readback identity is unavailable; outcome is unknown.",
                           code="outcome_unknown")
-        if any(after[key] != value for key, value in desired.items()):
+        fields_match = None if getattr(raw_after, "redacted", False) else creation_fields_match(raw_after, custom_fields)
+        if fields_match is None:
+            if self.lifecycle is not None:
+                await self.lifecycle.observe("unknown", "insufficient_evidence", None)
+            raise failure("Created issue field readback is unavailable; outcome is unknown. Do not repeat the POST.",
+                          code="outcome_unknown")
+        if not fields_match or any(after[key] != value for key, value in desired.items() if key != "customFields"):
             if self.lifecycle is not None:
                 await self.lifecycle.observe("conflict", "current_state", after)
             raise failure("Created issue readback conflicts with the request. Do not repeat the POST.",
@@ -904,31 +1006,96 @@ class YouTrack:
             await self.lifecycle.observe("confirmed", "current_state", after)
         return {"issue": after, "issue_id": after["id"], "source_ref": after["url"],
                 "created": True, "reconciled_after_response_loss": False,
-                "evidence": "Summary and description observed on readback; attribution is not proven.",
+                 "evidence": "Requested issue fields observed on readback; attribution is not proven.",
                 "atomic": False}
+
+    @staticmethod
+    def _matches(row, query, *, article=False):
+        body = "content" if article else "description"
+        return query.casefold() in ((row["summary"] or "") + "\n" + (row[body] or "")).casefold()
 
     async def _scan_project_issues(self, project, query, config, send):
         """Return literal matches only after a complete bounded project scan."""
         matches = []
         skip = 0
         for _ in range(SCAN_PAGES):
-            rows = collection(await send(
-                "GET", f"admin/projects/{project}/issues",
-                params={"fields": ISSUE_FIELDS, "$skip": skip, "$top": SCAN_PAGE_SIZE},
-            ))
-            normalized = [scoped_resource(row, config, article=False) for row in rows]
-            if any(row["project"]["id"] != project for row in normalized):
-                raise failure("YouTrack returned a resource from a different project collection.",
-                              code="project_out_of_scope")
-            if not rows:
+            page, count = await self._project_page(config, project, query, skip, SCAN_PAGE_SIZE, send, article=False)
+            if not count:
                 return matches, True
-            needle = query.casefold()
-            matches.extend(row for row in normalized
-                           if needle in ((row["summary"] or "") + "\n" + (row["description"] or "")).casefold())
+            matches.extend(page)
             # Advance by the returned count, never by the requested $top: a
             # smaller provider cap must not skip rows between pages.
-            skip += len(rows)
+            skip += count
         return matches, False
+
+    async def _creation_fields(self, project, send, required_enums):
+        """Resolve required values against this project's own fields and bundles."""
+        fields = []
+        pending = dict(required_enums)
+        projection = "id,field(id,name,fieldType(id)),canBeEmpty,defaultValues(id),$type"
+        if pending:
+            projection += ",bundle(values(id,name,archived))"
+        seen = set()
+        names = set()
+        skip = 0
+        for _ in range(SCAN_PAGES):
+            try:
+                page = collection(await send(
+                    "GET", f"admin/projects/{project}/customFields",
+                    params={"fields": projection, "$skip": skip, "$top": SCAN_PAGE_SIZE},
+                ))
+            except ConnectorError as error:
+                raise failure("Project fields could not be verified; no issue was created.",
+                              code=error.code, dispatched=False) from error
+            if not page:
+                if pending:
+                    raise failure("Only required single enum fields can be selected.",
+                                  code="required_fields_unknown", dispatched=False)
+                return fields
+            if len(page) > SCAN_PAGE_SIZE:
+                break
+            for item in page:
+                field = item.get("field")
+                if (not isinstance(field, dict) or not isinstance(field.get("id"), str)
+                        or not isinstance(field.get("name"), str)
+                        or not isinstance(field.get("fieldType"), dict)
+                        or not isinstance(field["fieldType"].get("id"), str)
+                        or not isinstance(item.get("canBeEmpty"), bool)
+                        or field["id"] in seen or not field["name"]
+                        or field["name"].casefold() in names):
+                    raise failure("Project field metadata is incomplete or ambiguous; no issue was created.",
+                                  code="required_fields_unknown", dispatched=False)
+                seen.add(field["id"])
+                names.add(field["name"].casefold())
+                if item["canBeEmpty"]:
+                    continue
+                kind = field["fieldType"]["id"]
+                protected = field["name"].strip().casefold() in {
+                    "state", "assignee", "agent", "agent session", "agent host",
+                }
+                defaults = item.get("defaultValues")
+                if not protected and kind == "enum[1]" and field["name"] in pending:
+                    choice = pending.pop(field["name"])
+                    bundle = item.get("bundle")
+                    options = bundle.get("values") if isinstance(bundle, dict) else None
+                    defaults = [v for v in options if isinstance(v, dict) and v.get("name") == choice
+                                and v.get("archived") is False] if isinstance(options, list) else []
+                if (not isinstance(defaults, list) or not defaults
+                        or any(not isinstance(value, dict) or not isinstance(value.get("id"), str)
+                               or re.fullmatch(r"[0-9]+-[0-9]+", value["id"]) is None for value in defaults)):
+                    raise failure("A required project field has no confirmed default; no issue was created.",
+                                  code="required_fields_unknown", dispatched=False)
+                if protected or kind in {"state[1]", "user[1]", "user[*]"}:
+                    continue
+                if kind not in {"enum[1]", "enum[*]"} or (kind == "enum[1]" and len(defaults) != 1):
+                    raise failure("A required project field has an unsupported type; no issue was created.",
+                                  code="required_fields_unknown", dispatched=False)
+                values = [{"id": value["id"]} for value in defaults]
+                fields.append({"name": field["name"], "$type": "SingleEnumIssueCustomField" if kind == "enum[1]"
+                               else "MultiEnumIssueCustomField", "value": values[0] if kind == "enum[1]" else values})
+            skip += len(page)
+        raise failure("The project field scan did not complete; no issue was created.",
+                      code="required_fields_unknown", dispatched=False)
 
     async def _confirm_issue(self, issue):
         if self.lifecycle is not None:
@@ -985,13 +1152,20 @@ class YouTrack:
             if not issue.get("url"):
                 raise failure("The matched issue has no provider idReadable for a canonical source link.",
                               code="invalid_response", dispatched=False)
+            if not self._matches(issue, args["query"]):
+                raise failure("The issue no longer matches the search.", code="match_changed", dispatched=False)
             await self._confirm_issue(issue)
             return self._tracker_result(
                 issue, instance_id=instance_id, project=project, created=False, matched="search",
                 candidates=[], evidence="Exactly one issue matched the complete bounded project scan.",
             )
+        if not self._matches(args, args["query"]):
+            raise failure("The same search would not find the proposed issue.",
+                          code="unmatchable_issue", dispatched=False)
+        custom_fields = await self._creation_fields(project, send, args["required_enums"])
         created = await self._create_issue_once(
             name, project, args["summary"], args["description"], config, send, project_checked=True,
+            custom_fields=custom_fields,
         )
         return self._tracker_result(
             created["issue"], instance_id=instance_id, project=project, created=True, matched=None,
@@ -1194,11 +1368,7 @@ class YouTrack:
         if any(row["project"]["id"] != project for row in resources):
             raise failure("YouTrack returned a resource from a different project collection.",
                           code="project_out_of_scope")
-        body = "content" if article else "description"
-        literal = query.casefold()
-        return [row for row in resources if literal in (
-            (row["summary"] or "") + "\n" + (row[body] or "")
-        ).casefold()], len(rows)
+        return [row for row in resources if YouTrack._matches(row, query, article=article)], len(rows)
 
     async def issue_event_page(self, credentials, project, text_contains, skip, page_size):
         """Read one authorized project for a subscription; never enumerate sibling projects."""
@@ -1248,8 +1418,8 @@ class YouTrack:
             links, link_gap = await self._issue_links(issue, args, config, send)
         # Re-resolve actual project after the nested reads, before releasing contents.
         current = scoped_resource(await send(
-            "GET", f"issues/{issue['id']}", params={"fields": ISSUE_FIELDS},
-        ), config, article=False)
+            "GET", f"issues/{issue['id']}", params={"fields": ISSUE_RECHECK_FIELDS},
+        ), config, article=False, identity_only=True)
         if current["id"] != issue["id"] or current["project"] != issue["project"]:
             raise failure("Issue project changed while reading comments.", code="project_out_of_scope")
         continuation = {
@@ -1292,10 +1462,11 @@ class YouTrack:
             source, depth = pending.pop(0)
             if depth >= args["link_depth"]:
                 current = scoped_resource(await send("GET", f"issues/{source['id']}",
-                                                     params={"fields": ISSUE_FIELDS}), config, article=False)
+                                                     params={"fields": ISSUE_RECHECK_FIELDS}),
+                                          config, article=False, identity_only=True)
                 if current["id"] != source["id"] or current["project"] != source["project"]:
                     raise failure("Linked issue project changed during traversal.", code="project_out_of_scope")
-                if current["updated"] != source["updated"]:
+                if (current["idReadable"], current["updated"]) != (source["idReadable"], source["updated"]):
                     return edges, "source_changed"
                 continue
             link_skip = 0
@@ -1334,9 +1505,10 @@ class YouTrack:
                         skip += len(rows)
                 link_skip += len(kinds)
             current = scoped_resource(await send("GET", f"issues/{source['id']}",
-                                                 params={"fields": ISSUE_FIELDS}), config, article=False)
+                                                 params={"fields": ISSUE_RECHECK_FIELDS}),
+                                      config, article=False, identity_only=True)
             if current["id"] != source["id"] or current["project"] != source["project"]:
                 raise failure("Issue project changed during link traversal.", code="project_out_of_scope")
-            if current["updated"] != source["updated"]:
+            if (current["idReadable"], current["updated"]) != (source["idReadable"], source["updated"]):
                 return edges, "source_changed"
         return edges, None

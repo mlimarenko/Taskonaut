@@ -658,10 +658,12 @@ class ObservedStream(httpx.AsyncByteStream):
         self.output_digest = hashlib.sha256()
         self._upstream_wait_ns = 0
         self._chunk_processing_ns = 0
+        self._feed_ns = 0
         self._downstream_pause_ns = 0
         self._yield_started_ns: int | None = None
         self._chunks_received = 0
         self._boundary_observed = False
+        self._reading: asyncio.Task[bytes] | None = None
 
     def _end_downstream_pause(self) -> None:
         if self._yield_started_ns is not None:
@@ -682,6 +684,53 @@ class ObservedStream(httpx.AsyncByteStream):
             downstream_pause_ns=self._downstream_pause_ns,
         )
 
+    async def _read(self, iterator: AsyncIterator[bytes]) -> bytes:
+        chunk = await anext(iterator)
+        self._chunks_received += 1
+        if self.capture.graph_output is not None:
+            _, _, hold = self.capture.graph_output
+            if self.output_size + len(chunk) > hold:
+                from .agent_graph_service import GraphBudgetExceeded
+
+                raise GraphBudgetExceeded("The model response exceeds its reserved output allowance.")
+            self.output_size += len(chunk)
+            self.output_digest.update(chunk)
+        # A usage receipt is earned at ingress, even if the next read fails or delivery is revoked.
+        started = time.monotonic_ns()
+        try:
+            self.capture.feed(chunk)
+        finally:
+            self._feed_ns += time.monotonic_ns() - started
+        return chunk
+
+    async def _stop_reading(self) -> None:
+        if self._reading is not None:
+            self._reading.cancel()
+            await asyncio.gather(self._reading, return_exceptions=True)
+            self._reading = None
+
+    async def _batch(self, iterator: AsyncIterator[bytes]) -> bytes:
+        if self._reading is None:
+            first = await self._read(iterator)
+        else:
+            first = await self._reading
+            self._reading = None
+        if self.capture.graph_output is None or not self.capture.streaming or self._chunks_received == 1:
+            return first
+
+        # One outstanding read survives a timed flush; never cancel the provider to release a batch.
+        batch = bytearray(first)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 0.05
+        while len(batch) < 16 * 1024 and (remaining := deadline - loop.time()) > 0:
+            self._reading = asyncio.create_task(self._read(iterator))
+            done, _ = await asyncio.wait((self._reading,), timeout=remaining)
+            if not done or self._reading.exception() is not None:
+                break
+            batch.extend(self._reading.result())
+            self._reading = None
+        return bytes(batch)
+
     async def __aiter__(self) -> AsyncIterator[bytes]:
         exhausted = False
         try:
@@ -691,28 +740,23 @@ class ObservedStream(httpx.AsyncByteStream):
                 # across a yield into an unrelated caller's context.
                 with trace.use_span(self.capture.span, record_exception=False, set_status_on_exception=False):
                     requested_at = time.monotonic_ns()
+                    feed_before = self._feed_ns
                     try:
                         try:
-                            chunk = await anext(iterator)
+                            chunk = await self._batch(iterator)
                         finally:
                             received_at = time.monotonic_ns()
-                            self._upstream_wait_ns += received_at - requested_at
+                            # A read that finishes outside this interval is already timed
+                            # by authorization or the downstream pause.
+                            feed = self._feed_ns - feed_before
+                            self._chunk_processing_ns += feed
+                            self._upstream_wait_ns += received_at - requested_at - feed
                     except StopAsyncIteration:
                         exhausted = True
-                        self._observe_boundary("eof")
                         break
-                    self._chunks_received += 1
                     try:
                         if self.capture.graph_output is not None:
-                            _, _, hold = self.capture.graph_output
-                            if self.output_size + len(chunk) > hold:
-                                from .agent_graph_service import GraphBudgetExceeded
-
-                                raise GraphBudgetExceeded("The model response exceeds its reserved output allowance.")
                             await self.capture.activity.database.authorize_scope(self.capture.activity.scope)
-                            self.output_size += len(chunk)
-                            self.output_digest.update(chunk)
-                        self.capture.feed(chunk)
                     finally:
                         self._chunk_processing_ns += time.monotonic_ns() - received_at
                 self._yield_started_ns = time.monotonic_ns()
@@ -723,8 +767,8 @@ class ObservedStream(httpx.AsyncByteStream):
         finally:
             try:
                 with trace.use_span(self.capture.span, record_exception=False, set_status_on_exception=False):
-                    if not exhausted:
-                        self._observe_boundary("interrupted")
+                    await self._stop_reading()
+                    self._observe_boundary("eof" if exhausted else "interrupted")
                     await self.capture.finish(exhausted=exhausted)
                     # A failed or interrupted stream still consumed provider bytes;
                     # release its hold with exactly those bytes.
@@ -741,6 +785,7 @@ class ObservedStream(httpx.AsyncByteStream):
         try:
             with trace.use_span(self.capture.span, record_exception=False, set_status_on_exception=False):
                 self._observe_boundary("closed")
+                await self._stop_reading()
                 await self.stream.aclose()
         finally:
             try:

@@ -12,6 +12,7 @@ export function Card({
   return (
     <Comp
       data-slot="card"
+      data-inset={inset || undefined}
       className={cn(
         "min-w-0 rounded-xl border text-card-foreground",
         inset ? "bg-secondary" : "bg-card",

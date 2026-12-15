@@ -1,11 +1,20 @@
 import React, { useEffect, useId, useRef, useState } from "react"
-import { AlertTriangle, Ban, CircleCheck, CircleHelp, LoaderCircle, OctagonAlert, Search, X, type LucideIcon } from "lucide-react"
+import { AlertTriangle, Ban, CircleCheck, CircleHelp, LoaderCircle, OctagonAlert, RefreshCw, Search, X, type LucideIcon } from "lucide-react"
 import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow, TextField } from "@/components/ui"
 import { formatNumber, useI18n } from "./i18n"
 import { useLoadMoreFocus } from "./use-load-more-focus"
 import { remoteListSearchLimit, remoteListSearchTooLong } from "./product-list-search"
 import type { ProductStatusTone, ProductStatusValue } from "./product-list-status"
-import "./product-list.css"
+
+export function RefreshButton({ loading, retry, onClick, children, ...props }: Pick<React.ComponentProps<typeof Button>,
+  "ref" | "className" | "variant" | "size" | "disabled" | "aria-label" | "title" | "children"
+> & { loading: boolean; retry?: boolean; onClick: () => void }) {
+  const { t } = useI18n()
+  return <Button type="button" variant="ghost" {...props} aria-disabled={props.disabled || loading} aria-busy={loading}
+    aria-label={retry ? undefined : props["aria-label"]} onClick={loading ? undefined : onClick}>
+    <RefreshCw size={16} aria-hidden="true" />{children && <span>{retry ? t("automation.retry") : children}</span>}
+  </Button>
+}
 
 export type { ProductStatusTone, ProductStatusValue, ConnectionStatusInput, ConnectionStatusKey } from "./product-list-status"
 export { connectionStatus, credentialStatus, automationConditionTone, automationRunTone, automationStatusValue, settingsAutomationCondition } from "./product-list-status"
@@ -133,7 +142,15 @@ export function ProductListSearch({ label, placeholder, search, inputProps }: {
     <span id={hint} className="ns-search-hint">{placeholder}</span>
     <div className="ns-search">
       <Search size={16} aria-hidden="true" />
-      <TextField {...inputProps} ref={search.input} label={label} type="search" placeholder={placeholder}
+      <TextField onKeyDown={event => {
+        if (event.nativeEvent.isComposing) return
+        if (event.key === "Enter" && event.currentTarget.form) event.preventDefault()
+        if (event.key === "Escape" && search.value) {
+          event.preventDefault()
+          event.stopPropagation()
+          search.clear()
+        }
+      }} {...inputProps} ref={search.input} label={label} type="search" placeholder={placeholder}
         aria-describedby={blocked ? `${hint} ${limitHint}` : hint} aria-invalid={blocked || undefined}
         value={search.value} onChange={event => search.setValue(event.target.value)} />
       {search.value && <Button type="button" variant="ghost" size="icon-sm" aria-label={t("settings.clearSearch")}
@@ -152,32 +169,35 @@ export function ProductListCount({ shown, note }: { shown: number; note?: string
   return <p className="ns-result-count">{t("automation.shown", { value: formatNumber(shown) })}{note ? ` · ${note}` : ""}</p>
 }
 
-export type ListActionRef = (id: string) => React.Ref<HTMLButtonElement> | undefined
+export type ListActionRef = (id: string) => React.RefCallback<HTMLElement> | undefined
 
-export function ProductListPages({ rows, hasMore, loading, loadingMore, error, label, loadingLabel, note, onMore, children }: {
+export function ProductListPages({ rows, hasMore, loading, loadingMore, error, label, loadingLabel, note, onMore, emptyFocus, children }: {
   rows: readonly { id: string }[]
   hasMore: boolean
-  loading: boolean
+  loading?: boolean
   loadingMore: boolean
   error?: string
   label: string
   loadingLabel: string
   note?: string
   onMore: () => void
+  emptyFocus?: React.RefObject<HTMLElement | null>
   children: (actionRef: ListActionRef) => React.ReactNode
 }) {
-  const action = useRef<HTMLButtonElement>(null)
+  const action = useRef<HTMLElement>(null)
   const { before: offset, buttonProps } = useLoadMoreFocus({
-    loading: loadingMore, disabled: loading, snapshot: () => rows.length, resolve: () => action.current, onMore,
+    loading: loadingMore, disabled: loading, snapshot: () => rows.length, onMore,
+    resolve: () => action.current ?? (hasMore ? null : emptyFocus?.current ?? null),
   })
-  // Both lists update duplicates in place. The first new row follows the previous visible count.
+  // Duplicates update in place. The first new row follows the previous visible count.
   const next = offset === null ? undefined : rows[offset] ?? (hasMore ? undefined : rows.at(-1))
   return <>
-    {children(id => id === next?.id ? action : undefined)}
-    {hasMore && <div className="ns-list-more">
+    {children(id => id === next?.id ? node => { action.current = node } : undefined)}
+    {loadingMore && offset === null && !rows.length ? <p className="ns-muted" role="status">{loadingLabel}</p>
+    : (hasMore || loadingMore) && <div className="ns-list-more">
       {note && <p className="ns-muted" role="status">{note}</p>}
       {error && <p className="ns-error" role="alert">{error}</p>}
-      <Button type="button" variant="outline" {...buttonProps}>{loadingMore ? loadingLabel : label}</Button>
+      <Button type="button" variant="outline" {...buttonProps} aria-busy={loadingMore}>{loadingMore ? loadingLabel : label}</Button>
     </div>}
   </>
 }
@@ -191,7 +211,7 @@ export function ProductRecordTable({ label, headings, children, className = "ns-
 }
 
 export interface ProductRunRow {
-  key: string
+  id: string
   at: React.ReactNode
   status: ProductStatusValue
   detail?: React.ReactNode
@@ -199,13 +219,13 @@ export interface ProductRunRow {
 }
 
 /** One run-history table for settings and product automations: same columns, tone and session link. */
-export function ProductRunHistory({ label, rows }: { label: string; rows: ProductRunRow[] }) {
+export function ProductRunHistory({ label, rows, actionRef }: { label: string; rows: ProductRunRow[]; actionRef?: ListActionRef }) {
   const { t } = useI18n()
   return <ProductRecordTable label={label} className="ns-table ns-run-history" headings={[t("automation.started"), t("automation.state"), t("settings.session")]}>
-    {rows.map(row => <TableRow key={row.key}>
+    {rows.map(row => <TableRow key={row.id} ref={row.href ? undefined : actionRef?.(row.id)} tabIndex={actionRef && !row.href ? -1 : undefined}>
       <TableCell>{row.at}</TableCell>
       <TableCell><ProductStatus value={row.status} />{row.detail && <small>{row.detail}</small>}</TableCell>
-      <TableCell>{row.href ? <a className="ns-link" href={row.href}>{t("automation.openSession")}</a> : t("automation.noSessionAdmitted")}</TableCell>
+      <TableCell>{row.href ? <a ref={actionRef?.(row.id)} className="ns-link" href={row.href}>{t("automation.openSession")}</a> : t("automation.noSessionAdmitted")}</TableCell>
     </TableRow>)}
   </ProductRecordTable>
 }

@@ -39,10 +39,11 @@
 .work-status-reason [data-slot="alert-description"] { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 
 .work-status-effects { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 4px; }
-.work-status-effect { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.work-status-effect { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 8px; }
 .work-status-effect-name { display: inline-flex; align-items: center; gap: 4px; min-width: 0; color: var(--ui-foreground); overflow-wrap: anywhere; }
 .work-status-effect small { color: var(--ui-muted); font-size: var(--ui-text-meta); }
 .work-status-effect p { flex-basis: 100%; margin: 0; color: var(--ui-muted); overflow-wrap: anywhere; }
+.work-status-effect p[role="alert"] { color: var(--ui-danger); }
 
 @container (max-width: 26em) {
   .work-status-main, .work-status-details { grid-row: auto; grid-column: 1 / -1; justify-self: stretch; }

@@ -18,13 +18,14 @@ from unittest.mock import patch
 import httpx
 from app import github as github_module
 from app.connector_errors import ConnectorError
-from app.connection_authority import revoke_connection
 from app.db import Store, now
 from app.github import GitHub
 from app.github_setup import routes as github_routes
 from app.security import digest
+from connection_instances import revoke
 from cryptography.fernet import Fernet
 from fastapi import APIRouter, FastAPI
+
 from taskonaut.product_connections import ConnectionRoute, ProductConnections
 
 FIRST = "00000000-0000-4000-8000-000000000001"
@@ -251,7 +252,7 @@ class GitHubSetupInstanceTests(unittest.IsolatedAsyncioTestCase):
                 task = asyncio.create_task(self.call("GET", "/oauth/github/app-callback", params={
                     "state": state, "code": "synthetic-code"}))
                 await asyncio.wait_for(bound.wait(), 3)
-                revoke_connection(self.store, FIRST)
+                revoke(self.store, FIRST)
         response = await task
         self.assertEqual(response.status_code, 409, response.text)
         self.assertEqual(response.json()["detail"], SETUP_CHANGED)
@@ -267,7 +268,7 @@ class GitHubSetupInstanceTests(unittest.IsolatedAsyncioTestCase):
         async def revoke_after_lookup(method, path, **kwargs):
             response = await self.request(method, path, **kwargs)
             if path == "/app/installations/7":
-                revoke_connection(self.store, FIRST)
+                revoke(self.store, FIRST)
             return response
 
         with patch.object(self.github, "request", revoke_after_lookup):
@@ -350,7 +351,7 @@ class GitHubSetupInstanceTests(unittest.IsolatedAsyncioTestCase):
         state = self.state_value(install)
         expected = max(row["expected_generation"] for row in self.states("github"))
         self.assertEqual(expected, 2)
-        revoke_connection(self.store, FIRST)
+        revoke(self.store, FIRST)
         revoked = await self.call("GET", "/oauth/github/callback", params={
             "state": state, "installation_id": "7", "setup_action": "install"})
         self.assertEqual(revoked.status_code, 400, revoked.text)
@@ -371,7 +372,7 @@ class GitHubSetupInstanceTests(unittest.IsolatedAsyncioTestCase):
             verified.append(dict(credentials))
             # Another administrator revokes this instance between the remote
             # verification and the credential save.
-            revoke_connection(self.store, FIRST)
+            revoke(self.store, FIRST)
             return "example-org/app"
 
         with patch.object(GitHub, "verify", verify):
@@ -436,7 +437,7 @@ class GitHubSetupInstanceTests(unittest.IsolatedAsyncioTestCase):
                 # The revoke lands after remote verification but before the
                 # transaction that would rewrite the label.
                 revocations.append(True)
-                revoke_connection(self.store, FIRST)
+                revoke(self.store, FIRST)
             return original(self, data, credentials, alias=alias, **kwargs)
 
         with patch.object(GitHub, "remember_repository", remember):
@@ -503,7 +504,7 @@ class GitHubSetupInstanceTests(unittest.IsolatedAsyncioTestCase):
 
         async def verify(self, credentials):
             # The revoke lands after remote verification but before the save.
-            revoke_connection(self.store, FIRST)
+            revoke(self.store, FIRST)
             return "example-org/app, example-org/second"
 
         with patch.object(GitHub, "verify", verify):
@@ -526,7 +527,7 @@ class GitHubSetupInstanceTests(unittest.IsolatedAsyncioTestCase):
         def remember(self, data, credentials, alias="", **kwargs):
             if not revocations:
                 revocations.append(True)
-                revoke_connection(self.store, FIRST)
+                revoke(self.store, FIRST)
             return original(self, data, credentials, alias=alias, **kwargs)
 
         with patch.object(GitHub, "remember_repository", remember):

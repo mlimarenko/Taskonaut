@@ -29,7 +29,8 @@ export function useFileAccess(sessionId: string, dispatch: (action: PanelAction)
     const title = heading.current
     // Either read can replace the resource menu, including its portalled link dialog.
     focusDenial.current = Boolean(error && workspaceFocus.current === document.activeElement)
-    if (error && title?.closest("section")?.contains(document.activeElement)) title.focus()
+    if (error && title?.closest("section")?.contains(document.activeElement)
+      && !title.closest("header")?.contains(document.activeElement)) title.focus()
     dispatch({ type: "file-access", sessionId, error })
   }, [sessionId, dispatch])
   useLayoutEffect(() => {

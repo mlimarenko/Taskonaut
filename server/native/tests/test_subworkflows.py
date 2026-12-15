@@ -548,6 +548,12 @@ class SubworkflowCoreTests(SubworkflowFixture):
         self.assertEqual(join.result.data["results"][1]["error_code"], "child_failure")
 
     async def test_failed_item_rework_retains_root_and_stable_attempt_identity(self):
+        await self.check_failed_item_rework(retire=False)
+
+    async def test_retirement_between_attempts_blocks_rework(self):
+        await self.check_failed_item_rework(retire=True)
+
+    async def check_failed_item_rework(self, *, retire):
         child = agent_graph("child-graph")
         node, = child.nodes
         node = node.model_copy(update={
@@ -572,6 +578,13 @@ class SubworkflowCoreTests(SubworkflowFixture):
         await self.settle(
             first, NodeResult(outcome="failed", summary="needs rework", data={"draft": "first"}), "stop",
         )
+        if retire:
+            await self.graphs.retire("child-graph", await self.database.user("actor"))
+            with self.assertRaises(HTTPException) as refused:
+                await self.join(scope)
+            self.assertEqual(refused.exception.status_code, 422)
+            self.assertEqual([row.state for row in await self.invocations()], ["failed"])
+            return
         join = await self.join(scope)
         self.assertFalse(join.complete)
         rows = await self.invocations()
@@ -592,6 +605,11 @@ class SubworkflowCoreTests(SubworkflowFixture):
         async with self.database.sessions() as db:
             stored = await db.get(AgentGraphInvocation, retry.id)
             inputs = self.graphs.invocation_inputs(stored)
+            original, repeated = (await self.graphs.steps(db, "root", after=plan.visit)).steps
+            self.assertEqual((original.branch.item_ordinal, original.branch.attempt), (0, 0))
+            self.assertEqual((repeated.branch.item_ordinal, repeated.branch.attempt), (0, 1))
+            self.assertIsNone(original.branch.interruption)
+            self.assertIsNone(repeated.branch.interruption)
         self.assertEqual(inputs["item"], "a")
         self.assertEqual(inputs["taskonaut_rework"]["attempt"], 1)
         self.assertEqual(
@@ -1347,6 +1365,44 @@ class SubworkflowCoreTests(SubworkflowFixture):
                          ["failed", "cancelled", "cancelled"])
         self.assertEqual([item["error_code"] for item in join.result.data["results"][1:]],
                          ["not_dispatched", "not_dispatched"])
+        async with self.database.sessions() as db:
+            children = (await self.graphs.steps(db, "root", after=1)).steps
+            self.assertEqual([s.branch.interruption for s in children], [None, "cancelled", "cancelled"])
+            self.assertIsNone(children[2].started_at)
+            row = await db.get(AgentGraphInvocation, third.id)
+            row.state = "failed"
+            await db.flush()
+            last, = (await self.graphs.steps(db, "root", after=children[1].ordinal)).steps
+            self.assertIsNone(last.branch.interruption)
+
+    async def test_exhausted_child_has_a_failure_without_a_step_result(self):
+        await self.publish(agent_graph("child-graph", require_item=False))
+        scope, _ = await self.new_turn("root", root_graph("root", subworkflow_node("child-graph")))
+        item, = (await self.plan(scope)).items
+        prepared = await self.database.prepare("root", invocation_id=item.invocation_id)
+        child = await self.graphs.begin(prepared, SimpleNamespace(put=AsyncMock(return_value="ref")))
+        await self.graphs.exhaust(child.scope)
+        async with self.database.sessions() as db:
+            step, = (await self.graphs.steps(db, "root", after=1)).steps
+        self.assertEqual(step.branch.interruption, "failed")
+        self.assertIsNone(step.branch.item_ordinal)
+        self.assertIsNone(step.outcome)
+        self.assertIsNone(step.finished_at)
+
+    async def test_retirement_prevents_new_calls_even_on_an_admitted_parent(self):
+        await self.publish(agent_graph("child-graph"))
+        parent = root_graph("root", subworkflow_node("child-graph", items=["a"]))
+        scope, _ = await self.new_turn("root", parent)
+        actor = await self.database.user("actor")
+        await self.graphs.retire("child-graph", actor)
+        with self.assertRaises(HTTPException) as pending:
+            await self.plan(scope)
+        self.assertEqual(pending.exception.status_code, 422)
+        async with self.database.sessions.begin() as db:
+            with self.assertRaises(HTTPException) as fresh:
+                await self.graphs.compile_admission(db, actor, parent, parent.entry_node_id)
+            self.assertEqual(fresh.exception.status_code, 422)
+        self.assertEqual(list(await self.invocations()), [])
 
     async def test_republish_does_not_change_active_run_pins(self):
         await self.publish(agent_graph("child-graph"))
@@ -1543,6 +1599,8 @@ class SubworkflowCoreTests(SubworkflowFixture):
 
         queued = await progress((1,))
         self.assertTrue(all(step.delegated and step.registered_at and not step.started_at for step in queued))
+        self.assertEqual([s.branch.item_ordinal for s in queued], [0, 1])
+        self.assertTrue(all(s.branch.parent_visit == 1 and not s.branch.interruption for s in queued))
         objects = SimpleNamespace(put=AsyncMock(return_value="ref"))
         prepared = await self.database.prepare("root", invocation_id=first.invocation_id)
         earlier = await self.graphs.begin(prepared, objects)
@@ -1555,6 +1613,15 @@ class SubworkflowCoreTests(SubworkflowFixture):
         both = await progress((1, first.visit, second.visit))
         self.assertEqual(both[0].started_at, picked_up[0].started_at)
         self.assertTrue(all(step.started_at >= step.registered_at and step.finished_at is None for step in both))
+        async with self.database.sessions() as db:
+            unbound = await db.get(AgentGraphInvocation, first.invocation_id)
+            unbound.item_ordinal = 2
+            await db.flush()
+            status = await self.graphs.status(db, "root")
+            self.assertEqual(status.active_visits, (1, second.visit))
+            unknown, sibling = (await self.graphs.steps(db, "root", after=1)).steps
+            self.assertIsNone(unknown.branch)
+            self.assertEqual(sibling.branch.item_ordinal, 1)
         self.assertTrue(await self.graphs.complete(
             later.scope, NodeResult(outcome="done", summary="B", data={"draft": "B"}),
             ConversationTypeAdapter.dump_json(Conversation(conversation_id=later.scope.conversation_id)).decode(),
@@ -1565,6 +1632,54 @@ class SubworkflowCoreTests(SubworkflowFixture):
         await self.graphs.cancel_invocation(earlier.scope)
         cancelled = await progress((1,))
         self.assertIsNone(cancelled[0].finished_at)
+        self.assertEqual(cancelled[0].branch.interruption, "cancelled")
+        self.assertIsNone(cancelled[1].branch.interruption)
+        self.assertEqual(cancelled[1].outcome, "done")
+
+    async def test_only_the_interrupted_visit_describes_a_verified_child_failure(self):
+        await self.publish(multi_node_child("multi-child"))
+        caller = subworkflow_node("multi-child", items=["private input"], terminal_maps={
+            "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+        })
+        scope, _ = await self.new_turn("root", root_graph("root", caller))
+        item, = (await self.plan(scope)).items
+        prepared = await self.database.prepare("root", invocation_id=item.invocation_id)
+        objects = SimpleNamespace(put=AsyncMock(return_value="ref"))
+        first = await self.graphs.begin(prepared, objects)
+        await self.graphs.complete(
+            first.scope, NodeResult(outcome="done", summary="first", data={"draft": "A"}),
+            ConversationTypeAdapter.dump_json(Conversation(conversation_id="child")).decode(), objects,
+        )
+        await self.graphs.settle_invocation_state("root", item.invocation_id, "failed", "internal message")
+        async with self.database.sessions() as db:
+            parent, finished, failed = (await self.graphs.steps(db, "root")).steps
+            self.assertIsNone(parent.branch)
+            self.assertIsNone(finished.branch.interruption)
+            self.assertEqual(failed.branch.model_dump(), {
+                "parent_visit": 1, "item_ordinal": 0, "attempt": 0, "interruption": "failed",
+            })
+            self.assertIsNone(failed.outcome)
+            self.assertIsNone(failed.error)
+            self.assertIsNone(failed.finished_at)
+            row = await db.get(AgentGraphInvocation, item.invocation_id)
+            for key, changed in (("state", "cancelled"), ("result", None), ("result_digest", "f" * 64)):
+                previous = getattr(row, key)
+                setattr(row, key, changed)
+                await db.flush()
+                last, = (await self.graphs.steps(db, "root", after=finished.ordinal)).steps
+                self.assertIsNone(last.branch.interruption)
+                setattr(row, key, previous)
+            for partial in ("{}", '{"state":"failed","mapped_data":{},"terminal_edge":null}'):
+                row.result = self.security.seal(partial)
+                row.result_digest = persisted_content_digest(partial)
+                await db.flush()
+                last, = (await self.graphs.steps(db, "root", after=finished.ordinal)).steps
+                self.assertIsNone(last.branch.interruption)
+            row.item_ordinal = 1
+            await db.flush()
+            last, = (await self.graphs.steps(db, "root", after=finished.ordinal)).steps
+            self.assertIsNone(last.branch)
+            self.assertTrue(last.delegated)
 
     async def test_invocation_cursor_is_local_and_unique(self):
         await self.publish(agent_graph("child-graph", outputs=("draft",)))

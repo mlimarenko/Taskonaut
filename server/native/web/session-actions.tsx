@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from "react"
+import { useEditorEscape } from "./disclosure"
 import { Archive, Check, ChevronRight, Copy, Folder, FolderPlus, History, Mail, MoreHorizontal, PanelRightOpen, Pencil, Pin, RotateCcw, Trash2, X } from "lucide-react"
 import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Popover, PopoverContent, PopoverTrigger } from "@/components/ui"
 import { createSessionFolder, deleteSessionFolder, renameSessionFolder, type PullRequestStatus, type SessionFolderView } from "./generated/api"
@@ -16,7 +17,7 @@ export type SidebarSession = {
   source?: "native" | "legacy"; key?: string; url?: string; read_only?: boolean; deleting?: boolean; folder_id?: string | null
   pull_requests?: PullRequestStatus[]
 }
-export const sessionIsReadOnly = (row: SidebarSession) => row.source === "legacy" || row.read_only === true
+export const sessionIsReadOnly = (row: Pick<SidebarSession, "source" | "read_only">) => row.source === "legacy" || row.read_only === true
 export const sessionKey = (row: SidebarSession) => row.key ?? `${row.source ?? "native"}:${row.id}`
 export const sessionHash = (row: SidebarSession) => `${row.source === "legacy" ? "run=" : ""}${encodeURIComponent(row.id)}`
 export type SessionFolder = SessionFolderView
@@ -178,19 +179,7 @@ export function SessionActionsProvider({ userId, folders, refresh, updates, opti
   const closeEditor = React.useCallback(() => {
     if (!busyRef.current) { setEditor(null); setError(null) }
   }, [])
-  React.useLayoutEffect(() => {
-    if (!editor) return
-    // Radix can still have the drawer registered as the top layer during the menu handoff.
-    const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return
-      event.stopPropagation()
-      if (event.isComposing) return
-      event.preventDefault()
-      closeEditor()
-    }
-    window.addEventListener("keydown", escape, true)
-    return () => window.removeEventListener("keydown", escape, true)
-  }, [editor, closeEditor])
+  useEditorEscape(Boolean(editor), closeEditor)
   useEffect(() => {
     active.current = true
     const clear = () => { ++editSequence.current; latestEdits.current.clear(); setRenameRetry(null); setError(null); setNotice("") }

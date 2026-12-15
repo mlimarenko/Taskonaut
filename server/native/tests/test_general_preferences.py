@@ -132,6 +132,15 @@ class PreferenceEndpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(denied.status_code, 403)
         saved = await self.client.get(path, headers=headers)
         self.assertEqual(saved.json()["connection_ids"], ["reading"])
+        async with self.sessions.begin() as db:
+            reading = await db.get(Connection, "reading")
+            reading.enabled = False
+        both = {"connection_ids": ["reading", "publishing"]}
+        retained = await self.client.patch(path, headers=headers, json=both)
+        self.assertEqual(retained.json()["connection_ids"], both["connection_ids"])
+        removed = await self.client.patch(path, headers=headers, json={"connection_ids": ["publishing"]})
+        self.assertEqual(removed.json()["connection_ids"], ["publishing"])
+        self.assertEqual((await self.client.patch(path, headers=headers, json=both)).status_code, 403)
 
     async def test_invalid_locale_is_rejected_and_null_restores_automatic(self):
         for value in ("RU", "ru-RU", "de", {}, 1):

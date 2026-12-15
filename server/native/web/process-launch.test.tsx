@@ -6,7 +6,7 @@ import type { GraphParameterOutput, GraphPublication, ModelDescriptor } from "./
 import { LaunchBlockerNotice, ProcessLaunchControl, ProcessLaunchSettingsBody, type useLaunchParameters } from "./process-launch"
 import { launchBlocker, parseLaunchParameters } from "./process-launch-state"
 import type { useAgentGraphSelection } from "./agent-graph-selection"
-import type { useTaskConnections } from "./task-connections"
+import { TaskConnectionsNotice, type useTaskConnections } from "./task-connections"
 import { setLocale } from "./i18n"
 
 const model: ModelDescriptor = {
@@ -77,6 +77,8 @@ function makeGraphState(options: { pinned?: boolean; publications?: GraphPublica
       refresh: () => {},
     },
     reference: current.graph,
+    connectionGraph: current.graph,
+    controlRef: React.createRef(), noticeRef: React.createRef(), retry: null,
     publication: current,
     choices: publications.map((pub, idx) => ({
       graph: pub.graph,
@@ -110,9 +112,9 @@ function makeParameters(declarations: GraphParameterOutput[] = [], raw: Record<s
 function makeConnections(): ReturnType<typeof useTaskConnections> {
   return {
     preview: {
-      data: { graph: { id: "long-process-id", revision: 5 }, connections: [], missing_required: 0, missing_optional: 0, issue_required: false },
+      data: { graph: { id: "long-process-id", revision: 5 }, connections: [], missing_required: 0, missing_optional: 0, issue_required: false, required_excluded: false },
       loading: false,
-      error: null,
+      error: "",
       refresh: () => {},
     },
     issueText: "",
@@ -123,6 +125,14 @@ function makeConnections(): ReturnType<typeof useTaskConnections> {
     setIssue: () => {},
   }
 }
+
+test("only a selection blocker links to general settings", () => {
+  const state = makeConnections()
+  state.preview.data!.missing_required = 1
+  assert.doesNotMatch(renderToStaticMarkup(<TaskConnectionsNotice state={state} />), /#settings\/general/)
+  state.preview.data!.required_excluded = true
+  assert.match(renderToStaticMarkup(<TaskConnectionsNotice state={state} />), /href="#settings\/general"/)
+})
 
 test("composer renders only one launch settings button without inline combobox, process name, or revision badge", () => {
   for (const [locale, expectedLabel] of [["en", "Process settings"], ["ru", "Настройки процесса"]] as const) {
@@ -139,6 +149,38 @@ test("composer renders only one launch settings button without inline combobox, 
       assert.equal(buttonMatches.length, 1, `expected exactly one button in composer (${locale}, pinned=${pinned})`)
     }
   }
+})
+
+test("the composer offers a visible process choice before there is anything to configure", () => {
+  const graph = makeGraphState()
+  graph.reference = null
+  graph.connectionGraph = null
+  graph.publication = undefined
+  graph.effective = null
+  graph.choices = graph.choices.filter(choice => !choice.workspaceDefault)
+  const props = { graph, parameters: makeParameters(), connections: makeConnections() }
+  for (const [locale, label] of [["en", "Choose a process"], ["ru", "Выберите процесс"]] as const) {
+    setLocale(locale)
+    assert.ok(renderToStaticMarkup(<ProcessLaunchControl {...props} />).includes(`>${label}<`))
+    const body = renderToStaticMarkup(<ProcessLaunchSettingsBody {...props} />)
+    assert.match(body, /role="combobox"/)
+    assert.doesNotMatch(body, /process-launch-connections|process-launch-details/)
+  }
+  const hidden = graph.choices.map(choice => choice.graph.id)
+  assert.equal(renderToStaticMarkup(<ProcessLaunchControl {...props} hiddenGraphIds={hidden} />), "")
+})
+
+test("an unavailable revision keeps its identity without showing connection settings", () => {
+  setLocale("en")
+  const graph = makeGraphState()
+  graph.publication = undefined
+  graph.connectionGraph = null
+  graph.effective = null
+  graph.choices[0].available = false
+  const body = renderToStaticMarkup(<ProcessLaunchSettingsBody graph={graph} parameters={makeParameters()} connections={makeConnections()} />)
+  assert.match(body, /model-selection-unavailable/)
+  assert.match(body, /<details[^>]*>[\s\S]*r5[\s\S]*long-process-id/)
+  assert.doesNotMatch(body, /process-launch-connections/)
 })
 
 test("launch settings body shows process selector first, parameters below, and revision inside details", () => {
@@ -161,6 +203,7 @@ test("launch settings body shows process selector first, parameters below, and r
   assert.ok(processIndex >= 0, "expected process combobox inside launch settings")
   assert.ok(paramsIndex > processIndex, "expected parameters below process selector")
   assert.ok(detailsIndex > paramsIndex, "expected revision details after parameters")
+  assert.match(markup, /process-launch-connections/)
   assert.match(markup, /<details[^>]*>[\s\S]*r7[\s\S]*deploy-graph[\s\S]*<\/details>/)
 })
 

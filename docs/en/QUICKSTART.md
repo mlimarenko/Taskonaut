@@ -19,8 +19,7 @@ before the first start (at least 16 characters). Otherwise setup generates it.
 The tag in the URL selects the release:
 
 ```sh
-VERSION=0.0.8
-curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.9/install.sh | bash
 ```
 
 The installer asks for the model gateway URL, key and model alias, then verifies

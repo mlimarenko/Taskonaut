@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { ApiError } from "./api"
+import { automationHistoryMerge } from "./automation-helpers.js"
 import type { GraphParameterOutput } from "./generated/api"
 import { setLocale, t } from "./i18n"
 import { rebaseValuePreview } from "./draft-rebase.ts"
@@ -75,6 +76,18 @@ test("permission and missing-resource failures never retain protected preview da
   assert.equal(automationReadFailureData("/other", previous, new ApiError("", 500), true), undefined)
   assert.equal(automationReadFailureData(path, previous, new ApiError("", 500), false), undefined)
   assert.equal(automationReadFailureData(path, previous, new ApiError("", 0, "network"), true), previous.data)
+})
+
+test("run history follows cursor order across equal timestamps and refreshes duplicates in place", () => {
+  const first = {
+    occurrence: "a", created_at: "2026-01-01T10:00:00Z", engine: "legacy", revision: 1,
+    status: "running", outcome: "", session_id: "first", turn_id: null, detail: "",
+  }
+  const updated = { ...first, status: "completed" }
+  const earlier = { ...first, occurrence: "Z", session_id: "second" }
+  const page = automationHistoryMerge([first], [updated, earlier])
+  assert.deepEqual(page, [updated, earlier])
+  assert.deepEqual(automationHistoryMerge(page, []), page)
 })
 
 function launchDefinition(parameters?: AutomationDefinition["parameters"]): AutomationDefinition {

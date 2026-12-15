@@ -190,14 +190,15 @@ def invalidate_connection(store, security, instance_id, *, expected_generation, 
             raise _changed()
 
 
-def revoke_connection(store, instance_id, *, audit_action: str | None = None, connection=None):
+def revoke_connection(store, instance_id, *, expected_generation: int, audit_action: str | None = None, connection=None):
     with _writer(store, connection) as conn:
+        _expect_generation(connection_row(store, instance_id, connection=conn), expected_generation)
         changed = conn.execute(
             """UPDATE connections SET encrypted=NULL,label='',updated_at=?,generation=generation+1
-               WHERE instance_id=?""", (now(), _instance_uuid(instance_id)),
+               WHERE instance_id=? AND generation=?""", (now(), instance_id, expected_generation),
         ).rowcount
         if changed != 1:
-            raise _not_found()
+            raise _changed()
         conn.execute("DELETE FROM oauth_states WHERE instance_id=?", (instance_id,))
         conn.execute(
             "UPDATE connection_policies SET checked_at=NULL,check_status=NULL WHERE instance_id=?", (instance_id,),

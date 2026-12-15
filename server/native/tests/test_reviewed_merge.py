@@ -46,7 +46,7 @@ from taskonaut.acceptance_contracts import (
     StructuredReviewPolicy,
 )
 from taskonaut.acceptance_models import AcceptanceDispatch, AcceptanceRecord
-from taskonaut.acceptance_service import ReviewOpinion, identity
+from taskonaut.acceptance_service import REVIEW_QUESTIONS, ReviewOpinion, identity
 from taskonaut.acceptance_tools import AcceptanceCapability
 from taskonaut.contracts import Grant, NewMessage, RunScope
 from taskonaut.database import Database
@@ -1724,6 +1724,25 @@ class ReviewedDeliveryTests(ReviewedDelivery):
             await real.create_function("hashtextextended", 2, lambda _text, _seed: 1)
             await real.create_function("pg_advisory_xact_lock", 1, lambda _lock: 1)
 
+    def test_review_reasons_are_specific_to_the_assessed_area(self):
+        from pydantic_ai.models.decision import ChoiceAnswer
+
+        def answer(choice):
+            return ChoiceAnswer(choice=choice, confidence=1.0, probabilities={choice: 1.0})
+
+        response = SimpleNamespace(
+            model_name="judge", usage=SimpleNamespace(input_tokens=50, output_tokens=10),
+            answers={"technical": answer("missing_test"), "product": answer("accepted")},
+        )
+        bound = SimpleNamespace(response_identity="judge", permits_usage=lambda *_: True)
+        technical, product = self.service._require_review_decision(response, bound)
+        self.assertEqual(technical.verdict, "changes_requested")
+        self.assertEqual(technical.rationale, REVIEW_QUESTIONS["technical"][1]["missing_test"])
+        self.assertEqual(product.verdict, "accepted")
+        response.answers["product"] = answer("missing_test")
+        with self.assertRaises(ValueError):
+            self.service._require_review_decision(response, bound)
+
     async def test_structured_review_pins_git_bytes_and_meters_one_decision(self):
         await self.enable_structured_review()
         submission_id = await self.submit()
@@ -1739,9 +1758,11 @@ class ReviewedDeliveryTests(ReviewedDelivery):
             sent.append(json.loads(request.content))
             answers = [{
                 "type": "choice", "name": area, "choice": "accepted", "confidence": 0.9,
-                "probabilities": [{"value": "accepted", "probability": 0.9},
-                                  {"value": "changes_requested", "probability": 0.1}],
-            } for area in ("technical", "product")]
+                "probabilities": [
+                    {"value": key, "probability": 0.9 if key == "accepted" else 0.1 / (len(choices) - 1)}
+                    for key in choices
+                ],
+            } for area, (_, choices) in REVIEW_QUESTIONS.items()]
             payload = {"answers": answers, "model": "jev-1.14.0", "usage": {
                 "input_tokens": 100, "input_tokens_details": {"cache_write_tokens": 0, "cached_tokens": 0},
                 "output_tokens": 31, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 131,

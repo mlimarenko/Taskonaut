@@ -27,9 +27,6 @@
 .files-view { padding: 16px; display: grid; gap: 14px; }
 .files-view .files-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .files-view h2 { font: 550 15px/1.4 var(--ui-font); letter-spacing: -.01em; }
-.files-view .files-search { position: relative; min-width: 0; }
-.files-view .files-search > svg { position: absolute; inset-inline-start: 12px; top: 12px; color: var(--ui-muted); pointer-events: none; }
-.files-view .files-search input { width: 100%; padding-inline-start: 36px; }
 .files-view .files-list { display: grid; gap: 0; min-width: 0; }
 .files-view .files-list:not(:empty) { border-top: 1px solid var(--ui-border); }
 .files-view .files-group { display: grid; gap: 8px; min-width: 0; }
@@ -46,7 +43,6 @@
 .files-view .files-item > span { min-width: 0; flex: 1; }
 .files-view .files-item strong { display: block; font-size: 14px; font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
 .files-view .files-item small { font-size: 12px; margin-top: 3px; }
-.files-view .files-empty { display: grid; gap: 8px; justify-items: start; }
 .files-source-dialog .files-source-form { display: grid; gap: 16px; margin-top: 20px; }
 .files-source-dialog .files-source-form label { display: grid; gap: 8px; }
 @media (max-width: 600px) {
@@ -56,7 +52,6 @@
   .output-view .output-switch { gap: 14px; }
   .files-view { padding: 12px; }
   .files-view [data-size="icon-sm"] { width: 44px; }
-  .files-view input { font-size: 16px; }
 }
 .files-view .delivery-group { padding: 10px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); background: var(--ui-background); }
 .files-view .delivery-item { display: grid; gap: 6px; padding-top: 10px; border-top: 1px solid var(--ui-border); min-width: 0; }

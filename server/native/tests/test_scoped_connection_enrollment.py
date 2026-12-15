@@ -9,6 +9,7 @@ enrolled credential with an earlier permissive policy row.
 
 import base64
 import json
+import secrets
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,7 +25,7 @@ from app.kubernetes_operations import KubernetesResult
 from app.ssh_operations import SSHResult
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
-from native.tests.connection_instances import catalog_grants, connect, enroll, seed_instance
+from native.tests.connection_instances import catalog_grants, connect, create_instance, enroll, seed_instance
 
 from taskonaut.product_connections import ProductConnections, routes
 from taskonaut.security import Security
@@ -177,6 +178,86 @@ class ScopedEnrollmentTests(unittest.IsolatedAsyncioTestCase):
         app.include_router(routes(self.service))
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                  base_url="https://taskonaut.example.test")
+
+    async def test_service_accounts_remain_read_only_across_enrollment_settings_and_revocation(self):
+        from app.connectors import READ_SERVICES
+        from app.service_reads import ReadService
+
+        root = "/api/product/connections"
+        async with self.client() as client:
+            catalog = {row["provider"]: row for row in (await client.get("/api/product/connection-types")).json()}
+            for provider, adapter in READ_SERVICES.items():
+                with self.subTest(provider=provider):
+                    self.assertTrue(catalog[provider]["token"] and not catalog[provider]["write_consent"])
+                    self.assertEqual(catalog[provider]["account_scope"], "full")
+                    instance = (await create_instance(client, provider, f"QA {provider}"))["id"]
+                    path = f"{root}/{instance}"
+                    secret = secrets.token_urlsafe(24)
+                    token = f"reader:{secret}" if provider == "bookstack" else secret
+                    body = {"base_url": f"https://{provider}.example.test", "token": token}
+                    with patch.object(ReadService, "_execute", new_callable=AsyncMock) as read:
+                        self.assertEqual((await enroll(client, instance, body)).status_code, 422)
+                        body["account_scope"] = "full"
+                        self.assertEqual((await enroll(client, instance, {**body, "write": True})).status_code, 422)
+                        read.assert_not_awaited()
+                        read.side_effect = ConnectorError("Connection unavailable.")
+                        self.assertEqual((await enroll(client, instance, body)).status_code, 502)
+                        self.assertIsNone(self.saved(instance))
+                        read.side_effect = None
+                        saved = await enroll(client, instance, body)
+                        self.assertEqual(saved.status_code, 200)
+                        self.assertNotIn(secret, saved.text)
+                        self.assertTrue(self.policy(instance)["read_only"])
+                        grant, = await catalog_grants(self.service, "actor", instance)
+                        self.assertTrue(grant.read_only)
+                        self.assertEqual(grant.kind, provider)
+                        self.assertEqual(grant.policy["product"]["base_url"], body["base_url"])
+                        self.assertTrue((await client.post(f"{path}/check")).json()["healthy"])
+                        accounts = await client.get(root)
+                        self.assertNotIn(secret, accounts.text)
+                        entry = next(row for row in accounts.json() if row["id"] == instance)
+                        self.assertTrue(entry["read_only_enforced"])
+                        self.assertEqual(entry["settings"]["base_url"], body["base_url"])
+                        self.assertEqual({row["name"] for row in entry["tools"]}, set(adapter.tools()))
+                        self.assertTrue(all(not row["write"] for row in entry["tools"]))
+                        read.reset_mock()
+                        for change in ({"write": True}, {"base_url": "https://changed.example.test"},
+                                       {"base_url": "https://changed.example.test", "token": token}):
+                            self.assertEqual((await client.put(f"{path}/settings", json=change)).status_code, 422)
+                        replacement = {**body, "base_url": "https://changed.example.test"}
+                        if provider == "bookstack":
+                            replacement["token"] = f"other:{secret}"
+                        self.assertEqual((await enroll(client, instance, replacement)).status_code, 422)
+                        policy = {"enabled": True, "read_only": False, "excluded_tools": []}
+                        self.assertEqual((await client.patch(f"{path}/policy", json=policy)).status_code, 422)
+                        excluded = [next(iter(adapter.tools()))]
+                        policy.update(read_only=True, excluded_tools=excluded)
+                        self.assertEqual((await client.patch(f"{path}/policy", json=policy)).status_code, 200)
+                        with self.assertRaises(HTTPException) as stale:
+                            await self.service.resolve_grants("actor", [grant.id])
+                        self.assertEqual(stale.exception.status_code, 403)
+                        read.assert_not_awaited()
+                        self.assertEqual((await client.put(f"{path}/settings", json={
+                            "base_url": "https://changed.example.test", "token": token + "-next",
+                        })).status_code, 200)
+                        read.assert_awaited_once()
+                        current, = await catalog_grants(self.service, "actor", instance)
+                        self.assertNotEqual(current.id, grant.id)
+                        self.assertTrue(current.read_only)
+                        self.assertEqual(current.policy["excluded_tools"], excluded)
+                        for operation in adapter.tools():
+                            self.assertEqual(self.service.connectors.allowed(operation, instance_id=instance),
+                                             operation not in excluded)
+                        stale_revoke = await client.delete(path, params={"expected_generation": entry["generation"]})
+                        self.assertEqual(stale_revoke.status_code, 409)
+                        refreshed = next(row for row in (await client.get(root)).json() if row["id"] == instance)
+                        self.assertTrue(refreshed["connected"])
+                        response = await client.delete(path, params={"expected_generation": refreshed["generation"]})
+                        self.assertEqual(response.status_code, 200)
+                        self.assertFalse(await catalog_grants(self.service, "actor", instance))
+                        with self.assertRaises(HTTPException) as revoked:
+                            await self.service.resolve_grants("actor", [current.id])
+                        self.assertEqual(revoked.exception.status_code, 403)
 
     async def test_first_typed_enrollment_persists_read_only_policy_with_the_credential(self):
         for provider, body in (("ssh", ssh_body()), ("kubernetes", kubernetes_body()), ("api", api_body())):

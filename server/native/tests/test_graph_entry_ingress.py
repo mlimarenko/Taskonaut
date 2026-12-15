@@ -7,6 +7,7 @@ schedule at ``03``; each handler must leave the persisted first visit, entry and
 model of its own declared step, and a source without a declaration is refused.
 """
 
+import asyncio
 import hashlib
 import json
 import tempfile
@@ -358,6 +359,55 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
         async with self.runtime.database.sessions() as db:
             self.assertEqual(await db.scalar(select(func.count()).select_from(Turn)), before + 2)
 
+    async def test_queued_edits_require_the_visible_original(self):
+        publication = await self.publish(graph(entries()))
+        graph_ref = publication.graph.model_dump(mode="json")
+        first = await self.client.post("/api/sessions/session/messages", json={
+            "prompt": "Running", "request_key": "running", "graph": graph_ref,
+        })
+        self.assertEqual(first.status_code, 202, first.text)
+        async with self.runtime.database.sessions.begin() as db:
+            (await db.get(Turn, first.json()["id"])).status = "running"
+            session = await db.get(Session, "session")
+            session.active_turn, session.status = first.json()["id"], "running"
+        queued = await self.client.post("/api/sessions/session/messages", json={
+            "prompt": "Original", "request_key": "queued-edit", "graph": graph_ref,
+        })
+        self.assertEqual(queued.status_code, 202, queued.text)
+        turn_id = queued.json()["id"]
+        async with self.runtime.database.sessions.begin() as db:
+            turn = await db.get(Turn, turn_id)
+            turn.prompt = self.runtime.security.seal("Original\n\nPrivate context")
+        path = f"/api/turns/{turn_id}"
+        missing = await self.client.patch(path, json={"prompt": "Missing original"})
+        self.assertEqual(missing.status_code, 422)
+        results = await asyncio.gather(*[
+            self.client.patch(path, json={"prompt": text, "expected_prompt": "Original"})
+            for text in ("First", "Second")
+        ])
+        self.assertEqual(sorted(result.status_code for result in results), [200, 409])
+        messages = await self.client.get("/api/sessions/session/messages")
+        self.assertEqual(messages.status_code, 200, messages.text)
+        saved = next(message["content"] for message in messages.json() if message["turn_id"] == turn_id)
+        self.assertIn(saved, ("First", "Second"))
+        stale = await self.client.patch(path, json={"prompt": "Stale", "expected_prompt": "Original"})
+        self.assertEqual(stale.status_code, 409)
+        self.assertNotIn(saved, stale.text)
+        from taskonaut.settings_models import SettingSkill
+        async with self.runtime.database.sessions.begin() as db:
+            db.add(SettingSkill(owner_id="actor", scope_key="actor", name="example", description="Example",
+                                content=self.runtime.security.seal("Instructions")))
+        expanded = await self.client.patch(path, json={"prompt": "/example ".ljust(500_000, "a"), "expected_prompt": saved})
+        self.assertEqual(expanded.status_code, 200)
+        messages = await self.client.get("/api/sessions/session/messages")
+        original = next(message["content"] for message in messages.json() if message["turn_id"] == turn_id)
+        self.assertGreater(len(original), 500_000)
+        changed = await self.client.patch(path, json={"prompt": "Final", "expected_prompt": original})
+        self.assertEqual(changed.status_code, 200, changed.text)
+        async with self.runtime.database.sessions() as db:
+            turn = await db.get(Turn, turn_id)
+            self.assertEqual(self.runtime.security.unseal(turn.prompt).decode(), "Final\n\nPrivate context")
+
     async def test_cancel_before_claim_settles_only_its_own_graph(self):
         publication = await self.publish(graph(entries()))
         graph_ref = publication.graph.model_dump(mode="json")
@@ -601,6 +651,25 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
         configuration = await self.client.get(f"{saved}/agent-graph")
         self.assertEqual(configuration.json()["pinned_graph"]["graph"], chosen)
 
+    async def test_unpinned_history_is_readable_but_not_a_new_api_or_swarm_choice(self):
+        publication = await self.publish(same_node_graph())
+        path = f"/api/settings/agent-graphs/{publication.graph.id}"
+        draft = (await self.client.get(path)).json()
+        published = await self.client.post(f"{path}/publish", json={"expected_version": draft["version"]})
+        self.assertEqual(published.status_code, 200, published.text)
+        old = publication.graph.model_dump(mode="json")
+        self.assertEqual((await self.client.get(f"{path}/revisions/{old['revision']}")).status_code, 200)
+        self.assertEqual((await self.client.get(f"{path}/revisions?before=9223372036854775808")).status_code, 422)
+        for endpoint, body in (
+            ("/api/product/runs", {"session_id": "session"}),
+            ("/api/swarms", {"workers": 2, "visibility": "private", "budget_seconds": 60}),
+        ):
+            response = await self.client.post(endpoint, json={
+                **body, "graph": old, "prompt": "Describe the change", "request_key": "old",
+            })
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertIn("current listed revision", response.text)
+
     async def test_first_chat_can_inherit_the_fixed_workspace_revision_after_republication(self):
         publication = await self.publish(same_node_graph())
         saved = publication.graph.model_dump(mode="json")
@@ -671,6 +740,48 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
                 await database.graphs.resolve(
                     db, actor, "session", ref, None, entry_source="schedule", entry_schedule=TIMING, verify_trigger_inputs=True,
                 )
+            self.assertEqual(failure.exception.status_code, 422)
+
+    async def test_external_contract_parameter_requires_a_reachable_terminal(self):
+        from taskonaut.agent_graph_contracts import GraphParameter, ResultContract
+        from taskonaut.agent_graph_instance import admitted_parameters
+
+        process = graph(entries()).model_copy(update={
+            "parameters": (GraphParameter(key="expected_digest", label="Digest", type="string", required=True),),
+            "result_contract": ResultContract.model_validate({
+                "version": 1,
+                "terminal_edges": ["api-done"],
+                "inputs": [{"name": "expected_digest", "type": "string"}],
+                "predicate": "inputs['expected_digest'] != ''",
+                "evidence": [{"kind": "revision"}],
+            }),
+        })
+        ref = (await self.publish(process)).graph
+        api = {"prompt": "Audit the receipt", "graph": ref.model_dump(mode="json"), "session_id": "session"}
+        parameters = {"expected_digest": "sha256:" + "a" * 64}
+        response = await self.client.post("/api/product/runs", json={
+            **api, "request_key": "contract-input", "parameters": parameters,
+        })
+        self.assertEqual(response.status_code, 202, response.text)
+
+        for key, invalid in (("missing-contract-input", {}), ("invalid-contract-input", {"expected_digest": 1})):
+            with self.subTest(key=key):
+                refused = await self.client.post("/api/product/runs", json={
+                    **api, "request_key": key, "parameters": invalid,
+                })
+                self.assertEqual(refused.status_code, 422, refused.text)
+
+        database = self.runtime.database
+        async with database.sessions() as db:
+            turn_id = response.json()["turn_id"]
+            self.assertEqual(await admitted_parameters(database, db, turn_id), parameters)
+            self.assertEqual((await db.get(AgentGraphRun, turn_id)).node_id, "api_step")
+            actor = await db.get(User, "actor")
+            context = {"entry_source": "schedule", "entry_schedule": TIMING, "verify_trigger_inputs": True}
+            _, _, target = await database.graphs.resolve(db, actor, "session", ref, None, **context)
+            self.assertEqual(target, "cron_step")
+            with self.assertRaisesRegex(HTTPException, "Unknown launch parameter: 'expected_digest'") as failure:
+                await database.graphs.resolve(db, actor, "session", ref, None, parameters=parameters, **context)
             self.assertEqual(failure.exception.status_code, 422)
 
     async def test_pinned_issue_preview_and_next_message_agree_after_revocation(self):

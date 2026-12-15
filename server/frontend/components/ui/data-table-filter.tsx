@@ -1,4 +1,5 @@
 import * as React from "react"
+import { Funnel } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox, TextField } from "@/components/ui/field"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -113,14 +114,11 @@ export function ColumnFilter({
           ref={triggerRef}
           type="button"
           variant={selected.size ? "secondary" : "ghost"}
-          size="icon-sm"
-          className="ta-data-table__filter-trigger px-1.5"
+          size="sm"
+          className="ta-data-table__filter-trigger min-h-(--ui-utility-size) min-w-(--ui-utility-size) gap-1 px-1.5"
           aria-label={labels.filter(column, selected.size)}
         >
-          <span
-            className="ta-data-table__funnel size-3.5 bg-current [clip-path:polygon(0_14%,100%_14%,64%_54%,64%_83%,36%_96%,36%_54%)]"
-            aria-hidden="true"
-          />
+          <Funnel className="size-3.5" aria-hidden="true" />
           {selected.size > 0 && <span aria-hidden="true">{selected.size}</span>}
         </Button>
       </PopoverTrigger>

@@ -1,8 +1,8 @@
 import React, { useId, useRef } from "react"
-import { Check, Pencil } from "lucide-react"
+import { Check } from "lucide-react"
 import { Checkbox as CheckboxPrimitive } from "radix-ui"
 import { Button, Textarea } from "@/components/ui"
-import type { Question } from "./generated/api"
+import type { AskUserRequest, Question } from "./generated/api"
 import { useI18n } from "./i18n"
 
 type Props = {
@@ -12,6 +12,8 @@ type Props = {
   disabled: boolean
   onSelect: (values: string[]) => void
   onCustomAnswer: (value: string) => void
+  onConfirm: () => void
+  feedback?: React.ReactNode
   /** Genuine options stay visible; platform-generated wait options do not. */
   showChoices?: boolean
   /** False when the conversation composer owns the one text reply surface. */
@@ -30,7 +32,17 @@ export function pendingQuestionVisibility(
   return { showChoices: !isGraphWaitRequest(metadata, requestId), showCustomAnswer: !textReply }
 }
 
-export function QuestionChoices({ question, selected, customAnswer, disabled, onSelect, onCustomAnswer,
+export function questionActions(requests: AskUserRequest[], textReply: boolean) {
+  const questions = requests.flatMap(request => request.questions)
+  const multiple = questions.length > 1
+  const autoSubmitChoice = questions.length === 1 && !questions[0].multi_select
+  const reply = !questions.length ? null
+    : !textReply ? "chat.replyShort"
+    : questions[0].multi_select ? "chat.submitSelection" : null
+  return { multiple, autoSubmitChoice, reply } as const
+}
+
+export function QuestionChoices({ question, selected, customAnswer, disabled, onSelect, onCustomAnswer, onConfirm, feedback,
   showChoices = true, showCustomAnswer = true }: Props) {
   const { t } = useI18n()
   const id = useId()
@@ -49,7 +61,7 @@ export function QuestionChoices({ question, selected, customAnswer, disabled, on
     if (!row) return
     if (question.multi_select && event.key === "Enter") {
       event.preventDefault()
-      event.currentTarget.form?.requestSubmit()
+      onConfirm()
       return
     }
     if (!question.multi_select && ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
@@ -98,21 +110,21 @@ export function QuestionChoices({ question, selected, customAnswer, disabled, on
     <legend id={`${id}-question`}>{question.question}</legend>
     {showChoices && question.multi_select && <p className="question-choice-hint">{t('chat.questionHint')}</p>}
     {showChoices && <div className="question-choice-list">{options}</div>}
-    {showCustomAnswer && <div className="question-custom-answer">
-      <Pencil size={14} aria-hidden="true" />
+    {showCustomAnswer && <label className="question-custom-answer">
+      {t("chat.customAnswer")}
       <Textarea
-        className="question-custom-input" rows={1} disabled={disabled}
-        aria-label={t('chat.customAnswer', { name: question.header })} placeholder={t('chat.customAnswerPlaceholder')}
-        value={customAnswer}
+        className="question-custom-input" rows={2} disabled={disabled}
+        aria-describedby={`${id}-question`} value={customAnswer}
         onChange={event => onCustomAnswer(event.target.value)}
         onKeyDown={event => {
           if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
             event.preventDefault()
             event.stopPropagation()
-            event.currentTarget.form?.requestSubmit()
+            onConfirm()
           }
         }}
       />
-    </div>}
+    </label>}
+    {feedback}
   </fieldset>
 }

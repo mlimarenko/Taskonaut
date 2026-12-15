@@ -39,6 +39,7 @@ from .inference_wire import MAX_DECISION_DESCRIPTION_BYTES, MAX_DECISION_INSTRUC
 from .model_catalog import ModelAlias, ModelSelection
 from .runner_contracts import RunnerAdmission, RunnerIdentity
 
+MAX_GRAPH_REQUEST_BYTES = 4_100_000
 GraphId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
 BuiltinToolName = Literal[
     "shell",
@@ -806,8 +807,8 @@ class TerminalGateDelivery(GraphContract):
     process_revision: int = Field(strict=True, ge=1)
     follow_latest: bool = Field(default=False, strict=True)
     grant_id: str = Field(strict=True, min_length=1, max_length=200)
-    project_id: str = Field(strict=True, pattern=r"^[1-9][0-9]*$", max_length=20)
-    target_ref: str = Field(strict=True, min_length=1, max_length=255, pattern=r"^\S+$")
+    project_id: str | None = Field(default=None, strict=True, pattern=r"^[1-9][0-9]*$", max_length=20)
+    target_ref: str | None = Field(default=None, strict=True, min_length=1, max_length=255, pattern=r"^\S+$")
     # Optional SonarQube project key. The host records the branch findings for
     # the acceptance review; the delivery graph itself stays GitLab-only.
     sonar_project: str | None = Field(
@@ -819,6 +820,8 @@ class TerminalGateDelivery(GraphContract):
 
     @model_validator(mode="after")
     def latest_revision_placeholder(self) -> Self:
+        if (self.project_id is None) != (self.target_ref is None):
+            raise ValueError("Delivery project and target must be supplied together.")
         if self.follow_latest and self.process_revision != 1:
             raise ValueError("A delivery following the latest revision uses process_revision 1.")
         return self
@@ -1168,6 +1171,7 @@ class AgentGraphDefinition(GraphContract):
     # revisions that omit them keep their recorded bytes and dialog-only start.
     entries: tuple[GraphEntry, ...] = Field(default=(), max_length=32)
     nodes: tuple[GraphNode, ...] = Field(min_length=1, max_length=64)
+    executor: AgentNode | None = Field(default=None, exclude_if=lambda value: value is None)
     edges: tuple[AgentEdge, ...] = Field(min_length=1, max_length=2048)
     # Additive handoff declarations: graph-level artifact IDs and the explicit
     # node dependencies that transfer them. Historical revisions that omit both
@@ -1202,6 +1206,8 @@ class AgentGraphDefinition(GraphContract):
         nodes = {node.id: node for node in self.nodes}
         if len(nodes) != len(self.nodes) or self.entry_node_id not in nodes:
             raise ValueError("Node IDs must be unique and the entry node must exist.")
+        if self.executor is not None and self.executor.id in nodes:
+            raise ValueError("The delivery executor must be separate from preparation nodes.")
         if len({edge.id for edge in self.edges}) != len(self.edges):
             raise ValueError("Edge IDs must be unique.")
         expected = {(node.id, outcome) for node in self.nodes for outcome in node.outcomes}
@@ -1227,6 +1233,13 @@ class AgentGraphDefinition(GraphContract):
                 + ", ".join(f"{node}.{outcome}" for node, outcome in missing)
             )
         for node in self.nodes:
+            if isinstance(node, EvidenceGateNode) and node.delivery is not None:
+                delivery = node.delivery
+                if self.executor is not None:
+                    if delivery.process_id != self.id or not delivery.follow_latest:
+                        raise ValueError("An embedded executor uses the current process revision.")
+                elif delivery.project_id is None:
+                    raise ValueError("A separate delivery requires an explicit target.")
             if (isinstance(node, EvidenceGateNode) and node.delivery is not None
                     and groups[(node.id, node.success_outcome)] != [None]):
                 raise ValueError("An evidence delivery requires a terminal approved outcome.")
@@ -1948,7 +1961,7 @@ def parameters_for_entry(
     definition: AgentGraphDefinition,
     entry_node_id: str,
 ) -> AgentGraphDefinition:
-    """Keep inputs consumed by the entry or by the run's question policy."""
+    """Keep launch parameters used by reachable nodes, their result contract, or the question policy."""
     if not any(node.id == entry_node_id for node in definition.nodes):
         raise ValueError(f"Unknown graph entry node '{entry_node_id}'.")
     reachable = definition.reachable_nodes(entry_node_id)
@@ -1958,6 +1971,12 @@ def parameters_for_entry(
         for binding in node.inputs.values()
         if binding.kind == "input"
     }
+    contract = definition.result_contract
+    if contract is not None and any(
+        edge.source_node_id in reachable and edge.id in contract.terminal_edges
+        for edge in definition.edges
+    ):
+        bound.update(requirement.name for requirement in contract.inputs)
     return definition.model_copy(update={
         "parameters": tuple(
             parameter for parameter in definition.parameters
@@ -2067,18 +2086,72 @@ class GraphValidation(GraphContract):
     installation_model_steps: int
 
 
+class GraphVisibility(GraphContract):
+    visibility: Literal["private", "selected", "shared"]
+
+
+class GraphSharing(GraphVisibility):
+    viewer_ids: tuple[str, ...] = ()
+    editor_ids: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def distinct_roles(self) -> Self:
+        members = self.viewer_ids + self.editor_ids
+        if len(set(members)) != len(members):
+            raise ValueError("Assign only one role per user.")
+        if (self.visibility == "private" and members) or (self.visibility == "shared" and self.viewer_ids):
+            raise ValueError("The user list does not match the visibility.")
+        return self
+
+
+class GraphAccessUpdate(GraphSharing):
+    expected_version: int = Field(strict=True, ge=1)
+    owner_id: str
+
+    @model_validator(mode="after")
+    def unique_owner(self) -> Self:
+        if self.owner_id in self.viewer_ids + self.editor_ids:
+            raise ValueError("The owner already has full access.")
+        return self
+
+
+class GraphOwnership(GraphSharing):
+    owner_id: str | None
+    last_editor_id: str | None
+
+
+class GraphAccess(GraphOwnership):
+    can_edit: bool
+    can_manage: bool
+
+
+class GraphUser(GraphContract):
+    id: str
+    display_name: str
+    username: str
+
+
 class GraphDraft(GraphContract):
+    access: GraphAccess
     definition: AgentGraphDefinition
     version: int
     published_revision: int | None
 
 
-class GraphPublication(GraphContract):
+class GraphRevisionSummary(GraphContract):
     graph: GraphReference
     digest: str
-    definition: AgentGraphDefinition
     author_id: str
     created_at: str
+
+
+class GraphPublication(GraphRevisionSummary):
+    definition: AgentGraphDefinition
+
+
+class GraphCatalogPublication(GraphPublication, GraphVisibility):
+    owner_id: str | None
+    last_editor_id: str | None
 
 
 class GraphPinnedEntry(GraphContract):
@@ -2137,6 +2210,7 @@ class GraphConnectionsPreview(GraphContract):
     connections: tuple[GraphProcessConnection, ...]
     missing_required: int = Field(ge=0)
     missing_optional: int = Field(ge=0)
+    required_excluded: bool = False
     issue_required: bool
 
 
@@ -2338,6 +2412,15 @@ class GraphUsageAttribution(GraphContract):
     updated_at: str | None = None
 
 
+class GraphStepBranch(GraphContract):
+    """Coordinates within the caller's plan, not the invocation's private inputs."""
+
+    parent_visit: int = Field(ge=1)
+    item_ordinal: int | None = Field(ge=0, lt=SUBWORKFLOW_MAX_ITEMS)
+    attempt: int = Field(ge=0, lt=SUBWORKFLOW_MAX_ATTEMPTS)
+    interruption: Literal["cancelled", "failed"] | None
+
+
 class GraphStep(GraphContract):
     """One durable agent visit with the counts and usage already recorded for it."""
 
@@ -2373,6 +2456,7 @@ class GraphStep(GraphContract):
     cost: GraphStepCost = GraphStepCost(state="unknown", known_usd=None)
     retried_attempts: int = 0
     delegated: bool = False
+    branch: GraphStepBranch | None = None
     updated_at: str | None = None
     outcome: str | None = None
     summary: str | None = None

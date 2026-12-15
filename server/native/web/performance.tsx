@@ -11,19 +11,23 @@ function PerformanceCard({ title, description, metric, id }: {
   title: string; description: string; metric: TimingCard; id: string
 }) {
   const { t } = useI18n()
-  const duration = (value: unknown) => finiteValue(value) ? elapsed(value) : t("usage.notMeasuredValue")
+  const duration = (value: unknown) => finiteValue(value) ? elapsed(value) : t("usage.notMeasured")
+  const reasons = Object.entries(metric.reasons ?? {}).filter(([, count]) => count > 0)
   return <Card className="performance-card">
-    <h2 id={id} title={description}>{title}</h2>
-    <p className="performance-average" title={finiteValue(metric.mean_ms) ? undefined : t("usage.notMeasured")}>{finiteValue(metric.mean_ms) ? <>{elapsed(metric.mean_ms)}<span>{t("usage.average")}</span></> : t("usage.notMeasuredValue")}</p>
-    <dl className="performance-percentiles">
-      <div><dt>{t("usage.median")}</dt><dd title={finiteValue(metric.p50_ms) ? undefined : t("usage.notMeasured")}>{duration(metric.p50_ms)}</dd></div>
-      <div><dt>p95</dt><dd title={finiteValue(metric.p95_ms) ? undefined : t("usage.notMeasured")}>{duration(metric.p95_ms)}</dd></div>
-      <div><dt>{t("usage.slowest")}</dt><dd title={finiteValue(metric.max_ms) ? undefined : t("usage.notMeasured")}>{duration(metric.max_ms)}</dd></div>
-    </dl>
+    <h2 id={id}>{title}</h2>
+    <p className="performance-description">{description}</p>
+    {finiteValue(metric.mean_ms)
+      ? <p className="performance-average">{elapsed(metric.mean_ms)}<span>{t("usage.average")}</span></p>
+      : <p className="performance-average is-unmeasured">{t("usage.notMeasured")}</p>}
+    {[metric.mean_ms, metric.p50_ms, metric.p95_ms, metric.max_ms].some(finiteValue) && <dl className="performance-percentiles">
+      <div><dt>{t("usage.median")}</dt><dd>{duration(metric.p50_ms)}</dd></div>
+      <div><dt>p95</dt><dd>{duration(metric.p95_ms)}</dd></div>
+      <div><dt>{t("usage.slowest")}</dt><dd>{duration(metric.max_ms)}</dd></div>
+    </dl>}
     <p className="performance-coverage">{t("usage.measuredCount", { count: metric.samples })}{metric.pending > 0 && <> · {t("usage.waitingCount", { count: metric.pending })}</>}</p>
     {(metric.missing > 0 || Boolean(metric.excluded)) && <p className="performance-coverage">{t("usage.unavailableCount", { count: metric.missing })}{Boolean(metric.excluded) && <> · {t("usage.excludedCount", { count: metric.excluded })}</>}</p>}
-    {metric.reasons && <details className="performance-coverage"><summary>{t("usage.coverageTurns", { count: metric.total })}</summary>
-      <ul>{Object.entries(metric.reasons).filter(([, count]) => count > 0).map(([reason, count]) =>
+    {reasons.length > 0 && <details className="performance-coverage"><summary>{t("usage.coverageTurns", { count: metric.total })}</summary>
+      <ul>{reasons.map(([reason, count]) =>
         <li key={reason}>{spendCount(count)} · {timingReason(reason)}</li>)}</ul>
     </details>}
   </Card>

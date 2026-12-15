@@ -400,6 +400,8 @@ class ApprovalReply(BaseModel):
 
 class QueuedEdit(BaseModel):
     prompt: str = Field(min_length=1, max_length=500_000)
+    # Stored skill references may be longer than the original input.
+    expected_prompt: str
 
 
 class EffectResolution(BaseModel):

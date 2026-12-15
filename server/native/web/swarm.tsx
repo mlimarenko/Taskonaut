@@ -116,6 +116,7 @@ export function SwarmPanel({ sessionId, visible = true, onChanged, space = false
 
   if (!data) return <p className="swarm-panel notice" role="status">{error ? `${t("swarm.detailsUnavailable")} ${localizedError(error)}` : t("swarm.loading")}</p>
   const active = data.status === "active", workers = data.members.filter(member => !member.coordinator)
+  const posts = data.posts.filter(post => post.kind !== "goal")
   const timeOptions = windows.some(option => option.value === String(data.budget_seconds)) ? windows
     : [...windows, { value: String(data.budget_seconds), label: t("swarm.minutes", { count: Math.round(data.budget_seconds / 60) }) }]
   return <section className="swarm-panel" aria-label={t("swarm.mission")} tabIndex={0}
@@ -141,7 +142,7 @@ export function SwarmPanel({ sessionId, visible = true, onChanged, space = false
     {Boolean(error) && <p className="error" role="alert">{localizedError(error)}</p>}
     {data.reason && <p className="notice" role="status">{data.reason}</p>}
     {!active && data.members.some(member => member.status === "waiting") &&
-      <p className="notice">{t("swarm.pendingQuestions")}</p>}
+      <p className="notice">{t(data.can_control ? "swarm.pendingQuestions" : "swarm.waitingForOwner")}</p>}
     {(space || expanded) && <div className={`swarm-details${space ? " swarm-space-details" : ""}`}>
       <div className="swarm-window">
         {data.can_control && <Select disabled={busy} value={String(data.budget_seconds)} onValueChange={value => void control("time", Number(value))}>
@@ -150,7 +151,7 @@ export function SwarmPanel({ sessionId, visible = true, onChanged, space = false
         </Select>}
         <span className="muted">{data.ends_at ? t("swarm.windowEnds", { date: formatDate(data.ends_at, { dateStyle: "short", timeStyle: "short" }) }) : t("swarm.worksUntilStopped")}</span>
       </div>
-      {space ? <SwarmSpace data={data} sessionId={sessionId} visible={visible} onConversation={() => {
+      {space ? <SwarmSpace data={data} posts={posts} sessionId={sessionId} visible={visible} onConversation={() => {
         chatButton.current?.focus()
         setExpanded(true)
         onSpaceChange?.(false)
@@ -159,20 +160,20 @@ export function SwarmPanel({ sessionId, visible = true, onChanged, space = false
         <a href={`#${member.session_id}`} aria-current={member.session_id === sessionId ? "page" : undefined} className="swarm-member">
           <strong>{member.name}{member.session_id === data.leader_id && <span className="swarm-lead">{t("swarm.lead")}</span>}</strong>
           <span>{statusLabel(member.status, member.deleted)}</span>
-          <small title={member.model}>{member.model}</small>
+          <small>{member.model}</small>
         </a>
       </Card>)}</div>
       <details><summary>{t("swarm.sharedGoal")}</summary><p className="swarm-goal">{data.goal}</p></details>
       <details className="swarm-board" open>
-        <summary>{t("swarm.teamChat")} · {data.sequence > 50 ? t("swarm.latest50") : t("swarm.updates", { count: data.posts.length })}</summary>
+        <summary>{t("swarm.teamChat")} · {data.sequence > 50 && posts.length === 50 ? t("swarm.latest50") : t("swarm.updates", { count: posts.length })}</summary>
         <div className="swarm-feed" role="log" aria-live="off">
-          {data.posts.filter(post => post.kind !== "goal").map(post => <article key={post.id} className="swarm-post">
+          {posts.map(post => <article key={post.id} className="swarm-post">
             <div><strong>{post.author}</strong><span className="muted">{postKindLabel(post.kind)}</span>
               <time dateTime={post.created_at}>{formatDate(post.created_at, { hour: "2-digit", minute: "2-digit" })}</time></div>
             <div className="message-content"><Markdown remarkPlugins={[remarkGfm]}>{post.content}</Markdown></div>
             {post.kind === "result" && post.author_session_id && <a href={`#${post.author_session_id}`}>{t("swarm.openFullConversation")}</a>}
           </article>)}
-          {!data.posts.some(post => post.kind !== "goal") && <p className="muted">{t("swarm.boardEmpty")}</p>}
+          {!posts.length && <p className="muted">{t("swarm.boardEmpty")}</p>}
         </div>
       </details>
       </>}

@@ -557,6 +557,16 @@
             "title": "Entry Node Id",
             "type": "string"
           },
+          "executor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentNode-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "pattern": "^[a-z][a-z0-9_-]{0,63}$",
             "title": "Id",
@@ -726,6 +736,16 @@
             "pattern": "^[a-z][a-z0-9_-]{0,63}$",
             "title": "Entry Node Id",
             "type": "string"
+          },
+          "executor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentNode-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "id": {
             "pattern": "^[a-z][a-z0-9_-]{0,63}$",
@@ -8593,7 +8613,14 @@
               "api",
               "piping",
               "sonarqube",
-              "planfix"
+              "planfix",
+              "sentry",
+              "grafana",
+              "victoriametrics",
+              "prometheus",
+              "zabbix",
+              "bookstack",
+              "confluence"
             ],
             "title": "Provider",
             "type": "string"
@@ -9502,7 +9529,14 @@
               "api",
               "piping",
               "sonarqube",
-              "planfix"
+              "planfix",
+              "sentry",
+              "grafana",
+              "victoriametrics",
+              "prometheus",
+              "zabbix",
+              "bookstack",
+              "confluence"
             ],
             "title": "Provider",
             "type": "string"
@@ -10733,6 +10767,117 @@
           "pipeline_id"
         ],
         "title": "DeliveryCandidatePin",
+        "type": "object"
+      },
+      "DeliveryCheck": {
+        "properties": {
+          "name": {
+            "maxLength": 64,
+            "pattern": "^[\\w ().-]{1,64}$",
+            "title": "Name",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "passed",
+              "failed"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "state"
+        ],
+        "title": "DeliveryCheck",
+        "type": "object"
+      },
+      "DeliveryCheckJob": {
+        "properties": {
+          "base_sha": {
+            "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$",
+            "title": "Base Sha",
+            "type": "string"
+          },
+          "can_open_session": {
+            "default": false,
+            "title": "Can Open Session",
+            "type": "boolean"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryCheck"
+            },
+            "maxItems": 16,
+            "title": "Checks",
+            "type": "array"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "session_id": {
+            "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+            "title": "Session Id",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "passed",
+              "failed",
+              "canceled",
+              "timeout"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "can_open_session",
+          "project_id",
+          "base_sha",
+          "state",
+          "checks",
+          "created_at"
+        ],
+        "title": "DeliveryCheckJob",
+        "type": "object"
+      },
+      "DeliveryCheckStatus": {
+        "properties": {
+          "capacity": {
+            "default": 0,
+            "title": "Capacity",
+            "type": "integer"
+          },
+          "configured": {
+            "default": false,
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "jobs": {
+            "items": {
+              "$ref": "#/components/schemas/DeliveryCheckJob"
+            },
+            "title": "Jobs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "configured",
+          "capacity",
+          "jobs"
+        ],
+        "title": "DeliveryCheckStatus",
         "type": "object"
       },
       "DeliveryFailure": {
@@ -14946,6 +15091,123 @@
         "title": "GoalView",
         "type": "object"
       },
+      "GraphAccess": {
+        "additionalProperties": false,
+        "properties": {
+          "can_edit": {
+            "title": "Can Edit",
+            "type": "boolean"
+          },
+          "can_manage": {
+            "title": "Can Manage",
+            "type": "boolean"
+          },
+          "editor_ids": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Editor Ids",
+            "type": "array"
+          },
+          "last_editor_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Editor Id"
+          },
+          "owner_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Id"
+          },
+          "viewer_ids": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Viewer Ids",
+            "type": "array"
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "selected",
+              "shared"
+            ],
+            "title": "Visibility",
+            "type": "string"
+          }
+        },
+        "required": [
+          "visibility",
+          "viewer_ids",
+          "editor_ids",
+          "owner_id",
+          "last_editor_id",
+          "can_edit",
+          "can_manage"
+        ],
+        "title": "GraphAccess",
+        "type": "object"
+      },
+      "GraphAccessUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "editor_ids": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Editor Ids",
+            "type": "array"
+          },
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "owner_id": {
+            "title": "Owner Id",
+            "type": "string"
+          },
+          "viewer_ids": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Viewer Ids",
+            "type": "array"
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "selected",
+              "shared"
+            ],
+            "title": "Visibility",
+            "type": "string"
+          }
+        },
+        "required": [
+          "visibility",
+          "expected_version",
+          "owner_id"
+        ],
+        "title": "GraphAccessUpdate",
+        "type": "object"
+      },
       "GraphArtifactOutput": {
         "additionalProperties": false,
         "description": "One authored file, JSON value or text a node may hand to another node.\n\n``id`` is the handoff key for every artifact type, never ``name``. A\nproducing visit writes the actual session artifact ID into\n``NodeResult.data[id]`` and also lists it in ``NodeResult.artifacts``.",
@@ -15134,6 +15396,72 @@
         "title": "GraphCatalogPresence",
         "type": "object"
       },
+      "GraphCatalogPublication": {
+        "additionalProperties": false,
+        "properties": {
+          "author_id": {
+            "title": "Author Id",
+            "type": "string"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "definition": {
+            "$ref": "#/components/schemas/AgentGraphDefinition-Output"
+          },
+          "digest": {
+            "title": "Digest",
+            "type": "string"
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphReference"
+          },
+          "last_editor_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Editor Id"
+          },
+          "owner_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Id"
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "selected",
+              "shared"
+            ],
+            "title": "Visibility",
+            "type": "string"
+          }
+        },
+        "required": [
+          "visibility",
+          "graph",
+          "digest",
+          "author_id",
+          "created_at",
+          "definition",
+          "owner_id",
+          "last_editor_id"
+        ],
+        "title": "GraphCatalogPublication",
+        "type": "object"
+      },
       "GraphConfiguration-Input": {
         "additionalProperties": false,
         "properties": {
@@ -15207,6 +15535,11 @@
             "minimum": 0.0,
             "title": "Missing Required",
             "type": "integer"
+          },
+          "required_excluded": {
+            "default": false,
+            "title": "Required Excluded",
+            "type": "boolean"
           }
         },
         "required": [
@@ -15214,6 +15547,7 @@
           "connections",
           "missing_required",
           "missing_optional",
+          "required_excluded",
           "issue_required"
         ],
         "title": "GraphConnectionsPreview",
@@ -15286,6 +15620,9 @@
       "GraphDraft": {
         "additionalProperties": false,
         "properties": {
+          "access": {
+            "$ref": "#/components/schemas/GraphAccess"
+          },
           "definition": {
             "$ref": "#/components/schemas/AgentGraphDefinition-Output"
           },
@@ -15306,6 +15643,7 @@
           }
         },
         "required": [
+          "access",
           "definition",
           "version",
           "published_revision"
@@ -16181,9 +16519,9 @@
         "required": [
           "graph",
           "digest",
-          "definition",
           "author_id",
-          "created_at"
+          "created_at",
+          "definition"
         ],
         "title": "GraphPublication",
         "type": "object"
@@ -16330,6 +16668,34 @@
           "evaluated_at"
         ],
         "title": "GraphResultReceipt",
+        "type": "object"
+      },
+      "GraphRevisionSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "author_id": {
+            "title": "Author Id",
+            "type": "string"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "digest": {
+            "title": "Digest",
+            "type": "string"
+          },
+          "graph": {
+            "$ref": "#/components/schemas/GraphReference"
+          }
+        },
+        "required": [
+          "graph",
+          "digest",
+          "author_id",
+          "created_at"
+        ],
+        "title": "GraphRevisionSummary",
         "type": "object"
       },
       "GraphRunLimit": {
@@ -16815,6 +17181,16 @@
             "title": "Attempts Limited",
             "type": "boolean"
           },
+          "branch": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GraphStepBranch"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "context": {
             "anyOf": [
               {
@@ -17158,6 +17534,7 @@
           "cost",
           "retried_attempts",
           "delegated",
+          "branch",
           "updated_at",
           "outcome",
           "summary",
@@ -17337,6 +17714,59 @@
           "coverage_error"
         ],
         "title": "GraphStepAttempt",
+        "type": "object"
+      },
+      "GraphStepBranch": {
+        "additionalProperties": false,
+        "description": "Coordinates within the caller's plan, not the invocation's private inputs.",
+        "properties": {
+          "attempt": {
+            "exclusiveMaximum": 8.0,
+            "minimum": 0.0,
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "interruption": {
+            "anyOf": [
+              {
+                "enum": [
+                  "cancelled",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interruption"
+          },
+          "item_ordinal": {
+            "anyOf": [
+              {
+                "exclusiveMaximum": 256.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Item Ordinal"
+          },
+          "parent_visit": {
+            "minimum": 1.0,
+            "title": "Parent Visit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "parent_visit",
+          "item_ordinal",
+          "attempt",
+          "interruption"
+        ],
+        "title": "GraphStepBranch",
         "type": "object"
       },
       "GraphStepCost": {
@@ -17738,6 +18168,30 @@
           "updated_at"
         ],
         "title": "GraphUsageAttribution",
+        "type": "object"
+      },
+      "GraphUser": {
+        "additionalProperties": false,
+        "properties": {
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "display_name",
+          "username"
+        ],
+        "title": "GraphUser",
         "type": "object"
       },
       "GraphValidation": {
@@ -18816,6 +19270,13 @@
           "session": {
             "$ref": "#/components/schemas/SourcedHistorySession"
           },
+          "turn_statuses": {
+            "items": {
+              "$ref": "#/components/schemas/HistoryTurnStatus"
+            },
+            "title": "Turn Statuses",
+            "type": "array"
+          },
           "turns": {
             "items": {},
             "title": "Turns",
@@ -18923,6 +19384,24 @@
           }
         },
         "title": "HistorySourceStates",
+        "type": "object"
+      },
+      "HistoryTurnStatus": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "title": "HistoryTurnStatus",
         "type": "object"
       },
       "InputBinding-Input": {
@@ -21278,7 +21757,14 @@
               "api",
               "piping",
               "sonarqube",
-              "planfix"
+              "planfix",
+              "sentry",
+              "grafana",
+              "victoriametrics",
+              "prometheus",
+              "zabbix",
+              "bookstack",
+              "confluence"
             ],
             "title": "Provider",
             "type": "string"
@@ -22267,12 +22753,31 @@
       "PersonalMcpTokenCreate": {
         "additionalProperties": false,
         "properties": {
+          "admin_access": {
+            "default": false,
+            "title": "Admin Access",
+            "type": "boolean"
+          },
+          "lifetime_days": {
+            "default": 30,
+            "enum": [
+              30,
+              365
+            ],
+            "title": "Lifetime Days",
+            "type": "integer"
+          },
           "name": {
             "maxLength": 80,
             "minLength": 1,
             "pattern": "^[^\\p{Cc}]+$",
             "title": "Name",
             "type": "string"
+          },
+          "portal_access": {
+            "default": false,
+            "title": "Portal Access",
+            "type": "boolean"
           }
         },
         "required": [
@@ -22283,6 +22788,11 @@
       },
       "PersonalMcpTokenInfo": {
         "properties": {
+          "admin_access": {
+            "readOnly": true,
+            "title": "Admin Access",
+            "type": "boolean"
+          },
           "created_at": {
             "format": "date-time",
             "title": "Created At",
@@ -22300,13 +22810,20 @@
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "portal_access": {
+            "readOnly": true,
+            "title": "Portal Access",
+            "type": "boolean"
           }
         },
         "required": [
           "id",
           "name",
           "created_at",
-          "expires_at"
+          "expires_at",
+          "portal_access",
+          "admin_access"
         ],
         "title": "PersonalMcpTokenInfo",
         "type": "object"
@@ -25045,8 +25562,9 @@
             "title": "Parameters"
           },
           "prompt": {
-            "default": "",
             "maxLength": 500000,
+            "minLength": 1,
+            "pattern": "[^\\s\\u001c-\\u001f]",
             "title": "Prompt",
             "type": "string"
           },
@@ -25076,6 +25594,7 @@
         "required": [
           "session_id",
           "request_key",
+          "prompt",
           "graph"
         ],
         "title": "ProductRunCreate",
@@ -28023,6 +28542,10 @@
       },
       "QueuedEdit": {
         "properties": {
+          "expected_prompt": {
+            "title": "Expected Prompt",
+            "type": "string"
+          },
           "prompt": {
             "maxLength": 500000,
             "minLength": 1,
@@ -28031,7 +28554,8 @@
           }
         },
         "required": [
-          "prompt"
+          "prompt",
+          "expected_prompt"
         ],
         "title": "QueuedEdit",
         "type": "object"
@@ -31300,6 +31824,57 @@
         "title": "SessionRestoreResult",
         "type": "object"
       },
+      "SessionSearchItem": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "visibility": {
+            "title": "Visibility",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "visibility"
+        ],
+        "title": "SessionSearchItem",
+        "type": "object"
+      },
+      "SessionSearchPage": {
+        "properties": {
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "sessions": {
+            "items": {
+              "$ref": "#/components/schemas/SessionSearchItem"
+            },
+            "title": "Sessions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "sessions",
+          "next_cursor"
+        ],
+        "title": "SessionSearchPage",
+        "type": "object"
+      },
       "SessionStopResult": {
         "properties": {
           "status": {
@@ -34065,10 +34640,17 @@
             "type": "integer"
           },
           "project_id": {
-            "maxLength": 20,
-            "pattern": "^[1-9][0-9]*$",
-            "title": "Project Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 20,
+                "pattern": "^[1-9][0-9]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
           },
           "sonar_project": {
             "anyOf": [
@@ -34085,11 +34667,18 @@
             "title": "Sonar Project"
           },
           "target_ref": {
-            "maxLength": 255,
-            "minLength": 1,
-            "pattern": "^\\S+$",
-            "title": "Target Ref",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "pattern": "^\\S+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Ref"
           }
         },
         "required": [
@@ -34097,8 +34686,6 @@
           "process_id",
           "process_revision",
           "grant_id",
-          "project_id",
-          "target_ref",
           "deadline",
           "external_decision"
         ],
@@ -34144,10 +34731,17 @@
             "type": "integer"
           },
           "project_id": {
-            "maxLength": 20,
-            "pattern": "^[1-9][0-9]*$",
-            "title": "Project Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 20,
+                "pattern": "^[1-9][0-9]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
           },
           "sonar_project": {
             "anyOf": [
@@ -34164,11 +34758,18 @@
             "title": "Sonar Project"
           },
           "target_ref": {
-            "maxLength": 255,
-            "minLength": 1,
-            "pattern": "^\\S+$",
-            "title": "Target Ref",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "pattern": "^\\S+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Ref"
           }
         },
         "required": [
@@ -37974,7 +38575,7 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "$ref": "#/components/schemas/GraphPublication"
+                    "$ref": "#/components/schemas/GraphCatalogPublication"
                   },
                   "title": "Response Listpublishedagentgraphs",
                   "type": "array"
@@ -39330,6 +39931,28 @@
               "title": "Source",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "turn_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "maxLength": 36,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 100,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Turn Id"
+            }
           }
         ],
         "responses": {
@@ -40243,6 +40866,16 @@
             "schema": {
               "title": "Instance Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expected_generation",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Expected Generation",
+              "type": "integer"
             }
           }
         ],
@@ -42856,6 +43489,84 @@
         "summary": "Create Session"
       }
     },
+    "/api/sessions/search": {
+      "get": {
+        "operationId": "searchSessions",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "parent_id",
+            "required": true,
+            "schema": {
+              "title": "Parent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "query",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "title": "Query",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 512,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionSearchPage"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Search Sessions"
+      }
+    },
     "/api/sessions/{session_id}": {
       "delete": {
         "operationId": "deleteSession",
@@ -45139,6 +45850,28 @@
         "summary": "Overview"
       }
     },
+    "/api/settings/agent-graph-users": {
+      "get": {
+        "operationId": "listAgentGraphUsers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/GraphUser"
+                  },
+                  "title": "Response Listagentgraphusers",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Graph Users"
+      }
+    },
     "/api/settings/agent-graphs": {
       "get": {
         "operationId": "listAgentGraphDrafts",
@@ -45397,6 +46130,55 @@
         "summary": "Save"
       }
     },
+    "/api/settings/agent-graphs/{graph_id}/access": {
+      "patch": {
+        "operationId": "updateAgentGraphAccess",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "graph_id",
+            "required": true,
+            "schema": {
+              "title": "Graph Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GraphAccessUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphDraft"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Access"
+      }
+    },
     "/api/settings/agent-graphs/{graph_id}/catalog": {
       "put": {
         "operationId": "setAgentGraphCatalogPresence",
@@ -45518,6 +46300,79 @@
           }
         },
         "summary": "Retire"
+      }
+    },
+    "/api/settings/agent-graphs/{graph_id}/revisions": {
+      "get": {
+        "operationId": "listAgentGraphRevisions",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "graph_id",
+            "required": true,
+            "schema": {
+              "title": "Graph Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 2147483647,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/GraphRevisionSummary"
+                  },
+                  "title": "Response Listagentgraphrevisions",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revisions"
       }
     },
     "/api/settings/agent-graphs/{graph_id}/revisions/{revision}": {
@@ -46185,6 +47040,25 @@
         "summary": "Update Settings Branding"
       }
     },
+    "/api/settings/delivery-check-status": {
+      "get": {
+        "description": "Status of the local GitLab delivery check service, for administrators.\n\nThe local check service serves its status on a Unix domain socket. A\nmissing socket means the service is not configured.",
+        "operationId": "getSettingsDeliveryCheckStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryCheckStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Delivery Check Status"
+      }
+    },
     "/api/settings/general": {
       "get": {
         "operationId": "getSettingsGeneral",
@@ -46355,7 +47229,7 @@
             "name": "token_id",
             "required": true,
             "schema": {
-              "pattern": "^[0-9a-f]{32}$",
+              "pattern": "^[0-9a-fpw][0-9a-f]{31}$",
               "title": "Token Id",
               "type": "string"
             }
@@ -48647,7 +49521,14 @@
                 "api",
                 "piping",
                 "sonarqube",
-                "planfix"
+                "planfix",
+                "sentry",
+                "grafana",
+                "victoriametrics",
+                "prometheus",
+                "zabbix",
+                "bookstack",
+                "confluence"
               ],
               "title": "Provider",
               "type": "string"

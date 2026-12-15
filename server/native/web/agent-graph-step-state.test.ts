@@ -3,7 +3,7 @@ import test from "node:test"
 import type { GraphStep } from "./generated/api"
 import { ApiError } from "./api"
 import {
-  isRetryableVisitError, isUnsettledVisit, mergeVisits, needsFinalRefresh, parseStepSelection, readVisitCursor, resolveVisitSelection, visitRecoveryDelay,
+  isRetryableVisitError, isRunningVisit, isUnsettledVisit, mergeVisits, needsFinalRefresh, parseStepSelection, readVisitCursor, resolveVisitSelection, visitRecoveryDelay,
   visitState, withStepSelection, writeVisitCursor,
 } from "./agent-graph-step-state.ts"
 
@@ -25,7 +25,7 @@ function step(ordinal: number, nodeId = "agent"): GraphStep {
     reasoning_tokens: null, plan: null, context: null,
     attempts: [], attempts_limited: false,
     cost: { state: "unknown", known_usd: null, priced_attempts: 0, unpriced_attempts: 0, pending_attempts: 0, not_dispatched_attempts: 0, reservation_usd: null },
-    retried_attempts: 0, delegated: false, updated_at: null,
+    retried_attempts: 0, delegated: false, branch: null, updated_at: null,
   }
 }
 
@@ -38,6 +38,30 @@ test("a stopped run keeps its retained question but no longer shows a waiting vi
   assert.equal(visitState({ ...pending, error: "failed" }, "stopped"), "error")
   assert.equal(isUnsettledVisit(pending), true)
   assert.equal(pending.wait?.state, "deferred")
+})
+
+test("an interrupted branch cannot resume its clock or overwrite a recorded outcome", () => {
+  const branch = { parent_visit: 1, item_ordinal: 0, attempt: 0, interruption: null }
+  const queued = { ...step(2), delegated: true, branch, registered_at: step(1).started_at, started_at: null }
+  assert.equal(visitState(queued, "active"), "registered")
+  assert.equal(visitState({ ...queued, branch: null }, "active"), "unfinished")
+  assert.equal(visitState(queued, "stopped"), "unfinished")
+  const started = { ...queued, started_at: step(2).started_at }
+  const unbound = { ...started, branch: null }
+  assert.equal(visitState(unbound, "stopped"), "unfinished")
+  const active = new Set([2])
+  assert.equal(isRunningVisit(queued, active), false)
+  assert.equal(isRunningVisit(unbound, active), false)
+  assert.equal(isRunningVisit(started, active), true)
+  assert.equal(isRunningVisit(started, new Set()), false)
+  const cancelled = { ...queued, branch: { ...branch, interruption: "cancelled" as const } }
+  assert.equal(visitState(cancelled, "active"), "cancelled")
+  assert.equal(visitState({ ...cancelled, outcome: "done" }, "completed"), "finished")
+  assert.equal(isUnsettledVisit(cancelled), false)
+  assert.equal(isRunningVisit({ ...started, branch: cancelled.branch }, active), false)
+  const failed = { ...queued, branch: { ...branch, interruption: "failed" as const } }
+  assert.equal(visitState(failed, "stopped"), "error")
+  assert.equal(isUnsettledVisit(failed), false)
 })
 
 test("the active-to-inactive transition refreshes even during the first fetch", () => {

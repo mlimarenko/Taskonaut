@@ -73,6 +73,19 @@ test("completed scale is exactly the admitted and backend-finished window", () =
   assert.equal(timeline.domainEnd, Date.parse(window.finished_at!))
 })
 
+test("repeats stay within one confirmed child branch and attempt", () => {
+  const child = { ...steps[0], delegated: true }
+  const branch = { parent_visit: 1, item_ordinal: 0, attempt: 0, interruption: null }
+  const rows = [
+    steps[0], { ...child, ordinal: 2, branch }, { ...child, ordinal: 3, branch: { ...branch, item_ordinal: 1 } },
+    { ...child, ordinal: 4, branch }, { ...child, ordinal: 5, branch: { ...branch, attempt: 1 } },
+    { ...child, ordinal: 6, branch: null }, { ...child, ordinal: 7, branch: null },
+  ]
+  const { visits } = buildRunTimeline({ steps: rows, turnId: "root", window, open: false })
+  assert.deepEqual(visits.map(v => v.nodeVisitCount), [1, 2, 1, 2, 1, 1, 1])
+  assert.equal(visits[3].nodeVisitIndex, 2)
+})
+
 test("updated_at is a recorded observation, never a visit finish", () => {
   const timeline = buildRunTimeline({ steps, work, turnId: "turn-1", window, open: false })
   const finished = timeline.visits[1]

@@ -55,6 +55,7 @@ class DeliveryFixture:
         self.mr_sha = SHA
         self.pipeline_head_sha = SHA
         self.mr_id = 71
+        self.draft = False
         self.mr_reads = 0
         self.later_head_pipeline = {}
         self.target_head = BASE
@@ -75,7 +76,7 @@ class DeliveryFixture:
                 "id": self.mr_id, "iid": MR_IID, "project_id": int(PROJECT),
                 "source_project_id": int(PROJECT), "target_project_id": int(PROJECT),
                 "state": "opened", "sha": self.mr_sha, "source_branch": SOURCE,
-                "target_branch": TARGET,
+                "target_branch": TARGET, "draft": self.draft,
                 "head_pipeline": head,
             })
         if path == f"/projects/{PROJECT}/repository/commits/{SOURCE}":
@@ -539,11 +540,19 @@ class DeliveryCiTests(unittest.IsolatedAsyncioTestCase):
     async def test_green_pipeline_needs_no_baseline_read(self):
         self.add_job(check(1, "server:test", "success", pipeline_value=self.fixture.current_pipeline))
         observation = await self.observe()
+        self.assertEqual(observation["mr_id"], self.fixture.mr_id)
+        self.assertIs(observation["draft"], False)
         self.assertEqual(observation["comparison"], {
             "base_sha": BASE, "base_pipeline_id": None, "state": "green",
             "checks": [], "degraded": [],
         })
         self.assertEqual(self.base_requests(), [])
+
+    async def test_green_pipeline_does_not_imply_a_non_draft_merge_request(self):
+        self.add_job(check(1, "server:test", "success", pipeline_value=self.fixture.current_pipeline))
+        for value, expected in ((True, True), (None, None), ("false", None)):
+            self.fixture.draft = value
+            self.assertIs((await self.observe())["draft"], expected)
 
     async def test_previously_failed_check_with_matching_diagnostics_is_degraded(self):
         self.add_job(check(1, "server:test", "success", pipeline_value=self.fixture.current_pipeline))

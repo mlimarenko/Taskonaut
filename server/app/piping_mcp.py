@@ -248,7 +248,7 @@ class PipingMCP:
     async def verify(self, credentials) -> str:
         config = piping_mcp_connection(credentials)
         await self._run(config, "tools/list", {})
-        return "Piping MCP · token permissions"
+        return "Piping · token permissions"
 
     async def call(self, name, arguments, *, instance_id: str, run=None) -> dict:
         if name != MCP_OPERATION or self.lifecycle is None:

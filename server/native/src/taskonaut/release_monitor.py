@@ -34,7 +34,10 @@ class ReleaseSnapshot:
 def stable_version(value: str) -> Version | None:
     """Parse a stable public release tag; internal builds keep their raw label."""
     try:
-        version = Version(value.strip().removeprefix("v"))
+        tag = value.strip().removeprefix("v")
+        if "!" in tag:
+            return None
+        version = Version(tag)
     except InvalidVersion:
         return None
     if version.pre or version.post or version.dev or version.local:

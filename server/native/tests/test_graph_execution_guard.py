@@ -87,7 +87,7 @@ class GraphExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
         route = InferenceRoute(alias="test", model="test", transport="litellm")
         settings = SimpleNamespace(model_request_limit=100, route_for=lambda alias: route)
         graphs = AgentGraphs(SimpleNamespace(sessions=sessions, settings=settings))
-        actor = User(id="actor", username="actor", display_name="Actor", password="unused", role="admin")
+        actor = User(id="actor", username="actor", display_name="Actor", password="unused", role="admin", enabled=True)
         published = await graphs.publish(definition.id, 1, actor)
         self.assertEqual(published.graph.revision, 1)
         with self.assertRaises(HTTPException) as error:
@@ -114,7 +114,7 @@ class GraphExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
         async with sessions.begin() as db:
             db.add(AgentGraphDraft(id=definition.id, version=1, definition=definition.model_dump_json()))
         graphs = AgentGraphs(SimpleNamespace(sessions=sessions))
-        actor = User(id="actor", username="actor", display_name="Actor", password="unused", role="admin")
+        actor = User(id="actor", username="actor", display_name="Actor", password="unused", role="admin", enabled=True)
         with self.assertRaises(HTTPException) as error:
             await graphs.publish(definition.id, 1, actor)
         self.assertIn("result contracts", error.exception.detail)

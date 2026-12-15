@@ -1,11 +1,13 @@
+import { publicStorage, saveBrowserPreference } from "./browser-preferences"
+
 export type Appearance = "light" | "dark"
 
 const storageKey = "taskonaut-appearance"
 const changeEvent = "taskonaut:appearance-change"
 
-function savedAppearance(): Appearance {
-  try { const value = localStorage.getItem(storageKey); return value === null ? currentAppearance() : value === "light" ? "light" : "dark" }
-  catch { return currentAppearance() }
+function savedAppearance(): Appearance | undefined {
+  try { return localStorage.getItem(storageKey) === "light" ? "light" : "dark" }
+  catch { return undefined }
 }
 
 export function currentAppearance(): Appearance {
@@ -20,29 +22,26 @@ function applyAppearance(appearance: Appearance) {
   document.querySelector('meta[name="color-scheme"]')?.setAttribute("content", appearance)
   const canvas = getComputedStyle(root).getPropertyValue("--ui-canvas").trim()
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", canvas || (appearance === "light" ? "#ffffff" : "#111111"))
-}
-
-export function initializeAppearance() {
-  applyAppearance(savedAppearance())
-}
-
-export function setAppearance(appearance: Appearance) {
-  applyAppearance(appearance)
-  try { localStorage.setItem(storageKey, appearance) } catch { /* Keep the choice for this page when storage is unavailable. */ }
   window.dispatchEvent(new Event(changeEvent))
 }
 
-export function subscribeAppearance(onChange: () => void) {
-  const onStorage = (event: StorageEvent) => {
+export function initializeAppearance() {
+  applyAppearance(savedAppearance() ?? currentAppearance())
+  // The mobile drawer unmounts its toggle while the page is still visible.
+  window.addEventListener("storage", event => {
     if (event.key !== storageKey && event.key !== null) return
-    try { if (event.storageArea !== localStorage) return } catch { return }
-    applyAppearance(event.newValue === "light" ? "light" : "dark")
-    onChange()
-  }
+    if (event.storageArea !== publicStorage()) return
+    const saved = savedAppearance()
+    if (saved) applyAppearance(saved)
+  })
+}
+
+export function setAppearance(appearance: Appearance): boolean {
+  applyAppearance(appearance)
+  return saveBrowserPreference(publicStorage(), storageKey, appearance)
+}
+
+export function subscribeAppearance(onChange: () => void) {
   window.addEventListener(changeEvent, onChange)
-  window.addEventListener("storage", onStorage)
-  return () => {
-    window.removeEventListener(changeEvent, onChange)
-    window.removeEventListener("storage", onStorage)
-  }
+  return () => window.removeEventListener(changeEvent, onChange)
 }

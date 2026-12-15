@@ -4,7 +4,7 @@ import {
   copyGraphDraft, describeNodeRemoval, nodeRemovalBlock, rebaseGraph, removeGraphNode, replayGraphEdit,
   resolveValidationDisplay, templateDraft, parsePortableDocument, portableImportBody,
   uneditableNumberPaths, externalEventWaitDraft, externalEventWaitIssues, incomingTransitions, outcomeHintKey,
-  blankWaitReasonNodeId, waitReasonFieldId,
+  blankWaitReasonNodeId, waitReasonFieldId, withEmbeddedDeliveryTarget,
   type GraphEdit, type ValidationRecord,
 } from "./agent-graph-editor-state.ts"
 import { createGraphNode } from "./agent-graph-fields-model.ts"
@@ -557,4 +557,50 @@ test("validation status clears active passed state on 200 -> 503 failure or edit
   // 200 -> 503 -> 200 -> passed again
   const recovered: ValidationRecord = { status: "passed", source: s1, limit: 100 }
   assert.deepEqual(resolveValidationDisplay(recovered, s1), { kind: "passed", limit: 100, hadPreviousPass: false })
+})
+
+test("copy and template keep the embedded executor", () => {
+  const base = graph()
+  const executor = createGraphNode("agent", "executor", "test")
+  if (executor.kind !== "agent") throw new Error("expected agent")
+  base.executor = executor
+  const copy = copyGraphDraft(base, "copy")
+  assert.deepEqual(copy.executor, base.executor)
+  assert.notEqual(copy.id, base.id)
+  const template = templateDraft(base)
+  assert.deepEqual(template.executor, base.executor)
+  assert.equal(template.id, "")
+})
+
+test("an embedded executor retargets its delivery gate to the current process", () => {
+  const base = graph()
+  const executor = createGraphNode("agent", "executor", "test")
+  if (executor.kind !== "agent") throw new Error("expected agent")
+  base.executor = executor
+  base.nodes.push({
+    kind: "evidence_gate", id: "gate", label: "Gate", subject: [], deciders: ["agent"],
+    required_decisions: 1, distinct_model: false, success_outcome: "approved", blocked_outcome: "blocked",
+    outputs: ["decisions"], verdicts: [],
+    delivery: {
+      artifact_id: "plan", process_id: "old", process_revision: 1, follow_latest: false, grant_id: "grant",
+      project_id: null, target_ref: null, deadline: "2099-01-01T00:00:00Z",
+      external_decision: { kind: "gitlab_review", marker: "taskonaut-decision", approvers: [{ user_id: 7, username: "reviewer" }] },
+    },
+  } as unknown as AgentGraphDefinitionOutput["nodes"][number])
+  const retargeted = withEmbeddedDeliveryTarget(base, "renamed")
+  const gate = retargeted.nodes.find(node => node.id === "gate")
+  assert.equal(gate?.kind, "evidence_gate")
+  assert.equal(gate?.kind === "evidence_gate" ? gate.delivery?.process_id : null, "renamed")
+  assert.equal(gate?.kind === "evidence_gate" ? gate.delivery?.follow_latest : null, true)
+  assert.equal(gate?.kind === "evidence_gate" ? gate.delivery?.process_revision : null, 1)
+})
+
+test("rebase keeps an executor added by the saved draft", () => {
+  const base = graph(), local = graph(), remote = graph()
+  const executor = createGraphNode("agent", "executor", "test")
+  if (executor.kind !== "agent") throw new Error("expected agent")
+  remote.executor = executor
+  const rebased = rebaseGraph(base, local, remote)
+  assert.deepEqual(rebased.definition.executor, executor)
+  assert.deepEqual(rebased.conflicts, [])
 })

@@ -1,17 +1,18 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
-import { CalendarClock, ChevronLeft, History, Plus, RefreshCw, Trash2 } from "lucide-react"
+import { CalendarClock, ChevronLeft, History, Plus, Trash2 } from "lucide-react"
 import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow, Textarea } from "@/components/ui"
 import { Card } from "@/components/ui/card"
 import { Choice, keepSessionSearchOpen, SessionChoice, useSessionChoices } from "./settings-choice"
 import { automationDefaultSchedule, automationEventFields, automationFieldLabel, automationFieldPlaceholder, automationSetupNote, automationSourceLabel, automationTriggers } from "./automation-helpers.js"
 import { automationHistoryMerge, automationRunStatus, automationTiming } from "./automation-helpers.js"
 import { ApiError, csrfToken } from "./api"
+import { definitiveReadDenial } from "./conversation-read-state"
 import { formatDate, formatNumber, InterfaceError, localizedError, t, useI18n } from "./i18n"
 import { AgentGraphSelectionControl, AgentGraphSelectionNotice, useAgentGraphSelection } from "./agent-graph-selection"
 import { sameGraph, type GraphChoice } from "./agent-graph-selection-state"
 import { LaunchParameterFields } from "./process-launch"
 import { parseLaunchParameters } from "./process-launch-state"
-import { ProductList, ProductListCount, ProductListEmpty, ProductListPages, ProductListRow, ProductListSearch, ProductRunHistory, automationRunTone, useRemoteListSearch, type ListActionRef } from "./product-list"
+import { ProductList, ProductListCount, ProductListEmpty, ProductListPages, ProductListRow, ProductListSearch, ProductRunHistory, RefreshButton, automationRunTone, useRemoteListSearch, type ListActionRef } from "./product-list"
 import { WorkflowErrors } from "./workflow-errors"
 import type { RebaseChoice } from "./draft-rebase"
 import { DraftRebaseReview } from "./draft-rebase-review"
@@ -207,11 +208,11 @@ export function ProductAutomationsPage({ userId }: { userId: string }) {
       <ProductListSearch label={t("automation.search")} placeholder={t("automation.searchTrigger")} search={search} />
       <Choice label={t("automation.state")} value={filter} onChange={value => { if (isAutomationFilter(value)) setFilter(value) }}
         options={filters.map(value => ({ value, label: t(filterLabels[value]) }))} />
-      <Button variant="ghost" disabled={loading || query.kind === "blocked"} onClick={refresh}><RefreshCw size={16} />{t("automation.refresh")}</Button>
+      <RefreshButton loading={loading} retry={Boolean(loadError)} disabled={query.kind === "blocked"} onClick={refresh}>{t("automation.refresh")}</RefreshButton>
       {activeData?.capabilities?.create === true && <Button onClick={() => open("new")}><Plus size={16} />{t("automation.create")}</Button>}
     </div>
     {loading && <p className="ns-muted" role="status">{debouncedSearch ? t("automation.searching") : t("automation.loading")}</p>}
-    {loadError ? <ProductListEmpty kind="unavailable" title={t("automation.listUnavailable")} description={errorLabel(loadError)} action={<Button variant="outline" onClick={refresh}>{t("automation.retry")}</Button>} /> : null}
+    {loadError ? <ProductListEmpty kind="unavailable" title={t("automation.listUnavailable")} description={errorLabel(loadError)} /> : null}
     {activeData && <><ProductListCount shown={rows.length} note={activeData.next_offset !== null ? t("automation.moreAvailable") : undefined} />
       {rows.length ? <ProductListPages rows={rows} hasMore={activeData.next_offset !== null} loading={loading} loadingMore={state.loadingMore}
         label={t("automation.loadMore")} loadingLabel={t("automation.loadingMore")} onMore={loadMore}
@@ -330,24 +331,33 @@ function AutomationSchedulePanel({ preview, onClose }: { preview: AutomationPrev
 }
 function HistoryRows({ id }: { id: string }) {
   const { t } = useI18n()
+  const heading = useRef<HTMLHeadingElement>(null)
   const [cursor, setCursor] = useState<string | null>(null), [saved, setSaved] = useState<AutomationHistoryPage["history"]>([])
-  const resource = useRead(`${base}/${encodeURIComponent(id)}/history?limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+  const { data, loading, reason, error, refresh } = useRead(`${base}/${encodeURIComponent(id)}/history?limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
     signal => listProductAutomationHistory({ path: { identity: id }, query: { limit: 20, ...cursor ? { cursor } : {} }, signal }).then(({ data }) => data))
-  useEffect(() => { if (resource.error) setSaved([]) }, [resource.error])
-  const rows = resource.error ? [] : resource.data ? automationHistoryMerge(saved, resource.data.history) : saved
-  return <section className="pa-history"><h3><History size={16} />{t("automation.runHistory")}</h3>
-    {resource.loading && <p className="ns-muted" role="status">{t("automation.loadingHistory")}</p>}
-    {resource.error ? <ProductListEmpty kind="unavailable" level={3} title={t("automation.historyUnavailable")} description={resource.error}
-      action={<Button variant="outline" onClick={resource.refresh}>{t("automation.retryHistory")}</Button>} />
-      : rows.length > 0 ? <ProductRunHistory label={t("automation.runHistory")} rows={rows.map(row => ({
-        key: row.occurrence,
-        at: <>{timeLabel(row.created_at)}<small>{row.engine === "legacy" ? t("automation.savedLegacyRun") : row.engine}</small></>,
-        status: { tone: automationRunTone(row.status || row.outcome), label: automationRunStatus(row) },
-        detail: row.detail || undefined,
-        href: historySessionHash(row),
-      }))} />
-        : !resource.loading && <ProductListEmpty kind="records" level={3} title={t("automation.noExecutions")} />}
-    {resource.data?.next_cursor && <Button variant="outline" disabled={resource.loading} onClick={() => { setSaved(rows); setCursor(resource.data!.next_cursor) }}>{t("automation.loadEarlierRuns")}</Button>}
+  const denied = definitiveReadDenial(reason)
+  useEffect(() => { if (denied) setSaved([]) }, [denied])
+  const history = denied ? [] : data ? automationHistoryMerge(saved, data.history) : saved
+  const rows = history.map(row => ({
+    id: row.occurrence,
+    at: <>{timeLabel(row.created_at)}{row.engine === "legacy" && <small>{t("automation.savedLegacyRun")}</small>}</>,
+    status: { tone: automationRunTone(row.status || row.outcome), label: automationRunStatus(row) },
+    detail: row.detail || undefined,
+    href: historySessionHash(row),
+  }))
+  const loadMore = () => {
+    if (data?.next_cursor) { setSaved(history); setCursor(data.next_cursor) }
+    else if (denied && cursor) setCursor(null)
+    else refresh()
+  }
+  return <section className="pa-history"><h3 ref={heading} tabIndex={-1}><History size={16} />{t("automation.runHistory")}</h3>
+    <ProductListPages rows={rows} hasMore={Boolean(data?.next_cursor || error)} loadingMore={loading} onMore={loadMore}
+      emptyFocus={heading} error={rows.length ? error : undefined} loadingLabel={t("automation.loadingHistory")}
+      label={error ? t("automation.retryHistory") : t("automation.loadEarlierRuns")}>
+      {actionRef => rows.length ? <ProductRunHistory label={t("automation.runHistory")} rows={rows} actionRef={actionRef} />
+        : error ? <ProductListEmpty kind="unavailable" level={3} title={t("automation.historyUnavailable")} description={error} />
+        : data && !data.next_cursor && <ProductListEmpty kind="records" level={3} title={t("automation.noExecutions")} />}
+    </ProductListPages>
   </section>
 }
 
@@ -676,7 +686,7 @@ function AutomationDialog({ id, mode, canCreate, eventChoices, onMode, onSaved, 
       <UnsupportedSettings definition={ready.definition} />
       <div className="ns-row-actions pa-actions">
         {actions?.edit && <Button variant="outline" disabled={busy || preview.loading} onClick={() => { setError(null); editRevision.current = ready.revision; onMode("edit") }}>{t("automation.editDefinition")}</Button>}
-        <Button variant="ghost" disabled={busy || preview.loading} onClick={() => { setConfirm(null); setError(null); preview.refresh(); setHistoryVersion(value => value + 1) }}><RefreshCw size={16} />{t("automation.refreshReadiness")}</Button>
+        <RefreshButton disabled={busy} loading={preview.loading} onClick={() => { setConfirm(null); setError(null); preview.refresh(); setHistoryVersion(value => value + 1) }}>{t("automation.refreshReadiness")}</RefreshButton>
         {caps?.migrate && <Button disabled={busy || preview.loading || !actions?.migrate} onClick={event => beginConfirmation("migrate", event.currentTarget)}>{retired ? t("automation.restorePaused") : ready.native ? t("automation.retryMigrationPaused") : t("automation.migratePaused")}</Button>}
         {ready.native?.state === "paused" && caps?.enable && <Button disabled={busy || preview.loading || !actions?.enable} onClick={event => beginConfirmation("enable", event.currentTarget)}>{t("automation.resumeAutomation")}</Button>}
         {actions?.pause && <Button variant="outline" disabled={busy || preview.loading} onClick={event => beginConfirmation("pause", event.currentTarget)}>{t("automation.pause")}</Button>}
@@ -755,8 +765,7 @@ export function TimingFields({ timing, onChange, disabled, label }: { timing: Au
 }
 
 function CheckField({ label, checked, disabled, onChange }: { label: string; checked: boolean; disabled: boolean; onChange: (value: boolean) => void }) {
-  const id = useId()
-  return <div className="pa-check"><Checkbox id={id} checked={checked} disabled={disabled} onChange={event => onChange(event.target.checked)} /><label htmlFor={id}>{label}</label></div>
+  return <label className="check-label"><Checkbox checked={checked} disabled={disabled} onChange={event => onChange(event.target.checked)} />{label}</label>
 }
 
 const eventFieldLimits: Record<string, number> = {
@@ -991,11 +1000,24 @@ export function DefinitionEditor({ existing, identity = null, pinnedGraph = null
         emptyMessage={t("automation.noSharedChats")} help={t(definition.session_id ? "automation.existingChatHelp" : "automation.newChatHelp")} />
       <div className="ns-field"><AgentGraphSelectionNotice state={graph} admin={admin} /><AgentGraphSelectionControl state={graph} disabled={busy} onResetSavedModel={resetSavedModel} /><p className="ns-field-hint">{t("automation.graphRevisionHelp")}</p></div>
       <AutomationLaunchParameterFields launch={launch} disabled={busy} />
-      {!definition.session_id && <><div className="ns-field"><label htmlFor={`${id}-repository`}>{t("automation.repository")}</label><Input id={`${id}-repository`} type="url" maxLength={500} placeholder="https://github.com/owner/repository" value={definition.repo_url} disabled={busy} onChange={event => setDefinition(previous => changeAutomationRepository(previous, event.target.value))} /><p className="ns-field-hint">{t("automation.repositoryHelp")}</p></div>
-      <div className="ns-field"><label htmlFor={`${id}-environment`}>{t("automation.executionEnvironment")}</label><Choice id={`${id}-environment`} label={t("automation.executionEnvironment")} value={definition.environment_id} options={environmentOptions} disabled={busy || environmentLoading} onChange={value => change({ environment_id: value })} />
+      {!definition.session_id && <><div className="ns-field">
+        <label htmlFor={`${id}-repository`}>{t("automation.repository")}</label>
+        <Input id={`${id}-repository`} type="url" maxLength={500} aria-describedby={`${id}-repository-help`}
+          value={definition.repo_url} disabled={busy} onChange={event => setDefinition(previous => changeAutomationRepository(previous, event.target.value))} />
+        <p id={`${id}-repository-help`} className="ns-field-hint">
+          <code>https://github.com/<wbr />owner/repository</code><br />
+          {t("automation.repositoryHelp")}
+        </p>
+      </div>
+      <div className="ns-field">
+        <label htmlFor={`${id}-environment`}>{t("automation.executionEnvironment")}</label>
+        <Choice id={`${id}-environment`} describedBy={`${id}-environment-help`} label={t("automation.executionEnvironment")}
+          value={definition.environment_id} options={environmentOptions} disabled={busy || environmentLoading} onChange={value => change({ environment_id: value })} />
         {environmentLoading && <p className="ns-field-hint" role="status">{t("automation.loadingEnvironments")}</p>}
         {environmentError && <p className="ns-error" role="alert">{environmentError}{onRefreshEnvironments && <Button type="button" variant="outline" onClick={onRefreshEnvironments}>{t("automation.retryEnvironments")}</Button>}</p>}
-        <p className="ns-field-hint">{t("automation.environmentHelp")}</p></div></>}
+        <p id={`${id}-environment-help`} className="ns-field-hint">{t(definition.environment_id === "auto"
+          ? "automation.environmentAutoHelp" : definition.environment_id === "none" ? "automation.environmentNoneHelp" : "automation.environmentHelp")}</p>
+      </div></>}
     </div>
     <fieldset className="pa-trigger-editor"><legend>{t("automation.anyTriggerMatches")}</legend>
       {definition.triggers.map((trigger, index) => {

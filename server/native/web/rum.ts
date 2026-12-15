@@ -17,7 +17,8 @@ const FLUSH_INTERVAL_MS = 10_000
 const MAX_BATCH = 40
 const MAX_BODY_BYTES = 12 * 1024
 
-export type RumConsent = "granted" | "denied"
+type RumConsent = "granted" | "denied"
+type RumPreference = RumConsent | "blocked" | "read-error" | "enable-error" | "disable-error"
 type VitalMetric = "LCP" | "CLS" | "INP" | "TTFB" | "FCP"
 type VitalRating = "good" | "needs-improvement" | "poor"
 
@@ -27,17 +28,18 @@ type RumEvent =
   | { type: "consent"; state: "granted" }
 
 let started = false
-let active = false
+let activeGrant: { since: number } | null = null
 let initialized = false
 let queue: RumEvent[] = []
 const sentVitals = new Map<VitalMetric, number>()
 let inp = 0
-let consentStart = 0
-let locallyDenied = false
+let preference: RumPreference = "denied"
+let unconfirmed: RumConsent | null = null
+const listeners = new Set<() => void>()
 let consentSetInPage = false
 
 function deactivate(): void {
-  active = false
+  activeGrant = null
   queue = []
   inp = 0
   sentVitals.clear()
@@ -49,30 +51,47 @@ function doNotTrackEnabled(): boolean {
   return navigatorFlag === "1" || globalFlag === "1"
 }
 
-export function rumConsent(): RumConsent {
-  if (locallyDenied || doNotTrackEnabled()) return "denied"
+export function rumPreference(): RumPreference { return preference }
+
+export function subscribeRum(listener: () => void) {
+  listeners.add(listener)
+  refreshRum()
+  return () => { listeners.delete(listener) }
+}
+
+function readPreference(): RumPreference {
+  if (doNotTrackEnabled()) return "blocked"
+  if (unconfirmed) return unconfirmed === "denied" ? "disable-error" : "enable-error"
   try {
     return localStorage.getItem(CONSENT_KEY) === "granted" ? "granted" : "denied"
   } catch {
-    return "denied"
+    return "read-error"
   }
 }
 
+function applyPreference(next: RumPreference, pregranted = false): void {
+  const changed = next !== preference
+  preference = next
+  if (next === "granted") start(pregranted)
+  else deactivate()
+  if (changed) listeners.forEach(listener => listener())
+}
+
+export function refreshRum(): void {
+  applyPreference(readPreference())
+}
+
 export function setRumConsent(state: RumConsent): void {
+  if (state === "granted" && doNotTrackEnabled()) return refreshRum()
   consentSetInPage = true
-  if (state === "denied") {
-    locallyDenied = true
-    deactivate()
-  }
+  if (state === "denied") deactivate()
+  // Keep the local stop even if storage still contains the previous grant.
+  unconfirmed = state
   try {
     localStorage.setItem(CONSENT_KEY, state)
-    if (state === "granted") locallyDenied = false
-  } catch {
-    // Storage can be unavailable in private or embedded contexts; consent
-    // then stays denied for this page instead of silently granting itself.
-  }
-  if (rumConsent() === "granted") start()
-  else deactivate()
+    if (localStorage.getItem(CONSENT_KEY) === state) unconfirmed = null
+  } catch { /* The preference stays unconfirmed until an explicit retry. */ }
+  refreshRum()
 }
 
 export function routeTemplate(pathname: string): string {
@@ -92,7 +111,7 @@ function ratingFor(metric: VitalMetric, value: number): VitalRating {
 }
 
 function recordVital(metric: VitalMetric, value: number): void {
-  if (!started || !active || !consented()) return
+  if (!activeGrant || !consented()) return
   if (!Number.isFinite(value) || value < 0) return
   const previous = sentVitals.get(metric)
   if (previous !== undefined && Math.abs(previous - value) < 0.01) return
@@ -101,7 +120,7 @@ function recordVital(metric: VitalMetric, value: number): void {
 }
 
 function enqueue(event: RumEvent): void {
-  if (!started || !active || !consented()) return
+  if (!activeGrant || !consented()) return
   queue.push(event)
   if (queue.length >= MAX_BATCH) flush()
 }
@@ -129,7 +148,7 @@ function send(body: string): void {
 }
 
 function flush(): void {
-  if (!started || !active || !consented() || queue.length === 0) return
+  if (!activeGrant || !consented() || queue.length === 0) return
   const batch = queue.splice(0, MAX_BATCH)
   let body = JSON.stringify({ events: batch })
   while (body.length > MAX_BODY_BYTES && batch.length > 1) {
@@ -150,8 +169,9 @@ function observeVitals(): void {
   const observe = (type: string, handler: (entries: PerformanceEntryList) => void) => {
     try {
       new PerformanceObserver((list) => {
-        if (!active || !consented()) return
-        const entries = list.getEntries().filter((entry) => entry.startTime >= 0 && entry.startTime > consentStart)
+        const grant = activeGrant
+        if (!grant || !consented()) return
+        const entries = list.getEntries().filter((entry) => entry.startTime >= 0 && entry.startTime > grant.since)
         if (entries.length) handler(entries)
       }).observe({ type, buffered: true })
     } catch {
@@ -180,7 +200,7 @@ function observeVitals(): void {
   })
   try {
     const navigation = performance.getEntriesByType("navigation")[0] as NavigationTiming | undefined
-    if (navigation && navigation.startTime > consentStart) recordVital("TTFB", Math.max(0, navigation.responseStart - navigation.startTime))
+    if (navigation && activeGrant && navigation.startTime > activeGrant.since) recordVital("TTFB", Math.max(0, navigation.responseStart - navigation.startTime))
   } catch {
     // Navigation timing unavailable.
   }
@@ -240,12 +260,15 @@ function wrapFetch(): void {
   fetching = true
   const original = globalThis.fetch.bind(globalThis)
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const grant = activeGrant
+    if (!grant) return original(input, init)
     const start = performance.now()
     try {
       const response = await original(input, init)
-      observeApi(input, response, performance.now() - start)
+      if (grant === activeGrant) observeApi(input, response, performance.now() - start)
       return response
     } catch (error) {
+      if (grant !== activeGrant) throw error
       const request = apiRequest(input)
       if (request !== null && !(error instanceof DOMException && error.name === "AbortError")) {
         enqueue({
@@ -263,13 +286,11 @@ function wrapFetch(): void {
 }
 
 function start(pregrantedAtInitialization = false): void {
-  if (!consented()) return
-  if (active) return
+  if (activeGrant) return
   // Only an unchanged decision at initialization covers the page from time zero.
-  consentStart = pregrantedAtInitialization && !started ? -1 : performance.now()
-  if (started) { active = true; return }
+  activeGrant = { since: pregrantedAtInitialization && !started ? -1 : performance.now() }
+  if (started) return
   started = true
-  active = true
   queue = [{ type: "consent", state: "granted" }]
   observeVitals()
   installErrorHandlers()
@@ -286,16 +307,23 @@ export function initializeRum(): void {
   window.addEventListener("storage", (event) => {
     if (event.key === CONSENT_KEY || event.key === null) {
       if (event.newValue !== "granted") deactivate()
-      else locallyDenied = false
-      if (rumConsent() === "granted") start()
-      else deactivate()
+      // An earlier grant event may arrive after an unsuccessful local opt-out.
+      if (unconfirmed === "denied") {
+        try { if (localStorage.getItem(CONSENT_KEY) === "granted") return }
+        catch { return }
+      }
+      unconfirmed = null
+      refreshRum()
     }
   })
-  if (rumConsent() === "granted") start(!consentSetInPage)
+  window.addEventListener("focus", refreshRum)
+  document.addEventListener("visibilitychange", refreshRum)
+  applyPreference(readPreference(), !consentSetInPage)
 }
 
 function consented(): boolean {
-  if (rumConsent() === "granted") return true
-  deactivate()
+  const current = readPreference()
+  if (current === "granted") return true
+  applyPreference(current)
   return false
 }

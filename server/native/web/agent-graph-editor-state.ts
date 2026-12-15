@@ -48,18 +48,30 @@ export function rebaseGraph(base: AgentGraphDefinitionOutput, local: AgentGraphD
 }
 
 export function templateDraft(definition: AgentGraphDefinitionOutput): AgentGraphDefinitionOutput {
-  return { ...structuredClone(definition), id: "", name: "" }
+  return withEmbeddedDeliveryTarget({ ...structuredClone(definition), id: "", name: "" }, "")
+}
+
+/** An embedded executor always delivers this process's current revision. */
+export function withEmbeddedDeliveryTarget(definition: AgentGraphDefinitionOutput, id: string): AgentGraphDefinitionOutput {
+  if (!definition.executor) return definition
+  return {
+    ...definition,
+    nodes: definition.nodes.map(node => node.kind === "evidence_gate" && node.delivery
+      ? { ...node, delivery: { ...node.delivery, process_id: id, process_revision: 1, follow_latest: true } }
+      : node),
+  }
 }
 
 export function copyGraphDraft(definition: AgentGraphDefinitionOutput, copyLabel: string): AgentGraphDefinitionOutput {
   // Hidden drafts retain their IDs, and another tab may be copying the same process.
   const idSuffix = `-copy-${crypto.randomUUID()}`
   const nameSuffix = ` (${copyLabel})`
-  return {
+  const id = `${definition.id.slice(0, 64 - idSuffix.length)}${idSuffix}`
+  return withEmbeddedDeliveryTarget({
     ...structuredClone(definition),
-    id: `${definition.id.slice(0, 64 - idSuffix.length)}${idSuffix}`,
+    id,
     name: `${[...definition.name].slice(0, 200 - [...nameSuffix].length).join("")}${nameSuffix}`,
-  }
+  }, id)
 }
 
 export function parsePortableDocument(raw: string): GraphPortable {

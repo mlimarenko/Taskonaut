@@ -40,6 +40,7 @@ from .goal_models import Goal, GoalReceipt, GoalTurn
 from .model_catalog import ModelSelection
 from .models import STOPPABLE_TURN_STATES, Effect, Message, MessageSource, Session, Turn, TurnImage, User, now
 from .swarm_models import SwarmMember
+from .target_claims import connector_claim_target
 
 logger = logging.getLogger(__name__)
 
@@ -62,10 +63,14 @@ COMMAND = re.compile(r"^/goal(?:\s|$)")
 
 @dataclass(frozen=True)
 class GoalToolAdmission:
-    """The canonical target and effect one admitted tool call would touch."""
+    """The contract target and the durable claim target one call would touch."""
 
     target: str
     effect: GoalEffect
+    # GitLab writes claim their branches or merge requests while the contract
+    # still grants the selected account. ``None`` means the contract target is
+    # already the claim target.
+    claim_target: str | None = None
 
 
 def is_goal_command(prompt: str) -> bool:
@@ -204,6 +209,7 @@ class Goals:
         if name in GOAL_CONTROL_TOOLS and grant_id is None:
             return
         effect: GoalEffect | None
+        claim_target: str | None = None
         if name in WORKSPACE_TOOL_EFFECTS and grant_id is None:
             target = f"workspace:{scope.session_id}"
             effect = WORKSPACE_TOOL_EFFECTS[name]
@@ -250,9 +256,13 @@ class Goals:
             if required is not None and not required <= set(terms.allowed_effects):
                 raise PermissionError("Infrastructure mutations require the engineering allowances they can produce.")
             target = f"grant:{grant.id}"
+            claim_target = connector_claim_target(name, args, grant_id=grant.id, provider=desc.provider)
         if target not in terms.allowed_targets or effect not in terms.allowed_effects:
             raise PermissionError("The admitted engineering contract does not allow this target/effect.")
-        return GoalToolAdmission(target=target, effect=effect)
+        return GoalToolAdmission(
+            target=target, effect=effect,
+            claim_target=claim_target if claim_target != target else None,
+        )
 
     @staticmethod
     def uncontracted_admission(
@@ -277,7 +287,12 @@ class Goals:
         desc = descriptor_for(name)
         if desc is None:
             return None
-        return GoalToolAdmission(f"grant:{grant_id}", connector_goal_effect(name, args, desc.effect))
+        target = f"grant:{grant_id}"
+        claim_target = connector_claim_target(name, args, grant_id=grant_id, provider=desc.provider)
+        return GoalToolAdmission(
+            target, connector_goal_effect(name, args, desc.effect),
+            claim_target=claim_target if claim_target != target else None,
+        )
 
     @staticmethod
     def workspace_path(args: dict[str, Any]) -> None:

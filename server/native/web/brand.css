@@ -47,6 +47,7 @@
 /* ── Dedicated White Label / Appearance studio (#settings/appearance) ────── */
 
 .wl-page {
+  container-type: inline-size;
   display: grid;
   gap: 20px;
   min-width: 0;
@@ -82,19 +83,6 @@
   line-height: 1.3;
 }
 
-.wl-contrast-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px 8px;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--ui-radius-field);
-  background: var(--ui-subtle);
-  color: var(--ui-muted);
-  font-family: var(--ui-font-mono);
-  font-size: 12px;
-  line-height: 1.3;
-}
-
 .wl-identity-fields {
   display: grid;
   grid-template-columns: minmax(0, 1.6fr) minmax(0, 0.85fr);
@@ -104,7 +92,7 @@
 
 .wl-assets-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7.5rem), 1fr));
   gap: 14px;
 }
 
@@ -183,7 +171,7 @@
   padding: 10px 6px;
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-row);
-  background: var(--ui-subtle);
+  background: var(--ui-secondary);
   color: var(--ui-foreground);
   font-family: var(--ui-font);
   font-size: 13px;
@@ -192,10 +180,12 @@
   transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
 }
 
-.wl-preset-card:hover {
+.wl-preset-card:enabled:not(.is-selected):is(:hover, :active) {
   border-color: var(--ui-control-border);
-  background: var(--ui-secondary);
+  background: var(--ui-canvas);
 }
+
+.wl-preset-card:disabled { cursor: not-allowed; }
 
 .wl-preset-card:focus-visible {
   outline: 2px solid var(--ui-focus-border);
@@ -221,9 +211,7 @@
 
 .wl-preset-label {
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-size: 12px;
   line-height: 1.25;
 }
@@ -315,7 +303,7 @@
   --ui-subtle: #f0f3f8;
   --ui-foreground: #1b2638;
   --ui-secondary: #f0f3f8;
-  --ui-muted: #627086;
+  --ui-muted: #5b6b82;
   --ui-control-border: #78889f;
   --ui-border: #e0e6ef;
   --ui-success: #187a54;
@@ -542,21 +530,26 @@
 
 @media (max-width: 960px) {
   .wl-top-grid { grid-template-columns: minmax(0, 1fr); }
-  .wl-presets-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .wl-dual-preview { grid-template-columns: minmax(0, 1fr); }
+}
+
+@container (max-width: 740px) {
+  .wl-presets-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
+@container (max-width: 440px) {
+  .wl-presets-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (hover: none), (pointer: coarse), (max-width: 600px) {
   .brand-link { min-height: 44px; }
   .wl-preset-card { min-height: 68px; }
   .wl-color-input { width: 48px; height: 44px; }
-  .wl-hex-input { min-height: 44px; font-size: 16px; }
 }
 
 @media (max-width: 600px) {
   .wl-card { padding: 14px; }
   .wl-identity-fields { grid-template-columns: minmax(0, 1fr); }
-  .wl-presets-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .wl-preview-shell { grid-template-columns: minmax(0, 1fr); }
   .wl-preview-sidebar { border-right: none; border-bottom: 1px solid var(--ui-border); }
   .wl-live-toggle { margin-inline-start: 0; }

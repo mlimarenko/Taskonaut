@@ -34,10 +34,12 @@ function compile(node, context) {
 for (const event of ["refresh", "finished"]) {
   for (const status of ["completed", "blocked", "stopped"]) {
     test(`${event} supersedes an in-flight running snapshot with ${status}`, async () => {
-      const requests = [], handlers = new Map(), views = [], errors = [], retries = []
+      const requests = [], handlers = new Map(), views = [], observed = [], errors = [], retries = []
       let stream, reconnecting = false, attempts = 0, closed = false
       const context = {
         id: "session", activeId: "turn", me: { user: { id: "user" } }, sideMode: false,
+        document: { hidden: false },
+        notifications: { observe: (session, turns) => observed.push([session.status, turns[0].status]) },
         csrfToken: () => "csrf", sensitiveVersion: { current: 0 }, visibleNow: { current: true },
         loadVersion: { current: 0 }, loadFlight: { current: null }, resolvedOnce: { current: undefined },
         viewNow: { current: undefined }, liveNow: { current: { turnId: "turn", offset: 7 } },
@@ -71,6 +73,14 @@ for (const event of ["refresh", "finished"]) {
       await fresh
       assert.equal(context.viewNow.current.session.status, status)
       assert.equal(views.at(-1).turns[0].status, status)
+      assert.deepEqual(observed, [[status, status]], "only the fresh snapshot may trigger notifications")
+      const pending = context.load()
+      context.document.hidden = true
+      requests[2](snapshot("running"))
+      await pending
+      assert.equal(context.viewNow.current.session.status, status)
+      assert.equal(views.length, 1, "hiding the tab discards an outstanding foreground read")
+      assert.equal(observed.length, 1, "the background observer owns hidden-tab notifications")
       assert.deepEqual(errors, [])
       if (event === "finished") {
         assert.equal(closed, true)

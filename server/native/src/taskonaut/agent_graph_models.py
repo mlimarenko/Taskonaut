@@ -1,5 +1,7 @@
 """Durable graph configuration, its current publication and admitted evidence."""
 
+import json
+
 from sqlalchemy import DDL, Boolean, ForeignKey, Integer, String, Table, Text, UniqueConstraint, event, true
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -10,10 +12,30 @@ class AgentGraphDraft(Base):
     __tablename__ = "taskonaut_agent_graph_drafts"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     version: Mapped[int] = mapped_column(Integer)
-    definition: Mapped[str] = mapped_column(Text)
+    document: Mapped[str] = mapped_column("definition", Text)
     # Pointer to the current publication row's revision; publish owns both in
     # one transaction. Draft edits never touch it, so a saved draft is not live.
     published_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    @property
+    def definition(self) -> str:
+        # Ownership belongs to the mutable draft, never to a portable or pinned manifest.
+        data = json.loads(self.document)
+        if "_access" not in data:
+            return self.document
+        del data["_access"]
+        return json.dumps(data, separators=(",", ":"))
+
+    @definition.setter
+    def definition(self, value: str) -> None:
+        access = json.loads(self.document).get("_access") if self.document else None
+        self.document = self.encode(value, access)
+
+    @staticmethod
+    def encode(definition: str, access: dict | None) -> str:
+        if access is None:
+            return definition
+        return json.dumps({**json.loads(definition), "_access": access}, separators=(",", ":"))
 
 
 class AgentGraphPublication(Base):
@@ -40,13 +62,7 @@ class AgentGraphPublication(Base):
 
 
 class AgentGraphRevision(Base):
-    """Immutable historical publication evidence retained for exact pins.
-
-    Current publish never writes this table. A transferred installation may
-    retain exported revisions here so an exact dependency pin can still resolve
-    the bytes it was authored against; an unresolvable pin is refused instead of
-    being repointed at the current publication.
-    """
+    """Immutable publication history, retained on pin, replacement or withdrawal."""
 
     __tablename__ = "taskonaut_agent_graph_revisions"
     graph_id: Mapped[str] = mapped_column(ForeignKey("taskonaut_agent_graph_drafts.id"), primary_key=True)

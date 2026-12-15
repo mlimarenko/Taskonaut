@@ -77,7 +77,7 @@ function CodeDisclosure({ text, language }: { text: string; language?: string })
     try { await navigator.clipboard.writeText(text); setFeedback({ text, copied: true }) }
     catch { setFeedback({ text, copied: false }) }
   }
-  return <Card asChild><Collapsible className="code-block" open={open} onOpenChange={setOpen}
+  return <Card asChild inset><Collapsible className="code-block" open={open} onOpenChange={setOpen}
     onKeyDown={event => {
       if (open) closeLayerOnEscape(event, () => { setOpen(false); trigger.current?.focus() })
     }}>

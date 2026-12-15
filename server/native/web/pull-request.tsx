@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 import Markdown, { type Components } from "react-markdown"
 import remarkGfm from "remark-gfm"
-import { ArrowLeft, ChevronRight, ExternalLink, GitMerge, GitPullRequest, RefreshCw } from "lucide-react"
+import { ArrowLeft, ChevronRight, ExternalLink, GitMerge, GitPullRequest } from "lucide-react"
+import { RefreshButton } from "./product-list"
 import { Button, Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui"
 import { Badge } from "@/components/ui/badge"
 import { Card } from "@/components/ui/card"
@@ -103,7 +104,7 @@ function Panel({ sessionId, url, onBack, onUpdated }: Props) {
   useEffect(() => { heading.current?.focus() }, [])
   useEffect(() => {
     const controller = new AbortController()
-    setLoading(true); setError(""); setSections({}); setSectionError(""); setSectionLoading(false)
+    setError(""); setSections({}); setSectionError(""); setSectionLoading(false)
     void getPullRequest({
       path: { session_id: sessionId }, query: { url, refresh: revision > 0 }, signal: controller.signal,
     }).then(
@@ -153,16 +154,22 @@ function Panel({ sessionId, url, onBack, onUpdated }: Props) {
     // run on every request; Refresh discards all section snapshots.
   }, [sessionId, url, revision, tab, loading, detail?.accessible])
 
-  const refresh = () => { setRevision(value => value + 1) }
+  const refresh = () => {
+    setLoading(true)
+    setRevision(value => value + 1)
+  }
   const state = detail ? stateLabel(detail) : t("workspace.prLoading")
   const active = tab === "description" ? null : sections[tab]
+  const retry = Boolean(error || detail?.error || sectionError || active?.error)
   const expansion = { values: expanded, update: (key: string, open: boolean) => setExpanded(previous => ({ ...previous, [key]: open })) }
   return <section className="pr-view" aria-label={t("workspace.pullRequest")}>
     <header className="pr-header">
       <div className="pr-actions">
         <Button variant="ghost" size="sm" onClick={onBack}><ArrowLeft size={16} />{t("workspace.back")}</Button>
         <div className="pr-actions">
-          <Button variant="outline" size="sm" disabled={loading || sectionLoading} onClick={refresh}><RefreshCw size={15} />{t("workspace.refresh")}</Button>
+          <RefreshButton variant="outline" size="sm" loading={loading || sectionLoading} onClick={refresh}>
+            {t(retry ? "workspace.retry" : "workspace.refresh")}
+          </RefreshButton>
           {safeLink(detail?.url || url) && <Button variant="outline" size="sm" asChild><a href={safeLink(detail?.url || url)} target="_blank" rel="noreferrer noopener"><ExternalLink size={15} />{t("workspace.openGithub")}</a></Button>}
         </div>
       </div>
@@ -191,7 +198,7 @@ function Panel({ sessionId, url, onBack, onUpdated }: Props) {
       </Collapsible>}
     </header>
     {loading && <Notice role="status">{t("workspace.loadingPullRequest")}</Notice>}
-    {Boolean(error || detail?.error) && <Notice error returnFocus={heading}>{error ? localizedError(error) : detail?.error}<Button variant="outline" size="sm" disabled={loading} onClick={refresh}>{t("workspace.retry")}</Button></Notice>}
+    {Boolean(error || detail?.error) && <Notice error>{error ? localizedError(error) : detail?.error}</Notice>}
     {detail?.accessible && !loading && <Tabs value={tab} onValueChange={value => { if (tabIds.some(id => id === value)) setTab(value as Tab) }}>
       <TabsList className="pr-tabs" aria-label={t("workspace.prSections")}>
         {tabs.map(item => <TabsTrigger key={item.id} value={item.id}>{item.label}</TabsTrigger>)}
@@ -203,7 +210,7 @@ function Panel({ sessionId, url, onBack, onUpdated }: Props) {
           {detail.description_limited && <Notice>{t("workspace.prDescriptionShort")}</Notice>}
         </> : <>
           {tab === item.id && sectionLoading && !active && <p role="status">{t("workspace.prLoadingSection", { section: item.label })}</p>}
-          {tab === item.id && Boolean(sectionError) && <Notice error returnFocus={heading}>{localizedError(sectionError)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>}
+          {tab === item.id && Boolean(sectionError) && <Notice error>{localizedError(sectionError)}</Notice>}
           {sections[item.id]?.error && <Notice error>{sections[item.id]?.error}</Notice>}
           {sections[item.id]?.limited && <Notice>{t("workspace.prLimited")}</Notice>}
           {item.id === "files" && sections.files && <Changes section={sections.files} expansion={expansion} />}

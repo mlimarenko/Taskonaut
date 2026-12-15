@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState, type RefObject } from "react"
 import { DocumentMarkdown } from "./document-markdown"
-import { Download, ExternalLink, FileCode2, FileImage, FileText, Film, Globe, Music, Plus, RefreshCw, Search, X } from "lucide-react"
+import { Download, ExternalLink, FileCode2, FileImage, FileText, Film, Globe, Music, Plus, X } from "lucide-react"
+import { ProductListSearch, RefreshButton, useListSearch } from "./product-list"
 import { ActionGroup, Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input } from "@/components/ui"
 import { Notice } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -84,12 +85,12 @@ function FilePreview({ sessionId, resource, active, onOpenFile, onName, onOpenSt
     const { id, kind } = resource
     if (!path || !id || kind === "link") { setLoading(false); setError(new InterfaceError("workspace.missingFileId")); return }
     const controller = new AbortController()
-    setLoading(true); setError(""); setMediaError(false)
+    setLoading(true); setMediaError(false)
     void getSessionFilePreview({ path: { session_id: sessionId, kind, resource_id: id }, signal: controller.signal }).then(({ data: value }) => {
-      if (!controller.signal.aborted) { setPreview(value); setLoading(false); nameCallback.current?.(value.name) }
+      if (!controller.signal.aborted) { setPreview(value); setError(null); setLoading(false); nameCallback.current?.(value.name) }
     }, reason => {
       if (controller.signal.aborted) return
-      if (heading.current?.closest("header")?.contains(document.activeElement)) heading.current.focus()
+      if (heading.current?.closest("header")?.querySelector(".output-origin :focus, a[download]:focus")) heading.current.focus()
       nameCallback.current?.(t("workspace.outputPreview"))
       setPreview(null); setError(reason); setLoading(false)
     })
@@ -104,21 +105,21 @@ function FilePreview({ sessionId, resource, active, onOpenFile, onName, onOpenSt
     <header className="output-header">
       <div className="output-title"><ResourceIcon kind={resource.kind} media={preview?.media_type} /><h1 ref={heading} tabIndex={-1}>{name}</h1></div>
       {preview && <OutputOriginBar resource={resource} onOpenStep={onOpenStep} />}
-      {preview && <div className="output-bar">
-        <div className="output-meta">
+      {path && <div className="output-bar">
+        {preview && <div className="output-meta">
           {size && <span>{size}</span>}
           {preview.media_type && <span>{preview.media_type}</span>}
           {preview.language && <span className="output-language"><FileCode2 size={12} aria-hidden="true" />{preview.language}</span>}
-        </div>
+        </div>}
         <ActionGroup className="output-actions" align="end">
-          {downloadUrl && <Button size="sm" variant="ghost" asChild><a href={downloadUrl} download={name} aria-label={t("workspace.downloadOriginal")} title={t("workspace.downloadOriginal")}><Download size={15} />{t("workspace.downloadOriginal")}</a></Button>}
-          {path && <Button size="sm" variant="ghost" aria-label={t("workspace.refresh")} title={t("workspace.refresh")} aria-disabled={loading} onClick={refresh}><RefreshCw size={15} />{t("workspace.refresh")}</Button>}
+          {preview && downloadUrl && <Button size="sm" variant="ghost" asChild><a href={downloadUrl} download={name} aria-label={t("workspace.downloadOriginal")} title={t("workspace.downloadOriginal")}><Download size={15} />{t("workspace.downloadOriginal")}</a></Button>}
+          <RefreshButton size="sm" loading={loading} onClick={refresh}>{t(error ? "workspace.retry" : "workspace.refresh")}</RefreshButton>
         </ActionGroup>
       </div>}
     </header>
     <div className="output-body">
       {loading && <p className="output-muted" role="status">{t("workspace.loadingPreview")}</p>}
-      {Boolean(error) && <Notice error returnFocus={heading}>{localizedError(error)}{path && <Button size="sm" variant="outline" onClick={refresh}>{t("workspace.retry")}</Button>}</Notice>}
+      {Boolean(error) && <Notice error>{localizedError(error)}</Notice>}
       {preview && !loading && <>
         {preview.notice && <Notice>{preview.notice}</Notice>}
         {preview.truncated && <Notice>{t("workspace.partialPreview", { size: formatNumber(Math.round(preview.text_byte_limit / 1024)), lines: formatNumber(preview.text_line_limit) })}</Notice>}
@@ -170,7 +171,8 @@ function Files({ sessionId, onOpen, active, denial, onAccess, heading }: FilesPr
   const { data, delivery, error, deliveryError } = active && !denied ? read : {}
   const accessBlocked = useEffectEvent(() => denied)
   const [loading, setLoading] = useState(true)
-  const [search, setSearch] = useState("")
+  const search = useListSearch()
+  const { setValue: setSearch, input: searchInput } = search
   const [revision, setRevision] = useState(0)
   const [retrying, setRetrying] = useState(false)
   const paused = denied && !retrying
@@ -188,7 +190,6 @@ function Files({ sessionId, onOpen, active, denial, onAccess, heading }: FilesPr
   const pendingRemoval = useRef(false)
   const access = useRef(0)
   const mounted = useRef(true)
-  const searchInput = useRef<HTMLInputElement>(null)
   const addButton = useRef<HTMLButtonElement>(null)
   const upload = useRef<AbortController | null>(null)
   useEffect(() => {
@@ -239,6 +240,7 @@ function Files({ sessionId, onOpen, active, denial, onAccess, heading }: FilesPr
     if (denied) setRetrying(true)
     else setRevision(value => value + 1)
   }
+  const retry = Boolean(denial || error || deliveryError)
   const outputs: OutputResource[] = data ? [
     ...data.files.map(file => ({ ...file, kind: "artifact" as const, origin: { kind: "unknown" as const } })),
     ...data.links.filter(link => link.kind === "output").map(link => ({
@@ -251,7 +253,8 @@ function Files({ sessionId, onOpen, active, denial, onAccess, heading }: FilesPr
       kind: "link" as const, id: link.id ?? undefined, name: link.title || link.url, url: link.url,
     })),
   ] : []
-  const matching = (items: OutputResource[]) => items.filter(item => `${item.name} ${item.kind === "link" ? item.url : ""}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()))
+  const term = search.value.trim().toLocaleLowerCase()
+  const matching = (items: OutputResource[]) => items.filter(item => `${item.name} ${item.kind === "link" ? item.url : ""}`.toLocaleLowerCase().includes(term))
   const filteredOutputs = matching(outputs), filteredSources = matching(sources)
   async function saveFile([file]: File[]) {
     if (!file || !active || !data?.can_upload || upload.current) return
@@ -315,20 +318,20 @@ function Files({ sessionId, onOpen, active, denial, onAccess, heading }: FilesPr
   return <section className="files-view" aria-label={t("workspace.filesSources")}>
     <header className="files-header">
       <h2 ref={heading} tabIndex={-1}>{t("workspace.filesSources")}</h2>
-      {active && !denied && <Button size="icon-sm" variant="ghost" aria-label={t("workspace.refreshFiles")} aria-disabled={loading} onClick={refresh}><RefreshCw size={16} /></Button>}
+      {active && <RefreshButton size={retry ? "sm" : "icon-sm"} loading={loading} onClick={refresh}
+        aria-label={retry ? undefined : t("workspace.refreshFiles")}>{retry && t("workspace.retry")}</RefreshButton>}
     </header>
-    {active && !denied && <div className="files-search"><Search size={16} aria-hidden="true" /><Input ref={searchInput} type="search" aria-label={t("workspace.findFile")} placeholder={t("workspace.findFilePlaceholder")} value={search} onChange={event => setSearch(event.target.value)} /></div>}
-    {active && Boolean(denial || error || deliveryError) && <Notice error returnFocus={heading}>
+    {active && !denied && <ProductListSearch search={search} label={t("workspace.findFile")} placeholder={t("workspace.findFilePlaceholder")} />}
+    {active && retry && <Notice error>
       {deliveryError ? `${t("delivery.title")}: ${localizedError(deliveryError)}` : localizedError(denial || error)}
       {Boolean(error && data) && <span>{t("graphRun.panelStale")}</span>}
-      <Button size="sm" variant="outline" aria-disabled={loading} onClick={refresh}>{t("workspace.retry")}</Button>
     </Notice>}
     {active && !data && loading && <p className="output-muted" role="status">{t("workspace.loadingFiles")}</p>}
     {active && !data && fileStatus === "uploading" && <p className="output-muted" role="status">{t("chat.uploading")}</p>}
     {data && <>
       {Boolean(actionError) && <Notice error returnFocus={addButton}>{localizedError(actionError)}<Button size="sm" variant="ghost" onClick={() => setActionError("")}>{t("workspace.dismiss")}</Button></Notice>}
       {notice && <p className="output-muted" role="status">{t(notice)}</p>}
-      {search && !filteredOutputs.length && !filteredSources.length && <div className="files-empty"><p className="output-muted">{t("workspace.noMatchingFiles")}</p><Button size="sm" variant="ghost" onClick={() => { setSearch(""); searchInput.current?.focus() }}>{t("workspace.clearSearch")}</Button></div>}
+      {term && !filteredOutputs.length && !filteredSources.length && <p className="output-muted" role="status">{t("workspace.noMatchingFiles")}</p>}
       {delivery && <DeliverySection delivery={delivery} />}
       <section className="files-group" aria-label={t("workspace.outputs")}>
         <div className="files-group-heading"><h3>{t("workspace.outputs")}</h3><span>{formatNumber(filteredOutputs.length)}</span></div>

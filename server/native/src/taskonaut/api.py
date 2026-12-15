@@ -53,6 +53,8 @@ from .api_views import (
     SessionFile,
     SessionListItem,
     SessionMessage,
+    SessionSearchItem,
+    SessionSearchPage,
     SessionRestoreResult,
     SessionStopResult,
     SessionSummary,
@@ -196,7 +198,6 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     runtime = runtime or Runtime(Settings())
     work_progress = runtime.work_progress
     release_monitor = ReleaseMonitor()
-    mcp = PersonalMcp(runtime)
     role = runtime_role(runtime)
     config = runtime.product_config
     reporter = (
@@ -282,7 +283,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             # Share membership reads only within this authenticated HTTP request.
             # Live streams explicitly discard this snapshot before each recheck.
             cast(Any, user).slack_read_cache = {}
-            await prefetch_request_audience(request, user)
+            await prefetch_request_audience(user, request.path_params, deleted=request.url.path.endswith("/restore"))
             return user
         token = request.cookies.get(COOKIE, "")
         identity = runtime.security.read_session(token)
@@ -297,23 +298,21 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 raise HTTPException(403, "Refresh the page before making changes.")
         return user
 
-    async def prefetch_request_audience(request: Request, user: User) -> None:
+    async def prefetch_request_audience(user: User, params: dict[str, Any], *, deleted: bool = False) -> None:
         """HTTP mutations must not discover provider work after taking write locks."""
         if runtime.product_slack is None:
             return
-        session_id = request.path_params.get("session_id")
+        session_id = params.get("session_id")
         if session_id is None:
-            turn_id = request.path_params.get("turn_id")
-            artifact_id = request.path_params.get("artifact_id")
+            turn_id = params.get("turn_id")
+            artifact_id = params.get("artifact_id")
             async with runtime.database.sessions() as db:
                 if turn_id:
                     session_id = await db.scalar(select(Turn.session_id).where(Turn.id == turn_id))
                 elif artifact_id:
                     session_id = await db.scalar(select(Artifact.session_id).where(Artifact.id == artifact_id))
         if session_id is not None:
-            await runtime.database.prefetch_session_audiences(
-                user, [session_id], deleted=request.url.path.endswith("/restore"),
-            )
+            await runtime.database.prefetch_session_audiences(user, [session_id], deleted=deleted)
 
     app.include_router(image_routes(runtime, actor))
     app.include_router(computer_routes(runtime, actor, cookie_name=COOKIE))
@@ -357,6 +356,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         from .product_machine_routes import routes as machine_delegation_routes
         app.include_router(machine_delegation_routes(runtime.product_identity, actor))
     app.include_router(settings_routes(runtime, actor))
+    mcp = PersonalMcp(runtime, app, actor, prefetch_request_audience)
     app.include_router(product_mcp_tokens.routes(runtime, actor))
     app.router.routes.append(Route(mcp.path, mcp, include_in_schema=False))
     app.include_router(agent_graph_routes(runtime, actor))
@@ -417,6 +417,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 response.raw_headers.append((b"set-cookie", access_cookie))
                 response.headers["Cache-Control"] = "no-store"
                 return response
+        from .settings_api import authentication_policy_committed
         response = await call_next(request)
         if request.url.path == mcp.path and response.status_code < 400:
             try:
@@ -425,8 +426,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
                 )
             except HTTPException as error:
                 response = mcp.denied(error.status_code)
-        from .settings_api import authentication_policy_committed
-        if (
+        elif (
             runtime.product_identity is not None
             and getattr(request.state, "product_identity_grant", None) is not None
             and response.status_code < 400
@@ -578,6 +578,22 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             "unread": bool(reads[row.id].unread or latest.get(row.id, 0) > reads[row.id].message_id)
             if row.id in reads else False,
         }) for row in rows]
+
+    @app.get("/api/sessions/search", operation_id="searchSessions")
+    async def search_sessions(
+        parent_id: str = Query(...),
+        query: str = Query(..., max_length=200),
+        limit: int = Query(50, ge=1, le=100),
+        cursor: str | None = Query(None, max_length=512),
+        user: User = Depends(actor),
+    ) -> SessionSearchPage:
+        rows, next_cursor = await runtime.database.search_sessions(
+            user, parent_id=parent_id, query=query, limit=limit, cursor=cursor,
+        )
+        return SessionSearchPage(
+            sessions=[SessionSearchItem(id=row.id, title=row.title, visibility=row.visibility) for row in rows],
+            next_cursor=next_cursor,
+        )
 
     @app.post("/api/sessions", operation_id="createSession")
     async def create_session(body: NewSession, user: User = Depends(actor)) -> SessionSummary:
@@ -987,30 +1003,36 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             if turn is None or not await runtime.database.same_person(db, user, turn.actor_id):
                 raise HTTPException(404, "Message not found.")
             session = await runtime.database.allowed_session(db, turn.session_id, user)
+            # Slack updates and dispatch use the same session lock.
+            await db.execute(update(Session).where(Session.id == turn.session_id).values(revision=Session.revision + 1))
+            await db.refresh(turn)
             await runtime.database.swarms.editable_input(db, turn)
             prompt = await runtime.skill_invocations.normalize(body.prompt, user, session)
             from .models import MessageSource
             message = await db.scalar(select(Message).where(Message.identity == f"user:{turn.id}"))
             source = await db.get(MessageSource, message.identity) if message else None
             execution_prompt = prompt
-            if message is not None:
-                from .message_sources import public_message
-                original, provenance = await public_message(runtime.database, db, message)
-                if provenance and provenance.get("legacy_review_required"):
-                    raise HTTPException(409, "Review this older message in Slack and send a correction instead.")
-                if source is None:
-                    source = MessageSource(message_identity=message.identity, kind=(provenance or {}).get("kind", "web"),
-                                           revision=0, data=runtime.security.seal(provenance or {"kind": "web"}))
-                    db.add(source)
-                frozen = runtime.security.unseal(turn.prompt).decode()
-                if not frozen.startswith(original):
-                    raise HTTPException(409, "The original input is unavailable. Send a correction instead.")
-                execution_prompt += frozen[len(original):]
-                provenance = json.loads(runtime.security.unseal(source.data))
-                provenance["edited_in"] = "web"
-                source.data = runtime.security.seal(provenance)
-                source.revision += 1
-                source.mirror = True
+            if message is None:
+                raise HTTPException(409, "The original input is unavailable. Send a correction instead.")
+            from .message_sources import public_message
+            original, provenance = await public_message(runtime.database, db, message)
+            if provenance and provenance.get("legacy_review_required"):
+                raise HTTPException(409, "Review this older message in Slack and send a correction instead.")
+            if original != body.expected_prompt:
+                raise HTTPException(409, "The message changed. Review it before saving again.")
+            if source is None:
+                source = MessageSource(message_identity=message.identity, kind=(provenance or {}).get("kind", "web"),
+                                       revision=0, data=runtime.security.seal(provenance or {"kind": "web"}))
+                db.add(source)
+            frozen = runtime.security.unseal(turn.prompt).decode()
+            if not frozen.startswith(original):
+                raise HTTPException(409, "The original input is unavailable. Send a correction instead.")
+            execution_prompt += frozen[len(original):]
+            provenance = json.loads(runtime.security.unseal(source.data))
+            provenance["edited_in"] = "web"
+            source.data = runtime.security.seal(provenance)
+            source.revision += 1
+            source.mirror = True
             changed = await db.scalar(update(Turn).where(
                 Turn.id == turn.id, Turn.status == "queued"
             ).values(prompt=runtime.security.seal(execution_prompt)).returning(Turn.id))

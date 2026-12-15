@@ -12,7 +12,7 @@ export type RunNextAction =
 
 export function currentRunStep(run: GraphRunStatus, steps: readonly GraphStep[]): GraphStep | undefined {
   if (run.state !== "active" || !run.active_visits.includes(run.visit)) return
-  return steps.find(step => step.ordinal === run.visit && step.node_id === run.node_id && isUnsettledVisit(step))
+  return steps.find(step => !step.delegated && step.ordinal === run.visit && step.node_id === run.node_id && isUnsettledVisit(step))
 }
 
 /** Only explicit transitions identify the supplying repeat. Parallel branches have no such chain. */
@@ -65,6 +65,8 @@ export function nextRunAction(run: GraphRunStatus, steps: readonly GraphStep[]):
   return latest ? { kind: "latest", ordinal: latest.ordinal } : { kind: "diagnostics" }
 }
 
+export type VisitLabel = { label: string; isFallback: boolean; branch?: string }
+
 /**
  * Human-readable step label without leaking opaque node IDs.
  * Never reconstructs names from a newer revision or inaccessible graph.
@@ -73,7 +75,7 @@ export function readableStepLabel(
   step: Pick<GraphStep, "ordinal" | "node_id" | "delegated">,
   publication: Pick<GraphPublication, "definition"> | undefined,
   format: { step: (ordinal: number) => string; delegated: (ordinal: number) => string },
-): { label: string; isFallback: boolean } {
+): VisitLabel {
   if (step.delegated) {
     return { label: format.delegated(step.ordinal), isFallback: true }
   }

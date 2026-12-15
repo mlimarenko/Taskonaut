@@ -1,5 +1,5 @@
-import { analyticsDate, analyticsPreset } from "./analytics-render.js"
-import { InterfaceError, t } from "./i18n"
+import { analyticsPreset } from "./analytics-render.js"
+import { currentLocale, InterfaceError, t } from "./i18n"
 
 export type AnalyticsPreset = "24h" | "7d" | "30d" | "custom"
 export type AnalyticsRange = { preset: AnalyticsPreset; start: string; end: string }
@@ -38,6 +38,6 @@ export function rangeDates(range: AnalyticsRange) {
 export function rangeLabel(range: AnalyticsRange): string {
   if (range.preset !== "custom") return t(analyticsPresets.find(item => item.value === range.preset)!.key)
   const { start, through } = rangeDates(range)
-  const sameYear = start.slice(0, 4) === through.slice(0, 4)
-  return `${analyticsDate(start)}${sameYear ? "" : `, ${start.slice(0, 4)}`} – ${analyticsDate(through)}${sameYear ? "" : `, ${through.slice(0, 4)}`}`
+  return new Intl.DateTimeFormat(currentLocale(), { dateStyle: "medium", timeZone: "UTC" })
+    .formatRange(new Date(start), new Date(through))
 }

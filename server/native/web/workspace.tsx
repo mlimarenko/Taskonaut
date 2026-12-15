@@ -1,6 +1,10 @@
 import React, { createContext, forwardRef, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
-import { ChevronRight, File, Flower2, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, Globe, Image, ListTree, Orbit, PanelRightOpen, Plus, RefreshCw, Shapes, Sparkles, X } from "lucide-react"
-import { ActionGroup, Button, Input, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui"
+import { ChevronRight, File, Flower2, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, Globe, Image, ListTree, Orbit, PanelRightOpen, Plus, Shapes, Sparkles, X } from "lucide-react"
+import { ActionGroup, Button, TextField, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui"
+import { useFieldErrorFocus } from "@/components/ui/field"
+import { Card } from "@/components/ui/card"
+import { Notice } from "@/components/ui/alert"
+import { RefreshButton } from "./product-list"
 import { ApiError } from "./api"
 import { definitiveReadDenial } from "./conversation-read-state"
 import { attachSessionLink, getSubagent, getWorkspace, removeSessionLink, type GetSubagentData, type PullRequestStatus, type SessionWorkspace, type SubagentDetail, type SubagentStep, type WorkspaceLink, type WorkspaceSubagent } from "./generated/api"
@@ -13,7 +17,7 @@ import { pollVisible } from "./polling"
 import { WorkspaceKey } from "./workspace-overlay"
 import { UtilityAction } from "./utility-action"
 import { useI18n, t, formatDate, formatNumber, localizedError, InterfaceError } from "./i18n"
-import { closeDetailsOnEscape } from "./disclosure"
+import { closeDetailsOnEscape, useEditorEscape } from "./disclosure"
 import "./workspace.css"
 import { toolLabel } from "./tool-labels"
 
@@ -76,13 +80,15 @@ function useWorkspaceResources(id: string, enabled = true, expanded = true, onDe
   const [value, setValue] = useState<{ id: string; data: WorkspaceData | null; error: unknown }>({ id, data: null, error: "" })
   const sequence = useRef(0), mounted = useRef(false)
   const read = useRef<AbortController | null>(null)
+  const [loading, setLoading] = useState(false)
   const fail = useCallback((reason: unknown) => {
     setValue(previous => ({ id, data: previous.id === id && !definitiveReadDenial(reason) ? previous.data : null, error: reason }))
   }, [id])
   const refresh = useCallback(async (signal?: AbortSignal) => {
+    if (signal && (signal.aborted || (read.current && !read.current.signal.aborted))) return
     const version = ++sequence.current, controller = new AbortController()
     const abort = () => controller.abort()
-    if (signal?.aborted) return
+    setLoading(true)
     signal?.addEventListener("abort", abort, { once: true })
     read.current?.abort(); read.current = controller
     try {
@@ -93,7 +99,13 @@ function useWorkspaceResources(id: string, enabled = true, expanded = true, onDe
         fail(error)
         if (definitiveReadDenial(error)) onDenied?.(error)
       }
-    } finally { signal?.removeEventListener("abort", abort) }
+    } finally {
+      signal?.removeEventListener("abort", abort)
+      if (read.current === controller) {
+        read.current = null
+        if (mounted.current) setLoading(false)
+      }
+    }
   }, [id, fail, onDenied])
   useEffect(() => {
     mounted.current = enabled
@@ -103,8 +115,13 @@ function useWorkspaceResources(id: string, enabled = true, expanded = true, onDe
     const stop = pollVisible(refresh, () => expanded ? 4000 : 15000, fail)
     return () => { mounted.current = false; ++sequence.current; stop(); read.current?.abort() }
   }, [id, enabled, expanded, refresh, fail])
+  function removed(linkId: string) {
+    setValue(previous => previous.id === id && previous.data ? {
+      ...previous, data: { ...previous.data, links: previous.data.links.filter(link => link.id !== linkId) },
+    } : previous)
+  }
   return { data: enabled && value.id === id ? value.data : null,
-    error: enabled && value.id === id ? value.error : "", refresh, fail }
+    error: enabled && value.id === id ? value.error : "", loading, refresh, fail, removed }
 }
 
 const WorkspaceResourceContext = createContext<ReturnType<typeof useWorkspaceResources> | null>(null)
@@ -136,13 +153,27 @@ function WorkspaceLoader(props: OverviewProps) {
   return <WorkspaceContents {...props} resource={resource} />
 }
 
+function focusAfterRemoval(button: HTMLButtonElement | null) {
+  if (!button) return
+  return () => {
+    if (document.activeElement === button) {
+      button.closest("section")?.querySelector<HTMLButtonElement>(".workspace-picker-heading button")?.focus()
+    }
+  }
+}
+
 function WorkspaceContents({ id, pullRequests, onPullRequest, onSubagent, onSubagentSideChat, onOutput, onUpdated, resource }: OverviewProps & { resource: ReturnType<typeof useWorkspaceResources> }) {
   const { t } = useI18n()
-  const { data, error, refresh, fail } = resource
+  const { data, error, loading, refresh, fail } = resource
   const [linkKind, setLinkKind] = useState<AttachmentKind | null>(null)
   const [url, setUrl] = useState(""), [title, setTitle] = useState("")
   const [formError, setFormError] = useState<unknown>(null), [busy, setBusy] = useState(false)
+  const urlField = useRef<HTMLInputElement>(null)
+  const urlError = formError instanceof InterfaceError ? formError : null
+  useFieldErrorFocus(urlField, urlError)
   const mounted = useRef(false), write = useRef<AbortController | null>(null)
+  const closeLink = useCallback(() => { if (!write.current) setLinkKind(null) }, [])
+  useEditorEscape(linkKind !== null, closeLink)
   const opener = useRef<HTMLElement | null>(null), root = useRef<HTMLDivElement>(null)
   useEffect(() => {
     mounted.current = true
@@ -152,13 +183,23 @@ function WorkspaceContents({ id, pullRequests, onPullRequest, onSubagent, onSuba
     if (error && !data) { setLinkKind(null); setUrl(""); setTitle("") }
   }, [error, data])
   function add(kind: AttachmentKind, trigger: HTMLElement) { opener.current = trigger; setUrl(""); setTitle(""); setFormError(""); setLinkKind(kind) }
-  async function mutate(method: "POST" | "DELETE", send: (signal: AbortSignal) => Promise<unknown>) {
+  const [removal, setRemoval] = useState<{ id: string; error?: unknown } | null>(null)
+  const removalErrorId = React.useId()
+  useLayoutEffect(() => {
+    const button = document.activeElement
+    if (removal?.error && button?.getAttribute("aria-describedby") === removalErrorId) {
+      button.closest(".workspace-picker-row")?.scrollIntoView({ block: "start" })
+    }
+  }, [removal, removalErrorId])
+  async function mutate(send: (signal: AbortSignal) => Promise<unknown>, linkId?: string) {
     if (write.current) return
+    setRemoval(linkId ? { id: linkId } : null)
     const controller = new AbortController()
     write.current = controller; setBusy(true)
     try {
       await send(controller.signal)
       if (!mounted.current || controller.signal.aborted) return
+      if (linkId) resource.removed(linkId)
       await refresh()
       if (mounted.current && !controller.signal.aborted) {
         setLinkKind(null); setUrl(""); setTitle(""); setFormError("")
@@ -167,16 +208,30 @@ function WorkspaceContents({ id, pullRequests, onPullRequest, onSubagent, onSuba
     } catch (error) {
       if (mounted.current && !controller.signal.aborted) {
         if (definitiveReadDenial(error)) { fail(error); setLinkKind(null) }
-        else if (method === "POST") setFormError(error)
-        else fail(error)
+        else if (linkId) setRemoval({ id: linkId, error })
+        else setFormError(error)
       }
     } finally { if (write.current === controller) write.current = null; if (mounted.current) setBusy(false) }
   }
-  function removeControl(link: Link) {
-    return link.can_remove && link.id ? <Button type="button" className="workspace-remove" size="icon-sm" variant="ghost" aria-label={t("workspace.removeLink", { name: link.title })} title={t("workspace.removeLink", { name: link.title })} disabled={busy} onClick={() => void mutate("DELETE", signal => removeSessionLink({ path: { session_id: id, link_id: link.id! }, signal }))}><X size={14} /></Button> : null
+  function linkRow(link: Link, name: string, action: React.ReactNode) {
+    const linkId = link.id
+    const label = t("workspace.removeLink", { name })
+    const current = removal?.id === linkId
+    const failed = current && Boolean(removal.error)
+    return <React.Fragment key={link.url}>
+      <div className="workspace-picker-row">{action}
+        {link.can_remove && linkId && <Button ref={focusAfterRemoval} type="button" className="workspace-remove" size="icon-sm" variant="ghost"
+          aria-label={label} title={label} aria-disabled={busy} aria-busy={busy && current}
+          aria-describedby={failed ? removalErrorId : undefined}
+          onClick={busy ? undefined : () => void mutate(signal => removeSessionLink({ path: { session_id: id, link_id: linkId }, signal }), linkId)}>
+          <X size={14} />
+        </Button>}
+      </div>
+      {failed && <Notice error><span id={removalErrorId}>{localizedError(removal.error)}</span></Notice>}
+    </React.Fragment>
   }
   function heading(label: string, count: number, kind?: AttachmentKind) {
-    return <div className="workspace-picker-heading"><h3>{label}</h3><span>{formatNumber(count)}</span>{kind && <Button type="button" size="icon-sm" variant="ghost" aria-label={kind === "pull_request" ? t("workspace.attachPullRequest") : t("workspace.addOutputLink")} title={kind === "pull_request" ? t("workspace.attachPullRequest") : t("workspace.addOutputLink")} disabled={busy} onClick={event => add(kind, event.currentTarget)}><Plus size={16} /></Button>}</div>
+    return <div className="workspace-picker-heading"><h3>{label}</h3><span>{formatNumber(count)}</span>{kind && <Button type="button" size="icon-sm" variant="ghost" aria-label={kind === "pull_request" ? t("workspace.attachPullRequest") : t("workspace.addOutputLink")} title={kind === "pull_request" ? t("workspace.attachPullRequest") : t("workspace.addOutputLink")} aria-disabled={busy} onClick={busy ? undefined : event => add(kind, event.currentTarget)}><Plus size={16} /></Button>}</div>
   }
   const prs = data?.links.filter(link => link.kind === "pull_request") ?? []
   for (const summary of pullRequests) {
@@ -188,7 +243,9 @@ function WorkspaceContents({ id, pullRequests, onPullRequest, onSubagent, onSuba
     ...data.sources.map(file => ({ ...file, kind: "upload" as const })),
   ] : []
   return <div className="workspace-overview workspace-picker" ref={root} tabIndex={-1}>
-    {Boolean(error) && <div className="workspace-picker-error" role="alert"><p>{localizedError(error)}</p><Button type="button" variant="outline" size="sm" onClick={() => void refresh()}><RefreshCw size={14} />{t("workspace.retry")}</Button></div>}
+    {Boolean(error) && <Notice error returnFocus={root}>{localizedError(error)}
+      <RefreshButton variant="outline" size="sm" loading={loading} onClick={() => void refresh()}>{t("workspace.retry")}</RefreshButton>
+    </Notice>}
     {!data && !error && <p className="workspace-picker-empty" role="status">{t("workspace.loadingWorkspace")}</p>}
     {data && <>
       <section aria-label={t("workspace.pullRequests")}>{heading(t("workspace.pullRequests"), prs.length, "pull_request")}
@@ -198,7 +255,7 @@ function WorkspaceContents({ id, pullRequests, onPullRequest, onSubagent, onSuba
           const label = state === "merged" ? t("workspace.prMerged") : state === "closed" ? t("workspace.prClosed") : state === "draft" ? t("workspace.prDraft") : state === "open" ? t("workspace.prReady") : summary ? t("workspace.statusUnavailable") : link.origin === "mentioned" ? t("workspace.mentionedChat") : t("workspace.attachedSession")
           const Icon = state === "merged" ? GitMerge : state === "closed" ? GitPullRequestClosed : state === "draft" ? GitPullRequestDraft : GitPullRequest
           const name = summary?.title || link.title || link.url
-          return <div className="workspace-picker-row" key={link.url}><Button type="button" data-panel-opener={`pr:${link.url.toLowerCase()}`} className="workspace-resource-action" variant="ghost" title={name} onClick={() => onPullRequest(link.url, name)}><Icon size={18} className={`workspace-pr-${state}`} aria-hidden="true" /><span><strong>{name}</strong><small>{label}</small></span><ChevronRight size={15} aria-hidden="true" /></Button>{removeControl(link)}</div>
+          return linkRow(link, name, <Button type="button" data-panel-opener={`pr:${link.url.toLowerCase()}`} className="workspace-resource-action" variant="ghost" title={name} onClick={() => onPullRequest(link.url, name)}><Icon size={18} className={`workspace-pr-${state}`} aria-hidden="true" /><span><strong>{name}</strong><small>{label}</small></span><ChevronRight size={15} aria-hidden="true" /></Button>)
         })}
         {!prs.length && <p className="workspace-picker-empty">{t("workspace.noPullRequests")}</p>}
       </section>
@@ -214,13 +271,13 @@ function WorkspaceContents({ id, pullRequests, onPullRequest, onSubagent, onSuba
         {outputs.map(output => <div className="workspace-picker-row" key={`${output.kind}:${output.id}`}><Button type="button" data-panel-opener={`output:${id}:${output.kind}:${output.id ?? output.url}`} className="workspace-resource-action" variant="ghost" title={output.name} onClick={() => onOutput(output)}>
           {output.media_type?.startsWith("image/") ? <Image size={18} aria-hidden="true" /> : <File size={18} aria-hidden="true" />}<span><strong>{output.name}</strong><small>{output.kind === "artifact" ? `${fileSize(output.size)} · ${t("workspace.savedFile")}` : `${output.size === undefined ? "" : `${fileSize(output.size)} · `}${t("workspace.uploadedFile")}`}</small></span><ChevronRight size={15} aria-hidden="true" />
         </Button></div>)}
-        {outputLinks.map(link => <div className="workspace-picker-row" key={link.url}><Button type="button" data-panel-opener={`output:${id}:link:${link.id ?? link.url}`} className="workspace-resource-action" variant="ghost" title={link.title || link.url} onClick={() => onOutput({ kind: "link", id: link.id ?? undefined, name: link.title || link.url, url: link.url })}>
+        {outputLinks.map(link => linkRow(link, link.title || link.url, <Button type="button" data-panel-opener={`output:${id}:link:${link.id ?? link.url}`} className="workspace-resource-action" variant="ghost" title={link.title || link.url} onClick={() => onOutput({ kind: "link", id: link.id ?? undefined, name: link.title || link.url, url: link.url })}>
           <Globe size={18} aria-hidden="true" /><span><strong>{link.title || link.url}</strong><small>{t("workspace.attachedOutputLink")}</small></span><ChevronRight size={15} aria-hidden="true" />
-        </Button>{removeControl(link)}</div>)}
+        </Button>))}
         {!outputs.length && !outputLinks.length && <p className="workspace-picker-empty">{t("workspace.workspaceOutputsEmpty")}</p>}
       </section>
     </>}
-    <Dialog open={linkKind !== null} onOpenChange={open => { if (!open && !busy) setLinkKind(null) }}><DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="workspace-link-dialog" onEscapeKeyDown={event => event.stopPropagation()} onCloseAutoFocus={event => {
+    <Dialog open={linkKind !== null} onOpenChange={open => { if (!open) closeLink() }}><DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="workspace-link-dialog" onCloseAutoFocus={event => {
       event.preventDefault()
       if (opener.current?.isConnected) opener.current.focus({ preventScroll: true })
       else root.current?.focus({ preventScroll: true })
@@ -229,15 +286,20 @@ function WorkspaceContents({ id, pullRequests, onPullRequest, onSubagent, onSuba
         event.preventDefault()
         if (write.current || !linkKind) return
         setFormError("")
-        try { const validated = attachmentUrl(url, linkKind); void mutate("POST", signal => attachSessionLink({ path: { session_id: id }, body: { kind: linkKind, url: validated, title: title.trim() }, signal })) }
+        try { const validated = attachmentUrl(url, linkKind); void mutate(signal => attachSessionLink({ path: { session_id: id }, body: { kind: linkKind, url: validated, title: title.trim() }, signal })) }
         catch (error) { setFormError(error) }
       }}>
-        <label>URL<Input required type="url" maxLength={2048} disabled={busy} value={url} onChange={event => setUrl(event.target.value)} placeholder={linkKind === "pull_request" ? "https://github.com/owner/repo/pull/123" : "https://…"} /></label>
-        <label>{t("workspace.optionalLabel")}<Input value={title} disabled={busy} maxLength={200} onChange={event => setTitle(event.target.value)} /></label>
-        {Boolean(formError) && <p className="workspace-picker-error" role="alert">{localizedError(formError)}</p>}
+        <TextField ref={urlField} label="URL" required type="url" maxLength={2048} readOnly={busy} value={url}
+          error={urlError && localizedError(urlError)}
+          onInvalid={event => { event.preventDefault(); setFormError(new InterfaceError("workspace.urlComplete")) }}
+          onChange={event => { setUrl(event.target.value); setFormError(null) }}
+          placeholder={linkKind === "pull_request" ? "https://github.com/owner/repo/pull/123" : "https://…"} />
+        <TextField label={t("workspace.optionalLabel")} value={title} readOnly={busy} maxLength={200}
+          onChange={event => { setTitle(event.target.value); if (!urlError) setFormError(null) }} />
+        {Boolean(formError) && !urlError && <Notice error>{localizedError(formError)}</Notice>}
         <ActionGroup align="end">
-          <Button type="button" variant="outline" disabled={busy} onClick={() => setLinkKind(null)}>{t("workspace.cancel")}</Button>
-          <Button type="submit" disabled={busy || !url.trim()}>{busy ? t("workspace.adding") : t("workspace.addLink")}</Button>
+          <Button type="button" variant="outline" disabled={busy} onClick={closeLink}>{t("workspace.cancel")}</Button>
+          <Button type="submit" disabled={!url.trim()} aria-disabled={busy} aria-busy={busy}>{busy ? t("workspace.adding") : t("workspace.addLink")}</Button>
         </ActionGroup>
       </form>
     </DialogContent></Dialog>
@@ -295,11 +357,12 @@ export function SubagentBody({ detail, loading, onChange, onOpenFile, onOpenStep
         </>
         : <span className="muted">{t("graphRun.stepNotRecorded")}</span>}
     </div>
-    {paging ? <PagedText ref={text} label={t("workspace.subagentResponse")} part={paging.part} parts={paging.parts}
-      loading={loading} pendingLabel={t("workspace.loadingResponse")}
-      onChange={part => onChange({ part, revision: paging.revision, step_offset: offset })}>{detail.output}</PagedText>
-      : detail.output ? <DocumentMarkdown text={detail.output} scope={{ sessionId: detail.session_id, onOpenFile }} />
-        : <p className="workspace-picker-empty">{t("workspace.noSavedResponse")}</p>}
+    {detail.output ? <Card className="grid gap-3 p-3">
+      {paging ? <PagedText ref={text} label={t("workspace.subagentResponse")} part={paging.part} parts={paging.parts}
+        loading={loading} pendingLabel={t("workspace.loadingResponse")}
+        onChange={part => onChange({ part, revision: paging.revision, step_offset: offset })}>{detail.output}</PagedText>
+        : <DocumentMarkdown text={detail.output} scope={{ sessionId: detail.session_id, onOpenFile }} />}
+    </Card> : <p className="workspace-picker-empty">{t("workspace.noSavedResponse")}</p>}
     <details open onKeyDown={closeDetailsOnEscape}>
       <summary>{t("workspace.recordedSteps", { number: formatNumber(total) })}</summary>
       {total > limit && <PageControls previous={page.previous} next={page.next} loading={loading}
@@ -336,7 +399,7 @@ function SubagentContent({ sessionId, agent, active, onOpenFile, onOpenStep }: {
   const [detail, setDetail] = useState<SubagentDetail | null>(null)
   const [error, setError] = useState<unknown>(null)
   const [loading, setLoading] = useState(false), [changed, setChanged] = useState(false)
-  const refresh = useRef<HTMLButtonElement>(null), retry = useRef<HTMLButtonElement>(null)
+  const refresh = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLElement>(null)
   const canInspect = agent.can_inspect !== false
   useLayoutEffect(() => {
@@ -346,9 +409,9 @@ function SubagentContent({ sessionId, agent, active, onOpenFile, onOpenStep }: {
       return
     }
     let working = false
-    setLoading(true)
     setError(null)
     return pollVisible(async signal => {
+      setLoading(true)
       const { data } = await getSubagent({ path: { session_id: sessionId, run_id: agent.id }, query, signal })
       if (signal.aborted) return
       if (!matchesPage(data, sessionId, agent.id, query)) throw new ApiError("", 0, "response")
@@ -357,10 +420,10 @@ function SubagentContent({ sessionId, agent, active, onOpenFile, onOpenStep }: {
       setLoading(false)
       setChanged(false)
     }, () => working ? 4000 : 30_000, reason => {
+      if (panel.current?.contains(document.activeElement)) refresh.current?.focus()
       setDetail(null)
       if (reason instanceof ApiError && ((reason.status === 409 && query.revision) ||
           (reason.status === 422 && query.step_offset))) {
-        if (panel.current?.contains(document.activeElement)) refresh.current?.focus()
         setChanged(true)
         setQuery({})
       } else {
@@ -371,23 +434,16 @@ function SubagentContent({ sessionId, agent, active, onOpenFile, onOpenStep }: {
       return false
     })
   }, [active, canInspect, sessionId, agent.id, query])
-  useLayoutEffect(() => {
-    if (error && active) retry.current?.focus()
-  }, [active, error])
   function reload() {
-    if (loading || !active) return
-    if (document.activeElement === retry.current) refresh.current?.focus()
     setQuery(definitiveReadDenial(error) || (error instanceof ApiError && error.kind === "response") ? {} : { ...query })
   }
   return <section className="workspace-subagent-panel" ref={panel} aria-label={t("workspace.namedDetails", { name: agent.name })}>
     <header><AgentAvatar avatar={agent.avatar} /><div><h2>{detail?.name || agent.name}</h2><p aria-live="polite">{statusText(detail?.status ?? agent.status)}</p></div>
-      {canInspect && <Button ref={refresh} type="button" size="icon-sm" variant="ghost" aria-label={t("workspace.refreshSubagent")}
-        title={t("workspace.refreshSubagent")} aria-disabled={!active || loading} onClick={reload}><RefreshCw size={16} /></Button>}</header>
+      {canInspect && <RefreshButton ref={refresh} size={error ? "sm" : "icon-sm"} disabled={!active} loading={loading}
+        aria-label={error ? undefined : t("workspace.refreshSubagent")} title={error ? undefined : t("workspace.refreshSubagent")}
+        onClick={reload}>{Boolean(error) && t("workspace.retry")}</RefreshButton>}</header>
     {!canInspect ? <p className="workspace-picker-empty">{t("workspace.subagentPrivate")}</p>
-      : error ? <div className="workspace-picker-error" role="alert">
-        <p>{error instanceof ApiError ? localizedError(error) : t("common.errorResponse")}</p>
-        <Button ref={retry} type="button" variant="outline" size="sm" onClick={reload}>{t("workspace.retry")}</Button>
-      </div>
+      : error ? <Notice error>{error instanceof ApiError ? localizedError(error) : t("common.errorResponse")}</Notice>
         : !detail ? <p className="workspace-picker-empty" role="status">{!active ? t("workspace.detailsWhenSelected")
           : changed ? t("workspace.subagentChanged") : t("workspace.loadingSubagent")}</p>
           : <SubagentBody detail={detail} loading={loading} onChange={setQuery} onOpenFile={onOpenFile} onOpenStep={onOpenStep} />}

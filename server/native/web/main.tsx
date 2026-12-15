@@ -3,8 +3,9 @@ import React, { useCallback, useEffect, useId, useLayoutEffect, useReducer, useR
 import { createRoot } from "react-dom/client"
 import { Download, Eye, EyeOff, Check, Circle, ExternalLink, Info, LockKeyhole, Menu, MessageCircleQuestion, MessageSquare, PanelRight, Plus, Search, Users, X } from "lucide-react"
 import { Button, ActionGroup, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Field, Input, Textarea, TextField, useFocusVisibility } from "@/components/ui"
+import { Card } from "@/components/ui/card"
 import { AppFooter } from "./app-footer"
-import { notifyRunState } from "./browser-notifications"
+import { useRunNotifications, type RunObserver } from "./use-run-notifications"
 import { SkillComposer } from "./skill-composer"
 import { Composer, ComposerSubmit } from "./composer"
 import { ConversationReadState, definitiveReadDenial } from "./conversation-read-state"
@@ -17,18 +18,21 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import "@/theme.css"
 import "./style.css"
 import "./product-shell.css"
+import "./product-list.css"
 import "./turn-failure.css"
 import "./question-choices.css"
 import "./model-selection.css"
 import "./process-launch.css"
 import { ApiError, csrfToken, resetAuthority, setAuthority, SendFailure } from "./api"
 import { getMe, listPullRequestStatuses, startOidcSignIn, listSessionFolders, markSessionRead, type Me, type NewMessage, type PullRequestStatus } from "./generated/api"
-import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, getSessionActivity, getSessionPlan, listSessionMessages, listSessions, loginWithPassword, logout, retrySlackDelivery, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type PendingRequests as Pending, type PlanStep, type SessionDetail, type TerminalDeliveryResult } from "./generated/api"
+import { cancelQueuedTurn, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, getSessionActivity, getSessionPlan, listSessionMessages, loginWithPassword, logout, retrySlackDelivery, searchSessions, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type PendingRequests as Pending, type PlanStep, type SessionDetail, type SessionSearchPage, type TerminalDeliveryResult } from "./generated/api"
+import { ProductListPages, ProductListSearch, RefreshButton, useRemoteListSearch } from "./product-list"
 import { LaunchBlockerNotice, ProcessLaunchControl, useLaunchBlocker, useLaunchParameters, type LaunchFocusTarget } from "./process-launch"
 import { canSubmitConversationInput, launchBlockerError, messageLaunchFields } from "./process-launch-state"
 import { useTaskConnections } from "./task-connections"
 import { listHistorySessions, searchHistory, type HistorySessionList, type SourcedHistorySession } from "./generated/api"
 import { mergeHistorySources, type HistorySourceStates } from "./history-notice"
+import { useMessageHighlight } from "./message-highlight"
 import { downloadDebugTrace } from "./debug-trace"
 import { deferredView } from "./deferred-view"
 import { failedTurnsByRoot, newestFailedTurn, SaveWarningNotice, TurnFailure } from "./turn-failure"
@@ -75,8 +79,9 @@ import { previewFileLink, type OpenFile } from "./file-links"
 import { appendReceipt, firstMessage, reconcileHistory, trailingCorrection, waitsBehindActive, type Session, type Turn, type Message, type NewConversation } from "./conversation-state"
 import { clearConversationDraft, clearConversationDrafts, conversationDraftKey, submitConversationMessage, useConversationDraft } from "./conversation-draft"
 import { classifyActionFailure, type FailureReason } from "./work-status-model"
+import { ReasonCard } from "./work-status"
 import { ProductCredentialRequest } from "./product-credentials"
-import { QuestionChoices, pendingQuestionVisibility } from "./question-choices"
+import { QuestionChoices, pendingQuestionVisibility, questionActions } from "./question-choices"
 import { BrowserLoginCard, type BrowserLoginMetadata, type LoginOutcome } from "./browser-login"
 import { useI18n, t as translate, formatDate, formatNumber, InterfaceError, localizedError } from "./i18n"
 import { LanguageProvider, LanguageSelector, useAccountLocale } from "./language-selector"
@@ -85,8 +90,8 @@ import { UtilityAction } from "./utility-action"
 import { reconcileAccountPreferences } from "./general-preferences"
 import { en as chatEn } from "./locales/chat"
 
-type UiIssueKey = 'chat.sessionReferenceChanged' | 'chat.continuationInvalid' | 'chat.continuationRefresh' | 'chat.invalidSignInDestination' | 'chat.accessChanged' | 'chat.historyChanged' | 'chat.submissionBusy' | 'chat.goalUploadPending' | 'chat.goalConnectionError' | 'chat.goalRefreshFailed' | 'chat.goalChangedRefreshFailed' | 'chat.goalAccessChanged' | 'chat.noGoal' | 'chat.messageRefreshFailed' | 'chat.responseRefreshFailed' | 'chat.goalListRefreshFailed'
-type QueueIssueKey = "chat.sendNowGone" | "chat.sendNowStarted" | "chat.sendNowOwnRun"
+type UiIssueKey = 'chat.sessionReferenceChanged' | 'chat.continuationInvalid' | 'chat.continuationRefresh' | 'chat.invalidSignInDestination' | 'chat.accessChanged' | 'chat.historyChanged' | 'chat.submissionBusy' | 'chat.goalUploadPending' | 'chat.goalConnectionError' | 'chat.goalRefreshFailed' | 'chat.goalChangedRefreshFailed' | 'chat.goalAccessChanged' | 'chat.noGoal' | 'chat.messageRefreshFailed' | 'chat.goalListRefreshFailed'
+type QueueIssueKey = "chat.sendNowGone" | "chat.sendNowStarted" | "chat.sendNowOwnRun" | "chat.queuedEditConflict"
 class UiIssue extends Error {
   constructor(readonly key: UiIssueKey | QueueIssueKey, readonly reason?: unknown) { super(chatEn[key]) }
   localizedMessage(): string {
@@ -96,7 +101,8 @@ class UiIssue extends Error {
 function queueIssue(reason: unknown) {
   if (reason instanceof ApiError) {
     if (reason.status === 404 && reason.details === "Message not found.") return new UiIssue("chat.sendNowGone")
-    if (reason.status === 409 && reason.details === "This message has already started.") return new UiIssue("chat.sendNowStarted")
+    if (reason.status === 409 && reason.details === "The message changed. Review it before saving again.") return new UiIssue("chat.queuedEditConflict")
+    if (reason.status === 409 && (reason.details === "This message has already started." || reason.details === "The message was already admitted. Send a correction instead.")) return new UiIssue("chat.sendNowStarted")
     if (reason.status === 409 && reason.details === "This message needs its own run. It will start after the active task.") return new UiIssue("chat.sendNowOwnRun")
   }
   return reason
@@ -130,7 +136,7 @@ function currentRoute() {
   return currentRouteHash().route
 }
 function decodeRoute(value: string) { try { return decodeURIComponent(value) } catch { return value } }
-const searchSessions: PaletteSearchAdapter = async (query, { signal, limit, cursor }) => {
+const searchPaletteSessions: PaletteSearchAdapter = async (query, { signal, limit, cursor }) => {
   const { data } = query
     ? await searchHistory({ query: { source: "all", limit, q: query, cursor: cursor ?? undefined }, signal })
     : await listHistorySessions({ query: { source: "all", limit, cursor: cursor ?? undefined }, signal })
@@ -188,30 +194,6 @@ function App() {
   const [folders, setFolders] = useState<SessionFolder[]>([])
   const refreshVersion = useRef(0)
   const [sessions, setSessions] = useState<Session[]>([])
-  const previousStatuses = useRef<Map<string, string>>(new Map())
-  useEffect(() => {
-    const prev = previousStatuses.current
-    if (prev.size > 0) {
-      for (const row of sessions) {
-        const before = prev.get(row.id)
-        if (!before || before === row.status) continue
-        if (before === "running" && (row.status === "waiting" || row.status === "idle" || row.status === "failed")) {
-          const titleKey = row.status === "waiting"
-            ? "notifications.waitingTitle"
-            : row.status === "failed" ? "notifications.failedTitle" : "notifications.completedTitle"
-          notifyRunState({
-            title: t(titleKey),
-            body: row.title || row.id,
-            sessionId: row.id,
-            tag: `taskonaut-run-${row.id}-${row.status}`,
-          })
-        }
-      }
-    }
-    const next = new Map<string, string>()
-    for (const row of sessions) next.set(row.id, row.status)
-    previousStatuses.current = next
-  }, [sessions])
   const sessionsNow = useRef(sessions)
   sessionsNow.current = sessions
   const [sessionPageCount, setSessionPageCount] = useState(1)
@@ -274,6 +256,7 @@ function App() {
     return sessionUpdates.apply(sessionIsReadOnly(row) || !latest ? row : { ...row, pinned: latest.pinned, folder: latest.folder })
   }
   const routeScope = `${scopeKey}:${routeRevision}`, routeKey = `${routeScope}:${navigation.visit}:${selected}`
+  const { notifications, hiddenRun } = useRunNotifications(routeScope)
   const originalId = historical ? decodeRoute(selected.slice(4)) : ""
   const acceptedStart = (initialConversation?.scope === scopeKey && initialConversation.value.session.id === selected)
     || currentSession?.id === selected
@@ -303,13 +286,16 @@ function App() {
       } else setNativeRoute({ key, ready: true, view: value })
     }).catch(reason => {
       if (!controller.signal.aborted && currentRoute() === selected) {
-        if (definitiveReadDenial(reason)) clearConversationDraft(conversationDraftKey(me.user.id, selected))
+        if (definitiveReadDenial(reason)) {
+          notifications.forget(selected)
+          clearConversationDraft(conversationDraftKey(me.user.id, selected))
+        }
         setCurrentSession(null); setInitialConversation(null); setContinued(null)
         setNativeRoute({ key, error: reason })
       }
     })
     return () => controller.abort()
-  }, [me?.product_mode, selected, settingsOpen, historical, routeKey, routeScope, selectRoute])
+  }, [me?.product_mode, selected, settingsOpen, historical, routeKey, routeScope, selectRoute, notifications])
   function openHistorySession(reference: SessionReference) {
     if (reference.source !== "native") { openSessionReference(reference); return }
     if (!historical || currentRoute() !== selected) return
@@ -321,6 +307,7 @@ function App() {
   // Shared inventory refreshes own their errors here and resolve after handling
   // them. Consumers must not recast an inventory failure as a send/history error.
   const refresh = useCallback(async (signal?: AbortSignal) => {
+    if (document.hidden) return
     const version = ++refreshVersion.current
     const updateCheckpoint = sessionUpdates.checkpoint()
     // Background polling keeps the existing list and pagination control quiet.
@@ -335,7 +322,9 @@ function App() {
         const { data: next }: { data: HistorySessionList } = await listHistorySessions({ query: {
           source: "all", scope: "all", limit: 20, archived: listView === "archived", deleted: listView === "deleted", cursor: cursor ?? undefined,
         }, signal })
-        if (signal?.aborted || version !== refreshVersion.current || listViewRef.current !== listView) return null
+        // Action refreshes have no poll signal. A late page must not replace
+        // the turn IDs being checked by the hidden tab.
+        if (document.hidden || signal?.aborted || version !== refreshVersion.current || listViewRef.current !== listView) return null
         // Earlier pages are read again and may now include a new conversation.
         if (page > 0 && page === sessionPageCount - 1) requestedPageStart = rows.size
         for (const row of next.sessions.map(item => historyRow(item))) {
@@ -365,6 +354,7 @@ function App() {
         inventory().then(result => {
           if (result && current()) {
             sessionUpdates.acceptRead(updateCheckpoint, result.rows)
+            result.rows.forEach(row => notifications.observe(row))
             setSessions(result.rows)
             setHistoryError("")
             setInventoryState({ loading: false, loaded: true, hasMore: result.hasMore, notice: result.notice, pageKeys: result.pageKeys, partial: result.partial, sources: result.sources })
@@ -372,7 +362,7 @@ function App() {
         }).catch(reason => {
           if (current()) {
             setHistoryError(reason)
-            if (definitiveReadDenial(reason)) setSessions([])
+            if (definitiveReadDenial(reason)) { notifications.clear(); setSessions([]) }
           }
           throw reason
         }),
@@ -389,14 +379,14 @@ function App() {
         historyRead.status === "rejected" && definitiveReadDenial(previous) ? previous : "")
     } catch (reason) {
       if (signal?.aborted || version !== refreshVersion.current) return
-      if (definitiveReadDenial(reason)) setSessions([])
+      if (definitiveReadDenial(reason)) { notifications.clear(); setSessions([]) }
       // Every caller shares this catalog. A successful send, rename or new
       // conversation must not inherit its refresh failure as an action error.
       setRefreshError(reason)
     } finally {
       if (version === refreshVersion.current) setInventoryState(previous => ({ ...previous, loading: false }))
     }
-  }, [listView, sessionPageCount, sessionUpdates])
+  }, [listView, sessionPageCount, sessionUpdates, notifications])
 
   useEffect(() => {
     getMe().then(({ data: value }) => { setAuthority(value); setMe(value) }).catch(() => {}).finally(() => setReady(true))
@@ -486,9 +476,11 @@ function App() {
   }, [newSession, userId])
   useEffect(() => {
     if (!me) return
-    const stop = pollVisible(refresh, () => sessionsNow.current.some(row => activeSession(row.status)) ? 4000 : 15000, reason => setRefreshError(reason))
+    const stop = pollVisible(signal => document.hidden ? notifications.poll(signal) : refresh(signal),
+      () => document.hidden || sessionsNow.current.some(row => activeSession(row.status)) ? 4000 : 15000,
+      reason => setRefreshError(reason), { whileHidden: notifications.whileHidden })
     return () => { stop(); ++refreshVersion.current }
-  }, [me, refresh])
+  }, [me, refresh, notifications, hiddenRun])
 
   const prSessionIds = [...new Set([...sessions.filter(row => !row.deleted && !sessionIsReadOnly(row)).map(row => row.id), ...(nativeSelected ? [nativeSelected] : [])])].sort().join(",")
   const connectionVersion = String(routeRevision)
@@ -560,11 +552,20 @@ function App() {
           originalSessionId={originalId || undefined} authorityKey={routeScope} targetMessageId={targetMessageId}
           resolved={nativeRoute?.key === routeKey ? nativeRoute.view : undefined}
           initial={initialConversation?.scope === scopeKey && initialConversation.value.session.id === nativeSelected ? initialConversation.value : undefined}
-          onSession={session => { setCurrentSession(session); setInitialConversation(previous => previous?.value.session.id === (session?.id ?? nativeSelected) ? null : previous) }} />
+          notifications={notifications} onSession={session => {
+            setCurrentSession(session)
+            setInitialConversation(previous => previous?.value.session.id === (session?.id ?? nativeSelected) ? null : previous)
+          }} />
         : selected
-         ? <ConversationReadState error={routeError} onRetry={() => setRouteRevision(value => value + 1)} />
+         ? <ConversationReadState key={`${scopeKey}:${navigation.visit}:${selected}`} error={routeError} onRetry={() => setRouteRevision(value => value + 1)} />
         : <Home key={`${scopeKey}:${newChatIndex}`} userId={me.user.id} authScope={`${me.user.id}:${me.user.role}`} initiallyPrivate={startPrivate} preferences={me.preferences} admin={me.user.role === "admin"} individual={me.user.individual !== false} connectionVersion={connectionVersion} attachments={homeAttachments} onRegisterAttachmentError={registerHomeAttachmentError} onCreated={refresh} workspaceError={refreshError} onRetryWorkspace={() => void refresh()}
-          onStarted={value => { setInitialConversation({ scope: scopeKey, value }); selectRoute(value.session.id); location.hash = value.session.id }} />}
+          onStarted={value => {
+            notifications.admit(value.session.id, value.turn)
+            notifications.observe(value.session)
+            setInitialConversation({ scope: scopeKey, value })
+            selectRoute(value.session.id)
+            location.hash = value.session.id
+          }} />}
     </main>
     {!mobileNav && <SessionActionFeedback />}
     <AppFooter />
@@ -608,7 +609,7 @@ function AppCommandPalette({ current, historicalId, onOpenSession, ...props }: {
   const session: PaletteCurrentSession | undefined = current ? {
     ...actions.optimisticSession(current), source: "native", capabilities: { read: true, rename: current.can_manage ?? current.owner_id === actions.userId, pin: true, move: true },
   } : historicalId ? { id: historicalId, title: t('nav.savedSession'), source: "legacy", read_only: true } : undefined
-  return <CommandPalette {...props} scopeLabel={t('nav.accessibleSessions')} currentSession={session} busy={actions.busy} search={searchSessions}
+  return <CommandPalette {...props} scopeLabel={t('nav.accessibleSessions')} currentSession={session} busy={actions.busy} search={searchPaletteSessions}
     destinations={visibleSettingsSections(props.role, props.productMode, props.individual).map(section => ({ page: section.id, label: t(section.labelKey) }))} onOpenSession={onOpenSession}
     onNewFolder={() => actions.openEditor({ action: "folder-create" })}
     onCopySessionLink={async row => { await navigator.clipboard.writeText(`${location.origin}/#${sessionReferenceHash(row)}`) }}
@@ -735,7 +736,7 @@ function TerminalDeliveryReply({ delivery }: { delivery: TerminalDeliveryResult 
 
 type RelatedTab = Extract<WorkspaceTab, { kind: "subagent" | "side-chat" }>
 
-function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest, pullRequests, onPRUpdated, sideMode = false, visible = true, onTitle, onSession, onOpenFile, onOpenAction, onOpenRelatedTab, onShowParent, initial, resolved, originalSessionId, authorityKey, targetMessageId }: { id: string; me: Me; connectionVersion: string; refreshList: () => Promise<void>; workspaceRequest: WorkspaceRequest | null; pullRequests: PullRequestStatus[]; onPRUpdated: () => void; sideMode?: boolean; visible?: boolean; onTitle?: (title: string) => void; onSession?: (session: Session | null) => void; onOpenFile?: OpenFile; onOpenAction?: (action: ActionSelection) => void; onOpenRelatedTab?: (tab: RelatedTab) => void; onShowParent?: ShowParent; initial?: NewConversation; resolved?: View; originalSessionId?: string; authorityKey?: string; targetMessageId?: string }) {
+function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest, pullRequests, onPRUpdated, sideMode = false, visible = true, onTitle, onSession, notifications, onOpenFile, onOpenAction, onOpenRelatedTab, onShowParent, initial, resolved, originalSessionId, authorityKey, targetMessageId }: { id: string; me: Me; connectionVersion: string; refreshList: () => Promise<void>; workspaceRequest: WorkspaceRequest | null; pullRequests: PullRequestStatus[]; onPRUpdated: () => void; sideMode?: boolean; visible?: boolean; onTitle?: (title: string) => void; onSession?: (session: Session | null) => void; notifications: RunObserver; onOpenFile?: OpenFile; onOpenAction?: (action: ActionSelection) => void; onOpenRelatedTab?: (tab: RelatedTab) => void; onShowParent?: ShowParent; initial?: NewConversation; resolved?: View; originalSessionId?: string; authorityKey?: string; targetMessageId?: string }) {
   const { t } = useI18n()
   const authorName = (name?: string | null) => name === "Shared password sign-in"
     ? t('chat.sharedPasswordUser')
@@ -745,6 +746,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   const [historyState, setHistoryState] = useState<{ complete: boolean; loading: boolean; error: unknown }>(() => ({
     complete: Boolean(initial || resolved?.messages && resolved.messages.length < 200), loading: false, error: "",
   }))
+  const [retryingHistory, setRetryingHistory] = useState(false)
   const [plan, setPlan] = useState<PlanStep[]>([])
   const [planRead, setPlanRead] = useState<AuxiliaryReadState>(initialAuxiliaryReadState)
   const [activityRead, setActivityRead] = useState<ActivityRead>(initialAuxiliaryReadState)
@@ -758,7 +760,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   const sensitiveVersion = useRef(0)
   const draftKey = conversationDraftKey(me.user.id, id)
   const { text: draft, setText: setDraft, goalMode, setGoalMode, sending, unconfirmed } = useConversationDraft(draftKey)
-  const [answeredRequest, setAnsweredRequest] = useState<string | null>(null)
+  const [answer, setAnswer] = useState<{ turnId: string; state: AnswerState } | null>(null)
   const [swarmSpace, setSwarmSpace] = useState<boolean | null>(null)
   const [goalEditorOpen, setGoalEditorOpen] = useState(false)
   const goalDialogOpener = useRef<HTMLElement | null>(null)
@@ -772,9 +774,10 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   const graphScope = `${me.user.id}:${me.user.role}:${csrfToken()}:${connectionVersion}:${sensitiveVersion.current}`
   const stepLink = useLinkedGraphStep()
   const graph = useAgentGraphSelection(graphScope, id, Boolean(view))
+  const consumeGraphOnShow = useRef(false)
   const parameters = useLaunchParameters(graph, `${graphScope}:${id}`)
   const pinUnavailable = graph.processState === "unavailable-pin"
-  const taskConnections = useTaskConnections(graphScope, pinUnavailable ? null : graph.reference, view?.session.visibility === "private" ? "private" : "shared", id)
+  const taskConnections = useTaskConnections(graphScope, graph.connectionGraph, view?.session.visibility === "private" ? "private" : "shared", id)
   const mode = me.preferences?.delivery_mode ?? "when_idle"
   const [error, setError] = useState<unknown>(null)
   const [loadError, setLoadError] = useState<unknown>(null)
@@ -833,7 +836,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   const followingWork = useRef(!targetMessageId)
   const pinnedTop = useRef<number | null>(null)
   const targetHandled = useRef("")
-  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null)
+  const [highlightedMessageId, setHighlightedMessageId] = useMessageHighlight()
   const [targetStatus, setTargetStatus] = useState<"jumped" | "missing" | null>(null)
   const active = view?.turns.find(turn => turn.id === view.session.active_turn)
   const queued = messages.filter(message => (message.is_self ?? message.author_id === me.user.id) && view?.turns.some(turn =>
@@ -878,12 +881,14 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     liveNow.current = emptyLiveTranscript()
     setLiveText(liveNow.current); setView(null); setMessages([]); setPlan([])
     setPlanRead(initialAuxiliaryReadState); setActivityRead(initialAuxiliaryReadState)
-    setAnsweredRequest(null); setEditing(null); setEditText(""); pictures.clear(); setSendingNow(null); setWorkspaceOpen(false)
+    setAnswer(null); setEditing(null); setEditText(""); pictures.clear(); setSendingNow(null); setWorkspaceOpen(false)
     setError(""); setLoadError(message); setBusy(false)
     dispatchPanel({ type: "reset" })
     openedBrowserLogin.current = ""
     panelReturnFocus.current = null
     panelOverlayOpener.current = null
+    consumeGraphOnShow.current = false
+    notifications.forget(id)
     sessionCallback.current?.(null)
   }
   const clearSensitiveNow = useRef(clearSensitive)
@@ -893,16 +898,20 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     historyRequest.current?.controller.abort()
   }, [])
   useEffect(() => {
-    const pause = () => {
+    const visibility = () => {
       if (!visible || document.hidden) {
         historyRequest.current?.controller.abort(); historyRequest.current = null
         setHistoryState(previous => ({ ...previous, loading: false }))
+      } else if (consumeGraphOnShow.current) {
+        consumeGraphOnShow.current = false
+        graph.consumeDraft()
+        graph.catalog.refresh()
       }
     }
-    pause()
-    document.addEventListener("visibilitychange", pause)
-    return () => document.removeEventListener("visibilitychange", pause)
-  }, [visible])
+    visibility()
+    document.addEventListener("visibilitychange", visibility)
+    return () => document.removeEventListener("visibilitychange", visibility)
+  }, [visible, graph.catalog.refresh])
   const readHistory = useCallback((next: View) => {
     const existing = historyRequest.current
     // Session polls do not restart the same transcript's pagination. Its owner
@@ -924,7 +933,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
         if (!current()) return
         let pageSize = cached ? 0 : history.length
         setMessages(previous => reconcileHistory(previous, history, pageSize < 200))
-        setHistoryState({ complete: pageSize < 200, loading: true, error: "" })
+        setHistoryState(previous => ({ ...previous, complete: pageSize < 200, loading: true }))
         while (pageSize === 200 && current()) {
           const after = history.at(-1)!.id
           const { data: page } = await listSessionMessages({ path: { session_id: id }, query: { after }, signal })
@@ -932,7 +941,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
           if (page.some(message => message.id <= after)) throw new UiIssue('chat.historyChanged')
           history.push(...page); pageSize = page.length
           setMessages(previous => reconcileHistory(previous, pageSize < 200 ? history : page, pageSize < 200))
-          setHistoryState({ complete: pageSize < 200, loading: true, error: "" })
+          setHistoryState(previous => ({ ...previous, complete: pageSize < 200, loading: true }))
         }
         if (!current()) return
         if (next.transcript_version) completeHistory.current = { version: next.transcript_version, messages: history }
@@ -963,7 +972,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     })()
   }, [id])
   const load = useCallback(async (signal?: AbortSignal, share = false) => {
-    if (signal?.aborted) return
+    if (document.hidden || signal?.aborted) return
     // Polling and reconnects share a read instead of superseding each other.
     // Explicit action refreshes always start a fresh read.
     const flight = loadFlight.current
@@ -977,10 +986,11 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       const cached = resolvedOnce.current
       resolvedOnce.current = undefined
       const next: View = cached ?? (await getSession({ path: { session_id: id }, query: { include_activity: false, include_messages: true }, signal })).data
-      if (!current()) return
+      if (document.hidden || !current()) return
       if (!cached) sessionUpdates.acceptRead(updateCheckpoint, [next.session], true)
       viewNow.current = next
       setView(next)
+      notifications.observe(next.session, next.turns)
       sessionCallback.current?.(next.session)
       readHistory(next)
       setLoadError("")
@@ -995,7 +1005,27 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     loadFlight.current = { version, signal, promise: request }
     try { await request }
     finally { if (loadFlight.current?.version === version) loadFlight.current = null }
-  }, [id, me.user.id, sideMode, sessionUpdates, readHistory])
+  }, [id, me.user.id, sideMode, sessionUpdates, readHistory, notifications])
+  const historyRetry = useRef<HTMLButtonElement>(null)
+  const failedCheckRefresh = useRef<HTMLButtonElement | null>(null)
+  useLayoutEffect(() => {
+    const trigger = failedCheckRefresh.current
+    failedCheckRefresh.current = null
+    if (!historyState.error || !trigger || trigger !== document.activeElement) return
+    historyRetry.current?.focus()
+    historyRetry.current?.closest('[role="alert"]')?.scrollIntoView({ block: "nearest" })
+  }, [historyState.error])
+  async function refreshHistory(afterCheck?: HTMLButtonElement) {
+    const version = sensitiveVersion.current, auth = csrfToken()
+    setRetryingHistory(true)
+    try { await load(undefined, !afterCheck) }
+    catch (reason) {
+      if (version === sensitiveVersion.current && auth === csrfToken() && !definitiveReadDenial(reason)) {
+        failedCheckRefresh.current = afterCheck ?? null
+        setHistoryState(previous => ({ ...previous, error: reason }))
+      }
+    } finally { setRetryingHistory(false) }
+  }
   async function reloadAfterAction(message?: unknown) {
     const version = sensitiveVersion.current, auth = csrfToken()
     try { await load() }
@@ -1105,6 +1135,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     const key = `${id}:${targetMessageId}`
     if (targetHandled.current !== key) {
       followingWork.current = false
+      setHighlightedMessageId(null)
       setTargetStatus(null)
     }
   }, [id, targetMessageId])
@@ -1123,8 +1154,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       node.focus({ preventScroll: true })
       setHighlightedMessageId(targetMessageId)
       setTargetStatus("jumped")
-      const timer = setTimeout(() => setHighlightedMessageId(current => current === targetMessageId ? null : current), 3000)
-      return () => clearTimeout(timer)
+      return
     }
     if (historyState.complete && !historyState.loading && view) {
       targetHandled.current = key
@@ -1177,14 +1207,18 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       setWorkspaceOpen(true)
     }
   }, [sideMode, visible, swarmSpace, active?.id, active?.status, hasWorkingSubagent, authorityKey, connectionVersion, id, workspaceOpen])
-  const requestAnswered = Boolean(active && answeredRequest === active.id)
+  const answerState = answer && answer.turnId === active?.id ? answer.state : null
+  const requestAnswered = answerState === "sent"
+  const requestClosed = requestAnswered || answerState === "stale"
+  // A poll and a manual refresh read the same pending turn. Keep either failure beside its refresh button.
+  const answerRefreshFailed = requestClosed && Boolean(view?.pending && loadError) && !readDenied && !(loadError instanceof UiIssue)
   const browserLoginIds = view?.pending?.calls.filter(call => call.tool_name === "request_browser_login")
     .map(call => call.tool_call_id).join(",") ?? ""
   const browserLogin = view?.pending?.calls.find(call => call.tool_name === "request_browser_login")
   const loginMetadata = browserLogin ? browserLoginMetadata(view?.pending?.metadata[browserLogin.tool_call_id]) : undefined
   const canResolveInput = Boolean(active && (view?.can_answer ?? active.actor_id === me.user.id))
   useEffect(() => {
-    if (sideMode || !visible || !browserLoginIds || !canResolveInput || requestAnswered) return
+    if (sideMode || !visible || !browserLoginIds || !canResolveInput || requestClosed) return
     const identity = `${id}:${active?.id}:${browserLoginIds}`
     if (openedBrowserLogin.current === identity) return
     openedBrowserLogin.current = identity
@@ -1193,11 +1227,12 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     const frame = requestAnimationFrame(() =>
       transcript.current?.querySelector(".browser-login-request")?.scrollIntoView({ block: "end" }))
     return () => cancelAnimationFrame(frame)
-  }, [id, active?.id, browserLoginIds, canResolveInput, visible, requestAnswered, sideMode])
-  const answeringQuestion = Boolean(view?.session.status === "waiting" && view.can_reply_with_text && active && !requestAnswered && pictures.files.length === 0)
+  }, [id, active?.id, browserLoginIds, canResolveInput, visible, requestClosed, sideMode])
+  const textReply = Boolean(view?.session.status === "waiting" && view.can_reply_with_text && active && pictures.files.length === 0)
+  const answeringQuestion = textReply && !requestAnswered
   const pinned = graph.catalog.data?.instance ?? false
   const submitMode = editing ? "save" : answeringQuestion ? "reply" : "send"
-  const canSubmit = canSubmitConversationInput(graph.processState, submitMode)
+  const canSubmit = (submitMode !== "reply" || !answerState) && canSubmitConversationInput(graph.processState, submitMode)
   const launchBlock = useLaunchBlocker(parameters, taskConnections)
   const accountBlocked = !answeringQuestion && !pinned && launchBlock !== null
   const activeId = visible && active && ["running", "saving"].includes(active.status) ? active.id : null
@@ -1353,11 +1388,17 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       if (busy || !prompt.trim()) return
       setBusy(true); setError("")
       try {
-        await updateQueuedTurn({ path: { turn_id: editing.turn_id }, body: { prompt } })
+        await updateQueuedTurn({ path: { turn_id: editing.turn_id }, body: { prompt, expected_prompt: editing.content } })
         if (version !== sensitiveVersion.current) return
         setEditing(null); await reloadAfterAction()
       } catch (error) {
-        if (version === sensitiveVersion.current) setError(error)
+        if (version !== sensitiveVersion.current) return
+        if (error instanceof ApiError && error.status === 409) {
+          await reloadAfterAction()
+          if (version !== sensitiveVersion.current) return
+        }
+        queueFocus.current = "error"
+        setError(queueIssue(error))
       } finally {
         if (version === sensitiveVersion.current) setBusy(false)
       }
@@ -1380,10 +1421,14 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
       followingWork.current = true
       // Invalidate reads begun before admission; they cannot erase this receipt.
       ++loadVersion.current
-      if (body.reply_to) setAnsweredRequest(body.reply_to)
+      if ("id" in turn) notifications.admit(id, turn)
+      if (body.reply_to) setAnswer({ turnId: body.reply_to, state: "sent" })
       else if ("id" in turn) {
-        graph.consumeDraft()
-        if (!pinned) graph.catalog.refresh()
+        if (!pinned && document.hidden) consumeGraphOnShow.current = true
+        else {
+          graph.consumeDraft()
+          if (!pinned) graph.catalog.refresh()
+        }
         const message: Message = { id: receiptMessageId.current--, turn_id: turn.id, role: "user",
           author_id: turn.actor_id, is_self: true, content: prompt, attachments }
         setMessages(previous => appendReceipt(previous, message))
@@ -1394,12 +1439,17 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
         }
       }
       pictures.clear()
+      if (document.hidden) return
       // Admission releases the composer. Reads never turn an accepted send into a retry.
-      void reloadAfterAction(new UiIssue(body.reply_to ? 'chat.responseRefreshFailed' : 'chat.messageRefreshFailed'))
+      void reloadAfterAction(body.reply_to ? undefined : new UiIssue('chat.messageRefreshFailed'))
       // App.refresh reports inventory failures in its independent global notice.
       void refreshList()
     } catch (e) {
       if (!current()) return
+      if (body.reply_to && classifyActionFailure(e, "answer") === "stale_approval") {
+        setAnswer({ turnId: body.reply_to, state: "stale" })
+        return
+      }
       refreshProcessAfterConflict(e)
       setError(e instanceof UiIssue ? e : new SendFailure(e))
     } finally {
@@ -1434,6 +1484,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     if (!editing) return
     const messageId = editing.id
     setEditing(null)
+    if (error instanceof UiIssue && error.key === "chat.queuedEditConflict") setError("")
     requestAnimationFrame(() => {
       const trigger = queuedEditTriggers.current.get(messageId)
       if (trigger?.isConnected && !trigger.disabled) trigger.focus()
@@ -1594,9 +1645,9 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
     ? <StopControl key={`${id}:${me.user.id}`} disabled={busy || (Boolean(goal) && goal?.owner_id !== me.user.id)}
         onStop={() => void runConversationAction(() => stopSession({ path: { session_id: id } }))} />
     : undefined
-  const focusRequests = canResolveInput && view.pending
+  const focusRequests = canResolveInput && view.pending && !requestClosed
     ? () => {
-      const node = transcript.current?.querySelector<HTMLElement>(".browser-login-request, .pending button:not([disabled]), .question-form :is(button,input):not([disabled])")
+      const node = transcript.current?.querySelector<HTMLElement>(".browser-login-request, .pending button:enabled, .question-form :is(button, input, textarea):enabled")
       if (node) { node.scrollIntoView({ block: "center" }); node.focus(); return }
       composerInput.current?.focus()
     }
@@ -1670,7 +1721,13 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
           {!historyState.complete && <p className="muted" role="status">{historyState.loading ? t('chat.loadingHistory') : t('chat.incompleteHistory')}</p>}
           {view.pending && active && (view.can_answer ?? (active.is_self ?? active.actor_id === me.user.id)) && <>
             {view.question_deadline && <p className="notice">{t('chat.questionDeadline', { time: formatDate(view.question_deadline, { hour: "numeric", minute: "2-digit", second: "2-digit" }) })}</p>}
-            <PendingRequests key={active.id} pending={view.pending} turnId={active.id} sessionId={id} submitted={requestAnswered} textReply={answeringQuestion || requestAnswered} onAccepted={() => setAnsweredRequest(active.id)} onDone={load} onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
+            <PendingRequests key={active.id} pending={view.pending} turnId={active.id} sessionId={id} textReply={textReply}
+              state={answerState ?? (submitMode === "reply" && busy ? "sending" : null)}
+              refreshFailed={answerRefreshFailed} onRefresh={reloadAfterAction}
+              onState={state => {
+                if (viewNow.current?.session.active_turn === active.id) setAnswer(state && { turnId: active.id, state })
+              }}
+              onCredentialResolved={load} onOpenComputer={() => sideMode ? sessionActions.openComputer(id) : addTab("computer")} />
           </>}
           {session.status === "waiting" && !view.can_answer && !view.pending && <p className="notice">{t('chat.waitRequester')}</p>}
           {view.credential_requests?.map(request => <div className="pending" key={request.request_id}><p>{t('chat.needsOrganizationAccess')}</p><ProductCredentialRequest requestId={request.request_id} onResolved={load} /></div>)}
@@ -1687,20 +1744,23 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
           {session.surface === "slack" && <p className="composer-hint slack-conversation-hint"><img src={slackLogo} width={14} height={14} alt="Slack" /> {t('chat.slackConversationHint')}</p>}
           {[
             { key: "action", message: error, clear: () => { setError(""); composerInput.current?.focus() } },
-            { key: "session", message: loadError, clear: () => setLoadError("") },
-            { key: "history", message: historyState.error, clear: () => setHistoryState(previous => ({ ...previous, error: "" })) },
+            { key: "session", message: !answerRefreshFailed && loadError, clear: () => setLoadError("") },
           ].filter(notice => notice.message).map(notice => <div className="error" role="alert" key={notice.key}
             ref={notice.key === "action" ? actionNotice : undefined}>{issueText(notice.message)}
-            {notice.key === "history" && <Button type="button" size="sm" variant="ghost" disabled={historyState.loading} onClick={() => void reloadAfterAction()}>
-              {t(notice.message instanceof InterfaceError && notice.message.key === "chat.markReadFailed" ? "chat.retry" : "chat.retryHistory")}
-            </Button>}
             <Button type="button" size="sm" variant="ghost" onClick={notice.clear}>{t('nav.dismiss')}</Button>
           </div>)}
-          {answeringQuestion && <p className="question-reply-hint">{t('chat.answerPendingHint')}</p>}
-          {requestAnswered && <p className="question-reply-hint">{t('chat.answerSent')}</p>}
+          {Boolean(historyState.error) && <Notice error returnFocus={composerInput}>
+            {issueText(historyState.error)}
+            <RefreshButton ref={historyRetry} size="sm" variant="outline" loading={retryingHistory || historyState.loading} onClick={() => void refreshHistory()}>
+              {t(historyState.error instanceof InterfaceError && historyState.error.key === "chat.markReadFailed" ? "chat.retry" : "chat.retryHistory")}
+            </RefreshButton>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setHistoryState(previous => ({ ...previous, error: "" }))}>{t('nav.dismiss')}</Button>
+          </Notice>}
+          {answeringQuestion && !answerState && <p className="question-reply-hint">{t('chat.answerPendingHint')}</p>}
           {queued.length > 0 && <div className="queued-messages" aria-label={t('chat.queuedMessages')}>{queued.map(message => {
             const pending = sendingNow === message.turn_id
-            return <div className="queued-message" key={message.id}>
+            const changed = editing?.id === message.id && editing.content !== message.content
+            return <div className="queued-message" data-changed={changed || undefined} key={message.id}>
             <span>{pending ? <small className="queued-pending" role="status">{t('chat.sendNowPending')}</small> : <small>{t('chat.queuedAfter')}</small>}
               <span>{message.content ? message.source === "slack" ? <SlackMessage content={message.content} mentions={message.slack_mentions} /> : <SkillMessage content={message.content} /> : t('chat.fileMessage')}</span></span>
             <ActionGroup className="queued-actions" role="group" aria-label={t('chat.queuedActions')} align="end">
@@ -1708,7 +1768,12 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
               <Button ref={node => {
                 if (node) queuedEditTriggers.current.set(message.id, node)
                 else queuedEditTriggers.current.delete(message.id)
-              }} type="button" size="sm" variant="ghost" disabled={busy} onClick={() => { setEditing(message); setEditText(message.content); requestAnimationFrame(() => composerInput.current?.focus()) }}>{t('chat.edit')}</Button>
+              }} type="button" size="sm" variant="ghost" disabled={busy} onClick={() => {
+                if (editing?.id !== message.id) setEditText(message.content)
+                setEditing(message)
+                if (error instanceof UiIssue && error.key === "chat.queuedEditConflict") setError("")
+                requestAnimationFrame(() => composerInput.current?.focus())
+              }}>{t(changed ? 'chat.keepDraft' : 'chat.edit')}</Button>
               <Button type="button" size="icon-sm" variant="ghost" aria-label={t('chat.cancelQueued')} disabled={busy} onClick={event => {
                 if (document.activeElement === event.currentTarget) composerInput.current?.focus()
                 void runConversationAction(
@@ -1720,13 +1785,13 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
           </div>})}</div>}
           {editing && <div className="editing-message" role="status"><span>{t('chat.editingQueued')}</span><Button type="button" size="sm" variant="ghost" disabled={busy} onClick={cancelEditing}>{t('chat.cancelEdit')}</Button></div>}
            {goal ? <GoalPanel goal={goal}
-             lifecycle={<ConversationLifecycle view={view} plan={plan} onPending={requestAnswered ? undefined : focusRequests}
+             lifecycle={<ConversationLifecycle view={view} plan={plan} onPending={focusRequests}
                onActivity={sideMode ? undefined : openActivity} runDetail={runDetail} failureOwned={ownsSessionFailure}
-               requestsSubmitted={requestAnswered} onEditBudget={controlsGoal ? openGoal : undefined}
-               onResume={resumeGoal} stopControl={stopControl} busy={busy} onChanged={() => void load()} />}
+               requestClosed={requestClosed} onEditBudget={controlsGoal ? openGoal : undefined}
+               onResume={resumeGoal} stopControl={stopControl} busy={busy} onChanged={refreshHistory} returnFocus={composerInput} />}
             onEdit={openGoal} /> : <ConversationLifecycle view={view} plan={plan}
                 onActivity={sideMode ? undefined : openActivity} runDetail={runDetail} failureOwned={ownsSessionFailure}
-                requestsSubmitted={requestAnswered} onPending={requestAnswered ? undefined : focusRequests} onChanged={() => void load()} stopControl={stopControl} busy={busy} />}
+                requestClosed={requestClosed} onPending={focusRequests} onChanged={refreshHistory} returnFocus={composerInput} stopControl={stopControl} busy={busy} />}
           </div>
           <Composer
             attachments={<AttachmentPreviews files={editing ? editing.attachments ?? [] : pictures.files} remove={editing || busy ? undefined : pictures.remove} retry={editing || busy ? undefined : pictures.retry} draft fallbackFocus={attachFocus} />}
@@ -1837,7 +1902,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
         if (tab.kind === "files") return <FilesPanel sessionId={id} onOpen={openOutput} active={activeTab && visible}
           denial={panelState.fileDenial} {...fileAccess} />
         if (tab.kind === "computer") return <div className="browser-login-computer">
-          {browserLoginIds && canResolveInput && !requestAnswered && <div className="browser-login-panel-hint" role="region" aria-label={t('chat.browserInstructions')}>
+          {browserLoginIds && canResolveInput && !requestClosed && <div className="browser-login-panel-hint" role="region" aria-label={t('chat.browserInstructions')}>
             <strong>{t('chat.signInComputer')}</strong>
             {loginMetadata?.site && <p>{loginMetadata.site}</p>}
             {loginMetadata?.reason && <p>{loginMetadata.reason}</p>}
@@ -1879,7 +1944,7 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
           </>
         }
         if (tab.kind === "side-chat") return tab.sessionId
-           ? <Conversation key={`${me.user.id}:${tab.sessionId}`} id={tab.sessionId} me={me} connectionVersion={connectionVersion} refreshList={refreshList} workspaceRequest={null} pullRequests={[]} onPRUpdated={onPRUpdated} sideMode visible={activeTab} onOpenFile={openOutput} onOpenAction={openAction} onOpenRelatedTab={openTab} onShowParent={showParent} onTitle={title => dispatchPanel({ type: "rename", id: tab.id, title })} />
+           ? <Conversation key={`${me.user.id}:${tab.sessionId}`} id={tab.sessionId} me={me} connectionVersion={connectionVersion} refreshList={refreshList} notifications={notifications} workspaceRequest={null} pullRequests={[]} onPRUpdated={onPRUpdated} sideMode visible={activeTab} onOpenFile={openOutput} onOpenAction={openAction} onOpenRelatedTab={openTab} onShowParent={showParent} onTitle={title => dispatchPanel({ type: "rename", id: tab.id, title })} />
           : <SideChatPicker parentId={id} individual={me.user.individual !== false} onCreated={refreshList} onSelect={selected => dispatchPanel({ type: "replace", id: tab.id, tab: { id: `side-chat:${selected.id}`, kind: "side-chat", sessionId: selected.id, title: selected.title } })} />
         return null
       }}</PanelTabs>
@@ -1889,48 +1954,16 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
   </div>
 }
 
-function SideChatPicker({ parentId, individual, onCreated, onSelect }: { parentId: string; individual: boolean; onCreated: () => Promise<void>; onSelect: (session: Session) => void }) {
+type SideChatSelection = (session: Pick<Session, "id" | "title">) => void
+
+function SideChatPicker({ parentId, individual, onCreated, onSelect }: { parentId: string; individual: boolean; onCreated: () => Promise<void>; onSelect: SideChatSelection }) {
   const { t } = useI18n()
-  const [sessions, setSessions] = useState<Session[]>([])
-  const previousStatuses = useRef<Map<string, string>>(new Map())
-  useEffect(() => {
-    const prev = previousStatuses.current
-    if (prev.size > 0) {
-      for (const row of sessions) {
-        const before = prev.get(row.id)
-        if (!before || before === row.status) continue
-        if (before === "running" && (row.status === "waiting" || row.status === "idle" || row.status === "failed")) {
-          const titleKey = row.status === "waiting"
-            ? "notifications.waitingTitle"
-            : row.status === "failed" ? "notifications.failedTitle" : "notifications.completedTitle"
-          notifyRunState({
-            title: t(titleKey),
-            body: row.title || row.id,
-            sessionId: row.id,
-            tag: `taskonaut-run-${row.id}-${row.status}`,
-          })
-        }
-      }
-    }
-    const next = new Map<string, string>()
-    for (const row of sessions) next.set(row.id, row.status)
-    previousStatuses.current = next
-  }, [sessions])
-  const [query, setQuery] = useState("")
+  const search = useRemoteListSearch()
+  const { query } = search
   const [error, setError] = useState<unknown>(null)
-  const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
-  const [revision, setRevision] = useState(0)
   const alive = useRef(true)
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
-  useEffect(() => {
-    const controller = new AbortController()
-    setLoading(true); setError(null)
-    void listSessions({ signal: controller.signal }).then(({ data: rows }) => {
-      if (!controller.signal.aborted) { setSessions(rows.filter(row => row.id !== parentId && !row.deleted)); setLoading(false) }
-    }, reason => { if (!controller.signal.aborted) { setLoading(false); setError(reason) } })
-    return () => controller.abort()
-  }, [parentId, revision])
   return <div className="side-chat-picker"><h2>{t('chat.sideChat')}</h2><p>{t('chat.sideChatDescription')}</p>
     {!individual && <p className="muted">{t('chat.sharedSignInHint')}</p>}
     <Button className="side-chat-new" disabled={busy} onClick={async () => {
@@ -1945,12 +1978,44 @@ function SideChatPicker({ parentId, individual, onCreated, onSelect }: { parentI
       } catch (reason) { if (alive.current) setError(reason) }
       finally { if (alive.current) setBusy(false) }
     }}><Plus size={16} />{busy ? t('chat.creating') : t('chat.newSideChat')}</Button>
-    <label className="side-chat-search"><Search size={16} /><Input aria-label={t('chat.findSideChat')} placeholder={t('chat.searchConversations')} value={query} onChange={event => setQuery(event.target.value)} /></label>
-    {error != null && <p className="error" role="alert">{localizedError(error)}<Button variant="ghost" size="sm" onClick={() => setRevision(value => value + 1)}>{t('chat.retry')}</Button></p>}
-    {loading && <p className="muted" role="status">{t('chat.loadingConversations')}</p>}
-    {sessions.filter(row => row.title.toLowerCase().includes(query.toLowerCase())).map(row => <Button key={row.id} className="side-chat-choice" variant="ghost" disabled={busy} onClick={() => onSelect(row)}><MessageSquare size={16} /><span>{row.title}<small>{row.visibility === "shared" ? t('chat.sharedConversation') : t('chat.privateConversation')}</small></span></Button>)}
-    {!loading && error == null && !sessions.some(row => row.title.toLowerCase().includes(query.toLowerCase())) && <p className="muted">{t('chat.noMatchingConversations')}</p>}
+    {error != null && <p role="alert">{localizedError(error)}</p>}
+    <ProductListSearch search={search} label={t('chat.findSideChat')} placeholder={t('chat.searchConversations')} />
+    {query.kind === "ready" && <SideChatResults key={JSON.stringify([parentId, query.term])} parentId={parentId} term={query.term} busy={busy} onSelect={onSelect} input={search.input} />}
+    {query.kind === "pending" && <p role="status">{t('chat.loadingConversations')}</p>}
   </div>
+}
+
+function SideChatResults({ parentId, term, busy, onSelect, input }: {
+  parentId: string; term: string; busy: boolean; onSelect: SideChatSelection; input: React.RefObject<HTMLInputElement | null>
+}) {
+  const { t } = useI18n()
+  const [sessions, setSessions] = useState<SessionSearchPage["sessions"]>([])
+  const [next, setNext] = useState<string | null>(null)
+  const [request, setRequest] = useState<{ cursor?: string }>({})
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string>()
+  useEffect(() => {
+    const controller = new AbortController()
+    void searchSessions({ query: { parent_id: parentId, query: term, cursor: request.cursor }, signal: controller.signal }).then(({ data }) => {
+      if (controller.signal.aborted) return
+      setSessions(previous => [...new Map([...previous, ...data.sessions].map(row => [row.id, row])).values()])
+      setNext(data.next_cursor ?? null)
+      setLoading(false)
+    }, reason => {
+      if (controller.signal.aborted) return
+      setError(localizedError(reason))
+      setLoading(false)
+    })
+    return () => controller.abort()
+  }, [parentId, term, request])
+  return <ProductListPages rows={sessions} hasMore={!!next || !!error} loading={busy} loadingMore={loading} error={error}
+    emptyFocus={input} label={error ? t("chat.retry") : t("nav.loadMoreResults")} loadingLabel={t("chat.loadingConversations")}
+    onMore={() => { setError(undefined); setLoading(true); setRequest({ cursor: next ?? undefined }) }}>
+    {actionRef => <>
+      {sessions.map(row => <Button ref={actionRef(row.id)} key={row.id} className="side-chat-choice" variant="ghost" disabled={busy} onClick={() => onSelect(row)}><MessageSquare size={16} /><span>{row.title}<small>{row.visibility === "shared" ? t('chat.sharedConversation') : t('chat.privateConversation')}</small></span></Button>)}
+      {!loading && !error && !next && !sessions.length && <p role="status">{t('chat.noMatchingConversations')}</p>}
+    </>}
+  </ProductListPages>
 }
 
 function ActivityRow({ item, onOpen }: { item: ActivityItem; onOpen?: () => void }) {
@@ -1996,25 +2061,42 @@ function jsonText(value: unknown): string {
   return JSON.stringify(value, null, 2) ?? ""
 }
 
-function PendingRequests({ pending, turnId, sessionId, submitted, textReply, onAccepted, onDone, onOpenComputer }: { pending: Pending; turnId: string; sessionId: string; submitted: boolean; textReply: boolean; onAccepted: () => void; onDone: () => Promise<void>; onOpenComputer: () => void }) {
+type AnswerState = "sending" | "sent" | "stale"
+
+function PendingRequests({ pending, turnId, sessionId, state, textReply, onState, onCredentialResolved, onOpenComputer, onRefresh, refreshFailed }: {
+  pending: Pending; turnId: string; sessionId: string; state: AnswerState | null; textReply: boolean
+  onState: (state: AnswerState | null) => void; onCredentialResolved: () => Promise<void>; onOpenComputer: () => void
+  onRefresh: () => Promise<void>; refreshFailed: boolean
+}) {
   const { t } = useI18n()
   const [values, setValues] = useState<Record<string, string[]>>({})
   const [custom, setCustom] = useState<Record<string, string>>({})
   const [approvals, setApprovals] = useState<Record<string, boolean>>({})
   const [browserLogins, setBrowserLogins] = useState<Record<string, LoginOutcome>>({})
-  const [error, setError] = useState<{ key: 'chat.responseRefreshFailed' | 'chat.completeApprovals' | 'chat.completeQuestions' } | { reason: unknown; failure: FailureReason | null } | null>(null)
-  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<({ field?: string } & (
+    { key: 'chat.completeApprovals' | 'chat.completeQuestions' | 'chat.checkAnswers' }
+    | { reason: unknown; failure: FailureReason | null }
+  )) | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
   const form = useRef<HTMLFormElement>(null)
+  const action = useRef<HTMLButtonElement>(null)
   const restoreFocus = useRef<HTMLElement | null>(null)
   const requestKey = useRef(crypto.randomUUID())
   const submitting = useRef(false)
-  const disabled = busy || submitted
+  const submitted = state === "sent"
+  const refreshOnly = submitted || state === "stale"
+  const busy = refreshing || state === "sending"
+  const disabled = busy || refreshOnly
   useLayoutEffect(() => {
-    if (busy || submitted || !restoreFocus.current) return
-    const target = restoreFocus.current
+    if (busy) return
+    const target = refreshOnly ? action.current : restoreFocus.current
+    const restore = restoreFocus.current !== null
     restoreFocus.current = null
-    if (target.isConnected && document.activeElement === document.body) target.focus()
-  }, [busy, submitted])
+    if (!target?.isConnected || (restore && document.activeElement !== document.body && document.activeElement !== target)) return
+    if (restore) target.focus({ preventScroll: true })
+    form.current?.querySelector('[role="alert"], .question-receipt')?.scrollIntoView({ block: "nearest" })
+    target.scrollIntoView({ block: "nearest" })
+  }, [busy, refreshOnly, error, refreshFailed])
   const questions = pending.questions
   const credentials = pending.calls.filter(call => call.tool_name === "credentials_request")
   const logins = pending.calls.filter(call => call.tool_name === "request_browser_login")
@@ -2025,22 +2107,29 @@ function PendingRequests({ pending, turnId, sessionId, submitted, textReply, onA
   })) && pending.approvals.every(call => typeof approvals[call.tool_call_id] === "boolean")
     && logins.every(call => Boolean(nextLogins[call.tool_call_id]))
   const requiresContinue = pending.approvals.length > 0 || credentials.length > 0 || logins.length > 1 || (logins.length > 0 && questions.length > 0)
-  async function refreshSubmitted() {
-    setBusy(true); setError(null)
-    try { await onDone() }
-    catch { setError({ key: 'chat.responseRefreshFailed' }) }
-    finally { setBusy(false) }
+  const { multiple, autoSubmitChoice, reply } = questionActions(questions, textReply)
+  const submitLabel = requiresContinue ? "chat.continue" : reply
+  const complete = isComplete(values, custom)
+  const feedback = !disabled && error && ("key" in error
+    ? <Notice error>{t(error.key)}</Notice>
+    : error.failure ? <ReasonCard reason={error.failure} /> : <Notice error>{localizedError(error.reason)}</Notice>)
+  async function refresh() {
+    if (refreshing) return
+    if (action.current === document.activeElement) restoreFocus.current = action.current
+    setRefreshing(true); setError(null)
+    try { await onRefresh() }
+    finally { setRefreshing(false) }
   }
-  async function submit(nextValues = values, nextCustom = custom, nextLogins = browserLogins) {
-    if (submitting.current || submitted || unknown) return
+  async function submit(nextValues = values, nextCustom = custom, nextLogins = browserLogins, field?: string) {
+    if (submitting.current || disabled || unknown) return
+    restoreFocus.current = document.activeElement instanceof HTMLElement && form.current?.contains(document.activeElement)
+      ? document.activeElement : null
     if (!isComplete(nextValues, nextCustom, nextLogins)) {
-      setError({ key: requiresContinue ? 'chat.completeApprovals' : 'chat.completeQuestions' })
+      setError({ field, key: requiresContinue ? 'chat.completeApprovals' : 'chat.completeQuestions' })
       return
     }
     submitting.current = true
-    restoreFocus.current = document.activeElement instanceof HTMLElement && form.current?.contains(document.activeElement)
-      ? document.activeElement : null
-    setBusy(true); setError(null)
+    onState("sending"); setError(null)
     const answers = Object.fromEntries(questions.map(({ id, questions }) => [id, { answers: questions.map(question => {
       const key = `${id}:${question.header}`
       return { header: question.header, selected: nextCustom[key]?.trim() ? [] : nextValues[key] ?? [], custom_answer: nextCustom[key]?.trim() || null }
@@ -2048,44 +2137,55 @@ function PendingRequests({ pending, turnId, sessionId, submitted, textReply, onA
     try { await createSessionAnswer({ path: { session_id: sessionId }, body: { turn_id: turnId, request_key: requestKey.current, approvals, answers, ...(logins.length ? { browser_logins: nextLogins } : {}) } }) }
     catch (e) {
       submitting.current = false
-      setError({ reason: e, failure: classifyActionFailure(e, "answer") }); setBusy(false)
+      const failure = classifyActionFailure(e, "answer")
+      if (failure === "stale_approval") onState("stale")
+      else {
+        onState(null)
+        setError(e instanceof ApiError && e.status === 422 ? { field, key: "chat.checkAnswers" } : { field, reason: e, failure })
+      }
       return
     }
     // Once accepted, only refresh the conversation; never reopen this answer.
-    restoreFocus.current = null
-    onAccepted()
-    await refreshSubmitted()
+    onState("sent")
+    await refresh()
   }
   return <>
     {credentials.map(call => {
       const requestId = metadataText(pending.metadata[call.tool_call_id], "request_id")
-      return <div className="pending" key={call.tool_call_id}><h3>{t('chat.secureAccessRequested')}</h3><p>{t('chat.secureAccessPrompt')}</p>{requestId ? <ProductCredentialRequest requestId={requestId} onResolved={onDone} /> : <p role="alert">{t('chat.secureFormMissing')}</p>}</div>
+      return <div className="pending" key={call.tool_call_id}><h3>{t('chat.secureAccessRequested')}</h3><p>{t('chat.secureAccessPrompt')}</p>{requestId ? <ProductCredentialRequest requestId={requestId} onResolved={onCredentialResolved} /> : <p role="alert">{t('chat.secureFormMissing')}</p>}</div>
     })}
     {unknown && <p className="notice" role="status">{t('chat.unresolvedInput')}</p>}
-    {(questions.length > 0 || pending.approvals.length > 0 || logins.length > 0) && <form ref={form} aria-busy={busy} className={questions.length ? "question-form" : "pending"} onSubmit={e => { e.preventDefault(); void submit() }}>
+    {(questions.length > 0 || pending.approvals.length > 0 || logins.length > 0) && <Card asChild>
+    <form ref={form} aria-busy={busy} className={questions.length ? "question-form" : "pending"} onSubmit={e => { e.preventDefault(); void submit() }}>
     {questions.length
-      ? <div className="question-form-header"><MessageCircleQuestion size={14} aria-hidden="true" /><h3>{questions.reduce((count, item) => count + item.questions.length, 0) > 1 ? t('chat.questions') : t('chat.question')}</h3>{disabled && <span className="question-send-status" role="status">{submitted ? t('chat.answerSentStatus') : t('chat.sending')}</span>}</div>
+      ? <div className="question-form-header"><MessageCircleQuestion size={14} aria-hidden="true" /><h3>{t(multiple ? 'chat.questions' : 'chat.question')}</h3>{state === "sending" && <span className="question-send-status" role="status">{t('chat.sending')}</span>}</div>
       : logins.length === 0 && <h3>{t('chat.inputNeeded')}</h3>}
     {logins.map(call => <BrowserLoginCard key={call.tool_call_id} metadata={browserLoginMetadata(pending.metadata[call.tool_call_id])}
       outcome={browserLogins[call.tool_call_id]} disabled={disabled} onOpen={onOpenComputer}
       onAnswer={outcome => {
         if (submitting.current) return
         const next = { ...browserLogins, [call.tool_call_id]: outcome }
-        setBrowserLogins(next)
+        setError(null); setBrowserLogins(next)
         if (!requiresContinue && isComplete(values, custom, next)) void submit(values, custom, next)
       }} />)}
     {questions.map(({ id, questions }) => questions.map(question => {
       const key = `${id}:${question.header}`
       return <QuestionChoices key={key} question={question} selected={values[key] ?? []} customAnswer={custom[key] ?? ""} disabled={disabled}
         {...pendingQuestionVisibility(pending.metadata, id, textReply)}
+        feedback={error?.field === key ? feedback : null}
+        onConfirm={() => {
+          if (requiresContinue && complete) action.current?.focus()
+          else void submit(values, custom, browserLogins, key)
+        }}
         onSelect={selected => {
           if (submitting.current) return
           const nextValues = { ...values, [key]: selected }, nextCustom = { ...custom, [key]: "" }
-          setValues(nextValues); setCustom(nextCustom)
-          if (!question.multi_select && !requiresContinue && isComplete(nextValues, nextCustom)) void submit(nextValues, nextCustom)
+          setError(null); setValues(nextValues); setCustom(nextCustom)
+          if (autoSubmitChoice && !requiresContinue && isComplete(nextValues, nextCustom)) void submit(nextValues, nextCustom)
         }}
         onCustomAnswer={value => {
           if (submitting.current) return
+          setError(null)
           setCustom(previous => ({ ...previous, [key]: value }))
           if (value.trim()) setValues(previous => ({ ...previous, [key]: [] }))
         }} />
@@ -2099,7 +2199,7 @@ function PendingRequests({ pending, turnId, sessionId, submitted, textReply, onA
          <div className="question-options">{[true, false].map(value => {
            const selected = approvals[call.tool_call_id] === value
            return <Button key={String(value)} type="button" disabled={disabled} aria-pressed={selected}
-             variant={selected ? "secondary" : "outline"} onClick={() => setApprovals(previous => ({ ...previous, [call.tool_call_id]: value }))}>
+              variant={selected ? "secondary" : "outline"} onClick={() => { setError(null); setApprovals(previous => ({ ...previous, [call.tool_call_id]: value })) }}>
              <Check size={14} aria-hidden="true" />
              <span>{t(value ? waitAcknowledgement ? 'chat.acknowledgeWait' : 'chat.allowAction' : 'chat.decline')}</span>
            </Button>
@@ -2107,17 +2207,19 @@ function PendingRequests({ pending, turnId, sessionId, submitted, textReply, onA
       </fieldset>
     })}
     {credentials.length > 0 && <p>{t('chat.resolveSecureAccess')}</p>}
-    {error && <div className="error" role="alert">
-      <p>{'key' in error ? t(error.key) : localizedError(error.reason)}</p>
-      {'failure' in error && error.failure && <>
-        <p><strong>{t(`status.reason.${error.failure}.title`)}</strong></p>
-        <p>{t(`status.reason.${error.failure}.body`)}</p>
-         {error.failure === "stale_approval" && <Button className="pending-action" type="button" variant="outline" size="sm" disabled={busy} onClick={() => void refreshSubmitted()}>{t('chat.refreshConversation')}</Button>}
-      </>}
+    {state === "stale" && <ReasonCard reason="stale_approval" refreshFailed={refreshFailed} />}
+    {!error?.field && feedback}
+    {submitted && <p role="status" className="question-receipt">{t('chat.answerSent')}</p>}
+    {submitted && refreshFailed && <Notice error>{t('chat.answerRefreshFailed')}</Notice>}
+    {(refreshOnly || submitLabel) && <div className={questions.length ? "question-form-actions" : undefined}>
+      {refreshOnly
+        ? <Button ref={action} className="pending-action" type="button" variant="outline" size="sm" disabled={busy} onClick={() => void refresh()}>{t('chat.refreshConversation')}</Button>
+        : submitLabel && <Button ref={action} className="pending-action" type="submit" disabled={busy || unknown || !complete}>
+            {t(busy ? 'chat.submitting' : submitLabel)}
+          </Button>}
     </div>}
-     {submitted && <div className={questions.length ? "question-form-actions" : undefined}><Button className="pending-action" type="button" variant="outline" size="sm" disabled={busy} onClick={() => void refreshSubmitted()}>{t('chat.refreshConversation')}</Button></div>}
-     {requiresContinue && <div className={questions.length ? "question-form-actions" : undefined}><Button className="pending-action" type="submit" disabled={disabled || unknown || !isComplete(values, custom)}>{submitted ? t('chat.submitted') : busy ? t('chat.submitting') : t('chat.continue')}</Button></div>}
-  </form>}
+    </form>
+    </Card>}
   </>
 }
 

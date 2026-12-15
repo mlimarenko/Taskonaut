@@ -75,12 +75,14 @@ class ConnectionPolicy(BaseModel):
             return False
         from app.capabilities import descriptor_for
         from app.mcp_tools import MCP_OPERATIONS
-        from app.youtrack_tools import ACCOUNT_WRITE_OPERATIONS, PROJECT_WRITE_OPERATIONS
+        from app.youtrack_tools import ACCOUNT_WRITE_OPERATIONS, PROJECT_WRITE_OPERATIONS, WORK_OPERATIONS
 
         product = self.product or {}
         if operation == MCP_OPERATIONS["ironrag"] and product.get("account_scope") != "full":
             return False
         if operation in PROJECT_WRITE_OPERATIONS:
+            if operation in WORK_OPERATIONS and product.get("claim") is not True:
+                return False
             if (product.get("write") is not True or not product.get("project_id")
                     or product.get("account_scope")):
                 return False

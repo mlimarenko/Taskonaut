@@ -24,13 +24,19 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import NAMESPACE_URL, uuid5
 from weakref import WeakValueDictionary
 
-from app.connectors import ACCOUNT_SCOPED_ADAPTERS, INFRASTRUCTURE_PROVIDERS, PROVIDERS, Provider
+from app.connectors import (
+    ACCOUNT_SCOPED_ADAPTERS,
+    INFRASTRUCTURE_PROVIDERS,
+    PROVIDERS,
+    READ_SERVICES,
+    Provider,
+)
 from app.db import database as source_database
 from app.mcp_tools import MCP_OPERATIONS, MCPToolArgs
 from app.piping_mcp import piping_mcp_connection
 from app.planfix import PlanfixConnection, planfix_connection
 from app.project_connections import ProjectConnection, SonarQubeConnection
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.routing import APIRoute
@@ -333,6 +339,8 @@ class ProductConnections:
                          **({"project_id": scope_id, "base_url": project_config.base_url,
                               "write": project_config.write}
                            if project_config is not None else {}),
+                         **({"claim": True} if provider == "youtrack" and project_config is not None
+                            and identity == self.database.settings.youtrack_claim_grant else {}),
                          **({"library_ref": scope_id, "base_url": library_config.base_url}
                            if library_config is not None else {}),
                          **({"project_ref": scope_id, "base_url": error_project_config.base_url}
@@ -756,6 +764,8 @@ class ProductConnections:
             account = ACCOUNT_SCOPED_ADAPTERS[grant.kind](value)
             if account.base_url != reference.get("base_url") or reference.get("account_scope") != "full":
                 raise PermissionError("The selected account changed. Select the connection again.")
+            if grant.kind in READ_SERVICES and not grant.read_only:
+                raise PermissionError("This service connection only supports reads.")
             if grant.kind == "sonarqube" and not grant.read_only and not account.write:
                 raise PermissionError("The SonarQube write consent changed. Reconnect the account.")
             value = {**value, "base_url": account.base_url, "account_scope": "full"}
@@ -1567,6 +1577,13 @@ def connection_type(connectors: Any, provider: str) -> dict[str, Any]:
     }
 
 
+def require_new_service_secret(provider: str, current: dict[str, Any], updated: dict[str, Any]) -> None:
+    if current["base_url"] != updated["base_url"]:
+        parse = READ_SERVICES[provider].configuration
+        if parse(current).secret == parse(updated).secret:
+            raise HTTPException(422, "Enter a new credential for the changed connection destination.")
+
+
 class ConnectionRoute(APIRoute):
     def get_route_handler(self):
         from app.connector_errors import ConnectorError
@@ -1652,11 +1669,7 @@ def routes(service: ProductConnections) -> APIRouter:
     @router.get("/api/product/connections", operation_id="listOrganizationConnections")
     async def accounts(request: Request) -> list[OrganizationConnection]:
         await source_database(security.require, request)
-        result = []
-        for row in await service.accounts():
-            instance = await source_database(connectors.instance, row["id"])
-            result.append(OrganizationConnection.model_validate({**row, "generation": instance["generation"]}))
-        return result
+        return [OrganizationConnection.model_validate(row) for row in await service.accounts()]
 
     @router.get("/api/product/connection-types", operation_id="listConnectionTypes")
     async def connection_types(request: Request) -> list[ConnectionType]:
@@ -1711,12 +1724,18 @@ def routes(service: ProductConnections) -> APIRouter:
             "piping": PipingTokenConnection,
             "planfix": PlanfixTokenConnection,
             "sonarqube": AccountWriteConnection,
+            **dict.fromkeys(READ_SERVICES, AccountTokenConnection),
             **INFRASTRUCTURE_BODY_BY_PROVIDER,
         }.get(provider, TokenConnection)
         if type(body) is not expected_body:
             raise HTTPException(422, f"Use the explicit {provider} connection form.")
 
         async def save(verified: dict[str, Any]) -> OrganizationConnectionConnected:
+            if provider in READ_SERVICES and expected is not None:
+                previous = await service.execution.call(
+                    lambda bound: bound.credentials(instance_id), authorize=guard,
+                )
+                require_new_service_secret(provider, previous, verified)
             label = await service.execution.call(
                 lambda bound: bound.verify(provider, verified), authorize=guard,
             )
@@ -1727,7 +1746,7 @@ def routes(service: ProductConnections) -> APIRouter:
                 save_if_unchanged, store, security, instance_id, verified, label, expected,
                 expected_generation=generation,
                 read_only=(False if write_consent or provider == "piping" else True if (
-                    full_youtrack or provider in INFRASTRUCTURE_PROVIDERS
+                    full_youtrack or provider in INFRASTRUCTURE_PROVIDERS or provider in READ_SERVICES
                     or provider in {"sonarqube", "planfix"}
                 ) else None),
                 audit_action="Connected for the organization",
@@ -1853,6 +1872,7 @@ def routes(service: ProductConnections) -> APIRouter:
             "gitlab": {"base_url"},
             "piping": {"base_url", "verification_device_id"},
             "sonarqube": {"base_url", "write"},
+            **dict.fromkeys(READ_SERVICES, frozenset({"base_url"})),
             "ssh": {"host", "port", "username", "known_hosts", "read_units"},
             "kubernetes": {"api_server", "namespace", "kinds", "ca_pem"},
             "api": {"base_url", "path_prefix"},
@@ -1961,21 +1981,21 @@ def routes(service: ProductConnections) -> APIRouter:
                         **({"write": True} if config.write else {}),
                     }
                     read_only = not config.write
-            elif provider in {"gitlab", "sonarqube"}:
+            elif provider == "gitlab" or provider in ACCOUNT_SCOPED_ADAPTERS:
                 raw = {
                     "base_url": supplied("base_url"), "account_scope": "full", "kind": "personal",
                     "token": token if token is not None else current.get("token"),
                 }
                 if provider == "sonarqube":
                     raw["write"] = body.write if body.write is not None else current.get("write") is True
-                if provider == "sonarqube":
                     sonar_config = sonarqube_connection(raw)
                     config = sonar_config
                     read_only = not sonar_config.write
                     write_value = {"write": sonar_config.write}
                 else:
-                    config = gitlab_connection(raw)
-                    read_only = None
+                    parse_account = gitlab_connection if provider == "gitlab" else ACCOUNT_SCOPED_ADAPTERS[provider]
+                    config = parse_account(raw)
+                    read_only = True if provider in READ_SERVICES else None
                     write_value = {}
                 value = {
                     "base_url": config.base_url, "account_scope": "full", "token": config.token, "kind": "personal",
@@ -2069,7 +2089,7 @@ def routes(service: ProductConnections) -> APIRouter:
                 "planfix": ("base_url",),
                 "youtrack": ("base_url",),
                 "gitlab": ("base_url",),
-                "sonarqube": ("base_url",),
+                **dict.fromkeys(ACCOUNT_SCOPED_ADAPTERS, ("base_url",)),
                 "piping": ("base_url", "verification_device_id"),
                 "kubernetes": ("api_server", "ca_pem"),
                 "api": ("base_url", "paths"),
@@ -2078,7 +2098,9 @@ def routes(service: ProductConnections) -> APIRouter:
             secret_field = "api_key" if provider == "ironrag" else "token"
             previous_secret = current.get(secret_field)
             resulting_secret = value.get(secret_field)
-        if destination_changed and (token is None or resulting_secret == previous_secret):
+        if provider in READ_SERVICES:
+            require_new_service_secret(provider, current, value)
+        elif destination_changed and (token is None or resulting_secret == previous_secret):
             raise HTTPException(422, "Enter a new credential for the changed connection destination.")
 
         label = await service.execution.call(
@@ -2096,11 +2118,17 @@ def routes(service: ProductConnections) -> APIRouter:
     @router.delete(
         "/api/product/connections/{instance_id}", operation_id="disconnectOrganizationConnection",
     )
-    async def disconnect(instance_id: str, request: Request) -> OrganizationConnectionDisconnected:
+    async def disconnect(
+        instance_id: str, request: Request, expected_generation: int = Query(ge=1),
+    ) -> OrganizationConnectionDisconnected:
         await source_database(security.require, request, mutation=True, admin=True)
-        await source_database(
-            revoke_connection, store, instance_id, audit_action="Disconnected from the organization",
-        )
+        try:
+            await source_database(
+                revoke_connection, store, instance_id, expected_generation=expected_generation,
+                audit_action="Disconnected from the organization",
+            )
+        except ConnectorError as error:
+            raise HTTPException(404 if error.code == "connection_not_found" else 409, str(error)) from None
         return OrganizationConnectionDisconnected(connected=False)
 
     @router.patch(

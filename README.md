@@ -75,16 +75,18 @@ check; a post-release report.
 
 ## Quick start
 
-The tag in the URL selects the published release to install:
+Run this in a Linux terminal with Docker Compose, curl and a LiteLLM-compatible
+model gateway. The installer creates `taskonaut-docker/` in the current directory:
 
 ```sh
-VERSION=0.0.8
-curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.9/install.sh | bash
 ```
 
 The installer asks for the model gateway URL, key and model alias,
 verifies the release bundle's SHA-256, and starts Taskonaut with PostgreSQL,
-S3-compatible object storage and Temporal in one Compose project.
+S3-compatible object storage and Temporal in one Compose project. Open
+<http://127.0.0.1:8787> and sign in as `admin`. See the [quick start](./docs/en/QUICKSTART.md)
+for the initial password and restart instructions.
 
 To use existing services, run the helper from a source checkout:
 
@@ -137,12 +139,12 @@ More: [workspace tour](./docs/en/UI-TOUR.md), [connect a service](./docs/en/CONN
 
 ## Connect what you already use
 
-Taskonaut ships with fourteen connectors, including GitLab, GitHub, YouTrack,
-Slack, SonarQube, IronRAG, Piping MCP, SSH and Kubernetes. In
-**Settings → Connections → Add connection**, choose a service and give the
-connection a name.
+In **Settings → Connections → Add connection**, choose a service and give the
+connection a name. Alongside GitLab, GitHub, YouTrack, Slack, Piping and other
+services, workspace accounts support read-only access to Sentry, Grafana,
+VictoriaMetrics, Prometheus, Zabbix, BookStack and Confluence.
 
-<img src="./server/docs/assets/native/connectors.png" width="680" alt="Taskonaut's Add a named connection dialog showing all fourteen connector cards.">
+<img src="./server/docs/assets/native/connectors.png" width="680" alt="Choosing Piping in the Add a named connection dialog.">
 
 Select named connections per chat. Each has its own scope and write policy.
 Operations outside the connector catalog are refused before dispatch; writes

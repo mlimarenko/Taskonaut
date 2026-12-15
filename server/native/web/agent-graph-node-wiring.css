@@ -47,7 +47,8 @@
 .agent-graph-wiring-choice small { margin-inline-start: 6px; color: var(--ui-muted); font-size: 12px; font-weight: 400; }
 .agent-graph-wiring-choice:has(:disabled) { color: var(--ui-muted); cursor: not-allowed; }
 .agent-graph-wiring-choice input[type="radio"] { flex: none; accent-color: var(--ui-primary); }
-.agent-graph-wiring-search { max-width: 100%; }
+/* Chromium can collapse an inline-size container when the fieldset regains its choices. */
+.agent-graph-wiring-options .ns-search-field { container-type: normal; }
 .agent-graph-wiring-error { margin: 0; color: var(--ui-danger); font-size: 12px; line-height: 1.5; }
 .agent-graph-wiring-danger { color: var(--ui-danger); }
 .agent-graph-wiring-danger:hover { color: var(--ui-danger); background: var(--ui-danger-bg); }

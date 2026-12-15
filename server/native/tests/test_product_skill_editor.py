@@ -28,13 +28,18 @@ from fastapi import FastAPI, HTTPException, Response
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from test_personal_mcp import TOKENS, mcp_client
 
+from taskonaut.api import create_app
 from taskonaut.models import Base, Effect, Session, Turn
 from taskonaut.product_automations import ProductAutomationService
 from taskonaut.product_identity import ProductIdentityAdapter
+from taskonaut.product_mcp import PersonalMcp
 from taskonaut.product_skill_catalog import ProductSkillCatalog, routes
 from taskonaut.product_skill_tools import CreateSkill, ProductSkillTools
+from taskonaut.runtime import Runtime
 from taskonaut.security import Security as NativeSecurity
+from taskonaut.settings import Settings
 
 POSTGRES = os.environ.get("TASKONAUT_TEST_POSTGRES")
 ISSUER = "https://issuer.example.test"
@@ -120,6 +125,50 @@ class SkillEditorTests(unittest.IsolatedAsyncioTestCase):
 
     async def create(self, who="member", **overrides):
         return await self.client.post("/api/product/skills", json=self.body(**overrides), headers=self.headers[who])
+
+    async def test_personal_mcp_skill_edits_use_the_same_product_grant_and_revision(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Runtime(Settings(
+                _env_file=None, data_dir=Path(directory), database_url="sqlite+aiosqlite:///:memory:",
+                product_mode="standalone", installation_id="fixture", public_url=ORIGIN,
+                encryption_key=Fernet.generate_key().decode(),
+            ))
+            self.addAsyncCleanup(runtime.close)
+            runtime.database.sessions = self.sessions
+            runtime.product_identity = runtime.database.product_identity = self.identity
+            runtime.product_skill_catalog = self.catalog
+            app = create_app(runtime, run_dispatcher=False)
+            server = next(r.endpoint for r in app.routes if isinstance(getattr(r, "endpoint", None), PersonalMcp))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as browser:
+                issued = await browser.post(TOKENS, headers=self.headers["member"],
+                                            json={"name": "Editor", "portal_access": True})
+                self.assertEqual(issued.status_code, 201)
+                async with server.manager.run(), mcp_client(app, issued.json()["token"]) as client:
+                    denied = await client.call_tool("create_skill", {"body": self.body(scope="organization")})
+                    self.assertTrue(denied.is_error)
+                    created = await client.call_tool("create_skill", {"body": self.body(files={"guide.txt": "before"})})
+                    self.assertFalse(created.is_error, created)
+                    key = created.structured_content["result"]["id"]
+                    file_args = {"skill_id": key, "revision": 1, "path": "guide.txt"}
+                    file = await client.call_tool("get_skill_file", file_args)
+                    self.assertEqual(file.structured_content["result"], "before")
+                    edit = {"skill_id": key, "body": {
+                        "description": "d", "instructions": "updated", "expected_revision": 1,
+                        "file_changes": {"added": {"guide.txt": "after"}},
+                    }}
+                    self.assertFalse((await client.call_tool("update_skill", edit)).is_error)
+                    self.assertTrue((await client.call_tool("update_skill", edit)).is_error)
+                    self.assertTrue((await client.call_tool("get_skill_file", file_args)).is_error)
+                    file = await client.call_tool("get_skill_file", {**file_args, "revision": 2})
+                    self.assertEqual(file.structured_content["result"], "after")
+                    old = await client.call_tool("get_skill", {"skill_id": key, "revision": 1})
+                    self.assertTrue(old.is_error)
+                    current = await client.call_tool("get_skill", {"skill_id": key, "revision": 2})
+                    self.assertEqual(current.structured_content["result"]["instructions"], "updated")
+                    url = f"/api/product/skills/{key}"
+                    self.assertEqual((await self.client.get(url, headers=self.headers["member"])).json()["instructions"],
+                                     "updated")
+                    self.assertEqual((await self.client.get(url, headers=self.headers["other"])).status_code, 404)
 
     async def test_search_uses_unicode_case_even_for_a_c_locale_description(self):
         self.store.execute('ALTER TABLE skills ALTER COLUMN description TYPE text COLLATE "C"')

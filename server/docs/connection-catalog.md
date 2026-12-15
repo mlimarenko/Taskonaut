@@ -110,6 +110,40 @@ revision, or `article_lines_unavailable` for a YouTrack article range outside
 the available body. These receipts contain no provider error text and do not
 change the outcome, authorize a retry or confirm an external action.
 
+### Read-only monitoring and knowledge services
+
+These named workspace connections use `AccountTokenConnection` with `base_url`,
+`token` and explicit `account_scope: "full"`. Omit `write`. The full scope is
+the set of resources the credential can read, not a grant for arbitrary API
+methods. The server enforces read-only policy and per-instance `excluded_tools`.
+Changing the destination requires a different secret, including when replacing
+credentials. See [credential formats](../../docs/en/CONNECTORS.md#monitoring-and-knowledge-bases).
+
+| Operations | Provider request and result |
+| --- | --- |
+| `sentry_projects`, `sentry_error_groups` | Sentry `/api/0/projects/` and the selected organization's project issues. Supply the two slugs as `organization` and `project`. Follow `next_arguments` for another page. No event payloads or stack traces. |
+| `grafana_dashboards`, `grafana_dashboard` | Search `/api/search` for `dash-db`, then supply the exact `uid` to `/api/dashboards/uid/{uid}`. At most 200 panel summaries; check `coverage.panels_truncated`. No panel queries or data source configuration. |
+| `victoriametrics_query`, `prometheus_query` | `GET /api/v1/query` with `query` and optional Unix `time` in seconds. The credential check evaluates `vector(1)`. |
+| `victoriametrics_query_range`, `prometheus_query_range` | `GET /api/v1/query_range` with `query`, `start`, `end` and `step` in seconds. At most seven days and 360 samples per series, including endpoints. Both query types return up to `limit` series (default 10, maximum 50). Inspect `partial` and `truncated` before interpreting a missing series. |
+| `zabbix_problems`, `zabbix_alerts` | Only `problem.get` and `alert.get` via JSON-RPC `POST /api_jsonrpc.php`. Up to 100 unresolved problems. For alerts, compare `total` with `sample_size`: the status and media counts cover at most 500 alerts from the same time window (1 to 1440 minutes). No message text or recipients. |
+| `bookstack_search`, `bookstack_page` | `GET /api/search` with the `{type:page}` filter and a one-based `page`, then `GET /api/pages/{id}`. |
+| `confluence_search`, `confluence_page` | `GET /rest/api/content/search` with a page-only CQL filter. Cloud uses `cursor` and `/api/v2/pages/{id}` under `/wiki`. Data Center uses `start` and `/rest/api/content/{id}` under the installation path. |
+
+PromQL results can include native histograms with up to 512 buckets per sample.
+Float and histogram samples share the 360-point limit.
+
+Both documentation services take `query` as text, return up to 50 page IDs and
+titles per search, and read up to 4,000 characters per call with `page_id`.
+Pass `next_arguments` unchanged for more results or text. A text continuation
+checks the digest of the page ID, title and extracted text. If it changed,
+start from the beginning. Attachments are not fetched.
+
+Each HTTPS request has a 20-second deadline and a 2 MiB response limit.
+Redirects, compressed responses and unexpected payloads fail the read. The
+caller cannot supply a URL, authentication header, HTTP method or RPC method.
+
+### Tracker and library operations
+
 `app/youtrack_tools.py` defines ten YouTrack operations: `youtrack_issue_search`,
 `youtrack_issue_read`, `youtrack_issue_create`, `youtrack_issue_update`,
 `youtrack_issue_comment`, `youtrack_issue_find_or_create`,

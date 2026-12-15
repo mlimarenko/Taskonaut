@@ -42,7 +42,9 @@ class FakeIdentity:
     async def require_current(self, _grant):
         return self.principal
 
-    async def authenticate(self, _request):
+    async def authenticate(self, _request, *, mutation=False):
+        if mutation:
+            raise AssertionError("Catalog search must use read authorization.")
         return self.principal
 
 

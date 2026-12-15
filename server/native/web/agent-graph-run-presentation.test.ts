@@ -30,6 +30,7 @@ test("the current step requires the recorded visit and node, never an earlier vi
   assert.equal(currentRunStep(run({ visit: 2, node_id: "current" }), [previous]), undefined)
   assert.equal(currentRunStep(run({ visit: 2, node_id: "different" }), [previous, current]), undefined)
   assert.equal(currentRunStep(run({ visit: 2, node_id: "current", active_visits: [] }), [current]), undefined)
+  assert.equal(currentRunStep(run({ visit: 2, node_id: "current" }), [{ ...current, delegated: true }]), undefined)
   assert.equal(currentRunStep(run({ visit: 2, node_id: "current" }), [{ ...current, outcome: "done" }]), undefined)
   assert.deepEqual(nextRunAction(run({ visit: 1, node_id: "previous" }), [previous, { ...current, outcome: "done" }]),
     { kind: "current", ordinal: 1 })

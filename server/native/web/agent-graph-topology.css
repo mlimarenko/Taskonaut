@@ -10,8 +10,8 @@
   --agent-graph-loop: var(--ui-warning);
   position: relative;
   display: grid;
-  grid-template-areas: "views" "legend" "canvas";
-  grid-template-rows: auto fit-content(40%) minmax(0, 1fr);
+  grid-template-areas: "views" "canvas";
+  grid-template-rows: auto minmax(0, 1fr);
   min-width: 0;
   max-width: 100%;
   max-height: 480px;
@@ -115,27 +115,28 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   outline: 2px solid var(--ui-primary);
   outline-offset: -2px;
 }
+.agent-graph-topology-legend, .agent-graph-link-prompt {
+  position: absolute;
+  grid-area: canvas;
+  inset-block-start: 10px;
+  inset-inline-start: 10px;
+  z-index: 8;
+  max-inline-size: calc(100% - 32px);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-row);
+  background: var(--ui-background);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 8%);
+}
 .agent-graph-topology-legend {
-  grid-area: legend;
   display: grid;
+  grid-template-columns: auto 1fr;
   grid-template-rows: auto minmax(0, 1fr);
-  min-width: 0;
-  min-block-size: 0;
-  border-bottom: 1px solid var(--ui-border);
+  align-items: center;
+  max-block-size: calc(100% - 32px);
   font-size: .75rem;
   line-height: 1.35;
 }
-.agent-graph-legend-summary {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 8px 4px 12px;
-}
 .agent-graph-link-prompt {
-  position: absolute;
-  inset: 0;
   display: flex;
   gap: 8px;
   justify-content: space-between;
@@ -149,29 +150,30 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   max-height: 100%;
   overflow-wrap: anywhere;
 }
-.agent-graph-link-prompt ~ * { visibility: hidden; }
 .agent-graph-link-prompt[data-invalid="true"],
 .agent-graph-topology-canvas > .agent-graph-link-preview[data-invalid="true"] { color: var(--ui-danger); }
-.agent-graph-legend-summary svg[data-route-tone],
+.agent-graph-legend-body svg[data-route-tone],
 .agent-graph-edge-label svg,
 .agent-graph-list-routes svg {
   flex: none;
   color: var(--route-ink);
   stroke-width: 2.5;
 }
-.agent-graph-legend-summary .agent-graph-legend-toggle {
-  flex: none;
-  gap: 4px;
-}
 @media (max-width: 640px), (pointer: coarse) {
-  .agent-graph-legend-summary .agent-graph-legend-toggle,
+  .agent-graph-topology-legend .agent-graph-legend-toggle { min-inline-size: 44px; min-block-size: 44px; }
   .agent-graph-list-routes .agent-graph-list-route-btn,
   .agent-graph-topology-view-toggle [data-slot="button"] { min-block-size: 44px; }
 }
 .agent-graph-legend-body {
+  grid-column: 1 / -1;
+  align-self: stretch;
+  max-inline-size: 20rem;
+  min-width: 0;
+  padding-bottom: 4px;
   overflow: auto;
   overscroll-behavior: contain;
 }
+.agent-graph-legend-body > ul { padding: 2px 12px 6px; border-bottom: 1px solid var(--ui-border); }
 .agent-graph-legend-body table {
   inline-size: 100%;
   border-collapse: collapse;
@@ -311,6 +313,16 @@ html[data-brand-accent="teal"] .agent-graph-topology {
 }
 .agent-graph-edge-tooltip > :is(strong, span) { display: block; }
 .agent-graph-edge-tooltip > strong + span { margin-block-start: 3px; }
+.agent-graph-node-tooltip[data-slot="tooltip-content"] {
+  z-index: 7;
+  max-inline-size: min(24rem, calc(100vw - 24px));
+  overflow-wrap: anywhere;
+  text-wrap: wrap;
+  animation: none;
+}
+.agent-graph-node-tooltip > strong,
+.agent-graph-node-tooltip > span { display: block; }
+.agent-graph-node-tooltip > strong + span { margin-block-start: 3px; }
 
 [data-graph-step] {
   position: absolute;
@@ -360,16 +372,41 @@ html[data-brand-accent="teal"] .agent-graph-topology {
 [data-graph-step]:is(:hover, :focus-within, [data-selected="true"], :has([aria-expanded="true"])) .agent-graph-node-actions {
   visibility: visible;
 }
-[data-graph-step][data-actions="top"] .agent-graph-node-head { align-content: start; gap: 12px; }
-[data-graph-step][data-actions="top"] .agent-graph-node-icons { padding-inline-end: 96px; }
-[data-graph-step][data-actions="bottom"] .agent-graph-node-actions {
-  inset: auto 4px 4px;
-  justify-content: space-evenly;
+[data-graph-step][data-editable] .agent-graph-node-head { gap: 12px; }
+/* Actions float beside the selected block instead of shortening its icon row or
+   covering the caption of an incoming route. The rail is never reserved. */
+[data-graph-step][data-editable] .agent-graph-node-actions {
+  inset: 50% auto auto calc(100% + 4px);
+  transform: translateY(-50%);
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-row);
+  background: var(--ui-background);
+  box-shadow: var(--ui-shadow);
 }
-[data-graph-step][data-actions="bottom"] .agent-graph-node-actions button,
+/* Keep the pointer inside the step while it crosses the gap to the actions. */
+[data-graph-step][data-editable] .agent-graph-node-actions::before {
+  content: "";
+  position: absolute;
+  inset: 0 100% 0 -6px;
+}
+@media (pointer: fine) {
+  [data-graph-step][data-editable] .agent-graph-node-actions button {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+  }
+}
 .agent-graph-link-prompt [data-slot="button"] { min-width: 44px; min-height: 44px; }
-[data-graph-step][data-actions="bottom"] .agent-graph-node {
-  padding-block-end: 52px;
+@media (any-pointer: coarse) {
+  [data-graph-step][data-editable] .agent-graph-node-actions button {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 .agent-graph-topology[data-connecting] .agent-graph-node-actions,
 .agent-graph-topology[data-connecting] .agent-graph-edge-caption { pointer-events: none; }
@@ -436,7 +473,7 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   display: grid;
   flex: 1;
   align-content: center;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
 }
 .agent-graph-node-icons {
@@ -444,6 +481,29 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   align-items: center;
   gap: 4px;
   min-height: 16px;
+  min-width: 0;
+  overflow: hidden;
+}
+.agent-graph-node-icons > * { flex: none; }
+.agent-graph-node-flag {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--ui-muted);
+}
+.agent-graph-node-flag svg { width: 14px; height: 14px; }
+.agent-graph-node-flag-warning { color: var(--ui-danger); }
+.agent-graph-node-flag-active { color: var(--ui-primary); }
+.agent-graph-node-flag-delivery { color: var(--ui-foreground); }
+.agent-graph-node-count {
+  flex: none;
+  color: var(--ui-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 .agent-graph-node-glyph {
   display: inline-flex;
@@ -459,18 +519,24 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   height: 16px;
 }
 .agent-graph-node-name {
+  display: -webkit-box;
   min-width: 0;
   overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow-wrap: anywhere;
   font-size: 13px;
   font-weight: 600;
-  line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* The narrow list view shows the whole label instead of the canvas truncation. */
-.agent-graph-topology-viewport[data-view="list"] .agent-graph-node-name {
+  line-height: 1.3;
   white-space: normal;
-  overflow-wrap: anywhere;
+}
+/* The narrow list view shows the whole label instead of the canvas clamp. */
+.agent-graph-topology-viewport[data-view="list"] .agent-graph-node-name {
+  display: block;
+  overflow: visible;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
 }
 .agent-graph-node-roles {
   display: inline-flex;

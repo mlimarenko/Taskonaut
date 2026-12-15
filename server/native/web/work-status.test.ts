@@ -134,6 +134,17 @@ test("only observation is offered after a turn ends with an unsettled effect", (
   assert.deepEqual(workStatus(base({ turns: [turn("completed")], effects: [] })).reasons, [])
 })
 
+test("a confirmed observation clears only its own warning before the session refresh", () => {
+  const input = base({ turns: [{ ...turn("completed"), id: effect.turn_id }], effects: [effect] })
+  for (const outcome of ["confirmed", "not_dispatched"] as const) {
+    const checks = { [effect.id]: { outcome } }
+    assert.deepEqual(workStatus(input, checks).reasons, [])
+    assert.deepEqual(workStatus({ ...input, effects: [effect, { ...effect, id: "another" }] }, checks).reasons, ["unknown_effect"])
+  }
+  assert.deepEqual(workStatus(input, { [effect.id]: { outcome: "unknown" } }).reasons, ["unknown_effect"])
+  assert.deepEqual(workStatus(input, { [effect.id]: { failure: null } }).reasons, ["unknown_effect"])
+})
+
 test("a later run supersedes observation of the previous run, unlike an included correction", () => {
   const completed = { ...turn("completed"), id: effect.turn_id }
   const later = turn("included", "2026-11-07T10:01:00Z")
@@ -185,7 +196,14 @@ test("the current step is the one the run is on, with its recorded wording", () 
 test("action failures keep stale, revoked, missing and unknown distinct", () => {
   const failure = (status: number, details = "") => ({ status, details })
   assert.equal(classifyActionFailure(failure(409, "That question is no longer available."), "answer"), "stale_approval")
+  assert.equal(classifyActionFailure(failure(409, "Another response already resumed this request."), "answer"), "stale_approval")
+  assert.equal(classifyActionFailure(failure(409, "Resume the swarm before sending more work."), "answer"), null)
+  assert.equal(classifyActionFailure(failure(409, "The computer changed. Cancel this request and ask Taskonaut to reopen the sign-in page."), "answer"), null)
+  assert.equal(classifyActionFailure(failure(409), "answer"), null)
   assert.equal(classifyActionFailure(failure(422, "Unknown question."), "answer"), "stale_approval")
+  assert.equal(classifyActionFailure(failure(422, "Provide a valid response to each question."), "answer"), null)
+  assert.equal(classifyActionFailure(failure(422, "Complete every current question, approval, and secure access request."), "answer"), null)
+  assert.equal(classifyActionFailure(failure(409, "A computer action is still settling. Wait a moment, then confirm sign-in again."), "answer"), null)
   assert.equal(classifyActionFailure(failure(403), "answer"), "revoked_grant")
   assert.equal(classifyActionFailure(failure(404), "reconcile"), "missing_resource")
   assert.equal(classifyActionFailure(failure(409, "Stop the active task first."), "reconcile"), "unknown_effect")

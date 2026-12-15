@@ -55,6 +55,7 @@ from taskonaut.models import (
 )
 from taskonaut.product_identity import ProductPrincipal
 from taskonaut.product_routes import ProductReadService, Reader, SearchTarget
+from taskonaut.product_routes import routes as history_routes
 from taskonaut.product_runs import routes
 from taskonaut.security import Security
 from taskonaut.settings import Settings
@@ -94,6 +95,7 @@ class RunFixture(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.database.engine.dispose)
         async with self.database.engine.begin() as db:
             await db.run_sync(Base.metadata.create_all)
+        self.admin = User(id="admin", role="admin", enabled=True)
         self.owner = User(
             id="owner", username="owner", display_name="Owner",
             password="unused", role="member", enabled=True, auth_version=1,
@@ -233,14 +235,14 @@ class RunCancelTests(RunFixture):
             self.assertEqual((await db.get(Turn, "resume")).status, "running")
             self.assertEqual((await db.get(Session, "session-a")).active_turn, "resume")
         with self.assertRaises(HTTPException) as active:
-            await self.database.graphs.retire("graph")
+            await self.database.graphs.retire("graph", self.admin)
         self.assertEqual(active.exception.status_code, 409)
         async with self.database.sessions.begin() as db:
             (await db.get(Turn, "resume")).status = "stopped"
         await self.database.stopped("resume")
         async with self.database.sessions() as db:
             self.assertEqual((await db.get(AgentGraphRun, "run-a")).state, "stopped")
-        await self.database.graphs.retire("graph")
+        await self.database.graphs.retire("graph", self.admin)
 
     async def test_acknowledgement_preserves_an_accepted_answer(self):
         await self.graph_run()
@@ -266,7 +268,7 @@ class RunCancelTests(RunFixture):
             self.assertEqual((await db.get(AgentGraphRun, "run-c")).state, "active")
             self.assertEqual((await db.get(Turn, "run-c")).status, "running")
         with self.assertRaises(HTTPException) as active:
-            await self.database.graphs.retire("graph")
+            await self.database.graphs.retire("graph", self.admin)
         self.assertEqual(active.exception.status_code, 409)
 
     async def test_only_current_owner_failure_releases_graph_and_keeps_audit(self):
@@ -281,10 +283,10 @@ class RunCancelTests(RunFixture):
             self.assertEqual((await db.get(AgentGraphRun, "run-a")).state, "active")
             self.assertEqual((await db.get(Session, "session-a")).active_turn, "run-b")
         with self.assertRaises(HTTPException) as active:
-            await self.database.graphs.retire("graph")
+            await self.database.graphs.retire("graph", self.admin)
         self.assertEqual(active.exception.status_code, 409)
         await self.database.fail("run-b", "Synthetic settled failure", only_unsettled=True)
-        await self.database.graphs.retire("graph")
+        await self.database.graphs.retire("graph", self.admin)
         async with self.database.sessions() as db:
             self.assertEqual((await db.get(AgentGraphRun, "run-a")).state, "blocked")
             failed = await db.get(Turn, "run-b")
@@ -557,6 +559,38 @@ class SessionPlacementTests(RunFixture):
                 SessionPreference(user_id="owner", session_id="child-a", folder="Review"),
             ],
         )
+
+    async def test_history_statuses_only_describe_requested_turns_in_the_visible_session(self):
+        app = FastAPI()
+        app.include_router(history_routes(self.service.runtime, lambda: self.owner))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            path = "/api/history/sessions/session-a"
+            original = (await client.get(path, params={"source": "native"})).json()
+            self.assertEqual(set(original), {"session"})
+            query = {"source": "native", "turn_id": ["run-b", "run-c", "missing", "run-b"]}
+            response = await client.get(path, params=query)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertEqual(response.json(), original | {"turn_statuses": [{"id": "run-b", "status": "queued"}]})
+            async with self.database.sessions.begin() as db:
+                (await db.get(Turn, "run-a")).status = "failed"
+                (await db.get(Turn, "run-b")).status = "running"
+                (await db.get(Session, "session-a")).active_turn = "run-b"
+            query["turn_id"] = ["run-a", "run-b"]
+            snapshot = (await client.get(path, params=query)).json()
+            self.assertEqual(snapshot["session"]["active_turn"], "run-b")
+            self.assertCountEqual(snapshot["turn_statuses"], [
+                {"id": "run-a", "status": "failed"}, {"id": "run-b", "status": "running"},
+            ])
+            child = await client.get("/api/history/sessions/child-a", params={
+                "source": "native", "turn_id": ["child-turn", "run-a"],
+            })
+            self.assertEqual(set(child.json()), {"session", "turn_statuses"})
+            self.assertEqual(child.json()["turn_statuses"], [{"id": "child-turn", "status": "running"}])
+            self.assertEqual((await client.get("/api/history/sessions/session-b", params=query)).status_code, 404)
+            self.assertEqual((await client.get(path, params=query | {"source": "legacy"})).status_code, 422)
+            for invalid in ([""], ["x" * 37], ["run-a"] * 101):
+                self.assertEqual((await client.get(path, params=query | {"turn_id": invalid})).status_code, 422)
 
     async def test_personal_placement_keeps_authorized_ancestry_outside_the_page(self):
         service = self.service
@@ -864,6 +898,21 @@ class RunResumeTests(RunFixture):
 
 
 class RunAdmissionTests(RunFixture):
+    async def test_missing_or_blank_prompt_is_rejected_before_submit(self):
+        body = {
+            "session_id": "session-a", "request_key": "empty",
+            "graph": {"id": "graph", "revision": 3}, "parameters": {"count": 0},
+        }
+        with patch.object(self.database, "submit", new_callable=AsyncMock) as submit:
+            for fields in ({}, {"prompt": ""}, {"prompt": " \t\n\u00a0"}, {"prompt": "\x1c"}):
+                with self.subTest(fields=fields):
+                    response = await self.request(
+                        self.owner, "POST", "/api/product/runs", json={**body, **fields},
+                    )
+                    self.assertEqual(response.status_code, 422)
+                    self.assertEqual(response.json()["detail"][0]["loc"], ["body", "prompt"])
+            submit.assert_not_called()
+
     async def test_admission_uses_the_api_operation_key(self):
         created = Turn(
             id="api-run", session_id="session-a", actor_id="owner",
@@ -878,12 +927,15 @@ class RunAdmissionTests(RunFixture):
                 self.owner, "POST", "/api/product/runs",
                 json={
                     "session_id": "session-a", "request_key": "request-1",
-                    "prompt": "hello", "graph": {"id": "graph", "revision": 3},
+                    "prompt": "  hello\n", "graph": {"id": "graph", "revision": 3},
+                    "parameters": {"count": 0},
                 },
             )
         self.assertEqual(response.status_code, 202)
         self.assertEqual(response.json()["run_id"], "api-run")
         message = submit.await_args.args[2]
+        self.assertEqual(message.prompt, "  hello\n")
+        self.assertEqual(message.parameters, {"count": 0})
         self.assertEqual(message.request_key, "api:request-1")
         self.assertEqual(message.mode, "when_idle")
         self.assertEqual(message.graph, GraphReference(id="graph", revision=3))

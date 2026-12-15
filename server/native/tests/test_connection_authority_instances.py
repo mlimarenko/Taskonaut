@@ -15,7 +15,6 @@ from app.connection_authority import (
     connection_row,
     invalidate_connection,
     refresh_connection,
-    revoke_connection,
     save_if_unchanged,
     set_policy,
 )
@@ -23,6 +22,7 @@ from app.connector_errors import ConnectorError
 from app.connectors import Connectors
 from app.db import Store, now
 from app.security import Security
+from connection_instances import revoke
 
 
 class ConnectionInstances(unittest.IsolatedAsyncioTestCase):
@@ -146,7 +146,7 @@ class ConnectionInstances(unittest.IsolatedAsyncioTestCase):
             for invalid in ([], [grants[first].id, grants[second].id]):
                 with self.assertRaises(HTTPException):
                     await lookup(invalid)
-            revoke_connection(self.store, second)
+            revoke(self.store, second)
             with self.assertRaises(HTTPException):
                 await lookup([grants[second].id], require_selected=False)
         self.assertEqual(contacted, [(second, 12)])
@@ -166,7 +166,7 @@ class ConnectionInstances(unittest.IsolatedAsyncioTestCase):
         with patch.object(service.execution, "call", side_effect=AssertionError("Unexpected provider callback")):
             expected = {f"fixture-{second}", f"expired-{second}"}
             self.assertEqual(set(await captures._local_secrets(grants[second])), expected)
-            revoke_connection(self.store, first)
+            revoke(self.store, first)
             with self.assertRaises(PermissionError):
                 await captures._local_secrets(grants[first])
             self.assertEqual(set(await captures._local_secrets(grants[second])), expected)
@@ -275,7 +275,7 @@ class ConnectionInstances(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ConnectorError, "The connection changed"):
             self.connectors.record_check(first, "outdated", expected_generation=old["generation"])
         self.assertIsNone(self.connectors.policy(second)["checked_at"])
-        revoke_connection(self.store, first)
+        revoke(self.store, first)
         self.assertIsNone(self.connectors.connection_revision(first))
         self.assertTrue(self.connectors.connection_revision(second) == sibling["encrypted"])
         self.assertEqual((await self.connectors.credentials(second))["workspace"], "two")
@@ -284,7 +284,7 @@ class ConnectionInstances(unittest.IsolatedAsyncioTestCase):
     def test_a_revoked_draft_and_stale_ciphertext_cannot_complete_enrollment(self):
         draft = self.draft("linear", "Draft")
         generation = self.connectors.instance(draft)["generation"]
-        revoke_connection(self.store, draft)
+        revoke(self.store, draft)
         with self.assertRaisesRegex(ConnectorError, "The connection changed"):
             save_if_unchanged(self.store, self.security, draft, {"workspace": "stale"}, "Stale", None,
                               expected_generation=generation)
@@ -314,7 +314,7 @@ class ConnectionInstances(unittest.IsolatedAsyncioTestCase):
                 "INSERT INTO oauth_states(state_hash,provider,session_id,expires,instance_id,expected_generation) "
                 "VALUES(?,?,?,0,?,?)", (state, kind, "session-hash", instance, generation),
             )
-        revoke_connection(self.store, first)
+        revoke(self.store, first)
         self.assertEqual(
             {row["state_hash"] for row in self.store.rows("SELECT state_hash FROM oauth_states")},
             {"second-state", "ordinary-state"},
@@ -330,7 +330,7 @@ class ConnectionInstances(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.connectors.slack_installation(first)["team_id"], "T0000001")
         self.assertEqual(self.connectors.slack_installation(second)["team_id"], "T0000002")
         self.assertTrue(await self.connectors.slack_bot_token(first) == "synthetic-bot-one")
-        revoke_connection(self.store, first)
+        revoke(self.store, first)
         self.assertEqual(self.connectors.slack_installation(first), {})
         with self.assertRaisesRegex(ConnectorError, "install the workspace bot"):
             await self.connectors.slack_bot_token(first)

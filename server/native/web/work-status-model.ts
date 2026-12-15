@@ -1,5 +1,5 @@
 import type {
-  FailureRuntimeView, GoalView, PendingRequests, PlanStep, SessionDetail, SessionEffect, TurnView,
+  EffectReconcileResult, FailureRuntimeView, GoalView, PendingRequests, PlanStep, SessionDetail, SessionEffect, TurnView,
 } from "./generated/api"
 
 /** Each concept keeps its own durable state. Completion of one never implies another. */
@@ -153,6 +153,26 @@ export function failureReason(chain: FailureRuntimeView["exception_chain"]): Fai
   return null
 }
 
+// A paused team, incomplete answer or busy computer can keep the same pending turn.
+const supersededAnswers = new Set([
+  "That question is no longer available.",
+  "That question is no longer waiting.",
+  "That question is no longer waiting. Review the current conversation.",
+  "This conversation is not waiting for an answer.",
+  "There are no pending requests.",
+  "The pending request changed.",
+  "Another response already resumed this request.",
+  "This answer conflicts with an already admitted request.",
+  "This request identity belongs to a different answer.",
+  "This browser sign-in request is no longer available.",
+  "The pending native request changed.",
+  "The pending graph wait authority changed.",
+  "The graph wait has no matching deferred request.",
+  "The current graph visit is not the pending human wait.",
+  "The authored wait has expired.",
+  "The graph or goal execution deadline expired while waiting.",
+])
+
 /**
  * A failure is only ever explained, never silently replayed: a stale answer,
  * a revoked grant and an unknown external effect need different next steps.
@@ -165,8 +185,10 @@ export function classifyActionFailure(error: unknown, intent: "answer" | "reconc
     || details === "The standing inference budget has incomplete coverage.") return "budget_denial"
   if (status === 403) return "revoked_grant"
   if (status === 404) return "missing_resource"
-  if (status === 422 && intent === "answer") return "stale_approval"
-  if (status === 409 && intent === "answer") return "stale_approval"
+  if (intent === "answer") {
+    if (status === 422 && (details === "Unknown question." || details === "Unknown browser sign-in request.")) return "stale_approval"
+    if (status === 409 && supersededAnswers.has(details)) return "stale_approval"
+  }
   if (status === 409 && intent === "reconcile") return "unknown_effect"
   return null
 }
@@ -198,7 +220,9 @@ export function advertisedActions(input: WorkStatusInput): AdvertisedAction[] {
   return actions
 }
 
-export function workStatus(input: WorkStatusInput): WorkStatus {
+export type EffectCheck = { outcome: EffectReconcileResult["observation"]["outcome"] } | { failure: FailureReason | null }
+
+export function workStatus(input: WorkStatusInput, checks: Readonly<Record<string, EffectCheck>> = {}): WorkStatus {
   const latest = latestTurn(input.turns)
   const turn = latest ? turnState(latest.status) : "none"
   const acceptance = acceptanceState(input.goal)
@@ -209,7 +233,11 @@ export function workStatus(input: WorkStatusInput): WorkStatus {
   // The pending list also contains calls still in flight on the active turn.
   const effects = input.effects ?? []
   const unresolvedEffects = effects.filter(effect => effect.turn_id !== input.session.active_turn)
-  if (unresolvedEffects.length && !reasons.includes("unknown_effect")) reasons.push("unknown_effect")
+  const unknown = unresolvedEffects.some(effect => {
+    const result = checks[effect.id]
+    return !result || !("outcome" in result) || (result.outcome !== "confirmed" && result.outcome !== "not_dispatched")
+  })
+  if (unknown && !reasons.includes("unknown_effect")) reasons.push("unknown_effect")
   return {
     lanes: [
       { key: "task", state: input.goal?.status ?? "none" },

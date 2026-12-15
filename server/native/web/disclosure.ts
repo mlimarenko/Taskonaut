@@ -1,4 +1,20 @@
-import type { KeyboardEvent } from "react"
+import { useLayoutEffect, type KeyboardEvent } from "react"
+
+// Radix may still have the parent layer registered when a nested editor opens.
+export function useEditorEscape(open: boolean, close: () => void) {
+  useLayoutEffect(() => {
+    if (!open) return
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return
+      event.stopPropagation()
+      if (event.isComposing) return
+      event.preventDefault()
+      close()
+    }
+    window.addEventListener("keydown", escape, true)
+    return () => window.removeEventListener("keydown", escape, true)
+  }, [open, close])
+}
 
 // A delayed close must not take focus back from a newly focused control.
 export function focusUnclaimed() {

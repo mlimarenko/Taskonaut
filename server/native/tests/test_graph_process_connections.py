@@ -1,5 +1,6 @@
 """Chat-process connections are derived exactly, rechecked and previewed."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -241,6 +242,42 @@ class ProcessConnectionResolutionTests(unittest.IsolatedAsyncioTestCase):
                 self.database, db, ACTOR, revision(definition), definition,
                 ExecutionContext("private", "web"), initial_ids=initial_ids, youtrack_issue=issue,
             )
+
+    async def test_saved_connections_only_narrow_new_web_processes(self):
+        ids = ("chosen", "declared", "unused")
+        self.attach([row(key, key, "gitlab", {}) for key in ids],
+                    {key: grant(key, "gitlab", {}) for key in ids})
+        definition = agent_graph(tuple(
+            ConnectorToolRef(operation="gitlab_projects", grant_id=key, required=False) for key in ids[:2]
+        ))
+        async with self.database.sessions.begin() as db:
+            db.add(User(id=ACTOR.id, username="actor", display_name="Actor", password="unused", role="admin"))
+        for saved, expected in ((None, ids[:2]), (["chosen", "unused"], ("chosen",)), (["unused"], ()), ([], ())):
+            async with self.database.sessions.begin() as db:
+                user = await db.get(User, ACTOR.id)
+                user.preferences = json.dumps({"general": {"connection_ids": saved}})
+            preview = await self.preview(definition)
+            self.assertCountEqual([item.id for item in preview.connections], expected)
+            self.assertCountEqual([item.id for item in await self.resolve(definition)], expected)
+            self.assertEqual(preview.missing_optional, 2 - len(expected))
+        retained = await self.resolve(definition, initial_ids=("declared",))
+        self.assertEqual([item.id for item in retained], ["declared"])
+        automation = await self.resolve(definition, context=ExecutionContext("shared", "automation"))
+        self.assertCountEqual([item.id for item in automation], ids[:2])
+        required = agent_graph((ConnectorToolRef(operation="gitlab_projects", grant_id="chosen", required=True),))
+        blocked = await self.preview(required)
+        self.assertEqual(blocked.missing_required, 1)
+        self.assertTrue(blocked.required_excluded)
+        self.assertFalse((await self.preview(required, initial_ids=("chosen",))).required_excluded)
+        with self.assertRaises(HTTPException) as caught:
+            await self.resolve(required)
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertIn("General settings", caught.exception.detail)
+        missing = ConnectorToolRef(operation="gitlab_projects", grant_id="gone", required=True)
+        for refs in ((missing,), (missing, ConnectorToolRef(operation="gitlab_projects", grant_id="chosen", required=True))):
+            preview = await self.preview(agent_graph(refs))
+            self.assertEqual(preview.missing_required, len(refs))
+            self.assertFalse(preview.required_excluded)
 
     async def test_declared_pins_resolve_and_available_others_are_ignored(self):
         fake = self.attach(

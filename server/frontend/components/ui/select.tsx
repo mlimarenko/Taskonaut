@@ -9,7 +9,7 @@ function Select(props: React.ComponentProps<typeof SelectPrimitive.Root>) {
 
 function SelectTrigger({ className, children, ...props }: React.ComponentProps<typeof SelectPrimitive.Trigger>) {
   return <SelectPrimitive.Trigger data-slot="select-trigger" className={cn(
-    "flex w-full items-center justify-between gap-2 border border-input bg-background px-3 py-2 text-sm shadow-xs outline-none disabled:cursor-not-allowed disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0",
+    "flex w-full cursor-pointer items-center justify-between gap-2 border border-input bg-background px-3 py-2 text-sm shadow-xs outline-none disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground [&_svg]:pointer-events-none [&_svg]:shrink-0",
     className,
   )} {...props}>
     {children}
@@ -30,7 +30,7 @@ function SelectContent({ className, children, ...props }: React.ComponentProps<t
 
 function SelectItem({ className, children, ...props }: React.ComponentProps<typeof SelectPrimitive.Item>) {
   return <SelectPrimitive.Item data-slot="select-item" className={cn(
-    "relative flex w-full cursor-default items-center gap-2 py-1.5 pr-8 pl-2 text-sm outline-none select-none focus:bg-accent focus:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+    "relative flex w-full cursor-pointer items-center gap-2 py-1.5 pr-8 pl-2 text-sm select-none focus:bg-accent focus:text-accent-foreground data-[disabled]:cursor-not-allowed data-[disabled]:text-muted-foreground",
     className,
   )} {...props}>
     <span data-slot="select-item-indicator" className="absolute right-2 flex size-4 items-center justify-center">

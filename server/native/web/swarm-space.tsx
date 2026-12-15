@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from "react"
+import React, { useEffect, useRef } from "react"
 import { Bot, Check, Circle, Crown, OctagonAlert } from "lucide-react"
-import { Button } from "@/components/ui"
+import { Card } from "@/components/ui/card"
 import type { SwarmView } from "./swarm"
 import type { SpaceGraph } from "./space-field"
 import { useI18n, t, formatDate } from "./i18n"
@@ -20,55 +20,50 @@ export function postKindLabel(kind: string) {
   return labels[kind] ?? kind
 }
 
-export function SwarmSpace({ data, sessionId, visible, onConversation }: {
-  data: SwarmView; sessionId: string; visible: boolean; onConversation: () => void
+export function SwarmSpace({ data, posts, sessionId, visible, onConversation }: {
+  data: SwarmView; posts: SwarmView["posts"]; sessionId: string; visible: boolean; onConversation: () => void
 }) {
   const { t } = useI18n()
   const canvas = useRef<HTMLCanvasElement>(null)
   const stage = useRef<HTMLDivElement>(null)
   const redraw = useRef<(() => void) | undefined>(undefined)
-  const [bounds, setBounds] = useState({ width: 800, height: 600 })
-  const { width } = bounds
-  const compact = width >= 440 && bounds.height < 700
   const workers = data.members.filter(member => !member.coordinator)
-  const columns = Math.max(1, Math.min(workers.length, width < 440 ? 1 : width < 720 ? 2 : width < 1080 ? 3 : 4))
-  const rows = Math.ceil(workers.length / columns)
-  const height = compact ? 190 + rows * 200 : 240 + rows * 230
-  const nodes = data.members.map(member => {
-    const index = workers.indexOf(member), row = Math.floor(index / columns)
-    const count = Math.min(columns, workers.length - row * columns)
-    return { ...member, id: member.session_id, parentId: member.coordinator ? null : data.id,
-      x: member.coordinator ? .5 : ((index % columns) + .5) / count,
-      y: (member.coordinator ? 60 : compact ? 210 + row * 200 : 290 + row * 230) / height }
-  })
-  const graph = useRef<SpaceGraph>({ nodes, active: data.status === "active" })
-  graph.current = { nodes, active: data.status === "active" }
-  const updates = data.posts.filter(post => publicKinds.has(post.kind))
+  const graph = useRef<SpaceGraph>({ nodes: [], active: false })
+  const updates = posts.filter(post => publicKinds.has(post.kind))
   const latest = new Map(updates.map(post => [post.author_session_id, post]))
-  const feed = data.posts.filter(post => post.kind !== "goal").slice(-6).reverse()
+  const feed = posts.slice(-6).reverse()
 
   useEffect(() => {
     const element = stage.current
-    const panel = element?.closest(".swarm-panel")
-    if (!element || !panel) return
+    if (!element || !visible) return
+    const marks = element.querySelectorAll(".swarm-space-mark")
     const measure = () => {
-      const next = { width: element.clientWidth, height: panel.clientHeight }
-      setBounds(previous => previous.width === next.width && previous.height === next.height ? previous : next)
+      const bounds = element.getBoundingClientRect()
+      if (!bounds.width || !bounds.height) return
+      graph.current = {
+        active: data.status === "active",
+        nodes: data.members.map((member, index) => {
+          const mark = marks[index].getBoundingClientRect()
+          return {
+            id: member.session_id, parentId: member.coordinator ? null : data.id, status: member.status,
+            x: (mark.left + mark.width / 2 - bounds.left) / bounds.width,
+            y: (mark.top + mark.height / 2 - bounds.top) / bounds.height,
+          }
+        }),
+      }
+      redraw.current?.()
     }
     const observer = new ResizeObserver(measure)
     observer.observe(element)
-    observer.observe(panel)
-    measure()
+    element.querySelectorAll(".swarm-space-node, .swarm-space-mark").forEach(node => observer.observe(node))
     return () => observer.disconnect()
-  }, [])
+  }, [data, visible])
   useEffect(() => {
     if (!visible || !canvas.current) return
     const cleanup = window.TaskonautSpace?.mount(canvas.current, { graph: () => graph.current })
     redraw.current = cleanup?.resize
     return () => { redraw.current = undefined; cleanup?.() }
   }, [visible])
-  // Reduced-motion canvases have no animation loop; refresh their saved geometry too.
-  useEffect(() => { redraw.current?.() }, [data, width, height])
 
   function open(event: React.MouseEvent<HTMLAnchorElement>, id: string) {
     if (id === sessionId && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) {
@@ -76,23 +71,22 @@ export function SwarmSpace({ data, sessionId, visible, onConversation }: {
     }
   }
 
-  return <div className="swarm-space" role="region" aria-label={t("swarm.liveSpace")} data-compact={compact}>
+  return <div className="swarm-space" role="region" aria-label={t("swarm.liveSpace")}>
     <div className="swarm-space-mission">
       <p className="swarm-space-kicker">{t("swarm.oneGoalWorkers", { count: workers.length })}</p>
       <details className="swarm-space-goal"><summary aria-label={t("swarm.sharedGoal")}><span>{data.goal}</span></summary><p>{data.goal}</p></details>
     </div>
-    <div className="swarm-space-stage" ref={stage} style={{ height }}>
+    <div className="swarm-space-stage" ref={stage}>
       <canvas ref={canvas} className="swarm-space-canvas" aria-hidden="true" />
-      <div aria-label={t("swarm.members")}>{nodes.map(member => {
+      <div className="swarm-space-members" role="group" aria-label={t("swarm.members")}>{data.members.map(member => {
         const post = latest.get(member.session_id)
         const label = statusLabel(member.status, member.deleted)
         const active = data.status === "active" && working.has(member.status) && !member.deleted
         const attention = member.status === "waiting" || member.status === "failed"
-        return <div key={member.session_id} className="swarm-space-node"
-          style={{ left: `${member.x * 100}%`, top: `${member.y * 100}%`, width: Math.min(220, width / columns - 24) }}>
-          <Button asChild variant="ghost" className="swarm-space-agent">
-            <a href={`#${member.session_id}`} onClick={event => open(event, member.session_id)}
-              aria-label={t("swarm.openMember", { name: member.name, status: label })} aria-current={sessionId === member.session_id ? "page" : undefined}>
+        return <div key={member.session_id} className="swarm-space-node" data-coordinator={member.coordinator}>
+          <Card className="swarm-space-card">
+            <a className="swarm-space-agent" href={`#${member.session_id}`} onClick={event => open(event, member.session_id)}
+              aria-label={`${t("swarm.openMember", { name: member.name, status: label })} · ${member.model}`} aria-current={sessionId === member.session_id ? "page" : undefined}>
               <span className="swarm-space-mark" data-working={active} data-attention={attention}>
                 <Bot className="size-7" />
                 <span className="swarm-space-state" aria-hidden="true">
@@ -100,14 +94,14 @@ export function SwarmSpace({ data, sessionId, visible, onConversation }: {
                 </span>
               </span>
               <strong>{member.name}{member.session_id === data.leader_id && <span className="swarm-lead"><Crown size={11} />{t("swarm.lead")}</span>}</strong>
-              <span className="swarm-space-model" title={member.model}>{member.model.replace(/^openai\//, "")}</span>
+              <span className="swarm-space-model">{member.model}</span>
               <span className="swarm-space-status">{label}</span>
             </a>
-          </Button>
-          {!(compact && member.coordinator) && (post ? <a className="swarm-space-preview" href={`#${member.session_id}`} onClick={event => open(event, member.session_id)}
-            aria-label={t(post.kind === "result" ? "swarm.readReply" : "swarm.readUpdate", { name: member.name })}>
-            <span>{post.content.slice(0, 2000)}</span><small>{post.kind === "result" ? t("swarm.reply") : t("swarm.boardUpdate")} · {t("swarm.openConversation")}</small>
-          </a> : <p className="swarm-space-empty">{t("swarm.noPublicUpdate")}</p>)}
+            {post ? <a className="swarm-space-preview" href={`#${member.session_id}`} onClick={event => open(event, member.session_id)}
+              aria-label={t(post.kind === "result" ? "swarm.readReply" : "swarm.readUpdate", { name: member.name })}>
+              <span>{post.content.slice(0, 2000)}</span><small>{post.kind === "result" ? t("swarm.reply") : t("swarm.boardUpdate")} · {t("swarm.openConversation")}</small>
+            </a> : <p className="swarm-space-empty">{t("swarm.noPublicUpdate")}</p>}
+          </Card>
         </div>
       })}</div>
     </div>

@@ -31,7 +31,7 @@ COMMIT = "b" * 40
 class CommitTests(unittest.IsolatedAsyncioTestCase):
     async def exercise(self, *, actions=None, mode="", project_id="7", files=None, range_path=None,
                        message="Scale the sample service", provenance=None, branch=None, default="main",
-                       occupied=(), create_barrier=None):
+                       occupied=(), create_barrier=None, lifecycle=None):
         content = "replicas: 2\n"
         calls = []
         created = {}
@@ -57,7 +57,16 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, json={"id": 7, "default_branch": default})
             if path == f"/projects/7/repository/commits/{BASE}":
                 return httpx.Response(200, json={"id": BASE})
+            if path == "/projects/7/repository/tree":
+                self.assertEqual(request.url.params["ref"], BASE)
+                self.assertEqual(request.url.params["recursive"], "true")
+                return httpx.Response(200, json=[{"type": "blob", "path": "a", "mode": "100644", "id": BASE}])
+            if path == "/projects/7/repository/archive.tar.gz":
+                self.assertEqual(request.url.params["sha"], BASE)
+                return httpx.Response(200, content=b"source")
             if path == f"/projects/7/repository/branches/{default}":
+                if mode == "moved_during_checks" and calls.count(("GET", path)) > 1:
+                    return httpx.Response(200, json={"name": default, "commit": {"id": "c" * 40}})
                 return httpx.Response(200, json={"name": default, "commit": {"id": "c" * 40 if mode == "stale_head" else BASE}})
             if "/repository/branches/" in path:
                 name = path.split("/repository/branches/", 1)[1]
@@ -123,6 +132,7 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(f"Unexpected operation: {request.method} {path}")
 
         adapter = GitLab(SimpleNamespace(credentials=credentials))
+        adapter.lifecycle = lifecycle
         adapter.run_provenance = provenance
         arguments = {
             "project_id": project_id, "start_sha": BASE,
@@ -148,6 +158,30 @@ class CommitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(created["actions"][0]["content"], "replicas: 2\n")
         self.assertEqual(sum(method == "POST" for method, _ in calls), 1)
         self.assertFalse(result["atomic"])
+
+    async def test_local_checks_guard_the_exact_published_change(self):
+        lifecycle = AsyncMock()
+        lifecycle.delivery_constraint = {
+            "project_id": "7", "target_ref": "main", "check_session_id": INSTANCE,
+        }
+        receipt = {"base_sha": BASE, "passed": ["test"]}
+        with patch("app.delivery_checks.check_delivery", return_value=receipt) as checks:
+            result = await self.exercise(lifecycle=lifecycle)
+            checks.assert_awaited_once_with(
+                INSTANCE, "https://git.example.test", "7", BASE, b"source", self.created["actions"],
+                hashlib.sha256(json.dumps({"a": ["100644", BASE]}).encode()).hexdigest(),
+            )
+            self.assertEqual(result["local_checks"], receipt)
+            self.assertEqual(lifecycle.prepare.await_args.args[0]["local_checks"], receipt)
+            with self.assertRaisesRegex(ConnectorError, "Branch changed"):
+                await self.exercise(lifecycle=lifecycle, mode="moved_during_checks")
+            self.assertFalse(self.created)
+            checks.side_effect = ConnectorError("Local tests failed", dispatched=False)
+            with self.assertRaisesRegex(ConnectorError, "Local tests failed") as failure:
+                await self.exercise(lifecycle=lifecycle)
+            self.assertFalse(failure.exception.dispatched)
+            self.assertFalse(self.created)
+            lifecycle.prepare.assert_awaited_once()
 
     async def test_names_new_branches_from_the_task_and_subject(self):
         effect = GitLabRunProvenance(turn_id="turn", session_url="", effect_id="c" * 64)

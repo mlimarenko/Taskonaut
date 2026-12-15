@@ -416,8 +416,7 @@ class WaitConnectorAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
 
     async def test_sibling_account_changes_do_not_move_pending_wait(self):
-        from app.connection_authority import revoke_connection
-        from connection_instances import catalog_grants, connect
+        from connection_instances import catalog_grants, connect, revoke
 
         connectors = self.service.connectors
         sibling = connectors.create_instance("gitlab", "Sibling")["instance_id"]
@@ -427,7 +426,7 @@ class WaitConnectorAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await catalog_grants(self.service, "actor", self.gitlab), [self.grant])
         connectors.rename_instance(sibling, "Renamed sibling")
         self.assertEqual(await catalog_grants(self.service, "actor", self.gitlab), [self.grant])
-        revoke_connection(self.store, sibling)
+        revoke(self.store, sibling)
         self.assertEqual(await catalog_grants(self.service, "actor", self.gitlab), [self.grant])
         result = await self.waits.advance(self.scope, "turn")
         self.assertEqual(result.result.outcome, "satisfied")
@@ -449,15 +448,14 @@ class WaitConnectorAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [])
 
     async def test_selected_account_revocation_denies_pending_wait_before_transport(self):
-        from app.connection_authority import revoke_connection
-        from connection_instances import catalog_grants, connect
+        from connection_instances import catalog_grants, connect, revoke
 
         sibling = self.service.connectors.create_instance("gitlab", "Sibling")["instance_id"]
         connect(self.store, self.service.security, sibling,
                 {**self.saved, "token": "synthetic-sibling-token"}, "Sibling")
         sibling_grants = await catalog_grants(self.service, "actor", sibling)
         self.assertTrue(sibling_grants)
-        revoke_connection(self.store, self.gitlab)
+        revoke(self.store, self.gitlab)
         self.assertEqual(await catalog_grants(self.service, "actor", sibling), sibling_grants)
         with self.assertRaises((HTTPException, PermissionError)):
             await self.waits.advance(self.scope, "turn")
@@ -502,15 +500,14 @@ class WaitConnectorAuthorityTests(unittest.IsolatedAsyncioTestCase):
             settings=self.database.settings, product_connections=self.service,
             stores=SimpleNamespace(steps=SimpleNamespace(list_events=empty_events, latest_snapshot=no_snapshot)))
         progress = WorkProgress(runtime)
-        from app.connection_authority import revoke_connection
-        from connection_instances import catalog_grants, connect
+        from connection_instances import catalog_grants, connect, revoke
 
         connectors = self.service.connectors
         sibling = connectors.create_instance("gitlab", "Sibling")["instance_id"]
         connect(self.store, self.service.security, sibling,
                 {**self.saved, "token": "synthetic-sibling-token"}, "Sibling")
         connectors.rename_instance(sibling, "Renamed sibling")
-        revoke_connection(self.store, sibling)
+        revoke(self.store, sibling)
         self.assertEqual(await catalog_grants(self.service, "actor", self.gitlab), [self.grant])
         result, session = await progress.action(turn, "wait_1_1", None, reader=reader, capture_id=capture.id)
         self.assertEqual(session, "session")

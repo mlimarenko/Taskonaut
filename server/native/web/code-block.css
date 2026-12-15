@@ -18,7 +18,7 @@
 }
 .code-toggle svg { flex: none; }
 .code-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
-.code-toggle:is(:hover, :active) { background: var(--ui-secondary); }
+.code-toggle:is(:hover, :active) { background: var(--ui-selection); }
 .code-block-header button:focus-visible { outline-offset: -2px; }
 pre.code-source {
   display: flex;
@@ -44,8 +44,8 @@ pre.code-diff { padding: 8px 0; }
 .code-diff > code > span { display: block; padding-inline: 12px; }
 .code-diff [data-change="added"] { color: var(--ui-success); background: var(--ui-success-bg); }
 .code-diff [data-change="removed"] { color: var(--ui-danger); background: var(--ui-danger-bg); }
-.code-diff [data-change="context"] { color: var(--ui-foreground); background: var(--ui-secondary); }
-.code-line-numbers { flex: none; min-width: 34px; padding-inline: 10px 8px; border-right: 1px solid var(--ui-border); user-select: none; text-align: right; color: var(--ui-code-gutter); }
+.code-diff [data-change="context"] { color: var(--ui-muted); background: var(--ui-canvas); }
+.code-line-numbers { flex: none; min-width: 34px; padding-inline: 10px 8px; border-right: 1px solid var(--ui-border); user-select: none; text-align: right; color: var(--ui-muted); }
 .code-block .hljs-keyword, .code-block .hljs-selector-tag, .code-block .hljs-literal { color: var(--ui-code-keyword); }
 .code-block .hljs-string, .code-block .hljs-regexp, .code-block .hljs-attr { color: var(--ui-code-string); }
 .code-block .hljs-title, .code-block .hljs-function, .code-block .hljs-built_in { color: var(--ui-code-title); }

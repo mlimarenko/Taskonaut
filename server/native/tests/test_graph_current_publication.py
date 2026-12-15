@@ -78,7 +78,8 @@ class CurrentPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.graph.revision, 2)
         async with self.sessions() as db:
             self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphPublication)), 1)
-            self.assertEqual(await db.scalar(select(func.count()).select_from(AgentGraphRevision)), 0)
+            self.assertEqual((await db.get(AgentGraphRevision, ("example", 1))).digest, first.digest)
+            self.assertIsNone(await db.get(AgentGraphRevision, ("example", 2)))
             publication = await db.get(AgentGraphPublication, "example")
             self.assertEqual((publication.revision, json.loads(publication.definition)["name"]), (2, "Second"))
             self.assertEqual((await db.get(AgentGraphDraft, "example")).published_revision, 2)
@@ -182,11 +183,6 @@ class CurrentPublicationTests(unittest.IsolatedAsyncioTestCase):
         changed["name"] = "Second"
         draft = await self.save(changed, 2)
         self.assertEqual((await self.publish(draft.version)).graph.revision, 2)
-        async with self.sessions.begin() as db:
-            db.add(AgentGraphRevision(
-                graph_id="example", revision=1, definition=json.dumps(OLD_GRAPH),
-                digest=historical_digest(OLD_GRAPH), author_id="actor",
-            ))
         async with self.sessions() as db:
             pinned = await self.graphs.retained(db, GraphReference(id="example", revision=1))
             current = await self.graphs.retained(db, GraphReference(id="example", revision=2))
@@ -361,7 +357,7 @@ class CurrentPublicationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(await db.get(AgentGraphAdmission, "turn"))
             self.assertIsNone(await db.get(AgentGraphClosure, ("turn", "missing", 99)))
 
-    async def test_stale_default_cannot_be_repointed_at_the_current_head(self):
+    async def test_historical_revision_cannot_be_chosen_as_a_new_default(self):
         self.assertEqual((await self.publish(1)).graph.revision, 1)
         changed = copy.deepcopy(OLD_GRAPH)
         changed["name"] = "Second"
@@ -369,7 +365,9 @@ class CurrentPublicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.publish(draft.version)).graph.revision, 2)
         async with self.sessions() as db:
             with self.assertRaises(HTTPException):
-                await self.graphs.executable(db, GraphReference(id="example", revision=1))
+                await self.graphs.select(db, GraphReference(id="example", revision=1))
+            with self.assertRaises(HTTPException):
+                await self.graphs.executable(db, GraphReference(id="example", revision=99))
 
     async def test_fixed_session_pin_retains_its_exact_bytes_when_the_head_changes(self):
         first = await self.publish(1)

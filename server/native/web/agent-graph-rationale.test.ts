@@ -21,7 +21,7 @@ function step(overrides: Partial<GraphStep> = {}): GraphStep {
     reasoning_tokens: null, plan: null, context: null,
     attempts: [], attempts_limited: false,
     cost: { state: "unknown", known_usd: null, priced_attempts: 0, unpriced_attempts: 0, pending_attempts: 0, not_dispatched_attempts: 0, reservation_usd: null },
-    retried_attempts: 0, delegated: false, updated_at: null,
+    retried_attempts: 0, delegated: false, branch: null, updated_at: null,
     ...overrides,
   }
 }

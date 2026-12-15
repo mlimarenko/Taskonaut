@@ -1,5 +1,9 @@
 import { useId } from "react"
-import { Braces, Bug, Check, ListChecks, Network, Terminal, type LucideIcon } from "lucide-react"
+import { Braces, Check, Terminal, type LucideIcon } from "lucide-react"
+import bookstackMark from "./assets/connectors/bookstack.png"
+import confluenceMark from "./assets/connectors/confluence.svg"
+import glitchtipMark from "./assets/connectors/glitchtip.png"
+import grafanaMark from "./assets/connectors/grafana.svg"
 import githubMark from "./assets/connectors/github.svg"
 import gitlabMark from "./assets/connectors/gitlab.svg"
 import ironragMark from "./assets/connectors/ironrag.svg?no-inline"
@@ -9,6 +13,12 @@ import notionMark from "./assets/connectors/notion.svg"
 import sonarqubeMark from "./assets/connectors/sonarqube.svg"
 import youtrackMark from "./assets/connectors/youtrack.svg"
 import slackMark from "./assets/slack-logo.svg"
+import pipingMark from "./assets/connectors/piping.svg"
+import planfixMark from "./assets/connectors/planfix.svg"
+import prometheusMark from "./assets/connectors/prometheus.svg"
+import sentryMark from "./assets/connectors/sentry.svg"
+import victoriametricsMark from "./assets/connectors/victoriametrics.svg"
+import zabbixMark from "./assets/connectors/zabbix.png"
 import { connectionProviderLabel } from "./connection-instances"
 import type { ConnectionType } from "./generated/api"
 
@@ -19,17 +29,24 @@ const marks: Record<Provider, Mark> = {
   api: { Icon: Braces },
   github: { image: githubMark, monochrome: true },
   gitlab: { image: gitlabMark },
-  glitchtip: { Icon: Bug },
+  glitchtip: { image: glitchtipMark },
   ironrag: { image: ironragMark },
   kubernetes: { image: kubernetesMark },
   linear: { image: linearMark, monochrome: true },
   notion: { image: notionMark },
-  piping: { Icon: Network },
-  planfix: { Icon: ListChecks },
+  piping: { image: pipingMark },
+  planfix: { image: planfixMark },
   slack: { image: slackMark },
   sonarqube: { image: sonarqubeMark },
   ssh: { Icon: Terminal },
   youtrack: { image: youtrackMark },
+  sentry: { image: sentryMark, monochrome: true },
+  grafana: { image: grafanaMark },
+  victoriametrics: { image: victoriametricsMark, monochrome: true },
+  prometheus: { image: prometheusMark },
+  zabbix: { image: zabbixMark },
+  bookstack: { image: bookstackMark },
+  confluence: { image: confluenceMark },
 }
 
 function ConnectorMark({ provider }: { provider: Provider }) {

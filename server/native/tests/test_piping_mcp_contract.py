@@ -332,15 +332,23 @@ class AgentGraphMcpToolsRouteTests(unittest.IsolatedAsyncioTestCase):
         ))
         return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
-    async def test_requires_an_enabled_administrator_before_resolution(self):
-        for user in (self.user(role="member"), self.user(enabled=False)):
-            with self.subTest(role=user.role, enabled=user.enabled):
-                database, product = _GraphDatabase([]), _CatalogProduct(["alpha"])
-                async with self.client(user, database, product) as client:
-                    response = await client.get(CATALOG.format("grant"))
-                self.assertEqual(response.status_code, 403, response.text)
-                self.assertEqual(database.resolved, [])
-                self.assertEqual(product.calls, [])
+    async def test_resolves_the_shared_connection_for_a_member(self):
+        # Authoring is not administrator-only: the catalog is read with the
+        # member's own shared grant and only for the requested connection.
+        grant = self.grant()
+        database, product = _GraphDatabase([grant]), _CatalogProduct(["alpha"])
+        async with self.client(self.user(role="member"), database, product) as client:
+            response = await client.get(CATALOG.format(grant.id))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), ["alpha"])
+        # Every catalog re-read, including the authorization fence after the
+        # provider call, resolves the member's own exact grant.
+        self.assertTrue(database.resolved)
+        self.assertEqual(
+            {(actor_id, tuple(ids)) for actor_id, ids, _shared, _surface in database.resolved},
+            {("actor", (grant.id,))},
+        )
+        self.assertEqual(product.calls, [grant.id])
 
     async def test_lists_all_names_for_the_current_shared_piping_grant(self):
         grant = self.grant()

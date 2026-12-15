@@ -42,7 +42,8 @@ class ProductRunCreate(BaseModel):
 
     session_id: str = Field(min_length=1, max_length=36)
     request_key: str = Field(min_length=1, max_length=160)
-    prompt: str = Field(default="", max_length=500_000)
+    # Match NewMessage's str.strip(), including the four separators outside Unicode White_Space.
+    prompt: str = Field(min_length=1, max_length=500_000, pattern=r"[^\s\u001c-\u001f]")
     graph: GraphReference
     selection: ModelSelection | None = None
     parameters: LaunchParameters | None = None

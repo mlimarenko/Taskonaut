@@ -134,8 +134,12 @@ export function buildRunTimeline({ steps, work, turnId, window, open }: {
   const observed: number[] = []
   const observe = (value: number | null) => { if (value !== null) observed.push(value) }
 
+  // Node IDs are local to an invocation. Unknown siblings cannot prove a repeat.
+  const keys = steps.map(({ node_id, delegated, branch, ordinal }) => branch
+    ? JSON.stringify([branch.parent_visit, branch.item_ordinal, branch.attempt, node_id])
+    : JSON.stringify([delegated ? ordinal : null, node_id]))
   const nodeCounts = new Map<string, number>()
-  for (const step of steps) nodeCounts.set(step.node_id, (nodeCounts.get(step.node_id) ?? 0) + 1)
+  for (const key of keys) nodeCounts.set(key, (nodeCounts.get(key) ?? 0) + 1)
   const nodeSeen = new Map<string, number>()
   const activity = visitActivity(steps, work, turnId)
   function operations(group: VisitActivity, linked: boolean) {
@@ -149,7 +153,7 @@ export function buildRunTimeline({ steps, work, turnId, window, open }: {
       || a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
   }
 
-  const visits: TimelineVisit[] = steps.map(step => {
+  const visits: TimelineVisit[] = steps.map((step, index) => {
     const { start, end, inconsistent } = visitTiming(step)
     let observedAt = instant(step.updated_at)
     // An observation before the visit start is not evidence for this visit.
@@ -160,11 +164,12 @@ export function buildRunTimeline({ steps, work, turnId, window, open }: {
       .filter(attempt => attempt.status !== "not_dispatched")
       .map(attemptRow)
     for (const attempt of attempts) { observe(attempt.start); observe(attempt.end) }
-    const nodeVisitIndex = (nodeSeen.get(step.node_id) ?? 0) + 1
-    nodeSeen.set(step.node_id, nodeVisitIndex)
+    const key = keys[index]
+    const nodeVisitIndex = (nodeSeen.get(key) ?? 0) + 1
+    nodeSeen.set(key, nodeVisitIndex)
     return {
       ordinal: step.ordinal, nodeId: step.node_id, delegated: step.delegated,
-      start, end, inconsistent, observedAt, nodeVisitIndex, nodeVisitCount: nodeCounts.get(step.node_id) ?? 1,
+      start, end, inconsistent, observedAt, nodeVisitIndex, nodeVisitCount: nodeCounts.get(key) ?? 1,
       attempts, operations: operations(activity.visits.get(step.ordinal)!, true),
     }
   })

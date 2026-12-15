@@ -177,6 +177,51 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
         digest_hex = hashlib.sha256(json.dumps(reference, sort_keys=True).encode()).hexdigest()
         return str(uuid5(NAMESPACE_URL, "taskonaut/canonical-connection/" + digest_hex)), digest_hex
 
+    async def test_disconnect_only_revokes_the_confirmed_generation(self):
+        from connection_instances import connect
+
+        self.seed_connection(LINEAR_ROUTE, "linear", "Example", {}, label="First")
+        path = f"/api/product/connections/{LINEAR_ROUTE}"
+        accounts = self.service.accounts
+
+        async def replace_after_read():
+            rows = await accounts()
+            connect(self.store, self.source_security, LINEAR_ROUTE, {}, "Replacement")
+            return rows
+
+        async with self.client() as client:
+            with patch.object(self.service, "accounts", replace_after_read):
+                response = await client.get("/api/product/connections")
+            self.assertEqual(response.status_code, 200)
+            shown = response.json()[0]
+            self.assertEqual((shown["label"], shown["generation"]), ("First", 1))
+            current = self.service.connectors.instance(LINEAR_ROUTE)
+            self.assertEqual((current["label"], current["generation"]), ("Replacement", 2))
+            self.service.connectors.record_check(LINEAR_ROUTE, "healthy", expected_generation=current["generation"])
+            self.store.execute(
+                "INSERT INTO oauth_states(state_hash,provider,session_id,expires,instance_id,expected_generation) "
+                "VALUES(?,?,?,0,?,?)", ("replacement-state", "linear", "session", LINEAR_ROUTE, current["generation"]),
+            )
+            health = self.service.connectors.policy(LINEAR_ROUTE)
+            for params, status in (({}, 422), ({"expected_generation": 0}, 422),
+                                   ({"expected_generation": shown["generation"]}, 409)):
+                response = await client.delete(path, params=params)
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(self.service.connectors.instance(LINEAR_ROUTE), current)
+            self.assertEqual(self.service.connectors.policy(LINEAR_ROUTE), health)
+            self.assertTrue(self.store.rows("SELECT 1 FROM oauth_states WHERE instance_id=?", (LINEAR_ROUTE,)))
+            refreshed = (await client.get("/api/product/connections")).json()[0]
+            params = {"expected_generation": refreshed["generation"]}
+            response = await client.delete(path, params=params)
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(self.service.connectors.instance(LINEAR_ROUTE)["connected"])
+            self.assertIsNone(self.service.connectors.policy(LINEAR_ROUTE)["checked_at"])
+            self.assertFalse(self.store.rows("SELECT 1 FROM oauth_states WHERE instance_id=?", (LINEAR_ROUTE,)))
+            self.assertEqual((await client.delete(path, params=params)).status_code, 409)
+        self.assertEqual(len(self.store.rows(
+            "SELECT id FROM connection_audit WHERE instance_id=?", (LINEAR_ROUTE,),
+        )), 1)
+
     async def test_two_same_provider_instances_keep_distinct_exact_grant_ids(self):
         first, first_encrypted = self.seed_gitlab(
             GITLAB_FIRST, "GitLab First", "synthetic-gitlab-token-first",

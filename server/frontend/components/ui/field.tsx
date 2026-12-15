@@ -5,7 +5,7 @@ export type InputProps = React.ComponentPropsWithoutRef<"input">
 export type TextareaProps = React.ComponentPropsWithoutRef<"textarea">
 
 const controlClasses =
-  "ta-input w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground shadow-xs outline-none transition-[color,box-shadow] placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:border-destructive"
+  "ta-input w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground shadow-xs outline-none transition-[color,box-shadow] placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:border-(--ui-danger)"
 
 const Input = React.forwardRef<HTMLInputElement, InputProps>(
   ({ className, ...props }, ref) => (
@@ -36,74 +36,6 @@ const Checkbox = React.forwardRef<HTMLInputElement, CheckboxProps>(
   )
 )
 Checkbox.displayName = "Checkbox"
-
-export interface NumberInputProps extends Omit<InputProps, "type"> {
-  stepLabels: { decrease: string; increase: string }
-}
-
-const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
-  ({ stepLabels, disabled, readOnly, className, ...props }, ref) => {
-    const input = React.useRef<HTMLInputElement>(null)
-    React.useImperativeHandle(ref, () => input.current as HTMLInputElement, [])
-
-    function changeStep(direction: -1 | 1) {
-      const control = input.current
-      if (!control || control.disabled || control.readOnly) return
-      const before = control.value
-      if (direction === -1) control.stepDown()
-      else control.stepUp()
-      if (control.value !== before) {
-        control.dispatchEvent(new Event("input", { bubbles: true }))
-      }
-    }
-
-    const control = (
-      <input
-        {...props}
-        ref={input}
-        type="number"
-        disabled={disabled}
-        readOnly={readOnly}
-        data-slot="input"
-        className={cn(
-          controlClasses,
-          "ta-number-input__control h-9 rounded-e-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none",
-          className
-        )}
-      />
-    )
-    if (String(props.step).toLowerCase() === "any") return control
-
-    return (
-      <span className="ta-number-input grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-stretch">
-        {control}
-        <span className="ta-number-input__actions grid grid-cols-2 overflow-hidden rounded-e-md border border-s-0 border-input bg-secondary">
-          <button
-            type="button"
-            data-slot="number-input-step"
-            className="ta-number-input__step grid place-items-center px-2 text-foreground hover:bg-accent focus-visible:z-10 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:text-muted-foreground"
-            aria-label={stepLabels.decrease}
-            disabled={disabled || readOnly}
-            onClick={() => changeStep(-1)}
-          >
-            <span aria-hidden="true">−</span>
-          </button>
-          <button
-            type="button"
-            data-slot="number-input-step"
-            className="ta-number-input__step grid place-items-center border-s border-input px-2 text-foreground hover:bg-accent focus-visible:z-10 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:text-muted-foreground"
-            aria-label={stepLabels.increase}
-            disabled={disabled || readOnly}
-            onClick={() => changeStep(1)}
-          >
-            <span aria-hidden="true">+</span>
-          </button>
-        </span>
-      </span>
-    )
-  }
-)
-NumberInput.displayName = "NumberInput"
 
 const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
   ({ className, ...props }, ref) => (
@@ -180,12 +112,20 @@ function Field({
         "aria-invalid": hasError || invalid,
       })}
       {hasError && (
-        <div role="alert" data-slot="field-error" className="ta-field__error text-xs text-destructive" id={errorId}>
+        <div role="alert" data-slot="field-error" className="ta-field__error text-xs text-(--ui-danger)" id={errorId}>
           {error}
         </div>
       )}
     </div>
   )
+}
+
+export function useFieldErrorFocus(field: React.RefObject<HTMLInputElement | null> | null, error: { message: string } | null) {
+  React.useEffect(() => {
+    if (!error || !field?.current) return
+    field.current.focus()
+    field.current.closest('[data-slot="field"]')?.scrollIntoView({ block: "nearest" })
+  }, [field, error])
 }
 
 export interface TextFieldProps extends InputProps {
@@ -226,4 +166,4 @@ const TextField = React.forwardRef<HTMLInputElement, TextFieldProps>(
 )
 TextField.displayName = "TextField"
 
-export { Checkbox, Field, Input, NumberInput, Textarea, TextField }
+export { Checkbox, Field, Input, Textarea, TextField }

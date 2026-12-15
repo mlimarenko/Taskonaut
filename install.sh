@@ -21,7 +21,7 @@ usage() {
 }
 
 # The public snapshot inserts its version before publishing the branch and tag.
-version='0.0.8'
+version='0.0.9'
 gateway_url=
 gateway_key=
 model=
@@ -45,7 +45,9 @@ case "$version" in
 esac
 command -v curl >/dev/null 2>&1 || fail 'Install curl to download the release bundle.'
 command -v tar >/dev/null 2>&1 || fail 'Install tar to extract the release bundle.'
-[ -e "$directory" ] && fail "Refusing to overwrite $directory. Remove it or choose --directory."
+if [ -e "$directory" ] || [ -L "$directory" ]; then
+    fail "Keeping $directory unchanged. Choose another directory for a new installation."
+fi
 
 ask() {
     label=$1
@@ -74,7 +76,7 @@ ask_secret() {
 [ -n "$gateway_key" ] || fail 'The model gateway API key is required.'
 [ -n "$model" ] || fail 'The default model alias is required.'
 
-base=${TASKONAUT_RELEASE_BASE_URL:-https://github.com/mlimarenko/taskonaut/releases}
+base=${TASKONAUT_RELEASE_BASE_URL:-https://github.com/mlimarenko/Taskonaut/releases}
 bundle_url=$base/download/v$version/taskonaut-docker.tar.gz
 work=$(mktemp -d "${TMPDIR:-/tmp}/taskonaut-install.XXXXXX") || fail 'Could not create a temporary directory.'
 trap 'rm -rf "$work"' EXIT HUP INT TERM

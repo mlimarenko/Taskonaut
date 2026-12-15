@@ -2,8 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
-import type { GraphPublication, ModelDescriptor } from "./generated/api"
-import { AgentGraphSelectionNotice, type useAgentGraphSelection } from "./agent-graph-selection"
+import type { GraphCatalogPublication, ModelDescriptor } from "./generated/api"
+import { AgentGraphSelectionControl, AgentGraphSelectionNotice, type useAgentGraphSelection } from "./agent-graph-selection"
 import { setLocale } from "./i18n"
 
 const graph = { id: "agent-graph", revision: 1 }
@@ -12,8 +12,9 @@ const hidden: ModelDescriptor = {
   transport: "litellm", protocol: "responses", selectable: false, supported_efforts: ["high"],
   default_effort: null, capability_source: null, decision_bound_configured: false,
 }
-const publication: GraphPublication = {
+const publication: GraphCatalogPublication = {
   graph, digest: "a".repeat(64), author_id: "author", created_at: "2026-01-01T00:00:00Z",
+  owner_id: "owner", last_editor_id: null, visibility: "shared",
   definition: {
     id: graph.id, name: "Agent graph", internal: false, retired: false, entry_node_id: "entry",
     nodes: [{
@@ -39,6 +40,8 @@ function state(overrides: Partial<ReturnType<typeof useAgentGraphSelection>> = {
       loading: false, error: "", refresh: () => {},
     },
     reference: graph,
+    connectionGraph: graph,
+    controlRef: React.createRef(), noticeRef: React.createRef(), retry: null,
     publication,
     pin: null,
     choices: [{ graph, name: "Agent graph", latestRevision: 1, workspaceDefault: true, retained: true, available: true }],
@@ -82,4 +85,29 @@ test("an unavailable pin explains how to start new work instead of offering a re
   assert.match(markup, /role="alert"/)
   assert.match(markup, /Start a new chat for new tasks/)
   assert.doesNotMatch(markup, /<(?:button|a)\b/)
+})
+
+test("an available process needs an explicit choice, not a submission warning", () => {
+  const noChoice = state({
+    reference: null, connectionGraph: null, publication: undefined, entry: undefined, effective: null,
+    choices: [{ graph, name: "Agent graph", latestRevision: 1, workspaceDefault: false, retained: false, available: true }],
+  })
+  for (const [locale, expected] of [["en", "Choose a process"], ["ru", "Выберите процесс"]] as const) {
+    setLocale(locale)
+    const markup = renderToStaticMarkup(<AgentGraphSelectionControl state={noChoice} />)
+    assert.ok(markup.includes(`>${expected}<`))
+    assert.ok(markup.includes(`aria-label="${expected}"`))
+    assert.equal(renderToStaticMarkup(<AgentGraphSelectionNotice state={noChoice} />), "")
+  }
+  const hidden = [graph.id]
+  assert.equal(renderToStaticMarkup(<AgentGraphSelectionControl state={noChoice} hiddenGraphIds={hidden} />), "")
+  const notice = renderToStaticMarkup(<AgentGraphSelectionNotice state={noChoice} hiddenGraphIds={hidden} />)
+  assert.match(notice, /role="status"/)
+  assert.match(notice, /href="#settings\/general"/)
+  assert.doesNotMatch(notice, /role="alert"/)
+  const chosen = state()
+  setLocale("en")
+  const chosenMarkup = renderToStaticMarkup(<AgentGraphSelectionControl state={chosen} />)
+  assert.ok(chosenMarkup.includes("Agent graph"), "chosen name rendered")
+  assert.ok(chosenMarkup.includes("r1"), "revision rendered")
 })

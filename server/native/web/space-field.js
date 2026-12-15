@@ -162,8 +162,8 @@
     nodes.forEach((node, index) => {
       const parent = byId.get(node.parentId);
       if (!parent) return;
-      const source = {x: node.x * width, y: node.y * height - 15};
-      const target = {x: parent.x * width, y: parent.y * height - 15};
+      const source = {x: node.x * width, y: node.y * height};
+      const target = {x: parent.x * width, y: parent.y * height};
       const bend = index % 2 ? 22 : -22;
       const active = graph.active && ['running','provisioning','saving','reconnecting','queued','waiting_children'].includes(node.status);
       context.globalAlpha = active ? .3 : .15;

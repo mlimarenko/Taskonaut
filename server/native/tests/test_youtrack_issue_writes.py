@@ -35,6 +35,10 @@ class Transport:
         self.project_issues = []
         self.next_comment = 1
         self.page_cap = None
+        self.project_fields = []
+        self.create_payload = None
+        self.ignore_custom_fields = False
+        self.issue_read_fields = None
 
     def __call__(self, request):
         path = request.url.path.removeprefix("/api/")
@@ -45,11 +49,20 @@ class Transport:
             top = int(request.url.params.get("$top", 50))
             size = min(top, self.page_cap) if self.page_cap is not None else top
             return httpx.Response(200, json=self.project_issues[skip:skip + size])
+        if path == "admin/projects/0-1/customFields" and request.method == "GET":
+            skip = int(request.url.params["$skip"])
+            top = int(request.url.params["$top"])
+            return httpx.Response(200, json=self.project_fields[skip:skip + top])
         if path == "issues" and request.method == "POST":
+            self.create_payload = payload
             self.issue_state = {**self.issue_state, "summary": payload["summary"],
                                 "project": payload["project"]}
             if "description" in payload:
                 self.issue_state["description"] = payload["description"]
+            if "customFields" in payload and not self.ignore_custom_fields:
+                self.issue_state["customFields"] = [
+                    *payload["customFields"], {"name": "Private", "value": {"id": "8-1"}},
+                ]
             return httpx.Response(200, json=self.issue_state)
         if path == "issues/9-9" and request.method == "POST":
             self.issue_state = {**self.issue_state, **payload}
@@ -63,6 +76,7 @@ class Transport:
         if path.startswith("issues/9-9/comments/c-"):
             return httpx.Response(200, json=self.comment_state)
         if path.startswith("issues/") and request.method == "GET":
+            self.issue_read_fields = request.url.params.get("fields")
             return httpx.Response(200, json=self.issue_state)
         raise AssertionError(f"Unexpected synthetic YouTrack path {request.method} {path}")
 
@@ -131,6 +145,14 @@ class IssueWriteTests(unittest.IsolatedAsyncioTestCase):
             await adapter_call(adapter, "youtrack_issue_find_or_create",
                                {"query": "needle", "summary": "Needle"})
         self.assertEqual(caught.exception.code, "access_denied")
+        self.assertEqual(self.transport.calls, [])
+
+    async def test_workflow_receipts_cannot_be_written_as_comments(self):
+        for finite in (True, False):
+            for text in ("## Взял\n\n- **Кто:** impostor", "Note\n## Сделано", "## Проверено: OK"):
+                with self.subTest(finite=finite, text=text), self.assertRaisesRegex(ValueError, "workflow transition"):
+                    await adapter_call(self.adapter(finite=finite), "youtrack_issue_comment",
+                                       {"issue_id": "ABC-1", "text": text})
         self.assertEqual(self.transport.calls, [])
 
     async def test_account_wide_comment_keeps_its_existing_write_consent(self):
@@ -229,6 +251,22 @@ class IssueWriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, "ambiguous_match")
         self.assertNotIn("POST", [method for method, _ in self.transport.calls])
 
+    async def test_find_or_create_rejects_a_match_that_disappeared_before_readback(self):
+        self.transport.project_issues = [issue(identity="9-1", summary="Needle task")]
+        self.transport.issue_state = issue(identity="9-1", summary="Unrelated task")
+        with self.assertRaises(ConnectorError) as caught:
+            await adapter_call(self.adapter(), "youtrack_issue_find_or_create",
+                               {"query": "needle", "summary": "Needle task"})
+        self.assertEqual(caught.exception.code, "match_changed")
+        self.assertNotIn("POST", [method for method, _ in self.transport.calls])
+
+    async def test_find_or_create_does_not_create_an_issue_the_same_query_cannot_find(self):
+        with self.assertRaises(ConnectorError) as caught:
+            await adapter_call(self.adapter(), "youtrack_issue_find_or_create",
+                               {"query": "external-id-12", "summary": "New task"})
+        self.assertEqual(caught.exception.code, "unmatchable_issue")
+        self.assertEqual(self.transport.calls, [("GET", "admin/projects/0-1/issues")])
+
     async def test_find_or_create_creates_once_only_after_a_complete_empty_scan(self):
         adapter = self.adapter()
         result = await adapter_call(adapter, "youtrack_issue_find_or_create",
@@ -238,8 +276,203 @@ class IssueWriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["issue_id"], "9-9")
         self.assertEqual(result["source_ref"], "https://youtrack.example.test/issue/ABC-1")
         self.assertEqual(self.transport.calls,
-                         [("GET", "admin/projects/0-1/issues"), ("POST", "issues"),
+                         [("GET", "admin/projects/0-1/issues"), ("GET", "admin/projects/0-1/customFields"),
+                          ("POST", "issues"),
                           ("GET", "issues/9-9")])
+
+    async def test_creation_uses_only_confirmed_required_enum_defaults(self):
+        def field(identity, name, kind, defaults, *, optional=False):
+            return {"field": {"id": identity, "name": name, "fieldType": {"id": kind}},
+                    "canBeEmpty": optional, "defaultValues": [{"id": value} for value in defaults]}
+
+        self.transport.project_fields = [
+            field("1-1", "Type", "enum[1]", ["2-1"]),
+            field("1-2", "Tags", "enum[*]", ["2-2", "2-3"]),
+            field("1-3", "State", "state[1]", ["2-4"]),
+            field("1-4", "Assignee", "user[1]", ["2-5"]),
+            field("1-5", "Optional", "enum[1]", [], optional=True),
+        ]
+        result = await adapter_call(self.adapter(), "youtrack_issue_find_or_create",
+                                    {"query": "needle", "summary": "Needle task"})
+        self.assertTrue(result["created"])
+        self.assertEqual(self.transport.create_payload["customFields"], [
+            {"name": "Type", "$type": "SingleEnumIssueCustomField", "value": {"id": "2-1"}},
+            {"name": "Tags", "$type": "MultiEnumIssueCustomField", "value": [{"id": "2-2"}, {"id": "2-3"}]},
+        ])
+        self.assertEqual(self.transport.calls.count(("POST", "issues")), 1)
+        self.assertNotIn("customFields", result["issue"])
+        self.assertIn("customFields(name,$type,value(id))", self.transport.issue_read_fields)
+
+    async def test_creation_conflicts_when_server_ignores_enum_and_reconcile_agrees(self):
+        self.transport.project_fields = [
+            {"field": {"id": "1-1", "name": "Type", "fieldType": {"id": "enum[1]"}},
+             "canBeEmpty": False, "defaultValues": [{"id": "2-1"}]},
+        ]
+        self.transport.ignore_custom_fields = True
+        self.transport.issue_state["customFields"] = [
+            {"name": "Type", "$type": "SingleEnumIssueCustomField", "value": {"id": "2-2"}},
+            {"name": "Private", "value": {"id": "8-1"}},
+        ]
+        adapter = self.adapter()
+        lifecycle = Lifecycle()
+        adapter.lifecycle = lifecycle
+        with self.assertRaises(ConnectorError) as caught:
+            await adapter_call(adapter, "youtrack_issue_find_or_create",
+                               {"query": "needle", "summary": "Needle"})
+        self.assertEqual(caught.exception.code, "outcome_conflict")
+        self.assertEqual(lifecycle.calls[-1][1:3], ("conflict", "current_state"))
+        desired = lifecycle.calls[0][2]
+        self.assertEqual(desired["customFields"][0]["value"], {"id": "2-1"})
+        credentials = await adapter.connectors.credentials(INSTANCE)
+        outcome, basis, observed = await adapter.reconcile(
+            {"path": "issues", "before": None, "desired": desired}, {"id": "9-9"},
+            credentials=credentials,
+        )
+        self.assertEqual((outcome, basis), ("conflict", "current_state"))
+        self.assertNotIn("customFields", observed)
+        self.assertEqual(self.transport.calls.count(("POST", "issues")), 1)
+
+    async def test_reconcile_requires_enum_readback_and_never_replays(self):
+        adapter = self.adapter()
+        credentials = await adapter.connectors.credentials(INSTANCE)
+        desired = {"project": {"id": "0-1"}, "summary": "Summary",
+                   "customFields": [{"name": "Type", "$type": "SingleEnumIssueCustomField",
+                                     "value": {"id": "2-1"}}]}
+        dispatch = {"path": "issues", "before": None, "desired": desired}
+        outcome = await adapter.reconcile(dispatch, {"id": "9-9"}, credentials=credentials)
+        self.assertEqual(outcome, ("unknown", "insufficient_evidence", None))
+        self.transport.issue_state["customFields"] = [
+            {"name": "Type", "$type": "SingleEnumIssueCustomField", "value": {"id": "2-1"}},
+            {"name": "Private", "value": {"id": "8-1"}},
+        ]
+        state, basis, observed = await adapter.reconcile(dispatch, {"id": "9-9"}, credentials=credentials)
+        self.assertEqual((state, basis), ("confirmed", "current_state"))
+        self.assertNotIn("customFields", observed)
+        self.assertNotIn(("POST", "issues"), self.transport.calls)
+
+    async def test_creation_with_missing_enum_readback_is_unknown(self):
+        self.transport.project_fields = [
+            {"field": {"id": "1-1", "name": "Type", "fieldType": {"id": "enum[1]"}},
+             "canBeEmpty": False, "defaultValues": [{"id": "2-1"}]},
+        ]
+        self.transport.ignore_custom_fields = True
+        lifecycle = Lifecycle()
+        adapter = self.adapter()
+        adapter.lifecycle = lifecycle
+        with self.assertRaises(ConnectorError) as caught:
+            await adapter_call(adapter, "youtrack_issue_find_or_create",
+                               {"query": "needle", "summary": "Needle"})
+        self.assertEqual(caught.exception.code, "outcome_unknown")
+        self.assertEqual(lifecycle.calls[-1], ("observe", "unknown", "insufficient_evidence", None))
+        self.assertEqual(self.transport.calls.count(("POST", "issues")), 1)
+
+    async def test_required_enum_without_default_uses_exact_active_project_choice(self):
+        choice = {"id": "2-1", "name": "Piping", "archived": False}
+        field = {"field": {"id": "1-1", "name": "Product / Area", "fieldType": {"id": "enum[1]"}},
+                 "canBeEmpty": False, "defaultValues": [], "bundle": {"values": [choice]}}
+        args = {"query": "needle", "summary": "Needle", "required_enums": {"Product / Area": "Piping"}}
+        self.transport.project_fields = [field]
+        result = await adapter_call(self.adapter(), "youtrack_issue_find_or_create", args)
+        self.assertTrue(result["created"])
+        self.assertEqual(self.transport.create_payload["customFields"], [
+            {"name": "Product / Area", "$type": "SingleEnumIssueCustomField", "value": {"id": "2-1"}},
+        ])
+
+    async def test_explicit_enum_cannot_select_an_unknown_archived_ambiguous_or_protected_value(self):
+        choice = {"id": "2-1", "name": "Active", "archived": False}
+        for name, options in (
+            ("Type", []), ("Type", [{**choice, "archived": True}]),
+            ("Type", [choice, {**choice, "id": "2-2"}]), ("State", [choice]), ("Agent Session", [choice]),
+        ):
+            with self.subTest(name=name, options=options):
+                self.transport.project_fields = [
+                    {"field": {"id": "1-1", "name": name, "fieldType": {"id": "enum[1]"}},
+                     "canBeEmpty": False, "defaultValues": [{"id": "2-3"}], "bundle": {"values": options}},
+                ]
+                with self.assertRaises(ConnectorError) as caught:
+                    await adapter_call(self.adapter(), "youtrack_issue_find_or_create",
+                                       {"query": "needle", "summary": "Needle", "required_enums": {name: "Active"}})
+                self.assertFalse(caught.exception.dispatched)
+                self.assertNotIn(("POST", "issues"), self.transport.calls)
+
+    async def test_invalid_project_field_page_is_not_an_unknown_write(self):
+        self.transport.project_fields = [None]
+        with self.assertRaises(ConnectorError) as caught:
+            await adapter_call(self.adapter(), "youtrack_issue_find_or_create",
+                               {"query": "needle", "summary": "Needle"})
+        self.assertFalse(caught.exception.dispatched)
+        self.assertNotIn(("POST", "issues"), self.transport.calls)
+
+    async def test_creation_refuses_unknown_required_project_fields(self):
+        field = {"field": {"id": "1-1", "name": "Type", "fieldType": {"id": "enum[1]"}},
+                 "canBeEmpty": False, "defaultValues": [{"id": "2-1"}]}
+        cases = [
+            {**field, "defaultValues": []},
+            {**field, "defaultValues": [{"id": "unverified"}]},
+            {**field, "canBeEmpty": None},
+            {**field, "field": {**field["field"], "fieldType": {"id": "integer"}}},
+            {**field, "defaultValues": [{"id": "2-1"}, {"id": "2-2"}]},
+        ]
+        for value in cases:
+            with self.subTest(value=value):
+                self.transport.calls.clear()
+                self.transport.project_fields = [value]
+                with self.assertRaises(ConnectorError) as caught:
+                    await adapter_call(self.adapter(), "youtrack_issue_find_or_create",
+                                       {"query": "needle", "summary": "Needle"})
+                self.assertEqual(caught.exception.code, "required_fields_unknown")
+                self.assertFalse(caught.exception.dispatched)
+                self.assertNotIn(("POST", "issues"), self.transport.calls)
+
+    async def test_find_or_create_rejects_caller_selected_fields(self):
+        for key in ("state", "assignee", "custom_fields"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                await adapter_call(self.adapter(), "youtrack_issue_find_or_create",
+                                   {"query": "needle", "summary": "Needle", key: "chosen"})
+        self.assertEqual(self.transport.calls, [])
+
+    async def test_creation_refuses_duplicate_project_fields(self):
+        field = {"field": {"id": "1-1", "name": "Type", "fieldType": {"id": "enum[1]"}},
+                 "canBeEmpty": True}
+        self.transport.project_fields = [field, {**field, "field": {**field["field"], "id": "1-2"}}]
+        with self.assertRaises(ConnectorError) as caught:
+            await adapter_call(self.adapter(), "youtrack_issue_find_or_create",
+                               {"query": "needle", "summary": "Needle"})
+        self.assertEqual(caught.exception.code, "required_fields_unknown")
+        self.assertNotIn(("POST", "issues"), self.transport.calls)
+
+    async def test_creation_checks_later_field_pages(self):
+        self.transport.project_fields = [
+            {"field": {"id": f"1-{i}", "name": f"Optional {i}", "fieldType": {"id": "enum[1]"}},
+             "canBeEmpty": True} for i in range(SCAN_PAGE_SIZE)
+        ] + [{"field": {"id": "1-999", "name": "Required", "fieldType": {"id": "enum[1]"}},
+              "canBeEmpty": False, "defaultValues": []}]
+        with self.assertRaises(ConnectorError) as caught:
+            await adapter_call(self.adapter(), "youtrack_issue_find_or_create",
+                               {"query": "needle", "summary": "Needle"})
+        self.assertEqual(caught.exception.code, "required_fields_unknown")
+        self.assertEqual(self.transport.calls.count(("GET", "admin/projects/0-1/customFields")), 2)
+        self.assertNotIn(("POST", "issues"), self.transport.calls)
+
+    async def test_creation_does_not_repeat_a_lost_post(self):
+        adapter = self.adapter()
+        original = self.transport.__call__
+
+        def lose_post(request):
+            if request.method == "POST" and request.url.path == "/api/issues":
+                self.transport.calls.append(("POST", "issues"))
+                raise httpx.ReadTimeout("synthetic response loss", request=request)
+            return original(request)
+
+        with (
+            patch("app.youtrack_tools.httpx.AsyncClient", side_effect=lambda **kw: self.original(
+                transport=httpx.MockTransport(lose_post), **kw)),
+            self.assertRaises(ConnectorError) as caught,
+        ):
+            await adapter_call(adapter, "youtrack_issue_find_or_create",
+                               {"query": "needle", "summary": "Needle"})
+        self.assertEqual(caught.exception.code, "outcome_unknown")
+        self.assertEqual(self.transport.calls.count(("POST", "issues")), 1)
 
     async def test_find_or_create_refuses_an_incomplete_scan_without_writing(self):
         self.transport.project_issues = [
@@ -293,7 +526,8 @@ class IssueWriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("POST", [method for method, _ in self.transport.calls])
 
     async def test_reused_issue_id_drives_the_next_deterministic_comment(self):
-        self.transport.project_issues = [issue(identity="9-9", summary="Needle task")]
+        self.transport.issue_state = issue(identity="9-9", summary="Needle task")
+        self.transport.project_issues = [self.transport.issue_state]
         adapter = self.adapter()
         binding = await adapter_call(adapter, "youtrack_issue_find_or_create",
                                      {"query": "needle", "summary": "Needle task"})

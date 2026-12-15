@@ -22,6 +22,7 @@ export type SettingsPageId =
   | "users"
   | "performance"
   | "usage"
+  | "delivery-check-status"
 
 /** Heading a section is listed under. */
 export type SettingsGroupId = "Workspace" | "Access" | "Agent" | "Reports"
@@ -61,7 +62,8 @@ export const SETTINGS_SECTIONS = [
   { id: "automations", labelKey: "settings.navAutomations", descriptionKey: "settings.navAutomationsDescription", group: "Agent", layout: "list" },
   { id: "performance", labelKey: "settings.navPerformance", descriptionKey: "settings.navPerformanceDescription", group: "Reports", layout: "list", adminOnly: true },
   { id: "usage", labelKey: "settings.navUsage", descriptionKey: "settings.navUsageDescription", group: "Reports", layout: "list", adminOnly: true },
-  { id: "agent-graphs", labelKey: "shell.processes", descriptionKey: "settings.navGraphsDescription", group: "Workspace", layout: "list", adminOnly: true, entry: "processes" },
+  { id: "delivery-check-status", labelKey: "settings.navDeliveryCheckStatus", descriptionKey: "settings.navDeliveryCheckStatusDescription", group: "Reports", layout: "list", adminOnly: true },
+  { id: "agent-graphs", labelKey: "shell.processes", descriptionKey: "settings.navGraphsDescription", group: "Workspace", layout: "list", entry: "processes" },
 ] as const satisfies readonly SettingsSection[]
 
 export interface SettingsGroup {

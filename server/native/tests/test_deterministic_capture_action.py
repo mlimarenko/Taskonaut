@@ -12,9 +12,9 @@ from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 import test_gitlab_account_authority as fixtures
-from app.connection_authority import authority, revoke_connection
+from app.connection_authority import authority
 from app.connector_errors import ConnectorError
-from connection_instances import catalog_grants, connect, seed_instance
+from connection_instances import catalog_grants, connect, revoke, seed_instance
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
@@ -472,7 +472,7 @@ class RetiredInventorySnapshotTests(fixtures.AccountAuthorityTests):
         }, "Piping MCP", read_only=True)
 
     def revoke(self):
-        revoke_connection(self.store, self.piping_instance)
+        revoke(self.store, self.piping_instance)
 
     async def test_historical_captured_inventory_read_is_available_to_its_original_requester(self):
         await self.prepare(captured=True)

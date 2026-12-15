@@ -292,6 +292,7 @@ export type AgentGraphDefinitionInput = {
      * Entry Node Id
      */
     entry_node_id: string;
+    executor?: AgentNodeInput | null;
     /**
      * Id
      */
@@ -360,6 +361,7 @@ export type AgentGraphDefinitionOutput = {
      * Entry Node Id
      */
     entry_node_id: string;
+    executor?: AgentNodeOutput | null;
     /**
      * Id
      */
@@ -4311,7 +4313,7 @@ export type ConnectionType = {
     /**
      * Provider
      */
-    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix';
+    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
     /**
      * Token
      */
@@ -4725,7 +4727,7 @@ export type CreateConnectionInstance = {
     /**
      * Provider
      */
-    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix';
+    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
 };
 
 /**
@@ -5460,6 +5462,72 @@ export type DeliveryCandidatePin = {
      * Sha
      */
     sha: string;
+};
+
+/**
+ * DeliveryCheck
+ */
+export type DeliveryCheck = {
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * State
+     */
+    state: 'running' | 'passed' | 'failed';
+};
+
+/**
+ * DeliveryCheckJob
+ */
+export type DeliveryCheckJob = {
+    /**
+     * Base Sha
+     */
+    base_sha: string;
+    /**
+     * Can Open Session
+     */
+    can_open_session: boolean;
+    /**
+     * Checks
+     */
+    checks: Array<DeliveryCheck>;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Project Id
+     */
+    project_id: string;
+    /**
+     * Session Id
+     */
+    session_id: string;
+    /**
+     * State
+     */
+    state: 'queued' | 'running' | 'passed' | 'failed' | 'canceled' | 'timeout';
+};
+
+/**
+ * DeliveryCheckStatus
+ */
+export type DeliveryCheckStatus = {
+    /**
+     * Capacity
+     */
+    capacity: number;
+    /**
+     * Configured
+     */
+    configured: boolean;
+    /**
+     * Jobs
+     */
+    jobs: Array<DeliveryCheckJob>;
 };
 
 /**
@@ -7743,6 +7811,66 @@ export type GoalView = {
 };
 
 /**
+ * GraphAccess
+ */
+export type GraphAccess = {
+    /**
+     * Can Edit
+     */
+    can_edit: boolean;
+    /**
+     * Can Manage
+     */
+    can_manage: boolean;
+    /**
+     * Editor Ids
+     */
+    editor_ids: Array<string>;
+    /**
+     * Last Editor Id
+     */
+    last_editor_id: string | null;
+    /**
+     * Owner Id
+     */
+    owner_id: string | null;
+    /**
+     * Viewer Ids
+     */
+    viewer_ids: Array<string>;
+    /**
+     * Visibility
+     */
+    visibility: 'private' | 'selected' | 'shared';
+};
+
+/**
+ * GraphAccessUpdate
+ */
+export type GraphAccessUpdate = {
+    /**
+     * Editor Ids
+     */
+    editor_ids?: Array<string>;
+    /**
+     * Expected Version
+     */
+    expected_version: number;
+    /**
+     * Owner Id
+     */
+    owner_id: string;
+    /**
+     * Viewer Ids
+     */
+    viewer_ids?: Array<string>;
+    /**
+     * Visibility
+     */
+    visibility: 'private' | 'selected' | 'shared';
+};
+
+/**
  * GraphArtifactOutput
  *
  * One authored file, JSON value or text a node may hand to another node.
@@ -7841,6 +7969,38 @@ export type GraphCatalogPresence = {
 };
 
 /**
+ * GraphCatalogPublication
+ */
+export type GraphCatalogPublication = {
+    /**
+     * Author Id
+     */
+    author_id: string;
+    /**
+     * Created At
+     */
+    created_at: string;
+    definition: AgentGraphDefinitionOutput;
+    /**
+     * Digest
+     */
+    digest: string;
+    graph: GraphReference;
+    /**
+     * Last Editor Id
+     */
+    last_editor_id: string | null;
+    /**
+     * Owner Id
+     */
+    owner_id: string | null;
+    /**
+     * Visibility
+     */
+    visibility: 'private' | 'selected' | 'shared';
+};
+
+/**
  * GraphConfiguration
  */
 export type GraphConfigurationInput = {
@@ -7877,6 +8037,10 @@ export type GraphConnectionsPreview = {
      * Missing Required
      */
     missing_required: number;
+    /**
+     * Required Excluded
+     */
+    required_excluded: boolean;
 };
 
 /**
@@ -7913,6 +8077,7 @@ export type GraphDefaultRequest = {
  * GraphDraft
  */
 export type GraphDraft = {
+    access: GraphAccess;
     definition: AgentGraphDefinitionOutput;
     /**
      * Published Revision
@@ -8518,6 +8683,25 @@ export type GraphResultReceipt = {
 };
 
 /**
+ * GraphRevisionSummary
+ */
+export type GraphRevisionSummary = {
+    /**
+     * Author Id
+     */
+    author_id: string;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Digest
+     */
+    digest: string;
+    graph: GraphReference;
+};
+
+/**
  * GraphRunLimit
  *
  * One admitted allowance and the durable consumption against it.
@@ -8730,6 +8914,7 @@ export type GraphStep = {
      * Attempts Limited
      */
     attempts_limited: boolean;
+    branch: GraphStepBranch | null;
     context: ContextReceipt | null;
     /**
      * Conversation Ref
@@ -8928,6 +9113,30 @@ export type GraphStepAttempt = {
      * Status
      */
     status: 'pending' | 'completed' | 'failed' | 'interrupted' | 'not_dispatched' | 'unknown';
+};
+
+/**
+ * GraphStepBranch
+ *
+ * Coordinates within the caller's plan, not the invocation's private inputs.
+ */
+export type GraphStepBranch = {
+    /**
+     * Attempt
+     */
+    attempt: number;
+    /**
+     * Interruption
+     */
+    interruption: 'cancelled' | 'failed' | null;
+    /**
+     * Item Ordinal
+     */
+    item_ordinal: number | null;
+    /**
+     * Parent Visit
+     */
+    parent_visit: number;
 };
 
 /**
@@ -9139,6 +9348,24 @@ export type GraphUsageAttribution = {
      * Updated At
      */
     updated_at: string | null;
+};
+
+/**
+ * GraphUser
+ */
+export type GraphUser = {
+    /**
+     * Display Name
+     */
+    display_name: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Username
+     */
+    username: string;
 };
 
 /**
@@ -9824,6 +10051,10 @@ export type HistorySessionDetail = {
     has_unsettled_effects?: boolean;
     session: SourcedHistorySession;
     /**
+     * Turn Statuses
+     */
+    turn_statuses?: Array<HistoryTurnStatus>;
+    /**
      * Turns
      */
     turns?: Array<unknown>;
@@ -9873,6 +10104,20 @@ export type HistorySourceStates = {
      * Native
      */
     native?: 'available' | 'unavailable' | 'disabled';
+};
+
+/**
+ * HistoryTurnStatus
+ */
+export type HistoryTurnStatus = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Status
+     */
+    status: string;
 };
 
 /**
@@ -11122,7 +11367,7 @@ export type OrganizationConnection = {
     /**
      * Provider
      */
-    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix';
+    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
     /**
      * Read Only
      */
@@ -11659,15 +11904,31 @@ export type PerformanceProcesses = {
  */
 export type PersonalMcpTokenCreate = {
     /**
+     * Admin Access
+     */
+    admin_access?: boolean;
+    /**
+     * Lifetime Days
+     */
+    lifetime_days?: 30 | 365;
+    /**
      * Name
      */
     name: string;
+    /**
+     * Portal Access
+     */
+    portal_access?: boolean;
 };
 
 /**
  * PersonalMcpTokenInfo
  */
 export type PersonalMcpTokenInfo = {
+    /**
+     * Admin Access
+     */
+    readonly admin_access: boolean;
     /**
      * Created At
      */
@@ -11684,6 +11945,10 @@ export type PersonalMcpTokenInfo = {
      * Name
      */
     name: string;
+    /**
+     * Portal Access
+     */
+    readonly portal_access: boolean;
 };
 
 /**
@@ -13351,7 +13616,7 @@ export type ProductRunCreate = {
     /**
      * Prompt
      */
-    prompt?: string;
+    prompt: string;
     /**
      * Request Key
      */
@@ -14900,6 +15165,10 @@ export type QuestionWaitOutput = {
  * QueuedEdit
  */
 export type QueuedEdit = {
+    /**
+     * Expected Prompt
+     */
+    expected_prompt: string;
     /**
      * Prompt
      */
@@ -16615,6 +16884,38 @@ export type SessionRestoreResult = {
 };
 
 /**
+ * SessionSearchItem
+ */
+export type SessionSearchItem = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Title
+     */
+    title: string;
+    /**
+     * Visibility
+     */
+    visibility: string;
+};
+
+/**
+ * SessionSearchPage
+ */
+export type SessionSearchPage = {
+    /**
+     * Next Cursor
+     */
+    next_cursor: string | null;
+    /**
+     * Sessions
+     */
+    sessions: Array<SessionSearchItem>;
+};
+
+/**
  * SessionStopResult
  */
 export type SessionStopResult = {
@@ -18272,7 +18573,7 @@ export type TerminalGateDeliveryInput = {
     /**
      * Project Id
      */
-    project_id: string;
+    project_id?: string | null;
     /**
      * Sonar Project
      */
@@ -18280,7 +18581,7 @@ export type TerminalGateDeliveryInput = {
     /**
      * Target Ref
      */
-    target_ref: string;
+    target_ref?: string | null;
 };
 
 /**
@@ -18317,7 +18618,7 @@ export type TerminalGateDeliveryOutput = {
     /**
      * Project Id
      */
-    project_id: string;
+    project_id: string | null;
     /**
      * Sonar Project
      */
@@ -18325,7 +18626,7 @@ export type TerminalGateDeliveryOutput = {
     /**
      * Target Ref
      */
-    target_ref: string;
+    target_ref: string | null;
 };
 
 /**
@@ -20399,6 +20700,39 @@ export type PendingRequestsWritable = {
 };
 
 /**
+ * PersonalMcpTokenInfo
+ */
+export type PersonalMcpTokenInfoWritable = {
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Expires At
+     */
+    expires_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * PersonalMcpTokenIssued
+ */
+export type PersonalMcpTokenIssuedWritable = {
+    credential: PersonalMcpTokenInfoWritable;
+    /**
+     * Token
+     */
+    token: string;
+};
+
+/**
  * PipingTokenConnection
  */
 export type PipingTokenConnectionWritable = {
@@ -20931,7 +21265,7 @@ export type ListPublishedAgentGraphsResponses = {
      *
      * Successful Response
      */
-    200: Array<GraphPublication>;
+    200: Array<GraphCatalogPublication>;
 };
 
 export type ListPublishedAgentGraphsResponse = ListPublishedAgentGraphsResponses[keyof ListPublishedAgentGraphsResponses];
@@ -21793,6 +22127,10 @@ export type GetHistorySessionData = {
          * Source
          */
         source: 'native' | 'legacy';
+        /**
+         * Turn Id
+         */
+        turn_id?: Array<string> | null;
     };
     url: '/api/history/sessions/{run_id}';
 };
@@ -22386,7 +22724,12 @@ export type DisconnectOrganizationConnectionData = {
          */
         instance_id: string;
     };
-    query?: never;
+    query: {
+        /**
+         * Expected Generation
+         */
+        expected_generation: number;
+    };
     url: '/api/product/connections/{instance_id}';
 };
 
@@ -24070,6 +24413,48 @@ export type CreateSessionResponses = {
 
 export type CreateSessionResponse = CreateSessionResponses[keyof CreateSessionResponses];
 
+export type SearchSessionsData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Parent Id
+         */
+        parent_id: string;
+        /**
+         * Query
+         */
+        query: string;
+        /**
+         * Limit
+         */
+        limit?: number;
+        /**
+         * Cursor
+         */
+        cursor?: string | null;
+    };
+    url: '/api/sessions/search';
+};
+
+export type SearchSessionsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type SearchSessionsError = SearchSessionsErrors[keyof SearchSessionsErrors];
+
+export type SearchSessionsResponses = {
+    /**
+     * Successful Response
+     */
+    200: SessionSearchPage;
+};
+
+export type SearchSessionsResponse = SearchSessionsResponses[keyof SearchSessionsResponses];
+
 export type DeleteSessionData = {
     body?: never;
     path: {
@@ -25524,6 +25909,24 @@ export type GetWorkspaceResponses = {
 
 export type GetWorkspaceResponse = GetWorkspaceResponses[keyof GetWorkspaceResponses];
 
+export type ListAgentGraphUsersData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/settings/agent-graph-users';
+};
+
+export type ListAgentGraphUsersResponses = {
+    /**
+     * Response Listagentgraphusers
+     *
+     * Successful Response
+     */
+    200: Array<GraphUser>;
+};
+
+export type ListAgentGraphUsersResponse = ListAgentGraphUsersResponses[keyof ListAgentGraphUsersResponses];
+
 export type ListAgentGraphDraftsData = {
     body?: never;
     path?: never;
@@ -25702,6 +26105,36 @@ export type SaveAgentGraphDraftResponses = {
 
 export type SaveAgentGraphDraftResponse = SaveAgentGraphDraftResponses[keyof SaveAgentGraphDraftResponses];
 
+export type UpdateAgentGraphAccessData = {
+    body: GraphAccessUpdate;
+    path: {
+        /**
+         * Graph Id
+         */
+        graph_id: string;
+    };
+    query?: never;
+    url: '/api/settings/agent-graphs/{graph_id}/access';
+};
+
+export type UpdateAgentGraphAccessErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type UpdateAgentGraphAccessError = UpdateAgentGraphAccessErrors[keyof UpdateAgentGraphAccessErrors];
+
+export type UpdateAgentGraphAccessResponses = {
+    /**
+     * Successful Response
+     */
+    200: GraphDraft;
+};
+
+export type UpdateAgentGraphAccessResponse = UpdateAgentGraphAccessResponses[keyof UpdateAgentGraphAccessResponses];
+
 export type SetAgentGraphCatalogPresenceData = {
     body: GraphCatalogPresence;
     path: {
@@ -25791,6 +26224,47 @@ export type RetireAgentGraphResponses = {
 };
 
 export type RetireAgentGraphResponse = RetireAgentGraphResponses[keyof RetireAgentGraphResponses];
+
+export type ListAgentGraphRevisionsData = {
+    body?: never;
+    path: {
+        /**
+         * Graph Id
+         */
+        graph_id: string;
+    };
+    query?: {
+        /**
+         * Before
+         */
+        before?: number | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/settings/agent-graphs/{graph_id}/revisions';
+};
+
+export type ListAgentGraphRevisionsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListAgentGraphRevisionsError = ListAgentGraphRevisionsErrors[keyof ListAgentGraphRevisionsErrors];
+
+export type ListAgentGraphRevisionsResponses = {
+    /**
+     * Response Listagentgraphrevisions
+     *
+     * Successful Response
+     */
+    200: Array<GraphRevisionSummary>;
+};
+
+export type ListAgentGraphRevisionsResponse = ListAgentGraphRevisionsResponses[keyof ListAgentGraphRevisionsResponses];
 
 export type GetAgentGraphPublicationData = {
     body?: never;
@@ -26176,6 +26650,22 @@ export type UpdateSettingsBrandingResponses = {
 };
 
 export type UpdateSettingsBrandingResponse = UpdateSettingsBrandingResponses[keyof UpdateSettingsBrandingResponses];
+
+export type GetSettingsDeliveryCheckStatusData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/settings/delivery-check-status';
+};
+
+export type GetSettingsDeliveryCheckStatusResponses = {
+    /**
+     * Successful Response
+     */
+    200: DeliveryCheckStatus;
+};
+
+export type GetSettingsDeliveryCheckStatusResponse = GetSettingsDeliveryCheckStatusResponses[keyof GetSettingsDeliveryCheckStatusResponses];
 
 export type GetSettingsGeneralData = {
     body?: never;
@@ -27597,7 +28087,7 @@ export type CallbackOauthProviderCallbackGetData = {
         /**
          * Provider
          */
-        provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix';
+        provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
     };
     query?: {
         /**

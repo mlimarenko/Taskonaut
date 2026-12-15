@@ -68,6 +68,15 @@ export function useTaskConnections(
     } }
 }
 
+function RequiredConnectionNotice({ excluded }: { excluded?: boolean }) {
+  const { t } = useI18n()
+  return <p role="alert">{excluded ? <>
+    {t("graphs.excludedRequiredConnection")} <Button size="sm" variant="outline" asChild>
+      <a href="#settings/general">{t("connections.generalPreferences")}</a>
+    </Button>
+  </> : t("graphs.missingRequiredConnections")}</p>
+}
+
 export function TaskConnectionsSettings({ state, pinned, pinnedIssue, issueScoped }: {
   state: ReturnType<typeof useTaskConnections>; pinned: boolean; pinnedIssue?: NewMessage["youtrack_issue"]; issueScoped: boolean
 }) {
@@ -82,7 +91,7 @@ export function TaskConnectionsSettings({ state, pinned, pinnedIssue, issueScope
       : preview.error ? <div role="alert">{t("connections.loadFailed")} <Button type="button" size="sm" variant="outline" onClick={preview.refresh}>{t("connections.retry")}</Button></div>
       : active.length ? <ul>{active.map(row => <li key={row.id}>{row.name}</li>)}</ul>
       : <p>{t("graphs.noDeclaredConnections")}</p>}
-    {preview.data?.missing_required ? <p role="alert">{t("graphs.missingRequiredConnections")}</p> : null}
+    {preview.data?.missing_required ? <RequiredConnectionNotice excluded={preview.data.required_excluded} /> : null}
     {preview.data?.missing_optional ? <p role="status">{t("graphs.missingOptionalConnections")}</p> : null}
     {!pinned && state.grant && <label className="process-launch-field">
       <span>{t("connections.onlyIssue")} · {state.issueConnection?.name}{required ? " *" : ""}</span>
@@ -102,7 +111,7 @@ export function TaskConnectionsNotice({ state }: {
   const required = preview.data?.issue_required ?? false
   if (preview.loading) return <p role="status">{t("connections.loading")}</p>
   if (preview.error) return <div role="alert">{t("connections.loadFailed")} <Button type="button" size="sm" variant="outline" onClick={preview.refresh}>{t("connections.retry")}</Button></div>
-  if (preview.data?.missing_required) return <p role="alert">{t("graphs.missingRequiredConnections")}</p>
+  if (preview.data?.missing_required) return <RequiredConnectionNotice excluded={preview.data.required_excluded} />
   if (required && !state.grant) return <p role="alert">{t("connections.issueUnavailable")}</p>
   if (required && !state.issue) return <p role="status">{t("connections.issueRequired")}</p>
   if (!state.issueValid) return <p role="status">{t("connections.issueIdNeeded")}</p>

@@ -1,4 +1,4 @@
-"""Start one read-only return process from a rejected delivery's retained evidence."""
+"""Reopen rejected work from its retained evidence, never from an unverified head."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from sqlalchemy import select
 from .acceptance_contracts import CommitSHA, DeliverySubject
 from .agent_graph_artifacts import approved_gate_version
 from .agent_graph_contracts import (
+    AgentGraphDefinition,
     EvidenceGateNode,
     GraphContract,
     GraphId,
@@ -63,6 +64,7 @@ class ReturnOrigin:
     process: GraphReference
     steps: tuple[GraphId, ...]
     parameter_keys: frozenset[str]
+    restart: bool = False
 
 
 async def configured_return(
@@ -108,6 +110,20 @@ async def receipt(db: AsyncSession, database: Database, kind: str, suffix: str) 
     return row, receipt_value(database, row)
 
 
+async def verify_return_step(
+    db: AsyncSession, database: Database, root: Turn, definition: AgentGraphDefinition, gate: EvidenceGateNode,
+) -> None:
+    if not root.request_key.startswith("graph-delivery-return:"):
+        return
+    _, saved = await receipt(db, database, RETURN, root.request_key.split(":", 1)[1])
+    if saved.get("result") != {"session_id": root.session_id, "turn_id": root.id}:
+        raise PermissionError("The return receipt belongs to another run.")
+    request = DeliveryReturnRequest.model_validate(saved.get("request"))
+    upstream = await settled_dependencies(db, database, definition, root.id, gate.id)
+    if request.step not in upstream:
+        raise PermissionError("The approved route skipped the requested return step.")
+
+
 async def return_origin(
     db: AsyncSession, database: Database, actor: User, session_id: str, submission_id: str,
 ) -> ReturnOrigin:
@@ -119,7 +135,6 @@ async def return_origin(
     goal = await db.get(Goal, session_id, populate_existing=True)
     if goal is None or not goal.acceptance_summary or goal.source_turn_id is None:
         raise HTTPException(404, "No current delivery candidate.")
-    child = await db.get(Turn, goal.source_turn_id, populate_existing=True)
     from .acceptance_service import AcceptanceSummary
 
     try:
@@ -128,8 +143,7 @@ async def return_origin(
         raise HTTPException(409, "The delivery acceptance is unreadable.") from None
     candidate = summary.candidate.subject
     if (
-        child is None or child.session_id != session_id or child.actor_id != actor.id or child.status != "completed"
-        or goal.status != "blocked" or goal.owner_id != actor.id or goal.auth_version != actor.auth_version
+        goal.status != "blocked" or goal.owner_id != actor.id or goal.auth_version != actor.auth_version
         or summary.submission_id != submission_id or summary.candidate.session_id != session_id
         or summary.candidate.generation != goal.generation or summary.pending
         or not isinstance(candidate, DeliverySubject) or summary.accepted
@@ -137,8 +151,11 @@ async def return_origin(
     ):
         raise HTTPException(409, "This candidate is not the current rejected delivery.")
     submission, retained = await database.acceptance.load(db, submission_id)
+    child = await db.get(Turn, submission.turn_id, populate_existing=True)
+    if child is None or child.session_id != session_id or child.actor_id != actor.id or child.status != "completed":
+        raise HTTPException(409, "The delivery submission is not a completed turn of this session.")
     final = await database.acceptance.final(db, submission_id)
-    if (submission.turn_id != child.id or retained.candidate != summary.candidate
+    if (retained.candidate != summary.candidate
             or final is None or final.decision_id is None or final.decision_id != summary.decision_id
             or final.candidate != summary.candidate or final.pending or final.accepted
             or not REJECTION_GAPS.intersection(gap.code for gap in final.gaps)):
@@ -147,6 +164,7 @@ async def return_origin(
     root_id = origin.get("root_turn_id")
     if (
         not isinstance(root_id, str)
+        or goal.source_turn_id not in {root_id, child.id}
         or (child_row.session_id, child_row.turn_id) != (session_id, child.id)
         or origin != {"root_turn_id": root_id, "child_session_id": session_id, "child_turn_id": child.id}
     ):
@@ -162,12 +180,8 @@ async def return_origin(
     ):
         raise HTTPException(409, "The preparation receipt does not match the delivery.")
     gate = next((node for node in definition.nodes if node.id == proof.get("gate_id")), None)
-    if not isinstance(gate, EvidenceGateNode) or gate.delivery is None or gate.rework is None or not gate.rework.return_process:
+    if not isinstance(gate, EvidenceGateNode) or gate.delivery is None or gate.rework is None:
         raise HTTPException(404, "This gate does not declare a return process.")
-    if (candidate.project_id, candidate.grant_id, candidate.target_branch) != (
-        gate.delivery.project_id, gate.delivery.grant_id, gate.delivery.target_ref,
-    ):
-        raise HTTPException(409, "The delivery does not match the prepared target.")
     visit = await final_gate_visit(db, database, definition, root_id, gate.id)
     if visit is None:
         raise HTTPException(409, "The approved gate is unavailable.")
@@ -179,7 +193,41 @@ async def return_origin(
     ):
         raise HTTPException(409, "The approved preparation changed.")
 
-    process, declared_steps, parameter_keys = await configured_return(db, database, gate)
+    restart = definition.executor is not None
+    project, branch = gate.delivery.project_id, gate.delivery.target_ref
+    if restart:
+        from .agent_graph_delivery_plan import approved_delivery_plan
+
+        plan = approved_delivery_plan(
+            approved.values[artifact], project, branch,
+            statement=approved.criteria.get("graph_outputs", {}).get("statement"),
+        )
+        project, branch = plan.project_id, plan.target_branch
+    if (candidate.project_id, candidate.grant_id, candidate.target_branch) != (
+        project, gate.delivery.grant_id, branch,
+    ):
+        raise HTTPException(409, "The delivery does not match the prepared target.")
+    if restart:
+        process = GraphReference(id=admission.graph_id, revision=admission.revision)
+        parameter_keys = frozenset(item.key for item in definition.parameters)
+        upstream = await settled_dependencies(db, database, definition, root.id, gate.id)
+        declared_steps = tuple(dict.fromkeys(
+            step for node in definition.nodes
+            if isinstance(node, EvidenceGateNode) and node.rework and (node.id == gate.id or node.id in upstream)
+            for step in node.rework.from_nodes
+        ))
+        previous = root
+        for _ in range(gate.rework.max_attempts - 1):
+            if not previous.request_key.startswith("graph-delivery-return:"):
+                break
+            prior, _ = await receipt(db, database, RETURN, previous.request_key.split(":", 1)[1])
+            previous = await db.get(Turn, prior.turn_id)
+            if previous is None or previous.actor_id != actor.id:
+                raise HTTPException(409, "The previous return is unavailable.")
+        else:
+            raise HTTPException(409, "The delivery return limit was reached.")
+    else:
+        process, declared_steps, parameter_keys = await configured_return(db, database, gate)
     steps = []
     for step in declared_steps:
         retained_step = await final_gate_visit(db, database, definition, root_id, step)
@@ -189,7 +237,7 @@ async def return_origin(
         raise HTTPException(409, "The return process has no completed step to revisit.")
     return ReturnOrigin(
         root=root, child=child, candidate=candidate, process=process,
-        steps=tuple(steps), parameter_keys=parameter_keys,
+        steps=tuple(steps), parameter_keys=parameter_keys, restart=restart,
     )
 
 
@@ -255,7 +303,12 @@ async def start_return(
         )
         new_session = await database.create_session(actor, NewSession(title="Returned delivery", visibility="private"), db=db)
         await db.flush()
-        turn = await database.submit(actor, new_session.id, turn_input, db=db, entry_source="api", trusted_graph=True)
+        if source.restart:
+            # Recheck the upstream contracts as well: feedback may invalidate an earlier decision.
+            turn = await database.submit(actor, new_session.id, turn_input, db=db, chat_launch=True,
+                                         selection_is_retained=True)
+        else:
+            turn = await database.submit(actor, new_session.id, turn_input, db=db, entry_source="api", trusted_graph=True)
         result = DeliveryReturnReceipt(session_id=new_session.id, turn_id=turn.id)
         db.add(Event(
             session_id=source.root.session_id, turn_id=source.root.id, kind=RETURN, identity=identity,

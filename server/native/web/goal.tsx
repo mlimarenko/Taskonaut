@@ -337,14 +337,15 @@ function duration(seconds: number) {
   return value < 60 ? unit(value, "second") : value < 3600 ? `${unit(Math.floor(value / 60), "minute")} ${unit(value % 60, "second")}` : `${unit(Math.floor(value / 3600), "hour")} ${unit(Math.floor(value % 3600 / 60), "minute")}`
 }
 
-export function ConversationLifecycle({ view, plan, onPending, onEditBudget, onResume, stopControl, onChanged, onActivity, runDetail, failureOwned, busy, requestsSubmitted }: {
+export function ConversationLifecycle({ view, plan, onPending, onEditBudget, onResume, stopControl, onChanged, returnFocus, onActivity, runDetail, failureOwned, busy, requestClosed }: {
   view: StatusView
   plan?: readonly PlanStepView[]
   onPending?: () => void
   onEditBudget?: () => void
   onResume?: () => void
   stopControl?: React.ReactNode
-  onChanged?: () => void
+  onChanged?: (trigger: HTMLButtonElement) => void
+  returnFocus?: React.RefObject<HTMLElement | null>
   /** The composer hands the live and durable events journal to the run region. */
   onActivity?: () => void
   /** Recorded current action for the run region; empty when no action is known. */
@@ -352,11 +353,11 @@ export function ConversationLifecycle({ view, plan, onPending, onEditBudget, onR
   /** The failed turn's inline state already states the run failure. */
   failureOwned?: boolean
   busy?: boolean
-  requestsSubmitted?: boolean
+  requestClosed?: boolean
 }) {
   return <WorkStatusStrip view={view} plan={plan} onRequests={onPending} onEditBudget={onEditBudget}
-    onResume={onResume} stopControl={stopControl} onChanged={onChanged} onActivity={onActivity}
-    runDetail={runDetail} failureOwned={failureOwned} busy={busy} requestsSubmitted={requestsSubmitted} />
+    onResume={onResume} stopControl={stopControl} onChanged={onChanged} returnFocus={returnFocus} onActivity={onActivity}
+    runDetail={runDetail} failureOwned={failureOwned} busy={busy} requestClosed={requestClosed} />
 }
 
 export function GoalPanel({ goal, onEdit, lifecycle }: {

@@ -58,6 +58,10 @@ Do not change anything.
 - Expand the run in chat. **Steps** shows a separate row for each visit to a
   block. Parallel steps have individual timers. Time spent in the subworkflow
   queue does not count towards a child step's duration.
+- Branch numbers distinguish parallel items. An attempt number marks an item
+  that returned for rework. Expand the step and select **Back to step N** to
+  return to the block that started the branch. A missing result alone does not
+  mean the branch failed or was cancelled.
 - Select a row to inspect the available inputs, result and transition. For an
   agent, check the model, tokens and tool calls. Select a call to inspect the
   details you have permission to see.
@@ -69,7 +73,11 @@ Do not change anything.
 - Execution continues if the browser closes.
 - **+** adds **Side chat**, **Files**, **Computer**, **Activity** or **Plan**. The
   panel starts at 65/35.
-- Questions, approvals, browser sign-in and credential requests use their cards.
+- For one single-choice question, select an option to send it immediately.
+  For multiple selections, check the options and choose **Submit selection**.
+  For a group of questions, complete the card and choose **Reply**.
+  **Refresh conversation** never resends your answer.
+- Approvals, browser sign-in and credential requests use their own cards.
   An approval never widens a connection.
 
 ## Goals
@@ -97,12 +105,21 @@ Select **+ Block** (**Add block**) to choose a step:
 | **Workspace command** | Allowed command in the prepared workspace |
 
 **Decision**, **Evidence gate** and **Subworkflow** exist in the graph contract but
-are not ordinary palette blocks. A gate waits for declared producers and decides
+are not ordinary palette blocks. A **Decision** model reads the request text and
+selects one of the listed choices. A gate waits for declared producers and decides
 only current artifact versions.
 
 Select a node to edit its name, model, instructions and tools. Tools are grouped by
 connection; the connection policy and node selection both apply. Use the
 **Settings**, **Step data** and **Outgoing transitions** tabs.
+
+To branch on data, select **Condition → Settings → Add check**. Choose what to
+check, a comparison and a value. For example, check that a numeric launch parameter
+is greater than `0`. To use another step’s output, add it under **Inputs and
+sources** first. With several checks, choose whether all or just one must pass.
+Open a row under **Next step** to set its destination. A value of `0` fails this
+check; an absent input takes **Missing data** instead. Use **Expression** for
+rules that mix `and` and `or`.
 
 **Validate** checks references, models, capabilities and limits. **Publish** creates
 a new immutable revision. To change the process for new chats, choose **Make
@@ -118,9 +135,10 @@ In **Settings → Connections**, open **Accounts** in standalone or **Workspace
 accounts** in split. **Task channels** is available in both. One provider can
 have several named connections with different scopes and write policies.
 
-**Add connection** asks for a type and a name. The current catalog includes GitHub,
-Linear, Notion, Slack, GitLab, YouTrack, IronRAG, GlitchTip, SSH, Kubernetes, API,
-Piping MCP, SonarQube and Planfix.
+In **Workspace accounts**, choose **Add connection**, select a service and
+give the connection a name. Look for the Piping logo to connect Piping.
+Sentry, Grafana, VictoriaMetrics, Prometheus, Zabbix, BookStack and Confluence
+offer read-only operations. See [service addresses and credentials](CONNECTORS.md#monitoring-and-knowledge-bases).
 
 **Manage** shows account or project/library/namespace scope, read-only or
 read-and-write policy, tool exclusions and health. A connection is selected per

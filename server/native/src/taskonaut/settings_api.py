@@ -410,8 +410,12 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             current = document.get("general", {})
             changes = body.model_dump(exclude_unset=True)
             if body.connection_ids is not None:
-                grants = await runtime.database.resolve_grants(db, user.id, body.connection_ids)
-                changes["connection_ids"] = [grant.id for grant in grants]
+                saved = set(general_preferences(row.preferences)["connection_ids"] or [])
+                requested = list(dict.fromkeys(body.connection_ids))
+                additions = [key for key in requested if key not in saved]
+                if additions:
+                    await runtime.database.resolve_grants(db, user.id, additions)
+                changes["connection_ids"] = requested
             document["general"] = {
                 **(current if isinstance(current, dict) else {}),
                 **changes,

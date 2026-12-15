@@ -364,7 +364,7 @@ class PreparedSourceAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((renamed['name'], renamed['generation']), ('Renamed organization', 2))
 
             connection_authority.audit(store, instance_id, 'revoked')
-            connection_authority.revoke_connection(store, instance_id)
+            connection_authority.revoke_connection(store, instance_id, expected_generation=renamed["generation"])
             revoked = connection_authority.connection_row(store, instance_id)
             self.assertEqual((revoked['encrypted'], revoked['label'], revoked['generation']), (None, '', 3))
             with store.connect() as conn:

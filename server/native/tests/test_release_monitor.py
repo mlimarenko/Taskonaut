@@ -59,6 +59,17 @@ class ReleaseMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot.status, "up_to_date")
         self.assertEqual(snapshot.latest_version, "0.0.3")
 
+    async def test_tag_with_epoch_does_not_displace_a_stable_release(self):
+        for tag in ("v1!0.0.1", "v0!0.0.4"):
+            with self.subTest(tag=tag):
+                monitor = ReleaseMonitor()
+                fetch = AsyncMock(return_value=[{"name": "v0.0.3"}, {"name": tag}])
+                with patch.object(monitor, "_fetch_tags", fetch):
+                    snapshot = await monitor.snapshot("0.0.3-rc.1")
+                self.assertEqual(snapshot.status, "up_to_date")
+                self.assertEqual(snapshot.latest_version, "0.0.3")
+                self.assertEqual(snapshot.release_url, "https://github.com/mlimarenko/taskonaut/releases/tag/v0.0.3")
+
     async def test_release_candidate_follows_the_next_public_release(self):
         monitor = ReleaseMonitor()
         fetch = AsyncMock(return_value=[{"name": "v0.0.3"}])

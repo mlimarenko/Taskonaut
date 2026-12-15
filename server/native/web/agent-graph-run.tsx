@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { ChevronRight, Copy } from "lucide-react"
-import { ActionGroup, Button } from "@/components/ui"
+import { ChevronLeft, ChevronRight, Copy } from "lucide-react"
+import { ActionGroup, Button, TableCell, TableHead, TableRow } from "@/components/ui"
 import { Badge } from "@/components/ui/badge"
 import { Card } from "@/components/ui/card"
 import {
@@ -17,16 +17,17 @@ import { effortLabel } from "./model-selection"
 import { dollars } from "./analytics-format"
 import { nodeKindLabelKeys } from "./agent-graph-fields-model"
 import { automationSourceLabel } from "./automation-helpers.js"
+import { ProductRecordTable } from "./product-list"
 import { acceptedSelection, planMissing, recordedModels, recordedReworkStops, responseModels } from "./agent-graph-rationale"
 import { attemptCost, attemptRows, costView, limitRows, runUsageView } from "./agent-graph-usage"
 import { AgentGraphTopology } from "./agent-graph-topology"
 import {
-  isPendingWait, isRetryableVisitError, isUnsettledVisit, mergeVisits, needsFinalRefresh, parseStepSelection, readVisitCursor, resolveVisitSelection, visitRecoveryDelay,
+  isPendingWait, isRetryableVisitError, isRunningVisit, isUnsettledVisit, mergeVisits, needsFinalRefresh, parseStepSelection, readVisitCursor, resolveVisitSelection, visitRecoveryDelay,
   visitCursorKey, visitState, withStepSelection, writeVisitCursor,
   type GraphStepSelection,
 } from "./agent-graph-step-state"
 import {
-  currentRunStep, nextRunAction, nodeVisitSelection, outputPages, readableStepLabel, stepAction,
+  currentRunStep, nextRunAction, nodeVisitSelection, outputPages, readableStepLabel, stepAction, type VisitLabel,
 } from "./agent-graph-run-presentation"
 import { graphRunWindow, visitActivity, visitTiming, type VisitActivity } from "./agent-graph-timeline-model"
 import type { WorkProgress } from "./use-work-progress"
@@ -197,7 +198,7 @@ function ResultTechnical({ result }: { result: NonNullable<GraphRunStatus["resul
     target: t("graphs.resultEvidence.target"),
     acceptance: t("graphs.resultEvidence.acceptance"),
   }
-  return <details className="agent-graph-result-technical" onKeyDown={closeDetailsOnEscape}>
+  return <Card inset asChild><details className="agent-graph-result-technical" onKeyDown={closeDetailsOnEscape}>
     <SectionSummary focusKey="result">{t("graphRun.resultTechnical")}</SectionSummary>
     <dl>
       <dt>{t("graphs.resultTerminalEdge")}</dt><dd><CopyValue value={result.terminal_edge} label={t("graphs.resultTerminalEdge")} /></dd>
@@ -217,7 +218,7 @@ function ResultTechnical({ result }: { result: NonNullable<GraphRunStatus["resul
        <div key={`${reason.requirement}:${reason.code}:${index}`}>
          <dt>{t(`graphs.resultRequirement.${reason.requirement}`)}</dt><dd><code>{reason.code}</code></dd>
        </div>)}</dl>}
-  </details>
+  </details></Card>
 }
 
 function ExternalWaitProgress({ wait }: { wait: GraphWaitProgress }) {
@@ -237,39 +238,31 @@ function ExternalWaitProgress({ wait }: { wait: GraphWaitProgress }) {
       <dd>{t("graphs.externalCyclesValue", { used: formatNumber(wait.cycles), limit: formatNumber(wait.max_cycles ?? 0) })}</dd>
     </dl>
     <h5>{t("graphs.externalEvents")}</h5>
-    {events.length ? <div className="agent-graph-events" role="region" tabIndex={0} aria-label={t("graphs.externalEvents")}>
-      <table>
-        <thead><tr>
-          <th scope="col">{t("graphs.externalEventState")}</th>
-          <th scope="col">{t("graphs.externalEventName")}</th>
-          {hasAction && <th scope="col">{t("graphs.externalEventAction")}</th>}
-          <th scope="col">{t("graphs.externalEventItem")}</th>
-          <th scope="col">{t("graphs.externalVersion")}</th>
-          <th scope="col">{t("graphs.externalEventReceived")}</th>
-          <th scope="col">{t("graphs.externalEventReason")}</th>
-        </tr></thead>
-        <tbody>{events.map((receipt, index) => {
-          const accepted = receipt.status === "accepted"
-          return <tr key={`${receipt.received_at}:${receipt.item ?? ""}:${index}`}>
-            <th scope="row"><Badge variant={accepted ? "default" : "destructive"}>
-              {t(accepted ? "graphs.externalEventAccepted" : "graphs.externalEventRejected")}
-            </Badge></th>
-            <td>{automationSourceLabel(receipt.provider)} · <code>{receipt.event}</code></td>
-            {hasAction && <td>{receipt.action || t("graphs.none")}</td>}
-            <td>{receipt.item ? <code>{receipt.item}</code> : t("graphs.none")}</td>
-            <td>{receipt.version ? <code>{receipt.version}</code> : t("graphs.none")}</td>
-            <td>{formatDate(receipt.received_at, { dateStyle: "medium", timeStyle: "medium" })}</td>
-            <td>{receipt.reason || t("graphs.none")}</td>
-          </tr>
-        })}</tbody>
-      </table>
-    </div> : <p className="muted">{t("graphs.externalNoEvents")}</p>}
+    {events.length ? <ProductRecordTable className="agent-graph-events" label={t("graphs.externalEvents")} headings={[
+      t("graphs.externalEventState"), t("graphs.externalEventName"), ...(hasAction ? [t("graphs.externalEventAction")] : []),
+      t("graphs.externalEventItem"), t("graphs.externalVersion"), t("graphs.externalEventReceived"), t("graphs.externalEventReason"),
+    ]}>
+      {events.map((receipt, index) => {
+        const accepted = receipt.status === "accepted"
+        return <TableRow key={`${receipt.received_at}:${receipt.item ?? ""}:${index}`}>
+          <TableHead scope="row"><Badge variant={accepted ? "default" : "destructive"}>
+            {t(accepted ? "graphs.externalEventAccepted" : "graphs.externalEventRejected")}
+          </Badge></TableHead>
+          <TableCell>{automationSourceLabel(receipt.provider)} · <code>{receipt.event}</code></TableCell>
+          {hasAction && <TableCell>{receipt.action || t("graphs.none")}</TableCell>}
+          <TableCell>{receipt.item ? <code>{receipt.item}</code> : t("graphs.none")}</TableCell>
+          <TableCell>{receipt.version ? <code>{receipt.version}</code> : t("graphs.none")}</TableCell>
+          <TableCell>{formatDate(receipt.received_at, { dateStyle: "medium", timeStyle: "medium" })}</TableCell>
+          <TableCell>{receipt.reason || t("graphs.none")}</TableCell>
+        </TableRow>
+      })}
+    </ProductRecordTable> : <p className="muted">{t("graphs.externalNoEvents")}</p>}
   </section>
 }
 
 function WaitProgress({ wait, historical }: { wait: GraphWaitProgress; historical: boolean }) {
   const { t } = useI18n()
-  return <section className="agent-graph-wait" aria-label={t("graphs.waitProgress")}>
+  return <Card asChild><section className="agent-graph-wait" aria-label={t("graphs.waitProgress")}>
     <h4>{t("graphs.visitWait")} · {t(waitModes[wait.mode])}</h4>
     <p>{wait.reason}</p>
     <dl><dt>{t(historical ? "graphs.waitRecordedState" : "graphs.waitState")}</dt><dd>{t(waitStates[wait.state])}</dd>
@@ -280,7 +273,7 @@ function WaitProgress({ wait, historical }: { wait: GraphWaitProgress; historica
     </dl>
     {!historical && wait.mode === "approval" && <p className="muted">{t("graphs.waitApprovalNotice")}</p>}
     {wait.mode === "external_event" && <ExternalWaitProgress wait={wait} />}
-  </section>
+  </section></Card>
 }
 
 function tokenText(value: number | null): string {
@@ -312,24 +305,18 @@ function VisitUsage({ step }: { step: GraphStep }) {
       total: formatNumber(step.cost.priced_attempts + step.cost.unpriced_attempts),
     })}</p>}
     {cost.notDispatched > 0 && <p className="muted">{t("graphs.usage.notDispatched", { number: formatNumber(cost.notDispatched) })}</p>}
-    {rows.length ? <div className="agent-graph-attempts" role="region" tabIndex={0} aria-label={t("graphs.usage.attempts")}>
-      <table>
-        <thead><tr>
-          <th scope="col">{t("graphs.usage.phaseHeader")}</th>
-          <th scope="col">{t("graphs.usage.modelHeader")}</th>
-          <th scope="col">{t("graphs.usage.tokensHeader")}</th>
-          <th scope="col">{t("graphs.usage.costHeader")}</th>
-          <th scope="col">{t("graphs.usage.retryHeader")}</th>
-        </tr></thead>
-        <tbody>{rows.map(({ attempt, retry }) => <tr key={attempt.id}>
-          <th scope="row">{t(`graphs.usage.phase.${attempt.phase}`)} · {t(`graphs.usage.status.${attempt.status}`)}</th>
-          <td>{attempt.response_model && attempt.response_model !== attempt.model ? `${attempt.model} → ${attempt.response_model}` : attempt.model}</td>
-          <td>{tokenText(attempt.input_tokens)} / {tokenText(attempt.output_tokens)}</td>
-          <td>{attemptCostText(attempt)}</td>
-          <td>{retry ? t("graphs.usage.retryMark") : "—"}</td>
-        </tr>)}</tbody>
-      </table>
-    </div> : <p className="muted">{t("graphs.usage.noAttempts")}</p>}
+    {rows.length ? <ProductRecordTable className="agent-graph-attempts" label={t("graphs.usage.attempts")} headings={[
+      t("graphs.usage.phaseHeader"), t("graphs.usage.modelHeader"), t("graphs.usage.tokensHeader"),
+      t("graphs.usage.costHeader"), t("graphs.usage.retryHeader"),
+    ]}>
+      {rows.map(({ attempt, retry }) => <TableRow key={attempt.id}>
+        <TableHead scope="row">{t(`graphs.usage.phase.${attempt.phase}`)} · {t(`graphs.usage.status.${attempt.status}`)}</TableHead>
+        <TableCell>{attempt.response_model && attempt.response_model !== attempt.model ? `${attempt.model} → ${attempt.response_model}` : attempt.model}</TableCell>
+        <TableCell>{tokenText(attempt.input_tokens)} / {tokenText(attempt.output_tokens)}</TableCell>
+        <TableCell>{attemptCostText(attempt)}</TableCell>
+        <TableCell>{retry ? t("graphs.usage.retryMark") : "—"}</TableCell>
+      </TableRow>)}
+    </ProductRecordTable> : <p className="muted">{t("graphs.usage.noAttempts")}</p>}
     {step.attempts_limited && <p className="muted" role="status">{t("graphs.usage.attemptsLimited", { length: formatNumber(step.attempts.length) })}</p>}
   </section>
 }
@@ -388,11 +375,12 @@ function VisitDetail({ step, turnId, label, pending, files, filesLoading, filesE
   const hasOutput = step.output_data != null
   const hasUsage = modelStep || step.cost.known_usd !== null || step.cost.reservation_usd !== null
   const action = stepAction(step, pending)
+  const parent = step.branch && steps.find(item => item.ordinal === step.branch?.parent_visit)
   return <>
     {step.error && <p className="error">{step.error}</p>}
-    {step.summary && <p className="agent-graph-summary">{step.summary}</p>}
+    {!step.wait && step.summary && <p className="agent-graph-summary">{step.summary}</p>}
     <div className="run-step-facts">
-      <span>{t(nodeKindLabelKeys[step.node_kind])}{step.operation && <> · <code>{step.operation}</code></>}</span>
+      {!step.wait && <span>{t(nodeKindLabelKeys[step.node_kind])}{step.operation && <> · <code>{step.operation}</code></>}</span>}
       {accepted && <span>{accepted.label}{accepted.effort && ` · ${effortLabel(accepted.effort)}`}</span>}
       {requested.length > 0 && <span>{t("graphs.rationale.recordedModels")}: {requested.join(", ")}</span>}
       {answered.length > 0 && <span>{t("graphs.rationale.responseModels")}: {answered.join(", ")}</span>}
@@ -411,7 +399,10 @@ function VisitDetail({ step, turnId, label, pending, files, filesLoading, filesE
     {action !== "none" && <p className="muted">{t(action === "answer" ? "graphRun.actionAnswer" : "graphRun.actionStop")}</p>}
     {step.wait && <WaitProgress wait={step.wait} historical={!pending && isPendingWait(step.wait)} />}
     {children}
-    {(step.outcome || next) && <div className="run-step-route">
+    {(parent || step.outcome || next) && <div className="run-step-route">
+      {parent && <Button type="button" size="sm" variant="ghost" onClick={() => onSelect(parent.ordinal)}>
+        <ChevronLeft size={14} aria-hidden="true" />{t("graphRun.backToStep", { number: formatNumber(parent.ordinal) })}
+      </Button>}
       {step.outcome && <span>{t("graphs.visitOutcome")}: <code>{step.outcome}</code></span>}
       {next && <Button type="button" size="sm" variant="ghost" onClick={() => onSelect(next.ordinal)}>
         {t("graphRun.nextStep", { number: formatNumber(next.ordinal) })} · {next.label}<ChevronRight size={14} aria-hidden="true" />
@@ -489,6 +480,8 @@ function VisitDetail({ step, turnId, label, pending, files, filesLoading, filesE
       <details className="agent-graph-visit-technical" onKeyDown={closeDetailsOnEscape}>
         <SectionSummary>{t("graphRun.visitTechnical")}</SectionSummary>
         <dl>
+          {step.wait && step.operation && <><dt>{t("graphs.rationale.operation")}</dt><dd><code>{step.operation}</code></dd></>}
+          {step.wait && step.summary && <><dt>{t("graphs.visitSummary")}</dt><dd>{step.summary}</dd></>}
           {step.registered_at && <><dt>{t("graphRun.registered")}</dt><dd>{formatDate(step.registered_at, { dateStyle: "medium", timeStyle: "medium" })}</dd></>}
           <dt>{t("graphs.startedAt")}</dt><dd>{start === null ? t("workspace.notRecorded") : formatDate(start, { dateStyle: "medium", timeStyle: "medium" })}</dd>
           {step.finished_at && <><dt>{t("graphRun.ended")}</dt><dd>{formatDate(step.finished_at, { dateStyle: "medium", timeStyle: "medium" })}</dd></>}
@@ -599,7 +592,8 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, activeTurnId, sc
     : !missing && work.length === run?.turns.length && work.every(({ data }) => data.tools_limited === false) ? false : null
   const cursorOrdinal = linkedVisit ?? (turnId ? readVisitCursor(visitStorage(), turnId) : 0)
   const selectedOrdinal = turnId && run ? resolveVisitSelection(steps, { turnId, ordinal: cursorOrdinal }, turnId, run.visit) : null
-  const selectedStep = cursorOrdinal === selectedOrdinal ? steps.find(step => step.ordinal === cursorOrdinal) : undefined
+  const byOrdinal = useMemo(() => new Map(steps.map(step => [step.ordinal, step])), [steps])
+  const selectedStep = cursorOrdinal === selectedOrdinal ? byOrdinal.get(cursorOrdinal) : undefined
   const activity = useMemo(() => visitActivity(steps, work, run?.run_id ?? ""), [steps, work, run?.run_id])
   const files = useResource<SessionFile[] | undefined>(open && sessionId && selectedStep?.artifacts.length ? JSON.stringify(["graph-run-files", scope, sessionId]) : null, async signal =>
     (await listSessionFiles({ path: { session_id: sessionId }, signal })).data)
@@ -723,15 +717,29 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, activeTurnId, sc
     step: (ordinal: number) => t("graphRun.fallbackStepName", { number: formatNumber(ordinal) }),
     delegated: (ordinal: number) => t("graphRun.fallbackDelegatedStepName", { number: formatNumber(ordinal) }),
   }
-  const visitInfo = (step: GraphStep) => readableStepLabel(step, publication, stepFormats)
-  const visitLabel = (step: GraphStep) => visitInfo(step).label
+  const visitInfo = (step: GraphStep): VisitLabel => {
+    const branch = step.branch
+    if (!branch) return readableStepLabel(step, publication, stepFormats)
+    const pin = byOrdinal.get(branch.parent_visit)?.plan?.graph
+    const child = pin && publications.find(item => item.graph.id === pin.id && item.graph.revision === pin.revision)
+    const name = child?.definition.nodes.find(node => node.id === step.node_id)?.label?.trim()
+    const parts = [branch.item_ordinal === null
+      ? t("graphRun.parentStep", { number: formatNumber(branch.parent_visit) })
+      : t("graphRun.branch", { number: formatNumber(branch.item_ordinal + 1) })]
+    if (branch.attempt > 0) parts.push(t("graphRun.attempt", { number: formatNumber(branch.attempt + 1) }))
+    return { label: name || t(nodeKindLabelKeys[step.node_kind]), isFallback: !name, branch: parts.join(" · ") }
+  }
+  const visitLabel = (step: GraphStep) => {
+    const { label, branch } = visitInfo(step)
+    return branch ? `${label} · ${branch}` : label
+  }
   const activeView = viewMode === "graph" && !publication ? "steps" : viewMode
   const chooserVisits = chooserNodeId ? nodeVisitSelection(steps, chooserNodeId) : null
   const chooserNodeLabel = chooserNodeId
     ? publication?.definition.nodes.find(node => node.id === chooserNodeId)?.label?.trim() || chooserNodeId
     : ""
   const pending = new Set(active && !loadFailure && run.state === "active" ? run.active_visits : [])
-  const working = (step: GraphStep) => pending.has(step.ordinal) && isUnsettledVisit(step)
+  const working = (step: GraphStep) => isRunningVisit(step, pending)
   const runningSteps = steps.filter(working)
   const coverageLabels: Record<string, string> = {
     agent_graph_visits: t("graphs.coverage.agent_graph_visits"),
@@ -781,7 +789,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, activeTurnId, sc
     }
     setChooserNodeId(previous => previous === nodeId ? null : nodeId)
   }
-  const next = selectedStep?.next_visit ? steps.find(step => step.ordinal === selectedStep.next_visit) : undefined
+  const next = selectedStep?.next_visit ? byOrdinal.get(selectedStep.next_visit) : undefined
   const current = activeStep && working(activeStep) ? activeStep : null
   const selectedActivity = selectedStep && activity.visits.get(selectedStep.ordinal)
   const alertInStep = activeView === "steps" && selectedStep && selectedActivity
@@ -835,7 +843,9 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, activeTurnId, sc
         }}>{t("workspace.retry")}</Button>
       </p> : <p className="muted" role="status">{t("workspace.loadingSavedActivity")}</p>)}
       {activeView === "time" && <AgentGraphTimeline steps={steps} work={work} turnId={run.run_id} runWindow={runWindow}
-        open={run.state === "active"} selectedOrdinal={selectedOrdinal} labelFor={visitLabel} onSelect={selectVisit} />}
+        open={run.state === "active"} selectedOrdinal={selectedOrdinal} onSelect={selectVisit}
+        labelFor={step => step.branch?.interruption
+          ? `${visitLabel(step)} · ${t(visitStateLabels[visitState(step, run.state)])}` : visitLabel(step)} />}
       {activeView === "graph" && publication && <div className="agent-graph-scheme">
         <AgentGraphTopology
           nodes={publication.definition.nodes.map(item => ({ id: item.id, label: item.label, modelLabel: nodeModelLabel(item), kind: item.kind }))}
@@ -878,8 +888,9 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, activeTurnId, sc
             sessionId={sessionId} models={models} onOpenArtifact={onOpenArtifact}>
             {renderActivity(selectedActivity)}
           </VisitDetail>}
-        </RunPath> : <p className="muted">{t(run.state === "active" ? "graphRun.waitingFirstStep" : "graphs.visitNoSteps")}</p>}
-        {(toolsLimited || work.some(({ data }) => data.subagents_limited)) && <p className="muted">{t("workspace.recentWorkDetails")}</p>}
+        </RunPath> : run.state !== "active" && !loadFailure && <p className="muted">{t("graphs.visitNoSteps")}</p>}
+        {(steps.length > 0 || continued) && (toolsLimited || work.some(({ data }) => data.subagents_limited)) &&
+          <p className="muted">{t("workspace.recentWorkDetails")}</p>}
         {Boolean(steps.length && (activity.unlinked.tools.length || activity.unlinked.agents.length)) && <details className="agent-graph-service" onKeyDown={closeDetailsOnEscape}>
           <SectionSummary>{t("graphRun.timelineUnlinked")} · {formatNumber(activity.unlinked.tools.length + activity.unlinked.agents.length)}</SectionSummary>
           {renderActivity(activity.unlinked)}
@@ -899,7 +910,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, activeTurnId, sc
             <dt>{t("graphs.deadline")}</dt><dd>{formatDate(run.deadline, { dateStyle: "short", timeStyle: "short" })}</dd>
             <dt>{t("graphs.callableTools")}</dt><dd>{run.tools.length ? run.tools.map(tool => tool.kind === "builtin" ? tool.name : tool.operation).join(", ") : t("graphs.none")}</dd>
           </dl>
-          <details className="agent-graph-run-diagnostics" onKeyDown={closeDetailsOnEscape}>
+          <Card inset asChild><details className="agent-graph-run-diagnostics" onKeyDown={closeDetailsOnEscape}>
             <SectionSummary focusKey="diagnostics">{t("graphRun.diagnostics")}</SectionSummary>
             <dl>
               <dt>{t("graphRun.runId")}</dt><dd><CopyValue value={run.run_id} label={t("graphRun.runId")} /></dd>
@@ -907,33 +918,23 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, activeTurnId, sc
               <dt>{t("graphRun.graphRef")}</dt><dd><CopyValue value={`${run.graph.id} r${run.graph.revision}`} label={t("graphRun.graphRef")} /></dd>
               <dt>{t("graphs.admittedManifest")}</dt><dd><CopyValue value={run.manifest_digest} label={t("graphs.admittedManifest")} /></dd>
             </dl>
-          </details>
+          </details></Card>
           <section className="agent-graph-run-limits" aria-label={t("graphs.limits.title")}>
             <h4 tabIndex={-1} data-run-focus="limits">{t("graphs.limits.title")}</h4>
-            <div className="agent-graph-limits" role="region" tabIndex={0} aria-label={t("graphs.limits.title")}>
-              <table>
-                <thead><tr>
-                  <th scope="col">{t("graphs.limits.header")}</th>
-                  <th scope="col">{t("graphs.limits.limit")}</th>
-                  <th scope="col">{t("graphs.limits.used")}</th>
-                  <th scope="col">{t("graphs.limits.remaining")}</th>
-                  <th scope="col">{t("graphs.limits.stateHeader")}</th>
-                </tr></thead>
-                <tbody>{limitRows(run).map(item => <tr key={item.name}>
-                  <th scope="row">{t(`graphs.limits.name.${item.name}`)}</th>
-                  <td>{item.limit === null ? t("graphs.limits.none") : item.unit === "seconds"
-                    ? t("graphs.limits.seconds", { value: formatNumber(item.limit) })
-                    : formatNumber(item.limit)}</td>
-                  <td>{item.used === null ? t("graphs.limits.none") : item.unit === "seconds"
-                    ? t("graphs.limits.seconds", { value: formatNumber(item.used) })
-                    : formatNumber(item.used)}</td>
-                  <td>{item.remaining === null ? t("graphs.limits.none") : item.unit === "seconds"
-                    ? t("graphs.limits.seconds", { value: formatNumber(item.remaining) })
-                    : formatNumber(item.remaining)}</td>
-                  <td>{t(`graphs.limits.state.${item.state}`)}</td>
-                </tr>)}</tbody>
-              </table>
-            </div>
+            <ProductRecordTable className="agent-graph-limits" label={t("graphs.limits.title")} headings={[
+              t("graphs.limits.header"), t("graphs.limits.limit"), t("graphs.limits.used"),
+              t("graphs.limits.remaining"), t("graphs.limits.stateHeader"),
+            ]}>
+              {limitRows(run).map(item => <TableRow key={item.name}>
+                <TableHead scope="row">{t(`graphs.limits.name.${item.name}`)}</TableHead>
+                {(["limit", "used", "remaining"] as const).map(field => <TableCell key={field}>
+                  {item[field] === null ? t("graphs.limits.none") : item.unit === "seconds"
+                    ? t("graphs.limits.seconds", { value: formatNumber(item[field]) })
+                    : formatNumber(item[field])}
+                </TableCell>)}
+                <TableCell>{t(`graphs.limits.state.${item.state}`)}</TableCell>
+              </TableRow>)}
+            </ProductRecordTable>
             {run.exhaustion_reason && <p role="status">{t("graphs.limits.refused", {
               name: t(`graphs.limits.name.${run.exhaustion_reason}`),
             })}</p>}

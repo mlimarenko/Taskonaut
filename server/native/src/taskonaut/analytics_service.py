@@ -750,7 +750,7 @@ def _process_cost_view(steps: list[Any]) -> dict[str, Any]:
 def _performance_step(step: Any, next_start: str | None, finished_at: str | None, now: str) -> dict[str, Any]:
     duration = _duration_ms(step.started_at, next_start or finished_at or now)
     attempts = []
-    model_ms = 0.0
+    model_intervals = []
     for attempt in step.attempts:
         attempt_duration = _duration_ms(attempt.started_at, attempt.finished_at)
         attempts.append({
@@ -763,7 +763,19 @@ def _performance_step(step: Any, next_start: str | None, finished_at: str | None
             "cost_source": attempt.cost_source, "reserved_usd": attempt.reserved_usd,
         })
         if attempt_duration is not None:
-            model_ms += attempt_duration
+            start = utc(attempt.started_at)
+            end = utc(attempt.finished_at)
+            if start is not None and end is not None and start < end:
+                model_intervals.append((start, end))
+
+    model_intervals.sort()
+    model_ms = 0.0
+    covered_until = None
+    for start, end in model_intervals:
+        uncovered_start = start if covered_until is None else max(start, covered_until)
+        if end > uncovered_start:
+            model_ms += (end - uncovered_start).total_seconds() * 1000.0
+            covered_until = end
     if duration is not None:
         model_ms = min(model_ms, duration)
     return {

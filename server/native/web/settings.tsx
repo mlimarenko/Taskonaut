@@ -3,10 +3,12 @@ import { downloadBlob } from "./file-links"
 import { MAX_SKILL_FILE_BYTES, SKILL_FILE_ACCEPT, skillDescription, skillFileDraft, skillRebase, validSkillFilePath, type SkillAttachmentValue, type SkillFileEdits } from "./skill-draft"
 import type { RebaseChoice } from "./draft-rebase"
 import { DraftRebaseReview, type DraftChange } from "./draft-rebase-review"
-import React, { Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
+import React, { Suspense, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { deferredView } from "./deferred-view"
 import { ActionGroup, Button, Checkbox, DataTable, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, ErrorState, Input, Textarea, useDialogFocusReturn, type DataTableColumn, type DataTableLabels, type TableSort } from "@/components/ui"
-import { focusUnclaimed } from "./disclosure"
+import { focusUnclaimed, useEditorEscape } from "./disclosure"
+import { TextField, useFieldErrorFocus } from "@/components/ui/field"
+import { Notice } from "@/components/ui/alert"
 import { AlertTriangle, ArrowRight, Ban, CalendarClock, ChevronRight, Eye, FileText, KeyRound, MessageSquare, Pencil, Plus, RefreshCw, Shield, SlidersHorizontal, Trash2 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import { Card } from "@/components/ui/card"
@@ -22,20 +24,21 @@ import {
   selectGitHubRepositories, startGitHubConnection,
 } from "./generated/api"
 import { useDocumentTitle } from "./brand"
-import { ProductList, ProductListCount, ProductListEmpty, ProductListPages, ProductListRow, ProductListSearch, ProductRunHistory, ProductStatus, automationRunTone, automationStatusValue, connectionStatus, credentialStatus, settingsAutomationCondition, useListSearch, useRemoteListSearch, type ListActionRef, type ListSearch } from "./product-list"
+import { ProductList, ProductListCount, ProductListEmpty, ProductListPages, ProductListRow, ProductListSearch, ProductRunHistory, ProductStatus, RefreshButton, automationRunTone, automationStatusValue, connectionStatus, credentialStatus, settingsAutomationCondition, useListSearch, useRemoteListSearch, type ListActionRef, type ListSearch, type ProductStatusValue } from "./product-list"
 import { automationRunStatus } from "./automation-helpers.js"
 import { LanguageSelector } from "./language-selector"
+import { PreferenceRetry } from "./preference-retry"
 import { formatDate, formatNumber, InterfaceError, localizedError, t, useI18n } from "./i18n"
 import type { GeneralPreferences } from "./general-preferences"
-import { rumConsent, setRumConsent } from "./rum"
-import { notificationSupportState, setNotificationsEnabled, type NotificationSupportState } from "./browser-notifications"
+import { refreshRum, rumPreference, setRumConsent, subscribeRum } from "./rum"
+import { NOTIFICATIONS_STORAGE_KEY, notificationSupportState, setNotificationsEnabled, type NotificationPreference } from "./browser-notifications"
 import {
   checkOrganizationConnection, connectOrganizationConnection, createConnectionInstance, createCredential, createProductSkill,
   disconnectOrganizationConnection, getCreatedProductSkill, getProductSkill, listConnectionTypes, listCredentials, listOrganizationConnections,
   listProductSkills, renameConnectionInstance, revokeCredential, startOrganizationConnectionOAuth, updateCredential, updateOrganizationConnectionPolicy,
   setProductSkillArchive, updateOrganizationConnectionSettings, updateProductSkill,
   type CredentialInventory, type CredentialProvider, type CredentialSecretMetadata,
-  type ConnectionSettings, type OrganizationConnection, type ConnectionType, type ProductSaveSecretWritable,
+  type ConnectionSettings, type OrganizationConnection, type OrganizationConnectionPolicy, type ConnectionType, type ProductSaveSecretWritable,
   type ProductSkillCreate, type ProductSkillDetail, type ProductSkillFileChanges, type ProductSkillLibrary,
   type ProductSkillSummary, type ProductUpdateSecretWritable,
   createSettingsAutomation, createSettingsSecret, createSettingsSkill, createSettingsUser, deleteSettingsAutomation,
@@ -51,11 +54,13 @@ import "./settings.css"
 import { errorText, useMutation, useResource, type Resource } from "./settings-state"
 import { CopyValueButton, IssuedSecret } from "./settings-copy"
 import {
-  accountSettingsBody, apiConnectionBody, credentialReplacementSettings, isScopedProvider, kubernetesConnectionBody, kubernetesKinds, MAX_PRIVATE_KEY_BYTES,
+  accountSettingsBody, apiConnectionBody, credentialReplacementSettings, isScopedProvider, isReadOnlyAccountProvider,
+  readOnlyAccountHints, validateReadOnlyAccountTarget, kubernetesConnectionBody, kubernetesKinds, MAX_PRIVATE_KEY_BYTES,
   planfixConnectionBody, planfixProjectNumbers, planfixSettingsBody, productConnectionInitialState, sshConnectionBody, sshSettingsBody,
   type KubernetesKind, type ScopedProvider,
 } from "./connection-enrollment"
 import { connectionProviderLabel } from "./connection-instances"
+import { readActionLabel } from "./tool-labels"
 import { ConnectorPicker } from "./connector-picker"
 import { AgentGraphSelectionControl, AgentGraphSelectionNotice, loadGraphChoices, useAgentGraphSelection } from "./agent-graph-selection"
 import type { GraphChoice } from "./agent-graph-selection-state"
@@ -65,6 +70,7 @@ import { AppearancePage, BrandPreview } from "./brand-picker"
 const AnalyticsPage = deferredView(() => import("./analytics"), module => module.AnalyticsPage)
 const ProductAutomationsPage = deferredView(() => import("./product-automations"), module => module.ProductAutomationsPage)
 const AgentGraphsPage = deferredView(() => import("./agent-graphs"), module => module.AgentGraphsPage)
+const DeliveryCheckStatusPage = deferredView(() => import("./delivery-check-status"), module => module.DeliveryCheckStatusPage)
 
 type SettingsPageProps = { user: SettingsUser; page: string; accessRevision: number; productMode?: "standalone" | "existing"; onNavigate: (page: string) => void; onStartChat: (privateChat: boolean) => void; onPreferences: (preferences: Partial<GeneralPreferences>) => void }
 type Capabilities = { read?: boolean; create?: boolean; update?: boolean; delete?: boolean; roles?: boolean; preferences?: boolean; review?: boolean; reason?: string; runtime_available?: boolean; shared?: boolean; run?: boolean; agent_access?: boolean }
@@ -115,11 +121,15 @@ function LoadState<T>({ resource, children, errorTitle, showErrorDetails = true 
   const content = useRef<HTMLDivElement>(null)
   const retryButton = useRef<HTMLButtonElement>(null)
   const retryPending = useRef(false)
+  const rememberFocus = React.useCallback((panel: HTMLDivElement | null) => {
+    if (!panel) return
+    return () => { retryPending.current = panel.contains(document.activeElement) }
+  }, [])
   const { data, error, loading, refresh } = resource
   useEffect(() => {
     if (loading || !retryPending.current) return
     retryPending.current = false
-    if (error && document.activeElement === content.current) retryButton.current?.focus({ preventScroll: true })
+    if (error && (document.activeElement === content.current || focusUnclaimed())) retryButton.current?.focus()
   }, [error, loading])
   const retry = () => {
     if (loading || retryPending.current) return
@@ -135,19 +145,20 @@ function LoadState<T>({ resource, children, errorTitle, showErrorDetails = true 
         <RefreshCw size={16} aria-hidden="true" />{t("settings.tryAgain")}
       </Button>} />
       : data === undefined ? <p className="ns-muted" role="status">{t("settings.loading")}</p>
-      : <div aria-busy={loading}>{children(data)}</div>}
+      : <div ref={rememberFocus} aria-busy={loading}>{children(data)}</div>}
   </div>
 }
 
-function Toolbar({ search, count: total, resource, filter, action, searchLabel, searchPlaceholder }: {
-  search: ListSearch; count?: number; resource: { loading: boolean; refresh: () => void }
+function Toolbar({ search, count: total, resource, filter, action, searchLabel, searchPlaceholder, refreshDisabled }: {
+  refreshDisabled?: boolean
+  search?: ListSearch; count?: number; resource: { loading: boolean; refresh: () => void; error?: string }
   filter?: React.ReactNode; action?: React.ReactNode; searchLabel: string; searchPlaceholder: string
 }) {
   const { t } = useI18n()
   return <div className="ns-toolbar">
-    <ProductListSearch label={searchLabel} placeholder={searchPlaceholder} search={search} />
+    {search && <ProductListSearch label={searchLabel} placeholder={searchPlaceholder} search={search} />}
     {filter}{total !== undefined && <ProductListCount shown={total} />}
-    <Button type="button" variant="ghost" disabled={resource.loading || search.query?.kind === "blocked"} onClick={resource.refresh} aria-label={t("settings.refreshSettings")}><RefreshCw size={16} /><span>{t("automation.refresh")}</span></Button>
+    <RefreshButton disabled={refreshDisabled || search?.query?.kind === "blocked"} loading={resource.loading} retry={Boolean(resource.error)} onClick={resource.refresh} aria-label={t("settings.refreshSettings")}>{t("automation.refresh")}</RefreshButton>
     {action}
   </div>
 }
@@ -236,8 +247,8 @@ function EditorFields({ fields, values, setValues, busy }: {
     const disabled = busy || field.disabled
     if (field.type === "connector") return <ConnectorPicker key={field.name} label={field.label} providers={field.providers}
       value={String(values[field.name] ?? "")} disabled={disabled} onChange={change} />
-    return <div className={`ns-field ${field.type === "checkbox" ? "ns-check" : ""}`} key={field.name}>
-      {field.type === "checkbox" ? <><Checkbox id={fieldId} checked={values[field.name] === true} disabled={disabled} onChange={event => change(event.target.checked)} /><label htmlFor={fieldId}>{field.label}</label></>
+    return <div className="ns-field" key={field.name}>
+      {field.type === "checkbox" ? <label className="check-label"><Checkbox id={fieldId} checked={values[field.name] === true} disabled={disabled} onChange={event => change(event.target.checked)} />{field.label}</label>
         : <><label htmlFor={fieldId}>{field.label}</label>
           {field.type === "textarea" ? <Textarea id={fieldId} rows={8} value={String(values[field.name] ?? "")} required={field.required} maxLength={field.maxLength} disabled={disabled} aria-describedby={field.hint ? hintId : undefined} onChange={event => change(event.target.value)} />
             : field.type === "select" ? <Choice id={fieldId} label={field.label} value={String(values[field.name] ?? "")} options={field.options ?? []} disabled={disabled} onChange={change} />
@@ -272,6 +283,24 @@ function Editor({ title, description, fields, initial, onSave, onClose, submitLa
   </Dialog>
 }
 
+function MutationWait() {
+  const { t } = useI18n()
+  const [delayed, setDelayed] = useState(false)
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDelayed(true), 15_000)
+    return () => window.clearTimeout(timer)
+  }, [])
+  useLayoutEffect(() => {
+    if (delayed && document.activeElement?.matches('button[aria-busy="true"]')) {
+      document.activeElement.scrollIntoView({ block: "nearest" })
+    }
+  }, [delayed])
+  return delayed ? <Notice role="status">
+    {t("settings.confirmDelayed")}
+    <Button type="button" variant="outline" onClick={() => location.reload()}>{t("nav.reloadPage")}</Button>
+  </Notice> : null
+}
+
 function Confirm({ title, description, label, onConfirm, onClose, onSuccess, returnTo }: {
   title: string; description: string; label: string; onConfirm: () => Promise<unknown>; onClose: () => void; onSuccess?: () => void
   /** Stable focus target when the action removes the control that opened this dialog. */
@@ -281,17 +310,19 @@ function Confirm({ title, description, label, onConfirm, onClose, onSuccess, ret
   const mutation = useMutation()
   const returnFocus = useRef<HTMLElement | null>(null)
   const focus = useDialogFocusReturn(returnFocus, focusUnclaimed)
+  useEditorEscape(true, () => { if (!mutation.busy) onClose() })
   function confirmed() {
     if (returnTo?.current) returnFocus.current = returnTo.current
     if (onSuccess) onSuccess()
     else onClose()
   }
-  return <Dialog open onOpenChange={open => { if (!open && !mutation.busy) onClose() }}><DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="native-settings-dialog" {...focus}>
+  return <Dialog open onOpenChange={open => { if (!open && !mutation.busy) onClose() }}><DialogContent data-slot="dialog-content" closeLabel={mutation.busy ? undefined : t("common.close")} className="native-settings-dialog" {...focus}>
     <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
     <DialogError message={mutation.error} busy={mutation.busy} />
+    {mutation.busy && <MutationWait />}
     <div className="ns-dialog-actions">
       <Button variant="outline" disabled={mutation.busy} onClick={onClose}>{t("settings.cancel")}</Button>
-      <Button variant="destructive" aria-disabled={mutation.busy} onClick={mutation.busy ? undefined : () => void mutation.run(onConfirm, confirmed)}>{mutation.busy ? t("settings.saving") : label}</Button>
+      <Button variant="destructive" aria-busy={mutation.busy} aria-disabled={mutation.busy} onClick={mutation.busy ? undefined : () => void mutation.run(onConfirm, confirmed)}>{mutation.busy ? t("settings.saving") : label}</Button>
     </div>
   </DialogContent></Dialog>
 }
@@ -1239,7 +1270,7 @@ function ProductSkillsPage() {
         <label className="check-label ns-skill-archive"><Checkbox checked={archived} onChange={event => { setArchived(event.target.checked); setSelected(null) }} />{t("settings.includeArchivedSkills")}</label>
       </>} action={activeData?.capabilities.create && <Button onClick={() => open("new")}><Plus aria-hidden="true" />{t("settings.newSkill")}</Button>} />
     {loading && <p className="ns-muted" role="status">{debouncedSearch ? t("settings.searchingSkills") : t("settings.loading")}</p>}
-    {loadError ? <ProductListEmpty kind="unavailable" title={t("settings.skillsUnavailable")} description={loadError} action={<Button variant="outline" onClick={refresh}>{t("settings.tryAgain")}</Button>} />
+    {loadError ? <ProductListEmpty kind="unavailable" title={t("settings.skillsUnavailable")} description={loadError} />
       : activeData && <>
         {rows.length || activeData.has_more ? <ProductListPages rows={rows} hasMore={activeData.has_more} loading={loading} loadingMore={state.loadingMore}
           label={t("settings.loadMoreSkills")} loadingLabel={t("settings.loadingMoreSkills")} onMore={loadMore}
@@ -1269,9 +1300,10 @@ function ProductSkillsPage() {
 }
 
 /** Providers whose credential form this page owns; a provider outside it needs configured OAuth. */
-const productCredentialProviders: readonly string[] = ["github", "gitlab", "youtrack", "ironrag", "piping", "sonarqube", "glitchtip", "planfix", "linear", "notion", "slack"]
+const readOnlyAccountProviders = Object.keys(readOnlyAccountHints)
+const productCredentialProviders: readonly string[] = ["github", "gitlab", "youtrack", "ironrag", "piping", "sonarqube", "glitchtip", "planfix", "linear", "notion", "slack", ...readOnlyAccountProviders]
 /** Providers whose non-secret connection settings can be edited after enrollment. */
-const editableConnectionSettings: readonly string[] = ["gitlab", "youtrack", "ironrag", "piping", "sonarqube", "glitchtip", "planfix", "ssh", "kubernetes", "api"]
+const editableConnectionSettings: readonly string[] = ["gitlab", "youtrack", "ironrag", "piping", "sonarqube", "glitchtip", "planfix", "ssh", "kubernetes", "api", ...readOnlyAccountProviders]
 const glitchtipProjectsEmpty = (settings?: ConnectionSettings | null) => settings?.project_refs?.length === 0
 
 export function connectionSettingsRows(provider: string, settings: ConnectionSettings): { label: string; value: string }[] {
@@ -1287,10 +1319,11 @@ export function connectionSettingsRows(provider: string, settings: ConnectionSet
     add(t("connections.installationUrl"), settings.base_url)
     add(t("connections.allowedProjects"), settings.account_scope === "full" ? t("connections.youtrackAllProjects") : settings.project_ids?.join(", "), true)
     add(t("connections.allowedActions"), settings.write ? t("connections.readWrite") : t("settings.readOnly"))
-  } else if (provider === "gitlab" || provider === "piping" || provider === "sonarqube") {
+  } else if (provider === "gitlab" || provider === "piping" || provider === "sonarqube" || isReadOnlyAccountProvider(provider)) {
     add(t("connections.installationUrl"), settings.base_url)
     if (provider === "piping") add(t("connections.pipingDevice"), settings.verification_device_id)
     if (provider === "sonarqube") add(t("connections.allowedActions"), settings.write ? t("connections.readWrite") : t("settings.readOnly"))
+    if (isReadOnlyAccountProvider(provider)) add(t("connections.allowedActions"), t("settings.readOnly"))
   } else if (provider === "glitchtip") {
     add(t("connections.installationUrl"), settings.base_url)
     add(t("connections.glitchtipProjects"), glitchtipProjectsEmpty(settings) ? t("connections.glitchtipNoProjects") : settings.project_refs?.join(", "))
@@ -1316,7 +1349,7 @@ export function connectionSettingsRows(provider: string, settings: ConnectionSet
 
 const instanceNameMax = 100
 /** Confirmation shown inside the manage dialog; a notice is one stored locale key, not free text. */
-type InstanceNotice = "connections.addedNamed" | "connections.checked" | "connections.credentialSaved" | "connections.credentialsRevoked" | "connections.nameSaved" | "connections.settingsSaved"
+type InstanceNotice = "connections.addedNamed" | "connections.credentialSaved" | "connections.credentialsRevoked" | "connections.revokeChanged" | "connections.settingsSaved"
 export function productRedirect(value: string, origin: string): string {
   if (typeof value !== "string" || !value) throw new InterfaceError("connections.destinationMissing")
   const url = new URL(value, origin)
@@ -1332,7 +1365,7 @@ export function ProductConnectionRows({ connections, admin, onManage }: { connec
       : isScopedProvider(connection.provider) && !connection.connected
       ? t("connections.enrollmentReadOnly")
       : connection.read_only ? t("connections.readOnlyPolicy") : t("connections.readWritePolicy")
-      const account = connection.provider === "glitchtip" ? "" : ` · ${connection.label || t("connections.noAccount")} · ${connection.identity || t("connections.noIdentity")}`
+      const account = connection.provider === "glitchtip" || isReadOnlyAccountProvider(connection.provider) ? "" : ` · ${connection.label || t("connections.noAccount")} · ${connection.identity || t("connections.noIdentity")}`
       const noProjects = connection.provider === "glitchtip" && connection.connected && glitchtipProjectsEmpty(connection.settings)
       return <><strong>{connection.name}</strong><small>{connectionProviderLabel(connection.provider)}{account} · {access}{noProjects ? ` · ${t("connections.glitchtipNoProjects")}` : ""}{connection.checked_at ? ` · ${t("connections.lastChecked", { date: dateTime(connection.checked_at) })}` : ""}</small><small className="ns-connection-inline-status"><ProductStatus value={connectionStatus(connection, t)} /></small></>
     } },
@@ -1357,19 +1390,17 @@ function ProductConnectionsPage({ user }: { user: SettingsUser }) {
   return <LoadState resource={resource}>{data => {
       const providers = [...new Set(data.map(row => row.provider))]
       const rows = data.filter(row => contains(search.value, row.name, row.provider, connectionProviderLabel(row.provider), row.label, row.identity) && (filter === "all" || row.provider === filter))
-      const filtered = Boolean(search.value.trim()) || filter !== "all"
       const instance = selected ? data.find(row => row.id === selected.id) ?? (selected.created?.id === selected.id ? selected.created : undefined) : undefined
       return <><p className="ns-help">{t("connections.organizationShared")}</p>
-        <Toolbar search={search} count={rows.length} resource={resource} searchLabel={t("settings.searchConnections")} searchPlaceholder={t("settings.searchConnectionsPlaceholder")}
-          filter={<Choice label={t("connections.filterByType")} value={filter} onChange={setFilter} options={[{ value: "all", label: t("connections.allTypes") }, ...providers.map(provider => ({ value: provider, label: connectionProviderLabel(provider) }))]} />}
+        <Toolbar search={data.length ? search : undefined} count={data.length ? rows.length : undefined} resource={resource} searchLabel={t("settings.searchConnections")} searchPlaceholder={t("settings.searchConnectionsPlaceholder")}
+          filter={data.length > 0 && <Choice label={t("connections.filterByType")} value={filter} onChange={setFilter} options={[{ value: "all", label: t("connections.allTypes") }, ...providers.map(provider => ({ value: provider, label: connectionProviderLabel(provider) }))]} />}
           action={admin && <Button onClick={openAdd}><Plus />{t("connections.addNamed")}</Button>} />
         {rows.length ? <ProductConnectionRows connections={rows} admin={admin} onManage={open} />
-          : filtered ? <Empty filtered noun="organization connections" onClear={() => { search.clear(); setFilter("all") }} />
-            : <ProductListEmpty kind="records" title={t("connections.noNamed")} description={t("connections.noNamedHelp")}
-              action={admin && <Button onClick={openAdd}><Plus />{t("connections.addFirstNamed")}</Button>} />}
+          : data.length ? <Empty filtered noun="organization connections" onClear={() => { search.clear(); setFilter("all") }} />
+            : <ProductListEmpty kind="records" title={t("connections.noNamed")} description={t(admin ? "connections.noNamedHelp" : "connections.noNamedMemberHelp")} />}
         {adding && admin && <AddNamedConnectionDialog opener={opener} onClose={() => setAdding(false)}
           onCreated={connection => { resource.refresh(); setAdding(false); setSelected({ id: connection.id, mode: "connect", notice: "connections.addedNamed", created: connection }) }} />}
-        {selected && <ProductConnectionDialog connection={instance} mode={selected.mode} admin={admin} notice={selected.notice} opener={opener}
+        {selected && <ProductConnectionDialog connection={instance} refreshing={resource.loading} mode={selected.mode} admin={admin} notice={selected.notice} opener={opener}
           onMode={mode => setSelected(current => current ? { ...current, mode } : null)} onClose={() => setSelected(null)}
           onUpdated={resource.refresh} />}
       </>
@@ -1380,50 +1411,81 @@ function AddNamedConnectionDialog({ opener, onClose, onCreated }: {
 }) {
   const { t } = useI18n()
   const types = useResource("/product/connection-types", signal => listConnectionTypes({ signal }).then(({ data }) => data))
+  const create = useMutation()
+  const [provider, setProvider] = useState<ConnectionType["provider"]>()
+  const [name, setName] = useState("")
+  const chosen = types.data?.find(row => row.provider === provider) ?? types.data?.[0]
   const focus = useDialogFocusReturn(opener, focusUnclaimed)
-  return <Dialog open onOpenChange={open => { if (!open) onClose() }}>
-    <DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="native-settings-dialog" {...focus}>
+  const dialog = useRef<HTMLDivElement>(null)
+  const [retried, setRetried] = useState(false)
+  useLayoutEffect(() => {
+    if (!retried || !types.data?.length || !dialog.current) return
+    if (focusUnclaimed() || document.activeElement === dialog.current) {
+      dialog.current.querySelector<HTMLInputElement>('input[type="radio"]:checked')?.focus()
+    }
+  }, [retried, types.data])
+  return <Dialog open onOpenChange={open => { if (!open && !create.busy) onClose() }}>
+    <DialogContent ref={dialog} data-slot="dialog-content" closeLabel={t("common.close")} className="native-settings-dialog" {...focus}>
       <DialogHeader><DialogTitle>{t("connections.addNamedTitle")}</DialogTitle><DialogDescription>{t("connections.addNamedDescription")}</DialogDescription></DialogHeader>
-      {types.error ? <div className="ns-empty" role="alert"><h2>{t("connections.typesLoadFailed")}</h2><p>{types.error}</p>
-        <div className="ns-dialog-actions"><Button variant="outline" onClick={types.refresh}><RefreshCw />{t("settings.tryAgain")}</Button><Button variant="ghost" onClick={onClose}>{t("connections.cancelAdd")}</Button></div></div>
-        : !types.data ? <p className="ns-muted" role="status">{t("settings.loading")}</p>
-          : types.data.length === 0 ? <div className="ns-empty" role="status"><h2>{t("connections.typesUnavailable")}</h2><p>{t("connections.typesUnavailableHelp")}</p>
-            <div className="ns-dialog-actions"><Button variant="outline" onClick={types.refresh}><RefreshCw />{t("settings.tryAgain")}</Button><Button variant="ghost" onClick={onClose}>{t("connections.cancelAdd")}</Button></div></div>
-            : <CreateNamedConnectionForm types={types.data} onClose={onClose} onCreated={onCreated} />}
+      {chosen && types.data ? <ConnectionNameForm mutation={create} name={name} onChange={setName} onCancel={onClose}
+        save={name => createConnectionInstance({ body: { provider: chosen.provider, name } })} onSaved={onCreated}>
+        <ConnectorPicker label={t("connections.service")} providers={types.data.map(row => row.provider)} value={chosen.provider}
+          onChange={value => { setProvider(value); create.reset() }} disabled={create.busy} />
+      </ConnectionNameForm>
+        : types.loading && !retried ? <p className="ns-muted" role="status">{t("settings.loading")}</p>
+        : <div className="ns-empty" data-empty={types.error ? "unavailable" : undefined} role={types.error ? "alert" : "status"}>
+          {types.loading ? <p>{t("settings.loading")}</p> : <>
+            <h2>{t(types.error ? "connections.typesLoadFailed" : "connections.typesUnavailable")}</h2>
+            <p>{types.error || t("connections.typesUnavailableHelp")}</p>
+          </>}
+          <div className="ns-dialog-actions">
+            <RefreshButton variant="outline" loading={types.loading} onClick={() => { setRetried(true); types.refresh() }}>
+              {t(types.data ? "automation.refresh" : "settings.tryAgain")}
+            </RefreshButton>
+            <Button type="button" variant="ghost" onClick={onClose}>{t("connections.cancelAdd")}</Button>
+          </div>
+        </div>}
     </DialogContent>
   </Dialog>
 }
-/** The selected type supplies the provider; the name is only this instance's display name. */
-function CreateNamedConnectionForm({ types, onClose, onCreated }: {
-  types: ConnectionType[]
-  onClose: () => void; onCreated: (connection: OrganizationConnection) => void
+function ConnectionNameForm({ mutation, name, onChange, save, onSaved, onCancel, disabled, unchanged, children }: {
+  mutation: ReturnType<typeof useMutation>; name: string; onChange: (value: string) => void
+  save: (name: string) => Promise<{ data: OrganizationConnection }>; onSaved: (connection: OrganizationConnection) => void
+  onCancel?: () => void; disabled?: boolean; unchanged?: boolean; children?: React.ReactNode
 }) {
   const { t } = useI18n()
-  const mutation = useMutation(), id = useId()
-  const [provider, setProvider] = useState(() => types[0].provider)
-  const [name, setName] = useState("")
-  const chosen = types.find(row => row.provider === provider) ?? types[0]
-  return <form className="ns-fields ns-connection-setup" onSubmit={event => {
+  const field = useRef<HTMLInputElement>(null)
+  const [renamed, setRenamed] = useState(false)
+  const invalid = mutation.reason instanceof InterfaceError ? mutation.reason : null
+  useFieldErrorFocus(field, invalid)
+  return <form noValidate className={onCancel ? "ns-fields ns-connection-setup" : "ns-fields"} onSubmit={event => {
     event.preventDefault()
-    let created: OrganizationConnection
+    if (disabled || unchanged || mutation.busy) return
+    let saved: OrganizationConnection
     void mutation.run(async () => {
       const trimmed = name.trim()
       if (!trimmed) throw new InterfaceError("connections.instanceNameRequired")
       if (trimmed.length > instanceNameMax) throw new InterfaceError("connections.instanceNameTooLong", { count: instanceNameMax })
-      created = (await createConnectionInstance({ body: { provider: chosen.provider, name: trimmed } })).data
-    }, () => onCreated(created))
+      saved = (await save(trimmed)).data
+    }, () => { if (!onCancel) setRenamed(true); onSaved(saved) })
   }}>
-    <ConnectorPicker label={t("connections.service")} providers={types.map(row => row.provider)} value={chosen.provider} onChange={setProvider} disabled={mutation.busy} />
-    <div className="ns-field"><label htmlFor={`${id}-name`}>{t("connections.instanceName")}</label>
-      <Input id={`${id}-name`} required maxLength={instanceNameMax} autoComplete="off" disabled={mutation.busy} value={name} onChange={event => setName(event.target.value)} aria-describedby={`${id}-name-help`} />
-      <p className="ns-field-hint" id={`${id}-name-help`}>{t("connections.instanceNameHelp")}</p></div>
-    <DialogError message={mutation.error} />
-    <div className="ns-dialog-actions"><Button type="button" variant="outline" disabled={mutation.busy} onClick={onClose}>{t("connections.cancelAdd")}</Button>
-      <Button type="submit" disabled={mutation.busy}>{mutation.busy ? t("settings.saving") : t("connections.createNamed")}</Button></div>
+    {children}
+    <TextField ref={field} label={t("connections.instanceName")} required maxLength={instanceNameMax} autoComplete="off"
+      disabled={disabled} readOnly={mutation.busy} value={name} onChange={event => { mutation.reset(); setRenamed(false); onChange(event.target.value) }}
+      description={t(onCancel ? "connections.instanceNameHelp" : "connections.renameHelp")} error={invalid && mutation.error} />
+    {mutation.error && !invalid && <Notice error>{mutation.error}</Notice>}
+    {!onCancel && (renamed ? <p className="ns-notice" role="status">{t("connections.nameSaved")}</p>
+      : <p className="ns-field-hint">{t("connections.renameOnlyHelp")}</p>)}
+    <div className="ns-dialog-actions">
+      {onCancel && <Button type="button" variant="outline" disabled={mutation.busy} onClick={onCancel}>{t("connections.cancelAdd")}</Button>}
+      <Button type="submit" disabled={disabled} aria-disabled={mutation.busy || Boolean(unchanged)} aria-busy={mutation.busy}>
+        {t(mutation.busy ? "settings.saving" : onCancel ? "connections.createNamed" : "connections.saveName")}
+      </Button>
+    </div>
   </form>
 }
-function ProductConnectionDialog({ connection, mode, admin, notice: initialNotice, opener, onMode, onClose, onUpdated }: {
-  connection: OrganizationConnection | undefined; mode: ConnectionMode; admin: boolean; notice?: InstanceNotice
+function ProductConnectionDialog({ connection, refreshing, mode, admin, notice: initialNotice, opener, onMode, onClose, onUpdated }: {
+  connection: OrganizationConnection | undefined; refreshing: boolean; mode: ConnectionMode; admin: boolean; notice?: InstanceNotice
   opener: React.MutableRefObject<HTMLElement | null>; onMode: (mode: ConnectionMode) => void; onClose: () => void; onUpdated: () => void
 }) {
   const { t } = useI18n()
@@ -1434,15 +1496,20 @@ function ProductConnectionDialog({ connection, mode, admin, notice: initialNotic
       <div className="ns-dialog-actions"><Button variant="outline" onClick={onClose}>{t("settings.close")}</Button></div>
     </DialogContent>
   </Dialog>
-  return <ProductConnectionInstance key={connection.id} connection={connection} mode={mode} admin={admin} initialNotice={initialNotice} restoreFocus={restoreFocus}
+  return <ProductConnectionInstance key={connection.id} connection={connection} refreshing={refreshing} mode={mode} admin={admin} initialNotice={initialNotice} restoreFocus={restoreFocus}
     onMode={onMode} onClose={onClose} onUpdated={onUpdated} />
 }
-function ProductConnectionInstance({ connection, mode, admin, initialNotice, restoreFocus, onMode, onClose, onUpdated }: {
-  connection: OrganizationConnection; mode: ConnectionMode; admin: boolean; initialNotice?: InstanceNotice
+function accessKey(connection: OrganizationConnection, policy: OrganizationConnectionPolicy = connection) {
+  return JSON.stringify([policy.enabled, policy.read_only, policy.read_only_enforced, [...policy.excluded_tools].sort(),
+    connection.tools.map(tool => [tool.name, tool.write, tool.requires_approval]).sort()])
+}
+
+function ProductConnectionInstance({ connection, refreshing, mode, admin, initialNotice, restoreFocus, onMode, onClose, onUpdated }: {
+  connection: OrganizationConnection; refreshing: boolean; mode: ConnectionMode; admin: boolean; initialNotice?: InstanceNotice
   restoreFocus: (event: Event) => void; onMode: (mode: ConnectionMode) => void; onClose: () => void; onUpdated: () => void
 }) {
   const { t } = useI18n()
-  const policy = useMutation(), rename = useMutation()
+  const check = useMutation(), rename = useMutation(), accessSave = useMutation()
   const ids = useId()
   const modeTitle = useRef<HTMLHeadingElement>(null)
   const credentialsButton = useRef<HTMLButtonElement>(null)
@@ -1450,17 +1517,33 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
   const repositoriesButton = useRef<HTMLButtonElement>(null)
   const previousMode = useRef(mode)
   const [nestedBusy, setNestedBusy] = useState(false)
-  const [enabled, setEnabled] = useState(connection.enabled), [readOnly, setReadOnly] = useState(connection.read_only)
-  const [excluded, setExcluded] = useState<string[]>(() => connection.tools.filter(tool => tool.excluded).map(tool => tool.name))
-  const [draftName, setDraftName] = useState(connection.name)
-  const [disconnect, setDisconnect] = useState(false), [notice, setNotice] = useState<InstanceNotice | "">(initialNotice ?? "")
+  const [draft, setDraft] = useState<OrganizationConnectionPolicy>(connection)
+  const { enabled, read_only: readOnly, excluded_tools: excluded } = draft
+  const [name, setName] = useState({ saved: connection.name, draft: connection.name })
+  const [revokeGeneration, setRevokeGeneration] = useState<number | null>(null)
+  const [notice, setNotice] = useState<InstanceNotice | "">(initialNotice ?? "")
   const [checkResult, setCheckResult] = useState<{ healthy: boolean; label: string; checkedAt: string } | null>(null)
-  // A reload re-reads this row only; another instance's policy never touches these fields.
+  const previousPolicy = useRef(accessKey(connection))
+  const [accessNotice, setAccessNotice] = useState<"saved" | "changed" | null>(null)
+  const editAccess = (changes: Partial<OrganizationConnectionPolicy>) => {
+    accessSave.reset()
+    setAccessNotice(null)
+    setDraft(current => ({ ...current, ...changes }))
+  }
+  useLayoutEffect(() => {
+    const policyKey = accessKey(connection)
+    if (previousPolicy.current === policyKey) return
+    previousPolicy.current = policyKey
+    setDraft(connection)
+    accessSave.reset()
+    setAccessNotice("changed")
+  }, [connection])
   useEffect(() => {
-    setEnabled(connection.enabled); setReadOnly(connection.read_only); setDraftName(connection.name)
-    setExcluded(connection.tools.filter(tool => tool.excluded).map(tool => tool.name))
-  }, [connection.id, connection.name, connection.enabled, connection.read_only, connection.updated_at, connection.tools])
-  useEffect(() => { setCheckResult(null) }, [connection.id])
+    setName(current => current.saved === connection.name ? current : {
+      saved: connection.name, draft: current.draft === current.saved ? connection.name : current.draft,
+    })
+  }, [connection.name])
+  useEffect(() => { setCheckResult(null); check.reset() }, [connection.id, connection.generation])
   useLayoutEffect(() => {
     const from = previousMode.current
     previousMode.current = mode
@@ -1470,11 +1553,12 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
     const target = opener && !opener.disabled ? opener : modeTitle.current
     target?.focus()
   }, [mode])
-  const toggleTool = (name: string, selected: boolean) => setExcluded(previous => selected
-    ? previous.filter(item => item !== name) : [...new Set([...previous, name])].sort())
-  const busy = policy.busy || rename.busy || nestedBusy
+  const toggleTool = (name: string, selected: boolean) => editAccess({ excluded_tools: selected
+    ? excluded.filter(item => item !== name) : [...excluded, name].sort() })
+  const busy = check.busy || rename.busy || (mode !== "manage" && nestedBusy) || accessSave.busy
   const enrollment = mode === "connect" && isScopedProvider(connection.provider)
   const piping = connection.provider === "piping"
+  const readonlyAccount = isReadOnlyAccountProvider(connection.provider)
   const glitchtip = connection.provider === "glitchtip"
   const credentialForm = isScopedProvider(connection.provider) || productCredentialProviders.includes(connection.provider)
   const editableCredentials = credentialForm || connection.oauth_configured
@@ -1490,7 +1574,7 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
   const settingsRows = connection.settings ? connectionSettingsRows(connection.provider, connection.settings) : []
   const credentialDone = () => { setNotice("connections.credentialSaved"); onMode("manage"); onUpdated() }
   const settingsDone = () => { setNotice("connections.settingsSaved"); onMode("manage"); onUpdated() }
-  return <Dialog open onOpenChange={open => { if (!open && !busy) onClose() }}><DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="native-settings-dialog"
+  return <Dialog open onOpenChange={open => { if (!open && !busy && revokeGeneration === null) onClose() }}><DialogContent data-slot="dialog-content" closeLabel={busy ? undefined : t("common.close")} className="native-settings-dialog"
     onCloseAutoFocus={restoreFocus}>
     <DialogHeader><DialogTitle ref={modeTitle} tabIndex={-1}>{connection.name} · {mode === "repositories" ? t("connections.repositories") : mode === "connect" ? t(glitchtip ? credentialAction : "connections.connectAccount") : mode === "settings" ? t("connections.editSettings") : t("connections.organizationAccess")}</DialogTitle>
       <DialogDescription>{mode === "manage" ? t("connections.manageNamedDescription")
@@ -1498,13 +1582,12 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
           : mode === "settings" ? t(glitchtip ? "connections.glitchtipScopeDescription" : "connections.editSettingsDescription")
             : glitchtip ? t(connection.oauth_configured ? "connections.glitchtipSetupHelp" : "connections.glitchtipOAuthUnavailable")
             : isScopedProvider(connection.provider) ? t(connection.connected ? "connections.scopedReconnectHelp" : "connections.scopedFirstEnrollmentHelp") : t("connections.connectDescription")}</DialogDescription></DialogHeader>
-    {!enrollment && <DialogError message={policy.error || rename.error} />}
-    {!enrollment && notice && <p className="ns-notice" role="status">{t(notice)}</p>}
+    {!enrollment && notice && notice !== "connections.credentialsRevoked" && notice !== "connections.revokeChanged" && <p className="ns-notice" role="status">{t(notice)}</p>}
     {mode === "manage" && <>
       <p className="ns-help">{t("connections.instanceDescription")}</p>
       <div className="ns-fields">
         <p className="ns-help"><strong>{t("connections.provider")}</strong> <span className="ns-badge">{connectionProviderLabel(connection.provider)}</span></p>
-        {glitchtip ? (connection.reconnect_required && <ProductStatus value={connectionStatus(connection, t)} />)
+        {glitchtip || readonlyAccount ? (connection.reconnect_required && <ProductStatus value={connectionStatus(connection, t)} />)
           : <><p className="ns-help"><strong>{t("connections.providerAccount")}</strong> {connection.label || t("connections.noAccount")} · {connection.identity || t("connections.noIdentity")}</p>
             <p className="ns-field-hint">{t("connections.providerAccountHelp")}</p></>}
         <p className="ns-help"><strong>{t("connections.allowedActions")}</strong> {access}</p>
@@ -1518,20 +1601,39 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
           <dt>{row.label}</dt><dd>{row.value}</dd></div>)}</dl>
           : <p className="ns-field-hint">{t(canEditSettings ? "connections.noEditableSettings" : "connections.settingsUnavailable")}</p>}
       </section>
-      {!piping && connection.tools.length > 0 && <details className="ns-tool-policy"><summary>{t("connections.availableActions")}</summary>
+      {!piping && connection.tools.length > 0 && <Card asChild inset className="p-3"><details className="ns-tool-policy"><summary>{t("connections.availableActions")}</summary>
         <p className="ns-field-hint">{t("connections.toolPolicyHelp")}</p>
         <ul className="ns-tool-list">{connection.tools.map(tool => <li key={tool.name}>
           <label className="check-label"><Checkbox checked={!excluded.includes(tool.name)} disabled={!admin || busy}
             onChange={event => toggleTool(tool.name, event.target.checked)} /><code>{tool.name}</code></label>
-          <small>{tool.description}{tool.write ? ` · ${t("connections.toolWrites")}` : ""}{tool.requires_approval ? ` · ${t("connections.toolNeedsApproval")}` : ""}</small>
+          <small>{readActionLabel(tool.name) ?? tool.description}{tool.write ? ` · ${t("connections.toolWrites")}` : ""}{tool.requires_approval ? ` · ${t("connections.toolNeedsApproval")}` : ""}</small>
         </li>)}</ul>
-      </details>}
-      {admin ? <form onSubmit={event => { event.preventDefault(); void policy.run(() => updateOrganizationConnectionPolicy({ path: { instance_id: connection.id }, body: { enabled, read_only: !piping && (connection.read_only_enforced || readOnly), excluded_tools: piping ? [] : excluded } }), onUpdated) }}>
-        <div className="ns-fields"><label className="check-label"><Checkbox checked={enabled} disabled={busy} onChange={event => setEnabled(event.target.checked)} />{t("connections.availableOrganizationSessions")}</label>
-          {!piping && (connection.read_only_enforced ? <p>{t("settings.readOnly")}</p>
-            : <div className="ns-field"><label>{t("connections.allowedActions")}<Choice label={t("connections.allowedConnectionActions")} value={readOnly ? "read" : "write"} onChange={value => setReadOnly(value === "read")} disabled={busy} options={[{ value: "read", label: t("settings.readOnly") }, { value: "write", label: t("connections.readWrite") }]} /></label></div>)}
-          <p className="ns-field-hint">{t("connections.policyHelp")}</p></div>
-        <div className="ns-dialog-actions"><Button type="submit" disabled={busy}>{policy.busy ? t("settings.saving") : t("connections.saveAccess")}</Button></div>
+      </details></Card>}
+      {admin ? <form onSubmit={event => {
+        event.preventDefault()
+        if (busy || refreshing) return
+        setAccessNotice(null)
+        const body = { enabled, read_only: !piping && (draft.read_only_enforced || readOnly), excluded_tools: piping ? [] : excluded }
+        let saved: OrganizationConnectionPolicy
+        void accessSave.run(async () => {
+          saved = (await updateOrganizationConnectionPolicy({ path: { instance_id: connection.id }, body })).data
+        }, () => {
+          previousPolicy.current = accessKey(connection, saved)
+          setDraft(saved)
+          setAccessNotice(previousPolicy.current === accessKey(connection, { ...draft, ...body }) ? "saved" : "changed")
+          onUpdated()
+        })
+      }}>
+        <div className="ns-fields"><label className="check-label"><Checkbox checked={enabled} disabled={busy} onChange={event => editAccess({ enabled: event.target.checked })} />{t("connections.availableOrganizationSessions")}</label>
+          {!piping && (draft.read_only_enforced ? <p>{t("settings.readOnly")}</p>
+            : <div className="ns-field"><label>{t("connections.allowedActions")}<Choice label={t("connections.allowedConnectionActions")} value={readOnly ? "read" : "write"} onChange={value => editAccess({ read_only: value === "read" })} disabled={busy} options={[{ value: "read", label: t("settings.readOnly") }, { value: "write", label: t("connections.readWrite") }]} /></label></div>)}
+          <p className="ns-field-hint">{t(readonlyAccount ? "connections.readOnlyPolicyHelp" : "connections.policyHelp")}</p></div>
+        {accessSave.error && <Notice error>{accessSave.error}</Notice>}
+        {accessNotice && <p className="ns-notice" role="status">{t(accessNotice === "saved" ? "connections.accessSaved" : "connections.accessChanged")}</p>}
+        <div className="ns-dialog-actions"><Button type="submit" disabled={busy && !accessSave.busy}
+          aria-disabled={accessSave.busy || refreshing} aria-busy={accessSave.busy || refreshing}>
+          {t(accessSave.busy ? "settings.saving" : refreshing ? "settings.loading" : "connections.saveAccess")}
+        </Button></div>
       </form> : <p>{connection.enabled ? t("connections.availableSessions") : t("connections.pausedSessions")} {t("connections.askAdmin")}</p>}
       {admin && <section className="ns-fields" aria-label={t("connections.credentials")}>
         <p className="ns-help">{t("connections.credentialsHelp")}</p>
@@ -1539,62 +1641,75 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
         <div className="ns-row-actions">
           <Button ref={credentialsButton} variant="outline" disabled={busy || !canOpenCredentials} aria-describedby={canOpenCredentials ? undefined : `${ids}-unsupported`} onClick={() => onMode("connect")}>
             {t(credentialAction)}</Button>
-          {connection.connected && <Button variant="outline" disabled={busy} onClick={() => {
+          {connection.connected && <RefreshButton variant="outline" disabled={busy && !check.busy} loading={check.busy || refreshing} onClick={() => {
             setNotice("")
             setCheckResult(null)
             let verified: { healthy: boolean; label: string } | null = null
-            void policy.run(async () => {
+            void check.run(async () => {
               verified = (await checkOrganizationConnection({ path: { instance_id: connection.id } })).data
             }, () => {
               if (verified) setCheckResult({ healthy: verified.healthy, label: verified.label, checkedAt: new Date().toISOString() })
-              setNotice("connections.checked")
               onUpdated()
             })
-          }}>{t("connections.checkConnection")}</Button>}
+          }}>{t("connections.checkConnection")}</RefreshButton>}
           {connection.provider === "github" && connection.connected && <Button ref={repositoriesButton} variant="outline" disabled={busy} onClick={() => onMode("repositories")}>{t("connections.chooseRepositories")}</Button>}
-          {connection.connected && <Button variant="ghost" disabled={busy} onClick={() => setDisconnect(true)}>{t("connections.revokeCredentials")}</Button>}
+          {connection.connected && <Button variant="ghost" disabled={busy} aria-disabled={refreshing || busy}
+            onClick={refreshing ? undefined : () => setRevokeGeneration(connection.generation)}>{t("connections.revokeCredentials")}</Button>}
         </div>
+        {check.error && <Notice error>{check.error}</Notice>}
+        {notice === "connections.revokeChanged" && <Notice error>{t(notice)}</Notice>}
+        {notice === "connections.credentialsRevoked" && <p className="ns-notice" role="status">{t(notice)}</p>}
         {checkResult && (() => {
-          const activeTools = connection.tools.filter(tool => !excluded.includes(tool.name))
+          const activeTools = connection.tools.filter(tool => !connection.excluded_tools.includes(tool.name))
           const readCount = activeTools.filter(tool => !tool.write).length
           const writeCount = activeTools.filter(tool => tool.write).length
-          const effectiveReadOnly = !piping && (connection.read_only_enforced || readOnly)
-          return <div className="ns-check-summary" role="status" data-healthy={checkResult.healthy ? "true" : "false"}>
+          const effectiveReadOnly = !piping && (connection.read_only_enforced || connection.read_only)
+          return <Card inset className="ns-check-summary" role="status" data-healthy={checkResult.healthy ? "true" : "false"}>
             <p className="ns-check-summary-title"><strong>{t(checkResult.healthy ? "connections.checkOk" : "connections.checkFailed")}</strong></p>
             <dl className="ns-settings-summary">
-              {checkResult.label && <div><dt>{t("connections.checkAccount")}</dt><dd>{checkResult.label}</dd></div>}
+              {!readonlyAccount && checkResult.label && <div><dt>{t("connections.checkAccount")}</dt><dd>{checkResult.label}</dd></div>}
               <div><dt>{t("connections.checkAccess")}</dt><dd>{access}</dd></div>
               {!piping && connection.tools.length > 0 && <div>
                 <dt>{t("connections.checkTools")}</dt>
-                <dd>{effectiveReadOnly
+                <dd>{readonlyAccount ? readCount : effectiveReadOnly
                   ? t("connections.checkToolsReadOnly", { total: readCount, blocked: writeCount })
                   : t("connections.checkToolsSummary", { total: readCount + writeCount, read: readCount, write: writeCount })}</dd>
               </div>}
               <div><dt>{t("connections.checkTime")}</dt><dd>{new Date(checkResult.checkedAt).toLocaleTimeString()}</dd></div>
             </dl>
-          </div>
+          </Card>
         })()}
         {!canOpenCredentials && <p className="ns-field-hint" id={`${ids}-unsupported`}>{t(glitchtip ? "connections.glitchtipOAuthUnavailable" : "connections.providerUnsupported")}</p>}
       </section>}
-      {admin && <form className="ns-fields" onSubmit={event => {
-        event.preventDefault()
-        void rename.run(() => {
-          const trimmed = draftName.trim()
-          if (!trimmed) throw new InterfaceError("connections.instanceNameRequired")
-          if (trimmed.length > instanceNameMax) throw new InterfaceError("connections.instanceNameTooLong", { count: instanceNameMax })
-          return renameConnectionInstance({ path: { instance_id: connection.id }, body: { name: trimmed } })
-        }, () => { setNotice("connections.nameSaved"); onUpdated() })
-      }}>
-        <div className="ns-field"><label htmlFor={`${ids}-name`}>{t("connections.instanceName")}</label>
-          <Input id={`${ids}-name`} required maxLength={instanceNameMax} autoComplete="off" disabled={busy} value={draftName} onChange={event => setDraftName(event.target.value)} aria-describedby={`${ids}-name-help`} />
-          <p className="ns-field-hint" id={`${ids}-name-help`}>{t("connections.renameHelp")}</p></div>
-        <p className="ns-field-hint">{t("connections.renameOnlyHelp")}</p>
-        <div className="ns-dialog-actions"><Button type="submit" disabled={busy || draftName.trim() === connection.name}>{rename.busy ? t("settings.saving") : t("connections.saveName")}</Button></div>
-      </form>}
-      {disconnect && admin && <div className="ns-empty"><h3>{t("connections.revokeCredentialsQuestion", { name: connection.name })}</h3><p>{t("connections.revokeCredentialsHelp")}</p><div className="ns-dialog-actions">
-        <Button variant="outline" disabled={busy} onClick={() => setDisconnect(false)}>{t("settings.cancel")}</Button>
-        <Button variant="destructive" disabled={busy} onClick={() => void policy.run(() => disconnectOrganizationConnection({ path: { instance_id: connection.id } }), () => { setDisconnect(false); setNotice("connections.credentialsRevoked"); onUpdated() })}>{t("connections.revokeConfirm")}</Button>
-      </div></div>}
+      {admin && <ConnectionNameForm mutation={rename} name={name.draft} disabled={check.busy || nestedBusy || accessSave.busy}
+        unchanged={name.draft.trim() === name.saved}
+        onChange={draft => setName(current => ({ ...current, draft }))}
+        save={name => renameConnectionInstance({ path: { instance_id: connection.id }, body: { name } })}
+        onSaved={saved => { setName({ saved: saved.name, draft: saved.name }); onUpdated() }} />}
+      {revokeGeneration !== null && admin && <Confirm title={t("connections.revokeCredentialsQuestion", { name: connection.name })}
+        description={t("connections.revokeCredentialsHelp")} label={t("connections.revokeConfirm")} returnTo={canOpenCredentials ? credentialsButton : modeTitle}
+        onClose={() => setRevokeGeneration(null)}
+        onConfirm={async () => {
+          try {
+            await disconnectOrganizationConnection({ path: { instance_id: connection.id }, query: { expected_generation: revokeGeneration } })
+          } catch (error) {
+            if (error instanceof ApiError && error.status === 409) {
+              setRevokeGeneration(null)
+              check.reset()
+              setCheckResult(null)
+              setNotice("connections.revokeChanged")
+              onUpdated()
+            }
+            throw error
+          }
+        }}
+        onSuccess={() => {
+          setRevokeGeneration(null)
+          check.reset()
+          setCheckResult(null)
+          setNotice("connections.credentialsRevoked")
+          onUpdated()
+        }} />}
     </>}
     {mode === "connect" && admin && (isScopedProvider(connection.provider)
       ? <ScopedConnectionSetup provider={connection.provider} connectionId={connection.id} initial={credentialReplacementSettings(connection.connected, connection.settings)} onDone={credentialDone} onBack={() => onMode("manage")} onBusyChange={setNestedBusy} />
@@ -1608,6 +1723,15 @@ function ProductConnectionInstance({ connection, mode, admin, initialNotice, res
     {!enrollment && mode !== "repositories" && <Button variant="outline" disabled={busy} onClick={onClose}>{t("settings.close")}</Button>}
   </DialogContent></Dialog>
 }
+function ConnectionSubmit({ busy, disabled, children }: { busy: boolean; disabled?: boolean; children: React.ReactNode }) {
+  const { t } = useI18n()
+  return <Button type="submit" disabled={disabled} aria-busy={busy} aria-disabled={busy || disabled}
+    onClick={event => {
+      if (busy) event.preventDefault()
+      else event.currentTarget.focus()
+    }}>{busy ? t("settings.saving") : children}</Button>
+}
+
 function ProductConnectionSetup({ connection, initial, editing = false, onDone, onBack, onBusyChange }: { connection: OrganizationConnection; initial?: ConnectionSettings | null; editing?: boolean; onDone: () => void; onBack: () => void; onBusyChange: (busy: boolean) => void }) {
   const { t } = useI18n()
   const mutation = useMutation()
@@ -1623,7 +1747,9 @@ function ProductConnectionSetup({ connection, initial, editing = false, onDone, 
   const [writeConsent, setWriteConsent] = useState(defaults.writeConsent)
   const [projectScope, setProjectScope] = useState<"projects" | "all">(defaults.projectScope)
   const id = useId(), provider = connection.provider, projectScoped = provider === "youtrack", planfix = provider === "planfix", piping = provider === "piping"
-  const readAccount = provider === "sonarqube", accountScoped = provider === "gitlab" || readAccount
+  const readonlyAccount = isReadOnlyAccountProvider(provider)
+  const changedAddress = readonlyAccount && editing && baseUrl.trim() !== (initial?.base_url ?? "").trim()
+  const readAccount = provider === "sonarqube" || readonlyAccount, accountScoped = provider === "gitlab" || readAccount
   const writeAccount = provider === "sonarqube"
   const libraryScoped = provider === "ironrag", installationScoped = accountScoped || projectScoped || planfix || libraryScoped || piping
   const apiSuffix = planfix ? "/rest" : piping ? "/api/v1/mcp" : libraryScoped ? "/v1/mcp" : provider === "gitlab" ? "/api/v4" : "/api"
@@ -1659,10 +1785,11 @@ function ProductConnectionSetup({ connection, initial, editing = false, onDone, 
               disabled={mutation.busy} value={projectRefs} onChange={event => { setProjectRefs(event.target.value); setProjectRefsInvalid(false) }}
               aria-invalid={projectRefsInvalid || undefined} aria-describedby={projectRefsInvalid ? `${id}-refs-error ${id}-refs-help` : `${id}-refs-help`} />
             <p className="ns-field-hint" id={`${id}-refs-help`}>{t("connections.glitchtipProjectsHelp")}</p></div>
-          <Button type="submit" disabled={mutation.busy}>{t("connections.saveSettings")}</Button>
+          {mutation.busy && <MutationWait />}
+          <ConnectionSubmit busy={mutation.busy}>{t("connections.saveSettings")}</ConnectionSubmit>
         </form> : connection.oauth_configured &&
           <Button disabled={mutation.busy} onClick={() => void startOAuth()}>{t(connection.connected ? "connections.glitchtipReconnect" : "connections.glitchtipSignIn")}</Button>}
-      <DialogError message={mutation.error} />
+      <DialogError busy={mutation.busy} message={mutation.error} />
       <Button variant="secondary" disabled={mutation.busy} onClick={onBack}>{t("connections.backAccount")}</Button>
     </div>
   }
@@ -1694,6 +1821,7 @@ function ProductConnectionSetup({ connection, initial, editing = false, onDone, 
       </>}
     </> : <>
       {!editing && (piping ? <p>{t("connections.pipingPermissions")}</p>
+        : readonlyAccount ? <p>{t("connections.readOnlyAccountSetup")}</p>
         : readAccount ? <p>{t("connections.sonarqubeSetup")}</p>
         : libraryScoped ? <p>{t("connections.ironragSetupHelp")}</p>
         : accountScoped ? <p>{t("connections.gitlabSetupHelp")}</p>
@@ -1706,13 +1834,16 @@ function ProductConnectionSetup({ connection, initial, editing = false, onDone, 
           if (editing) throw new InterfaceError("connections.settingsUnavailable")
           return connectOrganizationConnection({ path: { instance_id: connection.id }, body: { token } })
         }
-        const base = baseUrl.trim(), url = new URL(base)
-        const endsInApi = url.pathname.replace(/\/+$/, "").endsWith(apiSuffix)
-        if (url.protocol !== "https:" || url.username || url.password || /[?#]/.test(base) || endsInApi !== (piping || planfix)) {
-          throw new InterfaceError(planfix ? "connections.planfixUrlHelp" : piping ? "connections.pipingUrlHelp" : "connections.invalidInstallationUrl")
-        }
-        if (planfix && url.pathname.replace(/\/+$/, "") !== "/rest") {
-          throw new InterfaceError("connections.planfixUrlHelp")
+        const base = baseUrl.trim()
+        if (readonlyAccount) {
+          validateReadOnlyAccountTarget(base, editing ? initial?.base_url ?? "" : undefined, token)
+        } else {
+          const url = new URL(base)
+          const path = url.pathname.replace(/\/+$/, "")
+          if (url.protocol !== "https:" || url.username || url.password || /[?#]/.test(base)
+            || path.endsWith(apiSuffix) !== (piping || planfix) || (planfix && path !== "/rest")) {
+            throw new InterfaceError(planfix ? "connections.planfixUrlHelp" : piping ? "connections.pipingUrlHelp" : "connections.invalidInstallationUrl")
+          }
         }
         const keepToken = editing && !token ? {} : { token }
         if (editing) {
@@ -1770,8 +1901,15 @@ function ProductConnectionSetup({ connection, initial, editing = false, onDone, 
       }, () => { setToken(""); onDone() }) }}>
         {installationScoped && <>
           <div className="ns-field"><label htmlFor={`${id}-base`}>{t(planfix ? "connections.planfixUrl" : piping ? "connections.pipingUrl" : "connections.installationUrl")}</label>
-            <Input id={`${id}-base`} type="url" autoComplete="off" autoCapitalize="none" spellCheck={false} required maxLength={2048} disabled={mutation.busy} value={baseUrl} onChange={event => { setBaseUrl(event.target.value); setWriteConsent(false) }} aria-describedby={`${id}-base-help`} />
-            <p className="ns-field-hint" id={`${id}-base-help`}>{t(planfix ? "connections.planfixUrlHelp" : piping ? "connections.pipingUrlHelp" : "connections.installationUrlHelp", { suffix: apiSuffix })}</p></div>
+            <Input id={`${id}-base`} type="url" autoComplete="off" autoCapitalize="none" spellCheck={false} required maxLength={2048} disabled={mutation.busy} value={baseUrl} onChange={event => {
+              setBaseUrl(event.target.value)
+              setWriteConsent(false)
+              if (readonlyAccount) {
+                setToken("")
+                if (!editing) setAccountConsent(false)
+              }
+            }} aria-describedby={`${id}-base-help`} />
+            <p className="ns-field-hint" id={`${id}-base-help`}>{t(readonlyAccount ? "connections.readOnlyAccountUrlHelp" : planfix ? "connections.planfixUrlHelp" : piping ? "connections.pipingUrlHelp" : "connections.installationUrlHelp", { suffix: apiSuffix })}</p></div>
         </>}
         {projectScoped && <>
           <div className="ns-field"><label>{t("connections.youtrackScope")}<Choice label={t("connections.youtrackScope")} value={projectScope} onChange={value => { setProjectScope(value === "all" ? "all" : "projects"); setWriteConsent(false) }} disabled={mutation.busy} options={[{ value: "projects", label: t("connections.youtrackSelectedProjects") }, { value: "all", label: t("connections.youtrackAllProjects") }]} /></label>
@@ -1791,17 +1929,29 @@ function ProductConnectionSetup({ connection, initial, editing = false, onDone, 
         {libraryScoped && <div className="ns-field"><label htmlFor={`${id}-libraries`}>{t("connections.allowedLibraries")}</label>
           <Textarea id={`${id}-libraries`} className="ns-connection-scope" autoComplete="off" autoCapitalize="none" spellCheck={false} required maxLength={6000} disabled={mutation.busy} value={libraryRefs} onChange={event => setLibraryRefs(event.target.value)} aria-describedby={`${id}-libraries-help`} />
           <p className="ns-field-hint" id={`${id}-libraries-help`}>{t("connections.allowedLibrariesHelp")}</p></div>}
-        <div className="ns-field"><label>{libraryScoped ? t("connections.dedicatedKey") : t("connections.accessToken")}<Input type="password" autoComplete="off" required={!editing} minLength={editing ? 0 : 1} maxLength={libraryScoped || piping || planfix ? 4096 : 100000} disabled={mutation.busy} value={token} onChange={event => { setToken(event.target.value); if (planfix) setWriteConsent(false) }} /></label><p className="ns-field-hint">{editing ? t("connections.keepCredentialHelp") : libraryScoped ? t("connections.dedicatedKeyHelp") : t("connections.accessTokenHelp")}</p></div>
+        <div className="ns-field">
+          <label htmlFor={`${id}-token`}>{libraryScoped ? t("connections.dedicatedKey") : t("connections.accessToken")}</label>
+          <Input id={`${id}-token`} type="password" autoComplete="off" required={!editing || changedAddress}
+            maxLength={readonlyAccount ? 8192 : libraryScoped || piping || planfix ? 4096 : 100000}
+            disabled={mutation.busy} value={token} aria-describedby={`${id}-token-help`}
+            onChange={event => { setToken(event.target.value); if (planfix) setWriteConsent(false) }} />
+          <p className="ns-field-hint" id={`${id}-token-help`}>
+            {readonlyAccount && t(readOnlyAccountHints[provider])}
+            {editing ? ` ${t(changedAddress ? "connections.changedUrlTokenRequired" : "connections.keepCredentialHelp")}`
+              : !readonlyAccount && t(libraryScoped ? "connections.dedicatedKeyHelp" : "connections.accessTokenHelp")}
+          </p>
+        </div>
         {planfix && !editing && <div className="ns-field">
           <label className="check-label"><Checkbox checked={writeConsent} disabled={mutation.busy} onChange={event => setWriteConsent(event.target.checked)} aria-describedby={`${id}-planfix-write-help`} />{t("connections.planfixWriteConsent")}</label>
           <p className="ns-field-hint" id={`${id}-planfix-write-help`}>{t("connections.planfixWriteHelp")}</p>
         </div>}
         {accountScoped && !editing && <label className="check-label"><Checkbox checked={accountConsent} disabled={mutation.busy} onChange={event => setAccountConsent(event.target.checked)} />{t(readAccount ? "connections.readAccountConsent" : "connections.gitlabConsent")}</label>}
         {writeAccount && <label className="check-label"><Checkbox checked={writeConsent} disabled={mutation.busy} onChange={event => setWriteConsent(event.target.checked)} />{t("connections.sonarqubeWriteConsent")}</label>}
-        <Button type="submit" disabled={mutation.busy || (accountScoped && !accountConsent)}>{editing ? t("connections.saveSettings") : libraryScoped ? t("connections.connectWithKey", { name }) : t("connections.connectWithToken", { name })}</Button>
+        {mutation.busy && <MutationWait />}
+        <ConnectionSubmit busy={mutation.busy} disabled={accountScoped && !accountConsent}>{editing ? t("connections.saveSettings") : libraryScoped ? t("connections.connectWithKey", { name }) : t("connections.connectWithToken", { name })}</ConnectionSubmit>
       </form>
     </>}
-    <DialogError message={mutation.error} />
+    <DialogError busy={mutation.busy} message={readonlyAccount ? enrollmentError(mutation.reason) : mutation.error} />
     <Button variant="outline" disabled={mutation.busy} onClick={onBack}>{t("connections.backAccount")}</Button>
   </div>
 }
@@ -1816,27 +1966,31 @@ function ScopedConnectionSetup({ provider, connectionId, initial, editing, ...ac
   return <ApiConnectionForm {...props} />
 }
 
+function enrollmentError(reason: unknown) {
+  if (reason instanceof ApiError) {
+    if (reason.status === 422) return t("connections.scopedInvalid")
+    if (reason.status === 502) return t("connections.scopedUnverified")
+    return reason.localizedMessage()
+  }
+  if (reason instanceof InterfaceError) return reason.message
+  return reason ? t("connections.scopedUnexpected") : ""
+}
+
 function EnrollmentForm({ name, editing = false, onDone, onBack, onBusyChange, save, children }:
   EnrollmentActions & { name: string; editing?: boolean; save: () => Promise<unknown>; children: React.ReactNode }) {
   const { t } = useI18n()
   const mutation = useMutation()
   useEffect(() => { onBusyChange(mutation.busy); return () => onBusyChange(false) }, [mutation.busy, onBusyChange])
-  const reason = mutation.reason
-  const error = reason instanceof ApiError
-    ? reason.status === 422 ? t("connections.scopedInvalid")
-      : reason.status === 502 ? t("connections.scopedUnverified")
-        : new ApiError("", reason.status, reason.kind).localizedMessage()
-    : reason instanceof InterfaceError ? reason.message
-      : reason ? t("connections.scopedUnexpected") : ""
   return <form className="ns-connection-setup" onSubmit={event => {
     event.preventDefault()
     void mutation.run(save, onDone)
   }}>
     <fieldset className="ns-fields ns-enrollment-fields" disabled={mutation.busy}>{children}</fieldset>
-    <DialogError message={error} />
+    <DialogError message={enrollmentError(mutation.reason)} busy={mutation.busy} />
+    {mutation.busy && <MutationWait />}
     <div className="ns-dialog-actions">
       <Button type="button" variant="outline" disabled={mutation.busy} onClick={onBack}>{t("connections.scopedBack")}</Button>
-      <Button type="submit" disabled={mutation.busy}>{mutation.busy ? t("settings.saving") : editing ? t("connections.saveSettings") : t("connections.connectNamed", { name })}</Button>
+      <ConnectionSubmit busy={mutation.busy}>{editing ? t("connections.saveSettings") : t("connections.connectNamed", { name })}</ConnectionSubmit>
     </div>
   </form>
 }
@@ -1947,8 +2101,12 @@ function ProductRepositorySelection({ instanceId, onDone, onBack, onBusyChange }
     const rows = data.repositories.filter(row => contains(search.value, row.full_name))
     let installation: string | undefined
     try { installation = productRedirect(data.installation_url, location.origin) } catch {}
-    return <>
-      <Toolbar search={search} count={rows.length} resource={resource} searchLabel={t("settings.searchRepositories")} searchPlaceholder={t("settings.searchRepositoriesPlaceholder")} />
+    return <form onSubmit={event => {
+      event.preventDefault()
+      if (resource.loading || !selected.length) return
+      void mutation.run(() => selectGitHubRepositories({ path: { instance_id: instanceId }, body: { repository_ids: selected } }), onDone)
+    }}>
+      <Toolbar search={search} count={rows.length} resource={resource} refreshDisabled={mutation.busy} searchLabel={t("settings.searchRepositories")} searchPlaceholder={t("settings.searchRepositoriesPlaceholder")} />
       {rows.length ? <div className="ns-field">{rows.map(repo => <label className="check-label" key={repo.id}>
         <Checkbox checked={selected.includes(repo.id)} disabled={mutation.busy} onChange={event => setSelected(previous =>
           event.target.checked ? [...new Set([...previous, repo.id])] : previous.filter(id => id !== repo.id))} />
@@ -1956,15 +2114,15 @@ function ProductRepositorySelection({ instanceId, onDone, onBack, onBusyChange }
       </label>)}</div>
         : <p className="ns-muted" role="status">{t(search.value.trim() ? "settings.noRepositoriesFound" : "settings.noRepositories")}</p>}
       {installation && <p className="ns-muted"><a className="ns-link" href={installation} target="_blank" rel="noreferrer">{t("connections.manageGithubRepositories")}</a>{t("connections.thenRefresh")}</p>}
-      <DialogError message={mutation.error} />
+      <DialogError message={mutation.error} busy={mutation.busy} />
+      {mutation.busy && <MutationWait />}
       <div className="ns-dialog-actions">
         <Button type="button" variant="outline" disabled={mutation.busy} onClick={onBack}>{t("connections.back")}</Button>
-        <Button type="button" disabled={mutation.busy || !selected.length} onClick={() => void mutation.run(() =>
-          selectGitHubRepositories({ path: { instance_id: instanceId }, body: { repository_ids: selected } }), onDone)}>
-          {t("connections.saveRepositories")}
-        </Button>
+        <ConnectionSubmit busy={mutation.busy} disabled={resource.loading || !selected.length}>
+          {t("connections.saveRepositories", { count: selected.length })}
+        </ConnectionSubmit>
       </div>
-    </>
+    </form>
   }}</LoadState>
 }
 function InputChannels({ onStartChat }: { onStartChat: () => void }) {
@@ -1992,7 +2150,7 @@ function GeneralPage({ user, onPreferences, onOpenAppearance }: { user: Settings
       </div>
     </section>
     <LoadState resource={resource}>{data => <GeneralForm initial={data} onPreferences={onPreferences} />}</LoadState>
-    {user.individual === true && <McpTokensSection />}
+    {user.individual === true && <McpTokensSection user={user} />}
   </>
 }
 
@@ -2002,19 +2160,25 @@ type PreferenceToggle = {
   onCheckedChange: (checked: boolean) => void
 }
 
-function PreferenceCheckbox({ label, busy, checked, disabled, onCheckedChange, children }: PreferenceToggle & {
-  label: string; busy: boolean; children: React.ReactNode
+type SaveFeedback = { id: string; message: React.ReactNode }
+
+function PreferenceCheckbox({ label, busy, checked, disabled, onCheckedChange, children, feedback }: PreferenceToggle & {
+  label: string; busy: boolean; children: React.ReactNode; feedback?: SaveFeedback
 }) {
-  return <label className="ns-record ns-toggle">
-    <span className="ns-record-copy">{children}</span>
-    <Checkbox aria-label={label} checked={checked} disabled={disabled} aria-disabled={busy || undefined}
-      onChange={event => { if (!busy) onCheckedChange(event.currentTarget.checked) }} />
-  </label>
+  return <>
+    <label className="ns-record ns-toggle">
+      <span className="ns-record-copy">{children}</span>
+      <Checkbox aria-label={label} aria-describedby={feedback?.id} checked={checked} disabled={disabled} aria-disabled={busy || undefined}
+        onChange={event => { if (!busy) onCheckedChange(event.currentTarget.checked) }} />
+    </label>
+    {feedback?.message}
+  </>
 }
 
 /** One row per published graph; hiding it changes only this account's composer list. */
-function GraphVisibilityList({ choices, hidden, busy, onShow }: {
+function GraphVisibilityList({ choices, hidden, busy, onShow, feedback }: {
   choices: readonly GraphChoice[]; hidden: readonly string[]; busy: boolean
+  feedback: (key: string) => SaveFeedback | undefined
   onShow: (id: string, shown: boolean) => void
 }) {
   const { t } = useI18n()
@@ -2022,6 +2186,7 @@ function GraphVisibilityList({ choices, hidden, busy, onShow }: {
   return <>{choices.map(choice => {
     const shown = choice.workspaceDefault || !hidden.includes(choice.graph.id)
     return <PreferenceCheckbox key={choice.graph.id} label={t("settings.graphVisibilityOption", { name: choice.name })}
+      feedback={feedback(`graph:${choice.graph.id}`)}
       checked={shown} busy={busy} disabled={choice.workspaceDefault || (shown && hidden.length >= 100)}
       onCheckedChange={value => onShow(choice.graph.id, value)}>
       <span className="ns-record-title">{choice.name}{choice.workspaceDefault && <span className="ns-badge">{t("graphs.optionDefault")}</span>}</span>
@@ -2031,39 +2196,128 @@ function GraphVisibilityList({ choices, hidden, busy, onShow }: {
   })}</>
 }
 
-function PreferenceSwitch({ title, description, ...control }: PreferenceToggle & {
-  title: string; description: string
+function PreferenceSwitch({ title, description, checked, disabled, busy = false, onCheckedChange, retry }: PreferenceToggle & {
+  title: string; description: string; busy?: boolean; retry?: { message: string; action: () => void }
 }) {
   const id = useId()
+  const control = useRef<HTMLButtonElement>(null)
   return <div className="ns-record ns-toggle">
     <h2 id={id}>{title}</h2>
-    <Switch aria-labelledby={id} aria-describedby={`${id}-help`} {...control} />
+    <Switch ref={control} aria-labelledby={id} aria-describedby={retry ? `${id}-help ${id}-error` : `${id}-help`}
+      checked={checked} aria-disabled={disabled || busy || undefined} aria-busy={busy || undefined}
+      onCheckedChange={value => { if (!disabled && !busy) onCheckedChange(value) }} />
     <p id={`${id}-help`}>{description}</p>
+    {retry && <PreferenceRetry trigger={control} messageId={`${id}-error`} message={retry.message} busy={busy} retry={retry.action} />}
   </div>
+}
+
+function DiagnosticsSetting() {
+  const { t } = useI18n()
+  const state = React.useSyncExternalStore(subscribeRum, rumPreference)
+  const blocked = state === "blocked"
+  const unreadable = state === "read-error"
+  const retry = unreadable ? {
+    message: t("settings.rumReadError"), action: refreshRum,
+  } : state === "enable-error" || state === "disable-error" ? {
+    message: t(state === "enable-error" ? "settings.rumEnableError" : "settings.rumDisableError"),
+    action: () => setRumConsent(state === "enable-error" ? "granted" : "denied"),
+  } : undefined
+  return <PreferenceSwitch title={t("settings.rumTitle")} checked={state === "granted"}
+    description={t(blocked ? "settings.rumDoNotTrack" : "settings.rumDescription")}
+    disabled={blocked || unreadable} retry={retry} onCheckedChange={checked => setRumConsent(checked ? "granted" : "denied")} />
+}
+
+function NotificationSetting() {
+  const { t } = useI18n()
+  const [{ state, error }, setPreference] = useState<NotificationPreference>(() => ({ state: notificationSupportState() }))
+  const [busy, setBusy] = useState(false)
+  const pending = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const refresh = () => {
+      const state = notificationSupportState()
+      setPreference(current => current.state === state ? current : { state })
+    }
+    const sync = (event: StorageEvent) => {
+      if (event.key !== NOTIFICATIONS_STORAGE_KEY && event.key !== null) return
+      pending.current?.abort()
+      pending.current = null
+      setBusy(false)
+      setPreference({ state: notificationSupportState() })
+    }
+    window.addEventListener("storage", sync)
+    window.addEventListener("focus", refresh)
+    document.addEventListener("visibilitychange", refresh)
+    return () => {
+      pending.current?.abort()
+      window.removeEventListener("storage", sync)
+      window.removeEventListener("focus", refresh)
+      document.removeEventListener("visibilitychange", refresh)
+    }
+  }, [])
+  if (state === "unsupported") return null
+  const save = async (enabled: boolean) => {
+    if (pending.current) return
+    const request = new AbortController()
+    pending.current = request
+    setBusy(true)
+    const result = await setNotificationsEnabled(enabled, request.signal)
+    if (request.signal.aborted) return
+    setPreference(result)
+    pending.current = null
+    setBusy(false)
+  }
+  const blocked = state === "denied"
+  const unreadable = state === "storage-error"
+  const checked = state === "enabled"
+  const retry = unreadable ? {
+    message: t("settings.notificationsReadError"), action: () => setPreference({ state: notificationSupportState() }),
+  } : error && !blocked ? {
+    message: t(error === "permission" ? "settings.notificationsPermissionError" : "settings.notificationsSaveError"),
+    action: () => void save(error !== "disable"),
+  } : undefined
+  return <PreferenceSwitch title={t("settings.notificationsTitle")} checked={checked}
+    description={t(blocked ? "settings.notificationsDenied" : "settings.notificationsDescription")}
+    disabled={blocked || unreadable} busy={busy} onCheckedChange={save} retry={retry} />
 }
 
 function GeneralForm({ initial, onPreferences }: { initial: GeneralPreferences; onPreferences: (preferences: Partial<GeneralPreferences>) => void }) {
   const { t } = useI18n()
   const [preferences, setPreferences] = useState(initial)
-  const [rum, setRum] = useState(rumConsent())
-  const [notifState, setNotifState] = useState<NotificationSupportState>(() => notificationSupportState())
-  useEffect(() => {
-    const update = () => setRum(rumConsent())
-    window.addEventListener("storage", update)
-    return () => window.removeEventListener("storage", update)
-  }, [])
   const mutation = useMutation()
   const custom = preferences.connection_ids !== null
   const accounts = useResource(custom ? "/connections" : null, loadConnections)
   const graphs = useResource("/settings/graphs", loadGraphChoices)
   const hiddenGraphIds = preferences.hidden_graph_ids
-  const save = (patch: Partial<GeneralPreferences>) => {
+  const [field, setField] = useState("")
+  const [menu, setMenu] = useState("")
+  const id = useId()
+  const connectionsId = useId()
+  const removeButton = useRef<HTMLButtonElement>(null)
+  const alert = useRef<HTMLSpanElement>(null)
+  useLayoutEffect(() => {
+    if (mutation.error && document.activeElement?.getAttribute("aria-describedby") === id) {
+      alert.current?.scrollIntoView({ block: "nearest" })
+    }
+  }, [mutation.error, id])
+  const message = mutation.busy
+    ? <span id={id} className="ns-save-feedback ns-muted" role="status">{t("settings.saving")}</span>
+    : mutation.error ? <span ref={alert} id={id} className="ns-save-feedback ns-error" role="alert">{mutation.error}</span> : null
+  const feedback = (key: string) => message && field === key ? { id, message } : undefined
+  const menuProps = (key: string) => ({
+    open: menu === key, onOpenChange: (open: boolean) => setMenu(open ? key : ""), busy: mutation.busy,
+    describedBy: feedback(key)?.id,
+  })
+  const remove = feedback("remove")
+  const save = (key: string, patch: Partial<GeneralPreferences>) => {
+    if (mutation.busy) return
+    setField(key)
     let updated: GeneralPreferences
     void mutation.run(async () => { updated = (await updateSettingsGeneral({ body: patch })).data }, () => {
+      if (key === "remove" && document.activeElement === removeButton.current) document.getElementById(connectionsId)?.focus()
       setPreferences(updated); onPreferences(patch)
     })
   }
-  const showGraph = (id: string, shown: boolean) => save({
+  const showGraph = (id: string, shown: boolean) => save(`graph:${id}`, {
     hidden_graph_ids: shown ? hiddenGraphIds.filter(value => value !== id) : [...hiddenGraphIds, id],
   })
   return <>
@@ -2072,53 +2326,104 @@ function GeneralForm({ initial, onPreferences }: { initial: GeneralPreferences; 
         <div className="ns-row-actions"><LanguageSelector showLabel /></div>
       </div>
       <div className="ns-record"><div className="ns-record-copy"><h2>{t("settings.messageDelivery")}</h2><p>{t("settings.messageDeliveryDescription")}</p></div>
-        <div className="ns-row-actions"><Choice label={t("settings.messageDelivery")} value={preferences.delivery_mode} disabled={mutation.busy} onChange={value => save({ delivery_mode: value as GeneralPreferences["delivery_mode"] })}
+        <div className="ns-row-actions"><Choice label={t("settings.messageDelivery")} {...menuProps("delivery")} value={preferences.delivery_mode} onChange={value => save("delivery", { delivery_mode: value as GeneralPreferences["delivery_mode"] })}
           options={[{ value: "when_idle", label: t("settings.queueNext") }, { value: "asap", label: t("settings.sendNow") }]} /></div>
+        {feedback("delivery")?.message}
       </div>
-      <PreferenceSwitch title={t("settings.rumTitle")} description={t("settings.rumDescription")} checked={rum === "granted"}
-        onCheckedChange={checked => { setRumConsent(checked ? "granted" : "denied"); setRum(rumConsent()) }} />
-      {notifState !== "unsupported" && <PreferenceSwitch title={t("settings.notificationsTitle")}
-        description={notifState === "denied" ? t("settings.notificationsDenied") : t("settings.notificationsDescription")}
-        checked={notifState === "enabled"} disabled={notifState === "denied"}
-        onCheckedChange={checked => { void setNotificationsEnabled(checked).then(setNotifState) }} />}
+      <DiagnosticsSetting />
+      <NotificationSetting />
       <div className="ns-record"><div className="ns-record-copy"><h2>{t("settings.connections")}</h2><p>{t("settings.connectionsDescription")}</p></div>
-        <div className="ns-row-actions"><Choice label={t("settings.connectionPreference")} value={custom ? "custom" : "default"} disabled={mutation.busy} onChange={value => save({ connection_ids: value === "custom" ? [] : null })}
+        <div className="ns-row-actions"><Choice id={connectionsId} label={t("settings.connectionPreference")} {...menuProps("connections")} value={custom ? "custom" : "default"} onChange={value => save("connections", { connection_ids: value === "custom" ? [] : null })}
           options={[{ value: "default", label: t("settings.useChatDefaults") }, { value: "custom", label: t("settings.chooseConnections") }]} /></div>
+        {feedback("connections")?.message}
       </div>
       {custom && <LoadState resource={accounts}>{rows => {
         const available = rows.filter(row => row.enabled)
         const selected = preferences.connection_ids ?? []
-        return available.length ? available.map(row => <PreferenceCheckbox key={row.id} label={row.name}
+        const visible = selected.filter(id => available.some(row => row.id === id))
+        return <>
+        {visible.length < selected.length && <div className="ns-record">
+          <p>{t("settings.unavailableSelected")}</p>
+          <Button ref={removeButton} type="button" size="sm" variant="outline" aria-disabled={mutation.busy} aria-describedby={remove?.id}
+            onClick={() => save("remove", { connection_ids: visible })}>{t("settings.removeUnavailable")}</Button>
+          {remove?.message}
+        </div>}
+        {available.length ? available.map(row => <PreferenceCheckbox key={row.id} label={row.name}
           checked={selected.includes(row.id)} busy={mutation.busy} disabled={!selected.includes(row.id) && selected.length >= 30}
-          onCheckedChange={checked => save({ connection_ids: checked ? [...selected, row.id] : selected.filter(id => id !== row.id) })}>
+          feedback={feedback(`connection:${row.id}`)}
+          onCheckedChange={checked => save(`connection:${row.id}`, { connection_ids: checked ? [...selected, row.id] : selected.filter(id => id !== row.id) })}>
           <span className="ns-record-title">{row.name}<span className="ns-badge">{connectionProviderLabel(row.kind)}</span><span className="ns-badge">{row.shared ? t("settings.shared") : t("settings.personal")}</span></span>
           <span className="ns-toggle-hint">{row.read_only ? t("settings.readOnly") : t("settings.canMakeChanges")}</span>
-        </PreferenceCheckbox>) : <p className="ns-muted">{t("settings.noConnections")}</p>
+        </PreferenceCheckbox>) : <p className="ns-muted">{t("settings.noConnections")}</p>}
+        </>
       }}</LoadState>}
       <div className="ns-record"><div className="ns-record-copy"><h2>{t("settings.graphVisibility")}</h2><p>{t("settings.graphVisibilityDescription")}</p></div></div>
-      <LoadState resource={graphs}>{choices => <GraphVisibilityList choices={choices} hidden={hiddenGraphIds} busy={mutation.busy} onShow={showGraph} />}</LoadState>
+      <LoadState resource={graphs}>{choices => <GraphVisibilityList choices={choices} hidden={hiddenGraphIds} busy={mutation.busy} onShow={showGraph} feedback={feedback} />}</LoadState>
     </div>
     <p className="ns-help ns-footer-help">{t("settings.connectionsHelp")} <a className="ns-link" href="#settings/connections">{t("settings.manageConnections")}</a></p>
-    {mutation.busy && <p className="ns-muted" role="status">{t("settings.saving")}</p>}
-    {mutation.error && <p className="ns-error" role="alert">{mutation.error}</p>}
   </>
 }
 
-function McpTokensSection() {
+/** What a token may do, stated on the token itself rather than left implicit in its name. */
+function mcpAccessValue(token: PersonalMcpTokenInfo, admin: boolean): ProductStatusValue {
+  if (!token.portal_access) {
+    return { tone: "neutral", label: t("settings.mcpAccessBadge", { mode: t("settings.mcpModeReadOnly") }) }
+  }
+  if (token.admin_access !== admin) return { tone: "warning", label: t("settings.mcpRoleChanged") }
+  return {
+    tone: "success",
+    label: t("settings.mcpAccessBadge", {
+      mode: t(token.admin_access ? "settings.mcpModeExtendedAdmin" : "settings.mcpModeExtended"),
+    }),
+  }
+}
+
+/** The two levels side by side: summaries are always on, management is a per-token choice. */
+function McpAccessLevels({ admin, selected }: { admin: boolean; selected?: boolean }) {
+  const { t } = useI18n()
+  const id = useId()
+  const summaries = [
+    t("settings.mcpReadProcesses"), t("settings.mcpReadChats"),
+    ...(admin ? [t("settings.mcpReadAnalytics")] : []),
+  ]
+  const management = [
+    t("settings.mcpManageChats"), t("settings.mcpManageRuns"), t("settings.mcpManagePreferences"),
+    t("settings.mcpManageAutomations"),
+  ]
+  const managementAdmin = [t("settings.mcpManageDrafts"), t("settings.mcpManageRevisions")]
+  return <div className="ns-mcp-levels">
+    <section className="ns-mcp-level" aria-labelledby={`${id}-read`}>
+      <h3 id={`${id}-read`}><Shield aria-hidden="true" />{t("settings.mcpModeReadOnly")}
+        <span className="ns-badge">{t("settings.mcpAccessDefaultBadge")}</span></h3>
+      <ul>{summaries.map(item => <li key={item}>{item}</li>)}</ul>
+    </section>
+    <section className="ns-mcp-level" data-selected={selected === undefined ? undefined : selected ? "true" : "false"} aria-labelledby={`${id}-manage`}>
+      <h3 id={`${id}-manage`}><SlidersHorizontal aria-hidden="true" />{t("settings.mcpAccessManageTitle")}
+        <span className="ns-badge">{t(selected ? "settings.mcpAccessSelectedBadge" : "settings.mcpAccessOptionalBadge")}</span></h3>
+      <ul>{management.map(item => <li key={item}>{item}</li>)}</ul>
+      {admin && <><p className="ns-mcp-role">{t("settings.mcpAccessAdminGroup")}</p>
+        <ul>{managementAdmin.map(item => <li key={item}>{item}</li>)}</ul></>}
+    </section>
+  </div>
+}
+
+function McpTokensSection({ user }: { user: SettingsUser }) {
   const { t } = useI18n()
   const resource = useResource("/settings/mcp-tokens", signal => listPersonalMcpTokens({ signal }).then(({ data }) => data))
   const [creating, setCreating] = useState(false), [revoke, setRevoke] = useState<PersonalMcpTokenInfo | null>(null)
   const heading = useRef<HTMLHeadingElement>(null)
+  const isAdmin = user.role === "admin"
   const endpoint = `${location.origin}/mcp`
   return <section className="ns-mcp-tokens" aria-labelledby="settings-mcp-heading">
     <div className="ns-record">
       <div className="ns-record-copy">
         <h2 id="settings-mcp-heading" ref={heading} tabIndex={-1}>{t("settings.mcpTokensTitle")}</h2>
         <p>{t("settings.mcpTokensCapabilities")}</p>
-        <small>{t("settings.mcpLifetime")}</small>
+        <small>{t(isAdmin ? "settings.mcpLifetimeAdmin" : "settings.mcpLifetime")}</small>
       </div>
       <div className="ns-row-actions"><Button onClick={() => setCreating(true)}><Plus size={16} aria-hidden="true" />{t("settings.mcpIssue")}</Button></div>
     </div>
+    <McpAccessLevels admin={isAdmin} />
     <div className="ns-record">
       <div className="ns-record-copy"><span className="ns-record-title">{t("settings.mcpServerAddress")}</span><code className="ns-mcp-address">{endpoint}</code></div>
       <div className="ns-copy-actions"><CopyValueButton value={endpoint} label={t("settings.mcpCopyAddress")} copiedLabel={t("settings.mcpAddressCopied")} /></div>
@@ -2127,22 +2432,26 @@ function McpTokensSection() {
       ? <ProductList label={t("settings.mcpTokensTitle")}>{tokens.map(token =>
         <ProductListRow key={token.id} level={3} icon={KeyRound} title={token.name}
           status={Date.parse(token.expires_at) <= Date.now() ? { tone: "disabled", label: t("settings.expired") } : undefined}
+          tags={<ProductStatus value={mcpAccessValue(token, isAdmin)} />}
           meta={`${t("settings.mcpCreatedAt", { date: dateTime(token.created_at) })} · ${t("settings.mcpExpiresAt", { date: dateTime(token.expires_at) })}`}
           actions={<RowAction name={t("settings.mcpRevokeNamed", { name: token.name })} label={t("settings.mcpRevoke")} icon={Trash2} onClick={() => setRevoke(token)} />} />
       )}</ProductList>
       : <ProductListEmpty kind="records" level={3} title={t("settings.mcpEmptyTitle")} />}</LoadState>
-    {creating && <McpTokenDialog onIssued={resource.refresh} onClose={() => setCreating(false)} />}
+    {creating && <McpTokenDialog key={user.role} user={user} onIssued={resource.refresh} onClose={() => setCreating(false)} />}
     {revoke && <Confirm title={t("settings.mcpRevokeQuestion", { name: revoke.name })} description={t("settings.mcpRevokeHelp")} label={t("settings.mcpRevoke")} returnTo={heading}
       onConfirm={async () => { await revokePersonalMcpToken({ path: { token_id: revoke.id } }); resource.refresh() }} onClose={() => setRevoke(null)} />}
   </section>
 }
 
-function McpTokenDialog({ onClose, onIssued }: { onClose: () => void; onIssued: () => void }) {
+function McpTokenDialog({ user, onClose, onIssued }: { user: SettingsUser; onClose: () => void; onIssued: () => void }) {
   const { t } = useI18n()
   const mutation = useMutation()
   const id = useId()
   const [name, setName] = useState("")
+  const [portalAccess, setPortalAccess] = useState(false)
+  const [lifetimeDays, setLifetimeDays] = useState<30 | 365>(30)
   const [issued, setIssued] = useState<PersonalMcpTokenIssued | null>(null)
+  const isAdmin = user.role === "admin"
   const focus = useDialogFocusReturn(undefined, focusUnclaimed)
   const heading = useRef<HTMLHeadingElement>(null)
   useLayoutEffect(() => { if (issued) heading.current?.focus() }, [issued])
@@ -2152,12 +2461,13 @@ function McpTokenDialog({ onClose, onIssued }: { onClose: () => void; onIssued: 
       {...focus}>
       <DialogHeader>
         <DialogTitle ref={heading} tabIndex={-1}>{t(issued ? "settings.mcpIssuedTitle" : "settings.mcpIssueTitle")}</DialogTitle>
-        <DialogDescription>{t(issued ? "settings.mcpIssuedHelp" : "settings.mcpIssueDescription")}</DialogDescription>
+        <DialogDescription>{t(issued ? "settings.mcpIssuedHelp" : isAdmin ? "settings.mcpIssueDescriptionAdmin" : "settings.mcpIssueDescription")}</DialogDescription>
       </DialogHeader>
       {issued ? <>
         <IssuedSecret value={issued.token} fieldLabel={t("settings.mcpTokenValue")}
           hint={t("settings.mcpExpiresAt", { date: dateTime(issued.credential.expires_at) })}
           label={t("settings.mcpCopyToken")} copiedLabel={t("settings.mcpTokenCopied")} />
+        <div className="ns-issued-access"><ProductStatus value={mcpAccessValue(issued.credential, isAdmin)} /></div>
         <div className="ns-dialog-actions"><Button type="button" onClick={onClose}>{t("settings.close")}</Button></div>
       </> : <form className="ns-fields" onSubmit={event => {
         event.preventDefault()
@@ -2166,7 +2476,10 @@ function McpTokenDialog({ onClose, onIssued }: { onClose: () => void; onIssued: 
         void mutation.run(async () => {
           const trimmed = name.trim()
           if (!trimmed) throw new InterfaceError("settings.mcpNameRequired")
-          result = (await issuePersonalMcpToken({ body: { name: trimmed } })).data
+          result = (await issuePersonalMcpToken({ body: {
+            name: trimmed, portal_access: portalAccess, admin_access: portalAccess && isAdmin,
+            ...(isAdmin && lifetimeDays === 365 ? { lifetime_days: 365 as const } : {}),
+          } })).data
         }, () => { if (result) { setIssued(result); onIssued() } })
       }}>
         <div className="ns-field">
@@ -2175,6 +2488,20 @@ function McpTokenDialog({ onClose, onIssued }: { onClose: () => void; onIssued: 
             onChange={event => setName(event.target.value)} aria-describedby={`${id}-name-hint`} />
           <p className="ns-field-hint" id={`${id}-name-hint`}>{t("settings.mcpNameHint")}</p>
         </div>
+        <McpAccessLevels admin={isAdmin} selected={portalAccess} />
+        <div className="ns-field ns-check">
+          <Checkbox id={`${id}-portal`} checked={portalAccess} disabled={mutation.busy} onChange={event => setPortalAccess(event.target.checked)} aria-describedby={`${id}-portal-hint`} />
+          <label htmlFor={`${id}-portal`}>{isAdmin ? t("settings.mcpPortalAccessAdmin") : t("settings.mcpPortalAccess")}</label>
+          <p className="ns-field-hint" id={`${id}-portal-hint`}>{t("settings.mcpPortalHint")}</p>
+        </div>
+        {isAdmin && <div className="ns-field">
+          <label htmlFor={`${id}-lifetime`}>{t("settings.mcpLifetimeLabel")}</label>
+          <Choice id={`${id}-lifetime`} label={t("settings.mcpLifetimeLabel")} describedBy={`${id}-lifetime-hint`}
+            value={String(lifetimeDays)} disabled={mutation.busy}
+            onChange={value => setLifetimeDays(value === "365" ? 365 : 30)}
+            options={[{ value: "30", label: t("settings.mcpLifetime30") }, { value: "365", label: t("settings.mcpLifetime365") }]} />
+          <p className="ns-field-hint" id={`${id}-lifetime-hint`}>{t("settings.mcpLifetimeHint")}</p>
+        </div>}
         <DialogError message={mutation.error} busy={mutation.busy} />
         <div className="ns-dialog-actions">
           <Button type="button" variant="outline" disabled={mutation.busy} onClick={onClose}>{t("settings.cancel")}</Button>
@@ -2346,11 +2673,9 @@ function AutomationEditor({ user, onClose, refresh }: { user: SettingsUser; onCl
   }, [sessionId, first])
   const graph = useAgentGraphSelection(`${user.id}:${user.role}:${csrfToken()}`)
   const connections = useResource("/connections", loadConnections)
-  if (connections.error || !connections.data) return <Dialog open onOpenChange={open => { if (!open) onClose() }}><DialogContent data-slot="dialog-content" closeLabel={t("common.close")} className="native-settings-dialog"><DialogHeader><DialogTitle>{t("automation.new")}</DialogTitle><DialogDescription>{t("automation.chooseSessionGraph")}</DialogDescription></DialogHeader>
-    {connections.error ? <><p className="ns-error" role="alert">{t("settings.unableToLoad")}</p><Button variant="outline" onClick={connections.refresh}>{t("settings.tryAgain")}</Button></> : <p role="status">{t("connections.loading")}</p>}
-  </DialogContent></Dialog>
-  const availableConnections = connections.data.filter(row => row.enabled)
-  return <Editor title={t("automation.new")} description={t("automation.editorDescription")} submitLabel={t("automation.create")} canSave={graph.ready && Boolean(sessions.selected)}
+  const availableConnections = connections.data?.filter(row => row.enabled) ?? []
+  return <Editor title={t("automation.new")} description={t("automation.editorDescription")} submitLabel={t("automation.create")}
+    canSave={graph.ready && Boolean(sessions.selected && connections.data) && !connections.loading && !connections.error}
     initial={{ name: "", prompt: "", interval_minutes: 1440 }} fields={[
       { name: "name", label: t("settings.name"), required: true, maxLength: 150 }, { name: "prompt", label: t("settings.instructions"), type: "textarea", required: true, maxLength: 100000 },
       { name: "interval_minutes", label: t("automation.repeatMinutes"), type: "number", required: true, min: 5, max: 525600 },
@@ -2365,11 +2690,13 @@ function AutomationEditor({ user, onClose, refresh }: { user: SettingsUser; onCl
         throw new InterfaceError("automation.savedChatUnavailable")
       }
       refresh()
-    }} onClose={onClose}>{busy => <div className="ns-fields">
-      <SessionChoice sessions={sessions} label={t("automation.runIn")} value={sessionId} onChange={setSessionId}
-        disabled={busy} emptyMessage={t("automation.createSessionFirst")} help={t("automation.privateChatHelp")} />
-      <div className="ns-field"><AgentGraphSelectionNotice state={graph} admin={user.role === "admin"} /><AgentGraphSelectionControl state={graph} disabled={busy} /></div>
-    </div>}</Editor>
+    }} onClose={onClose}>{busy => <LoadState resource={connections} errorTitle={t("connections.loadFailed")} showErrorDetails={false}>
+      {() => <div className="ns-fields">
+        <SessionChoice sessions={sessions} label={t("automation.runIn")} value={sessionId} onChange={setSessionId}
+          disabled={busy} emptyMessage={t("automation.createSessionFirst")} help={t("automation.privateChatHelp")} />
+        <div className="ns-field"><AgentGraphSelectionNotice state={graph} admin={user.role === "admin"} /><AgentGraphSelectionControl state={graph} disabled={busy} /></div>
+      </div>}
+    </LoadState>}</Editor>
 }
 
 function AutomationGraphEditor({ automation, user, onClose, refresh }: { automation: SettingsAutomation; user: SettingsUser; onClose: () => void; refresh: () => void }) {
@@ -2391,13 +2718,13 @@ function AutomationLogs({ automation, onClose }: { automation: SettingsAutomatio
     <DialogHeader><DialogTitle>{t("automation.historyNamed", { name: automation.name })}</DialogTitle><DialogDescription>{t("automation.historyHelp")}</DialogDescription></DialogHeader>
     <LoadState resource={resource}>{data => data.logs.length
       ? <ProductRunHistory label={t("automation.runHistory")} rows={data.logs.map(row => ({
-        key: row.id,
+        id: row.id,
         at: dateTime(row.created_at),
         status: { tone: automationRunTone(row.status), label: automationRunStatus({ status: row.status, outcome: row.status }) },
         href: row.turn_id ? `#${encodeURIComponent(automation.session_id)}` : undefined,
       }))} />
       : <ProductListEmpty kind="records" title={t("automation.noExecutions")} />}</LoadState>
-    <Button variant="outline" disabled={resource.loading} onClick={resource.refresh}><RefreshCw />{t("automation.refreshHistory")}</Button>
+    <RefreshButton variant="outline" loading={resource.loading} onClick={resource.refresh}>{t("automation.refreshHistory")}</RefreshButton>
   </DialogContent></Dialog>
 }
 
@@ -2466,7 +2793,7 @@ function LensStatus() {
   return <section className="ns-lens-status" aria-label={t("settings.lensExport")} aria-busy={resource.loading}>
     <header>
       <h2>{t("settings.lensExport")}</h2>
-      <Button type="button" variant="ghost" aria-label={t("settings.lensRefresh")} aria-disabled={resource.loading} onClick={() => { if (!resource.loading) resource.refresh() }}><RefreshCw size={16} aria-hidden="true" />{t("automation.refresh")}</Button>
+      <RefreshButton aria-label={t("settings.lensRefresh")} loading={resource.loading} onClick={resource.refresh}>{t("automation.refresh")}</RefreshButton>
     </header>
     <p role={resource.error ? "alert" : "status"}>{resource.error || (status ? `${status.state === "unavailable" ? `${t("billing.unavailable")}: ` : ""}${reason}. ${outcome}.` : t("settings.lensLoading"))}</p>
     <p className="ns-muted">{t("settings.lensHelp")}</p>
@@ -2574,6 +2901,7 @@ function SettingsLink({ page, navigate, children, ...props }: { page: string; na
 }
 
 export function SettingsPage({ user, page, accessRevision, productMode = "standalone", onNavigate, onStartChat, onPreferences }: SettingsPageProps) {
+  const tableLabels = useTableLabels()
   const { t } = useI18n()
   const target = settingsPageTarget(page)
   const destination = target.section
@@ -2583,17 +2911,27 @@ export function SettingsPage({ user, page, accessRevision, productMode = "standa
   const view = views.find(item => item.path === target.path.join("/"))
   const heading = useRef<HTMLHeadingElement>(null)
   const content = useRef<HTMLDivElement>(null)
+  const overviewOrigin = useRef<{ userId: string; section: string } | null>(null)
   const graphId = current === "agent-graphs" ? target.path[0] : undefined
   const graphRevision = current === "agent-graphs" && target.path[1] === "revisions" ? target.path[2] : undefined
-  const graphEditor = Boolean(graphId) && user.role === "admin"
+  const graphEditor = Boolean(graphId)
   const title = graphEditor ? t("settings.processEditor") : current === "overview" ? t("settings.title") : current === "connections" && target.path.length
     ? t(view?.labelKey ?? "settings.pageNotFound") : destination ? t(destination.labelKey) : t("settings.pageNotFound")
   const destinationVisible = !destination || settingsSectionVisible(destination, user.role, productMode, user.individual)
   const reportPage = destinationVisible && (current === "performance" || current === "usage")
   const usageNeedsIndividual = current === "usage" && productMode === "existing" && !destinationVisible
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const origin = overviewOrigin.current
+    if (origin?.section !== current || origin.userId !== user.id) overviewOrigin.current = null
+    const card = current === "overview" && origin?.userId === user.id
+      ? document.getElementById(`settings-link-${origin.section}`)?.closest("a") : null
+    if (card) {
+      card.focus({ preventScroll: true })
+      card.scrollIntoView({ block: "nearest" })
+      return
+    }
     heading.current?.focus(); content.current?.scrollTo({ top: 0 })
-  }, [current, graphId, graphRevision, view?.path, credentialAccess])
+  }, [current, graphId, graphRevision, view?.path, credentialAccess, user.id])
   useDocumentTitle(title)
   const navigate = onNavigate
   const parent = graphEditor
@@ -2622,17 +2960,21 @@ export function SettingsPage({ user, page, accessRevision, productMode = "standa
               <p>{t(usageNeedsIndividual ? "settings.individualExplanation" : "settings.adminExplanation")}</p>
               <Button variant="outline" onClick={() => navigate("overview")}>{t("settings.backOverview")}</Button>
             </div>
-            : current === "overview" ? <OverviewPage user={user} productMode={productMode} navigate={navigate} />
+            : current === "overview" ? <OverviewPage user={user} productMode={productMode} navigate={section => {
+              overviewOrigin.current = { userId: user.id, section }
+              navigate(section)
+            }} />
               : current === "general" ? <GeneralPage user={user} onPreferences={onPreferences} onOpenAppearance={() => navigate("appearance")} />
               : current === "appearance" ? <AppearancePage canEdit={user.role === "admin"} />
               : current === "authentication" ? <AuthenticationPage key={user.id} userId={user.id} />
-              : current === "agent-graphs" ? <AgentGraphsPage graphId={graphId} revision={graphRevision} navigate={navigate} headingRef={graphEditor ? heading : undefined} productMode={productMode} />
+              : current === "agent-graphs" ? <AgentGraphsPage graphId={graphId} revision={graphRevision} navigate={navigate} headingRef={graphEditor ? heading : undefined} productMode={productMode} userId={user.id} role={user.role} />
               : current === "skills" ? productMode === "existing" ? <ProductSkillsPage /> : <SkillsPage user={user} />
                 : current === "automations" ? productMode === "existing" ? <ProductAutomationsPage userId={user.id} /> : <AutomationsPage user={user} />
                    : view?.path === "" ? productMode === "existing" ? <ProductConnectionsPage user={user} /> : <ConnectionsPage user={user} />
                    : view?.path === "channels" ? <InputChannels onStartChat={() => onStartChat(false)} />
                       : current === "secrets" ? productMode === "existing" ? <ProductSecretsPage key={credentialAccess} user={user} /> : <SecretsPage user={user} />
                         : current === "users" ? <UsersPage user={user} />
+                          : current === "delivery-check-status" && user.role === "admin" ? <DeliveryCheckStatusPage labels={tableLabels} />
                           : current === "performance" || current === "usage" ? <AnalyticsPage key={user.role} kind={current} productMode={productMode} role={user.role} headingRef={heading} />
                              : <div className="ns-empty"><p>{t("settings.pageMissing")}</p><Button variant="outline" onClick={() => navigate("overview")}>{t("settings.backOverview")}<ArrowRight /></Button></div>}
           </Suspense>

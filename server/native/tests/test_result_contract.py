@@ -212,8 +212,11 @@ class ResultContractExecutionTests(ResultContractHarness, unittest.IsolatedAsync
                 self.assertEqual([reason.code for reason in receipt.reasons],
                                  [] if expected == "satisfied" else ["predicate_false"])
 
-    async def test_terminal_contract_reports_parameters_omitted_at_external_admission(self):
-        for case, declaration in (("defaulted", {"default": 7}), ("required", {"required": True})):
+    async def test_terminal_contract_uses_parameters_resolved_at_external_admission(self):
+        for case, declaration, supplied in (
+            ("defaulted", {"default": 7}, {}),
+            ("required", {"required": True}, {"threshold": 7}),
+        ):
             with self.subTest(case=case):
                 authored = graph(contract(
                     inputs=[{"name": "threshold", "type": "integer"}],
@@ -224,16 +227,16 @@ class ResultContractExecutionTests(ResultContractHarness, unittest.IsolatedAsync
                     {"key": "threshold", "label": "Threshold", "type": "integer", **declaration}
                 ]
                 manifest = AgentGraphDefinition.model_validate(authored)
-                parameters = resolve_launch_parameters(parameters_for_entry(manifest, "worker"))
-                self.assertNotIn("threshold", parameters)
+                parameters = resolve_launch_parameters(parameters_for_entry(manifest, "worker"), supplied)
+                self.assertEqual(parameters, {"threshold": 7})
                 scope = await self.seed(authored, turn_id=case, parameters=parameters)
                 self.assertTrue(await self.complete(
                     scope, NodeResult(outcome="done", summary="Counted", data={"count": 7}),
                 ))
                 receipt = await self.receipt(case)
-                self.assertEqual(receipt.state, "unsatisfied")
-                self.assertIsNone(receipt.predicate_result)
-                self.assertEqual([reason.code for reason in receipt.reasons], ["input_missing", "predicate_missing"])
+                self.assertEqual(receipt.state, "satisfied")
+                self.assertIs(receipt.predicate_result, True)
+                self.assertEqual(receipt.reasons, ())
 
     async def test_authored_output_artifact_and_predicate_accept_the_terminal_result(self):
         scope = await self.seed(graph(contract(

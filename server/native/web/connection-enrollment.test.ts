@@ -4,11 +4,24 @@ import { InterfaceError } from "./i18n.ts"
 import {
   accountSettingsBody, apiConnectionBody, credentialReplacementSettings, isScopedProvider, kubernetesConnectionBody, kubernetesKinds,
   planfixConnectionBody, planfixProjectNumbers, planfixSettingsBody, productConnectionInitialState, sshConnectionBody,
-  type KubernetesEnrollment,
+  isReadOnlyAccountProvider, validateReadOnlyAccountTarget, type KubernetesEnrollment,
 } from "./connection-enrollment.ts"
 
 const key = "-----BEGIN FIXTURE KEY-----\nb3BlbnNzaC1rZXk=\n-----END FIXTURE KEY-----\n"
 const hostKey = "build-01.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBx0exampleKeyMaterialForTests"
+
+test("read-only account targets require a replacement secret on address changes", () => {
+  assert.equal(isReadOnlyAccountProvider("confluence"), true)
+  assert.equal(isReadOnlyAccountProvider("sonarqube"), false)
+  validateReadOnlyAccountTarget("https://example.test/wiki", undefined, "synthetic")
+  validateReadOnlyAccountTarget("https://example.test/wiki", "https://example.test/wiki", "")
+  validateReadOnlyAccountTarget("https://example.test/other", "https://example.test/wiki", "synthetic")
+  for (const target of ["http://example.test", "https://user:pass@example.test", "https://example.test/api/v1", "https://example.test/api_jsonrpc.php", "https://example.test/?q=1", "https://example.test/a/../b"]) {
+    assert.throws(() => validateReadOnlyAccountTarget(target, undefined, "synthetic"), InterfaceError)
+  }
+  assert.throws(() => validateReadOnlyAccountTarget("https://other.test", "https://example.test", ""), InterfaceError)
+  assert.deepEqual(accountSettingsBody("https://example.test/wiki", "", undefined), { base_url: "https://example.test/wiki" })
+})
 
 test("GitLab and SonarQube settings use accepted account bodies", () => {
   assert.deepEqual(accountSettingsBody("https://git.example.test", "synthetic-new", undefined), {

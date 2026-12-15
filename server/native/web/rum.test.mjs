@@ -3,6 +3,95 @@ import { readFile } from "node:fs/promises"
 import test from "node:test"
 import ts from "typescript"
 
+test("diagnostics stop on a failed opt-out and require a confirmed grant without Do Not Track", async t => {
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+  const window = new EventTarget()
+  const messages = []
+  window.setInterval = () => 0
+  let saved = null, failure = "read"
+  Object.assign(globalThis, {
+    window, document: new EventTarget(), location: { pathname: "/" },
+    performance: { now: () => 10, getEntriesByType: () => [] }, PerformanceObserver: undefined,
+    localStorage: {
+      getItem() {
+        if (failure === "read") throw Error("unavailable")
+        return saved
+      },
+      setItem(_key, value) {
+        if (failure === "write") throw Error("unavailable")
+        if (failure !== "noop") saved = value
+        if (failure === "after-write") failure = "read"
+      },
+    },
+  })
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true, value: { sendBeacon: (_url, blob) => { messages.push(blob.text()); return true } },
+  })
+  const source = await readFile(new URL("./rum.ts", import.meta.url), "utf8")
+  const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText
+  const rum = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}#storage`)
+  const flush = () => window.dispatchEvent(new Event("pagehide"))
+  const changed = (key = "taskonaut.rum.consent") => window.dispatchEvent(Object.assign(new Event("storage"), { key, newValue: saved }))
+  const states = []
+  rum.initializeRum()
+  assert.equal(rum.rumPreference(), "read-error")
+  const unsubscribe = rum.subscribeRum(() => states.push(rum.rumPreference()))
+  failure = ""
+  rum.refreshRum()
+  for (failure of ["write", "noop", "after-write"]) {
+    rum.setRumConsent("granted")
+    assert.equal(rum.rumPreference(), "enable-error")
+    rum.recordBrowserError()
+    flush()
+  }
+  assert.deepEqual(messages, [])
+  failure = ""
+  rum.setRumConsent("granted")
+  assert.equal(rum.rumPreference(), "granted")
+  rum.recordBrowserError()
+  failure = "write"
+  rum.setRumConsent("denied")
+  assert.equal(saved, "granted")
+  changed("unrelated")
+  changed() // A notification about the earlier grant can arrive after this tab stopped.
+  window.dispatchEvent(new Event("focus"))
+  assert.equal(rum.rumPreference(), "disable-error")
+  rum.recordBrowserError()
+  flush()
+  assert.deepEqual(messages, [])
+  failure = ""
+  rum.setRumConsent("denied")
+  assert.equal(saved, "denied")
+  navigator.doNotTrack = "1"
+  rum.setRumConsent("granted")
+  assert.equal(saved, "denied")
+  saved = "granted"
+  changed()
+  assert.equal(rum.rumPreference(), "blocked")
+  rum.recordBrowserError()
+  flush()
+  assert.deepEqual(messages, [])
+  navigator.doNotTrack = "0"
+  document.dispatchEvent(new Event("visibilitychange"))
+  rum.recordBrowserError()
+  flush()
+  assert.equal(messages.length, 1)
+  assert.deepEqual(JSON.parse(await messages[0]).events.map(e => e.type), ["error"])
+  failure = "read"
+  rum.recordBrowserError()
+  assert.equal(rum.rumPreference(), "read-error")
+  failure = ""
+  saved = null
+  changed(null)
+  assert.equal(rum.rumPreference(), "denied")
+  unsubscribe()
+  const count = states.length
+  rum.setRumConsent("granted")
+  assert.equal(states.length, count)
+  assert.ok(states.includes("disable-error"))
+})
+
 test("vitals exclude denied and delayed entries after consent is renewed", async () => {
   let now = 10
   const callbacks = new Map()
@@ -106,17 +195,20 @@ test("superseded reads are not network errors, but timeouts and HTTP refusals ar
   const controller = new AbortController()
   const timeout = new DOMException("timeout", "TimeoutError")
   const offline = new TypeError("fetch failed")
+  const delayed = Promise.withResolvers()
+  let decision = "granted"
   const originalFetch = globalThis.fetch
   t.after(() => { globalThis.fetch = originalFetch })
   Object.assign(globalThis, {
     window,
     document: new EventTarget(),
     location: { pathname: "/", href: "https://taskonaut.example/", origin: "https://taskonaut.example" },
-    localStorage: { getItem: () => "granted" },
+    localStorage: { getItem: () => decision, setItem: (_key, value) => { decision = value } },
     performance: { now: () => 10, getEntriesByType: () => [] },
     PerformanceObserver: undefined,
     fetch: async (url, init) => {
       if (init?.signal?.aborted) throw init.signal.reason
+      if (url === "/api/delayed") return delayed.promise
       if (url === "/api/timeout") throw timeout
       if (url === "/api/offline") throw offline
       return new Response(null, { status: 403 })
@@ -130,6 +222,12 @@ test("superseded reads are not network errors, but timeouts and HTTP refusals ar
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText
   const rum = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}#navigation`)
   rum.initializeRum()
+  const earlier = fetch("/api/delayed")
+  rum.setRumConsent("denied")
+  const denied = fetch("/api/delayed")
+  rum.setRumConsent("granted")
+  delayed.resolve(new Response(null, { status: 503 }))
+  await Promise.all([earlier, denied])
   controller.abort()
   await assert.rejects(fetch("/api/session/read", { signal: controller.signal }), { name: "AbortError" })
   await assert.rejects(fetch("/api/timeout"), { name: "TimeoutError" })

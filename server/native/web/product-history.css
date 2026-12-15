@@ -48,7 +48,6 @@
 .product-history .ph-message { scroll-margin-block: 32px; }
 .product-history .ph-message:focus { outline: none; }
 .product-history .ph-message:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 4px; border-radius: var(--ui-radius-surface); }
-.product-history .ph-message.message-target { background: color-mix(in srgb, var(--ui-primary) 10%, transparent); outline: 2px solid var(--ui-primary); outline-offset: 4px; border-radius: var(--ui-radius-surface); transition: background-color 0.3s ease; }
 .product-history a:focus-visible, .product-history summary:focus-visible, .product-history .ph-source:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 3px; }
 .product-history details summary { cursor: pointer; }
 .product-history.product-history-file-dialog { height: auto; max-height: calc(100dvh - 48px); width: min(800px, calc(100vw - 32px)); max-width: 800px; overflow-y: auto; }

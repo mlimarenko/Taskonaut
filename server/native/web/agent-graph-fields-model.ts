@@ -51,6 +51,24 @@ export function deliveryDraftValue(
   } catch { return null }
 }
 
+/** The embedded executor delivers this same process; the gate keeps no separate target. */
+export function embeddedDeliveryDraftValue(
+  draft: DeliveryDraft, terminal: boolean, artifacts: readonly string[], grants: readonly string[],
+  definition: AgentGraphDefinitionOutput, now: number,
+): TerminalGateDeliveryOutput | null {
+  if (!draft.enabled) return null
+  if (!terminal || !artifacts.includes(draft.artifact) || !grants.includes(draft.grant)) return null
+  try {
+    const deadline = goalPolicyDeadline(draft.deadline, now)
+    if (!deadline) return null
+    return {
+      artifact_id: draft.artifact, process_id: definition.id, process_revision: 1, follow_latest: true,
+      grant_id: draft.grant, project_id: null, target_ref: null, deadline,
+      external_decision: externalDecision(draft),
+    }
+  } catch { return null }
+}
+
 /** One label source for node kinds in the editor and the run inspector. */
 export const nodeKindLabelKeys = {
   agent: "graphs.kindAgent", deterministic: "graphs.deterministic", condition: "graphs.kindCondition",

@@ -1,3 +1,6 @@
-.language-selector { display: inline-flex; align-items: center; min-width: 0; max-width: 100%; }
+.language-selector { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; max-width: 100%; }
 .language-trigger[data-error="true"] { color: var(--ui-danger); }
 .language-menu { min-width: 10rem; }
+@media (min-width: 601px) {
+  .language-selector { align-items: flex-end; }
+}

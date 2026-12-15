@@ -141,6 +141,17 @@ class SessionListItem(SessionSummary):
     unread: bool
 
 
+class SessionSearchItem(ApiView):
+    id: str
+    title: str
+    visibility: str
+
+
+class SessionSearchPage(ApiView):
+    sessions: list[SessionSearchItem]
+    next_cursor: str | None = None
+
+
 class SessionDetailSession(SessionSummary):
     can_manage: bool
     pinned: bool

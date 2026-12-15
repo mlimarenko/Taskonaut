@@ -470,9 +470,10 @@ class CommitPatch(BaseModel):
 class CreateCommit(Args, CommitPatch):
     start_sha: str = Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$', strict=True)
     actions: list[ExactCommitAction] = Field(min_length=1, max_length=20)
-    # One delivery may repair its own isolated branch after a failed CI run.
-    # A first commit omits the branch and receives a fresh ``taskonaut/`` one.
-    branch: IsolatedCommitBranch | None = None
+    branch: IsolatedCommitBranch | None = Field(
+        default=None,
+        description='Omit for the first commit. Only for repairs: use the exact branch returned by the first commit.',
+    )
 
 
 class RemediationCommit(CommitPatch):
@@ -659,7 +660,7 @@ TOOLS = {
         'This operation does not load credentials, read GitLab or authorize a write.',
         operation=PREPARE_COMMIT_OPERATION, remote_inference=False,
     ),
-    'gitlab_create_commit': CapabilityDescriptor('gitlab', True, CreateCommit, 'Create bounded text-file changes on an isolated branch from an exact start_sha. Supply last_commit_id for update/delete. For an ordinary small update use replace_exact with anchor and replacement; the host checks the full pinned file and requires exactly one match. Terminal delivery uses explicit content instead. All actions commit together. Returns branch and commit for an MR; never repeat an uncertain mutation.', operation='gitlab_create_commit', remote_inference=False),
+    'gitlab_create_commit': CapabilityDescriptor('gitlab', True, CreateCommit, 'First commit: pass start_sha and omit branch. The server creates an isolated branch and returns its name and commit for the MR. For repairs use that branch and its confirmed head as start_sha. Supply last_commit_id for update/delete. For an ordinary small update use replace_exact with anchor and replacement; the host checks the full pinned file and requires exactly one match. Terminal delivery uses explicit content instead. All actions commit together. Never repeat an uncertain mutation.', operation='gitlab_create_commit', remote_inference=False),
     'gitlab_repository_file_patch': CapabilityDescriptor('gitlab', True, FilePatch, 'Replace an inclusive line range in one UTF-8 repository file at an exact start_sha and create the isolated commit. Use this for large files instead of repeating the whole body; returns the branch and commit for an MR. Never repeat an uncertain mutation.', operation='gitlab_repository_file_patch', remote_inference=False),
     'gitlab_create_merge_request': CapabilityDescriptor('gitlab', True, Create, 'Create an MR from an existing source branch. A taskonaut/remediation branch requires the exact current default head and its confirmed commit. Never retry an uncertain creation.', operation='gitlab_create_merge_request', remote_inference=False),
     'gitlab_update_merge_request': CapabilityDescriptor('gitlab', True, Update, 'Update supplied title/description after checking before_image from merge_request. Not atomic CAS. Never repeat an uncertain update.', operation='gitlab_update_merge_request', remote_inference=False),
@@ -2148,7 +2149,8 @@ class GitLab:
                                  dispatched=True, retryable=True)
         comparison = await self.delivery_ci_comparison(
             project_id, sha, target_branch, base_sha, observation, credentials=credentials)
-        return {**observation, 'comparison': comparison}
+        return {**observation, 'comparison': comparison, 'mr_id': merge_request['id'],
+                'draft': merge_request.get('draft') if type(merge_request.get('draft')) is bool else None}
 
     async def open_merge_request_head(self, project_id, iid, sha, source_branch, target_branch, config, *, mr_id=None):
         merge_request, _ = await self.request(
@@ -3321,6 +3323,7 @@ class GitLab:
         )
         changes = []
         provider_actions = []
+        local_checks = None
         uses_exact = any(action.get('replace_exact') is not None for action in args['actions'])
         try:
             if delivery is not None and uses_exact:
@@ -3407,6 +3410,29 @@ class GitLab:
                                  'content_sha256': hashlib.sha256(content.encode()).hexdigest() if content is not None else None})
             if uses_exact and sum(len(action.get('content', '').encode('utf-8')) for action in provider_actions) > COMMIT_CONTENT_BYTES:
                 raise ConnectorError('The materialized commit exceeds the content limit.', dispatched=False)
+            if delivery is not None and 'check_session_id' in delivery:
+                from .delivery_checks import check_delivery, tree_digest
+
+                tree_sha256 = await tree_digest(self.request, root, config, args['start_sha'])
+                archive, _ = await self.request(
+                    'GET', root + '/repository/archive.tar.gz', credentials=config,
+                    params={'sha': args['start_sha'], 'include_lfs_blobs': 'false'},
+                    raw='bytes', max_bytes=32 * 1024**2,
+                )
+                local_checks = await check_delivery(
+                    delivery['check_session_id'], config.base_url, args['project_id'],
+                    args['start_sha'], archive, provider_actions, tree_sha256,
+                )
+                source_branch = requested_branch or project['default_branch']
+                current, _ = await self.request(
+                    'GET', root + '/repository/branches/' + quote(source_branch, safe=''), credentials=config,
+                )
+                if (not isinstance(current, dict) or current.get('name') != source_branch
+                        or not isinstance(current.get('commit'), dict)
+                        or current['commit'].get('id') != args['start_sha']
+                        or (requested_branch and current.get('protected') is not False)):
+                    raise ConnectorError('Branch changed during local checks. No commit was sent.',
+                                         code='stale_before_image', dispatched=False)
         except ConnectorError as error:
             # These are preflight reads, never an uncertain mutation.
             raise ConnectorError(str(error), code=error.code, status_code=error.status_code, dispatched=False) from None
@@ -3425,7 +3451,10 @@ class GitLab:
         elif delivery is not None:
             desired['target_branch'] = delivery['target_ref']
         if self.lifecycle is not None:
-            await self.lifecycle.prepare({'source_sha': args['start_sha']}, desired)
+            before = {'source_sha': args['start_sha']}
+            if local_checks is not None:
+                before['local_checks'] = local_checks
+            await self.lifecycle.prepare(before, desired)
         acknowledgement = None
         stage: str | None = 'post'
         try:
@@ -3454,7 +3483,10 @@ class GitLab:
         if outcome != 'confirmed':
             raise ConnectorError(f'GitLab commit outcome is {outcome}. Do not repeat the mutation.',
                                  code='outcome_' + outcome, dispatched=True)
-        return {**observed, 'atomic': False, 'evidence': 'Exact isolated branch state observed; attribution is not proven.'}
+        result = {**observed, 'atomic': False, 'evidence': 'Exact isolated branch state observed; attribution is not proven.'}
+        if local_checks is not None:
+            result['local_checks'] = local_checks
+        return result
 
     async def remediation_merge_request(self, args, config):
         """Open the one host-derived review MR through the canonical create path."""

@@ -3,7 +3,7 @@ import test from "node:test"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import type { Question } from "./generated/api"
-import { QuestionChoices, isGraphWaitRequest, pendingQuestionVisibility } from "./question-choices"
+import { QuestionChoices, isGraphWaitRequest, pendingQuestionVisibility, questionActions } from "./question-choices"
 
 const question: Question = {
   header: "Question",
@@ -19,10 +19,30 @@ const base = {
   disabled: false,
   onSelect: () => {},
   onCustomAnswer: () => {},
+  onConfirm: () => {},
 }
 
 const render = (overrides: Partial<Parameters<typeof QuestionChoices>[0]>) =>
   renderToStaticMarkup(<QuestionChoices {...base} {...overrides} />)
+
+test("a single choice submits immediately without duplicating the composer's reply action", () => {
+  const request = { id: "call", questions: [question] }
+  assert.deepEqual(questionActions([request], true), { multiple: false, autoSubmitChoice: true, reply: null })
+  assert.equal(questionActions([request], false).reply, "chat.replyShort")
+  assert.equal(questionActions([], false).reply, null)
+})
+
+test("multi-select has its own submit action even when the composer accepts text", () => {
+  assert.deepEqual(questionActions([{ id: "call", questions: [{ ...question, multi_select: true }] }], true),
+    { multiple: false, autoSubmitChoice: false, reply: "chat.submitSelection" })
+})
+
+test("a group of answers waits for confirmation regardless of the order or number of tool calls", () => {
+  const other = { ...question, header: "Other", multi_select: true }
+  const batch = { multiple: true, autoSubmitChoice: false, reply: "chat.replyShort" }
+  assert.deepEqual(questionActions([{ id: "call", questions: [other, question] }], false), batch)
+  assert.deepEqual(questionActions([{ id: "a", questions: [question] }, { id: "b", questions: [other] }], false), batch)
+})
 
 test("genuine choices and the custom answer stay visible by default", () => {
   const markup = render({})

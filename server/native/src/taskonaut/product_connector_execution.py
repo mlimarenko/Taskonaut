@@ -28,6 +28,7 @@ from app.infrastructure_connections import INFRASTRUCTURE_WRITE_OPERATIONS, reda
 from app.mcp_tools import MCP_OPERATIONS, is_catalog_request
 from app.personal_slack import Selection
 from app.planfix import COMMENT_OPERATION
+from app.youtrack_tools import CLAIM_OPERATION, SETTLE_OPERATION, STOP_OPERATION, WORK_OPERATIONS
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ToolFailed
 
@@ -288,6 +289,8 @@ class CanonicalConnectorExecution:
 
         from .acceptance_contracts import DeliveryAcceptancePolicy, StructuredReviewPolicy
         from .agent_graph_artifacts import approved_gate_version
+        from .agent_graph_contracts import EvidenceGateNode
+        from .agent_graph_delivery_plan import approved_delivery_plan, approved_delivery_text
         from .agent_graph_rework import final_gate_visit
         from .goal_models import Goal
         from .models import Effect, Event, Turn
@@ -347,7 +350,7 @@ class CanonicalConnectorExecution:
                     or proof.get("root_turn_id") != root.id or root.actor_id != scope.actor_id):
                 raise PermissionError("The terminal delivery receipt belongs to another child.")
             gate = next((node for node in definition.nodes if node.id == proof.get("gate_id")), None)
-            if gate is None or getattr(gate, "delivery", None) is None:
+            if not isinstance(gate, EvidenceGateNode) or gate.delivery is None:
                 raise PermissionError("The approved terminal delivery is unavailable.")
             delivery = gate.delivery
             visit = await final_gate_visit(db, database, definition, root.id, gate.id)
@@ -356,6 +359,20 @@ class CanonicalConnectorExecution:
             parent_scope = RunScope(root.session_id, root.id, root.actor_id, root.model,
                                     graph=database.graphs.pin(admission, gate, visit.ordinal))
             subject = await approved_gate_version(db, database, parent_scope, definition, gate)
+            plan = None
+            if definition.executor is not None:
+                statement = subject.criteria.get("graph_outputs", {}).get("statement")
+                if statement is None:
+                    raise PermissionError("The approved delivery statement is unavailable.")
+                plan = approved_delivery_plan(
+                    subject.values.get(delivery.artifact_id), delivery.project_id, delivery.target_ref,
+                    statement=statement,
+                )
+                delivery = delivery.model_copy(update={"project_id": plan.project_id, "target_ref": plan.target_branch})
+            else:
+                approved_delivery_text(subject.values.get(delivery.artifact_id))
+                if delivery.project_id is None or delivery.target_ref is None:
+                    raise PermissionError("A static delivery requires an explicit target.")
             choice = next((item for item in pin["choices"] if item.get("gate_id") == gate.id), None)
             policy = scope.goal_contract.terms.acceptance_policy if scope.goal_contract is not None else None
             if (
@@ -380,21 +397,29 @@ class CanonicalConnectorExecution:
             commit_prefix = f"grant:terminal-delivery:{token}:commit:"
             base_prefix = commit_prefix + "base:"
             repair_prefix = commit_prefix + "repair:"
-            if name == "gitlab_create_commit":
+            if isinstance(request, CreateCommit):
+                if plan is not None and plan.single_commit_paths is not None:
+                    if request.branch is not None:
+                        raise PermissionError("The approved plan permits only one commit.")
+                    if {action.file_path for action in request.actions} != set(plan.single_commit_paths):
+                        raise PermissionError("The single commit must contain exactly the approved files.")
                 base_target = base_prefix + request.start_sha
-                if await db.get(TargetClaim, base_target) is not None:
-                    # Repeating the first commit is a replay: the retained base
-                    # reservation refuses it. A later start_sha is one bounded
-                    # repair step on the same delivery branch.
+                base_exists = await db.scalar(select(TargetClaim.target).where(
+                    TargetClaim.target.startswith(base_prefix),
+                ).limit(1))
+                if base_exists is None:
+                    if request.branch is not None:
+                        raise PermissionError("The first delivery commit must create an isolated branch.")
+                    if plan is not None and request.start_sha != plan.base_sha:
+                        raise PermissionError("The first delivery commit must start at the approved plan SHA.")
                     commit_target = base_target
                 else:
-                    base_exists = await db.scalar(select(TargetClaim.target).where(
-                        TargetClaim.target.startswith(base_prefix),
-                    ).limit(1))
-                    commit_target = (
-                        base_target if base_exists is None
-                        else repair_prefix + request.start_sha
-                    )
+                    if request.branch is None:
+                        if base_target != base_exists:
+                            raise PermissionError("A delivery repair must use the confirmed delivery branch.")
+                        commit_target = base_target
+                    else:
+                        commit_target = repair_prefix + request.start_sha
                 target = commit_target
             else:
                 commit_target = await db.scalar(select(TargetClaim.target).where(
@@ -405,7 +430,7 @@ class CanonicalConnectorExecution:
                 target = f"grant:terminal-delivery:{token}:mr"
             effect = "write" if name == "gitlab_create_commit" else "publish"
             fence = (target, effect, name, inputs_digest(name, args, grant_id=grant.id))
-            if name == "gitlab_create_commit":
+            if isinstance(request, CreateCommit):
                 if any(action.action == "delete" for action in request.actions):
                     raise PermissionError("Terminal delivery does not authorize file deletion.")
                 if request.branch is not None:
@@ -429,6 +454,10 @@ class CanonicalConnectorExecution:
                     )
                     if request.branch != base_commit["branch"]:
                         raise PermissionError("The repair commit targets another delivery branch.")
+                    confirmed = await self._confirmed_delivery_commits(scope, grant, rows=rows)
+                    chain = self._delivery_commit_chain(confirmed, base_commit)
+                    if chain is None or request.start_sha != chain[-1]["id"]:
+                        raise PermissionError("The repair commit must start at the last confirmed delivery head.")
                     attempts = await db.scalar(select(func.count()).select_from(TargetClaim).where(
                         TargetClaim.target.startswith(repair_prefix),
                     ))
@@ -450,12 +479,13 @@ class CanonicalConnectorExecution:
             commit = self._commit_from_reservation_rows(
                 database, rows, reservation, grant, scope, delivery,
             )
-            if request.source_branch != commit["branch"] or request.target_branch != delivery.target_ref:
+            if (not isinstance(request, Create) or request.source_branch != commit["branch"]
+                    or request.target_branch != delivery.target_ref):
                 raise PermissionError("The merge request does not match the confirmed delivery commit.")
             return fence, commit
 
     async def _confirmed_delivery_commits(
-        self, scope: RunScope, grant: Grant,
+        self, scope: RunScope, grant: Grant, *, rows: list | None = None,
     ) -> list[dict[str, Any]]:
         """Validate every confirmed commit in this delivery child's linear loop."""
         import re
@@ -472,11 +502,12 @@ class CanonicalConnectorExecution:
         if not isinstance(policy, DeliveryAcceptancePolicy):
             raise PermissionError("The delivery commit has no accepted policy.")
         database = self.connections.database
-        async with database.sessions() as db:
-            rows = list(await db.scalars(select(Effect).where(
-                Effect.session_id == scope.session_id, Effect.turn_id == scope.turn_id,
-                Effect.actor_id == scope.actor_id, Effect.state == "confirmed",
-            )))
+        if rows is None:
+            async with database.sessions() as db:
+                rows = list(await db.scalars(select(Effect).where(
+                    Effect.session_id == scope.session_id, Effect.turn_id == scope.turn_id,
+                    Effect.actor_id == scope.actor_id, Effect.state == "confirmed",
+                )))
         commits = []
         for row in rows:
             evidence = load_evidence(database, row)
@@ -820,42 +851,69 @@ class CanonicalConnectorExecution:
         return result["findings"][0]["link"]
 
     async def _confirmed_tracker_issue(self, scope: RunScope, grant: Grant,
-                                       args: dict[str, Any]) -> dict[str, Any]:
-        """The issue value this run and grant confirmed for the comment target."""
+                                       args: dict[str, Any], *, action: str) -> dict[str, Any]:
+        """The issue this run and grant confirmed before a follow-up action."""
         product = grant.policy.get("product") or {}
         issue_id = args.get("issue_id")
         project = product.get("project_id")
         if not isinstance(issue_id, str) or not isinstance(project, str):
-            raise PermissionError("The tracker comment requires a confirmed issue binding.")
+            raise PermissionError("The tracker action requires a confirmed issue binding.")
         from sqlalchemy import select
 
         from .connector_effects import load_evidence
         from .models import Effect
 
-        full_name = scoped_operation_name(grant.kind, grant.id, "youtrack_issue_find_or_create")
+        decision = None
+        if action == SETTLE_OPERATION:
+            from .youtrack_delivery import delivery_decision
+
+            decision = await delivery_decision(self.connections.database, scope, args["submission_id"])
+            if decision.issue_id != issue_id or decision.claim_turn_id == decision.root_turn_id:
+                raise PermissionError("The issue is not pinned to this delivery.")
+        turn_id = decision.claim_turn_id if decision else scope.turn_id
+        require_claim = action in {STOP_OPERATION, SETTLE_OPERATION}
+        operation = CLAIM_OPERATION if require_claim else "youtrack_issue_find_or_create"
+        full_name = scoped_operation_name(grant.kind, grant.id, operation)
         async with self.connections.database.sessions() as db:
             rows = (await db.scalars(select(Effect).where(
                 Effect.session_id == scope.session_id,
-                Effect.turn_id == scope.turn_id,
+                Effect.turn_id == turn_id,
+                Effect.actor_id == scope.actor_id,
                 Effect.tool_name == full_name,
                 Effect.state == "confirmed",
             ).limit(50))).all()
+        if decision and len(rows) != 1:
+            raise PermissionError("The delivery requires one unambiguous original claim.")
         for row in rows:
             try:
                 evidence = load_evidence(self.connections.database, row)
             except ToolFailed:
                 continue
             if (evidence.binding.grant_id != grant.id
+                    or evidence.binding.operation != operation
+                    or evidence.binding.scope.actor_id != scope.actor_id
                     or evidence.binding.scope.session_id != scope.session_id
-                    or evidence.binding.scope.turn_id != scope.turn_id):
+                    or evidence.binding.scope.turn_id != turn_id):
                 continue
             value = (evidence.host_result or {}).get("value")
             if not isinstance(value, dict) or value.get("issue_id") != issue_id:
                 continue
             if (value.get("project") or {}).get("id") != project:
                 continue
-            return value
-        raise PermissionError("This comment target is not the issue confirmed by this run and grant.")
+            if require_claim and (
+                evidence.phase != "dispatch_claimed" or evidence.dispatch is None
+                or evidence.dispatch.path != f"/api/issues/{issue_id}/comments" or not evidence.observations
+                or evidence.observations[-1].outcome != "confirmed"
+                or not evidence.readbacks or evidence.readbacks[-1] != value
+                or value.get("session_id") != scope.session_id or not value.get("comment_id")
+                or evidence.acknowledgement != {"comment_id": value["comment_id"]}
+                or not any((g.id, g.kind, g.revision) == (grant.id, grant.kind, grant.revision)
+                           for g in evidence.binding.scope.grants)
+                or (decision and decision.claim_comment_id != value.get("comment_id"))
+            ):
+                continue
+            return {**value, "decision": decision} if decision else value
+        raise PermissionError("This target is not the issue confirmed by this run and grant.")
 
     async def _workspace_commit_reader(self, scope: RunScope):
         """Read bounded text files from the exact prepared session workspace."""
@@ -941,15 +999,20 @@ class CanonicalConnectorExecution:
                         "target_ref": scope.goal_contract.terms.acceptance_policy.target_branch,
                         "commit": commit,
                     }
+                    if name == "gitlab_create_commit" and service.database.settings.delivery_checks:
+                        effect.delivery_constraint["check_session_id"] = scope.session_id
             else:
                 raise PermissionError("Terminal delivery permits only its typed commit and merge request.")
         confirmed_issue = None
         if name in MCP_OPERATIONS.values() and (host is not None or scope.graph is None or scope.authority_id is None):
             raise PermissionError("MCP requires an explicitly admitted agent-node connection.")
         await service.check(scope, grant)
-        if (name == "youtrack_issue_comment" and grant.kind == "youtrack"
+        if name in WORK_OPERATIONS and (host is None or scope.graph is None or grant.kind != "youtrack"
+                                        or grant.id != service.database.settings.youtrack_claim_grant):
+            raise PermissionError("YouTrack lifecycle operations require a deterministic step and the enrolled project grant.")
+        if (name in {"youtrack_issue_comment", *WORK_OPERATIONS} and grant.kind == "youtrack"
                 and (grant.policy.get("product") or {}).get("account_scope") != "full"):
-            confirmed_issue = await self._confirmed_tracker_issue(scope, grant, args)
+            confirmed_issue = await self._confirmed_tracker_issue(scope, grant, args, action=name)
         if effect is not None:
             await effect.check_requester()
         await service.database.authorize_scope(scope, input_id=input_id)
@@ -1090,7 +1153,7 @@ class CanonicalConnectorExecution:
             admission = Goals.uncontracted_admission(scope, name, args, grant_id=grant.id)
             if admission is not None and admission.effect != "read":
                 effect.claim_fence = (
-                    admission.target, admission.effect,
+                    admission.claim_target or admission.target, admission.effect,
                     inputs_digest(name, args, grant_id=grant.id),
                 )
         return confirmed_issue
@@ -1625,7 +1688,15 @@ class CanonicalConnectorExecution:
             bound.slack_identities.connectors = bound
             bound.slack_identities.check_requester = lambda *_args, **_kwargs: None
             try:
-                if review_job is not None:
+                if name in WORK_OPERATIONS:
+                    from .youtrack_claim import run_work_operation
+
+                    assert effect is not None
+                    target = await effect.native(self._confirmed_tracker_issue(
+                        scope, grant, args, action=name,
+                    ))
+                    result = await run_work_operation(effect, target, await selected_credentials(selected_instance))
+                elif review_job is not None:
                     config = bound.gitlab.configuration(await selected_credentials(selected_instance))
                     result = await bound.gitlab.play_review_job(args, config, instance_id=selected_instance)
                 elif comment_target is not None:

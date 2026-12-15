@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -53,7 +54,7 @@ def issue():
             "summary": "Needle", "description": "Body", "updated": 10, "commentsCount": 0}
 
 
-class TrackerChainTests(unittest.IsolatedAsyncioTestCase):
+class TrackerFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         directory = tempfile.TemporaryDirectory(prefix="youtrack-tracker-")
         self.addCleanup(directory.cleanup)
@@ -119,6 +120,8 @@ class TrackerChainTests(unittest.IsolatedAsyncioTestCase):
             if path == f"admin/projects/{PROJECT}/issues":
                 skip = int(request.url.params.get("$skip", 0))
                 return httpx.Response(200, json=self.project_issues[skip:skip + 100])
+            if path == f"admin/projects/{PROJECT}/customFields":
+                return httpx.Response(200, json=[])
             if path == "issues" and request.method == "POST":
                 payload = json.loads(request.content)
                 self.created_posts += 1
@@ -161,12 +164,15 @@ class TrackerChainTests(unittest.IsolatedAsyncioTestCase):
                     "text": LiteralBinding(value="Plan ready")},
             outputs=("comment",), outcomes=("success",),
         )
+        await self.admit_chain(fetch, comment)
+
+    async def admit_chain(self, fetch, action, *following):
+        nodes = (fetch, action, *following)
         definition = AgentGraphDefinition(
-            id="test-graph", name="Test graph", entry_node_id="fetch", nodes=(fetch, comment),
-            edges=(
-                AgentEdge(id="fetch-end", source_node_id="fetch", on_outcome="success", target_node_id="comment"),
-                AgentEdge(id="comment-end", source_node_id="comment", on_outcome="success", target_node_id=None),
-            ),
+            id="test-graph", name="Test graph", entry_node_id="fetch", nodes=nodes,
+            edges=tuple(AgentEdge(id=f"{node.id}-end", source_node_id=node.id, on_outcome="success",
+                                  target_node_id=target.id if target else None)
+                        for node, target in zip(nodes, (*nodes[1:], None))),
         )
         graphs = self.database.graphs
         routes = graphs.route_pins(definition)
@@ -243,6 +249,370 @@ class TrackerChainTests(unittest.IsolatedAsyncioTestCase):
             scoped_operation_name("youtrack", self.grant.id, operation), args,
         )
 
+
+class WorkFixture(TrackerFixture):
+    settle = False
+
+    async def admit(self):
+        self.database.settings.installation_id = "qa-taskonaut"
+        self.database.settings.youtrack_claim_grant = self.grant.id
+        self.grant, = await catalog_grants(self.service, "actor", INSTANCE)
+        self.scope = replace(self.scope, grants=[self.grant])
+        await self.admit_chain(
+            DeterministicNode(
+                id="fetch", label="Select", operation="youtrack_issue_find_or_create", grant_id=self.grant.id,
+                inputs={"issue_id": LiteralBinding(value=ISSUE), "summary": LiteralBinding(value="Needle")},
+                outputs=("issue_id",), outcomes=("success",),
+            ),
+            DeterministicNode(
+                id="claim", label="Claim", operation="youtrack_issue_claim", grant_id=self.grant.id,
+                inputs={"issue_id": ReferenceBinding(node_id="fetch", field="issue_id")},
+                outputs=("state", "comment_id"), outcomes=("success",),
+            ),
+            DeterministicNode(
+                id="settle", label="Settle", operation="youtrack_issue_settle", grant_id=self.grant.id,
+                inputs={"issue_id": ReferenceBinding(node_id="fetch", field="issue_id"),
+                        "submission_id": LiteralBinding(value="submission")},
+                outputs=("state", "comment_id"), outcomes=("success",),
+            ) if self.settle else DeterministicNode(
+                id="stop", label="Stop", operation="youtrack_issue_stop", grant_id=self.grant.id,
+                inputs={"issue_id": ReferenceBinding(node_id="fetch", field="issue_id")},
+                outputs=("state", "comment_id"), outcomes=("success",),
+            ),
+        )
+
+    async def select_issue(self):
+        from pydantic_ai import Conversation, ConversationTypeAdapter
+
+        from taskonaut.storage import ObjectStore
+
+        graphs = self.database.graphs
+        result = await graphs.execute_deterministic(self.scope, "turn")
+        self.assertEqual(result.data["issue_id"], ISSUE)
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id="turn")).decode()
+        await graphs.complete(self.scope, result, conversation, ObjectStore(self.database.settings, self.database.security))
+        await self.rebind()
+        self.assertEqual(self.scope.graph.node_id, "claim")
+
+
+class TrackerClaimTests(WorkFixture):
+    async def test_unenrolled_grant_cannot_claim(self):
+        with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)):
+            await self.select_issue()
+            self.database.settings.youtrack_claim_grant = ""
+            with self.assertRaises((PermissionError, ToolFailed)):
+                await self.database.graphs.execute_deterministic(self.scope, "turn")
+        self.assertEqual(self.calls, [("GET", f"issues/{ISSUE}")])
+
+    async def test_issue_selection_alone_does_not_authorize_release(self):
+        with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)):
+            await self.select_issue()
+            await self.advance(3, "stop")
+            with self.assertRaises((PermissionError, ToolFailed)):
+                await self.database.graphs.execute_deterministic(self.scope, "turn")
+        self.assertEqual(self.calls, [("GET", f"issues/{ISSUE}")])
+
+    def test_claim_enrollment_requires_installed_client(self):
+        with patch("importlib.metadata.version", side_effect=ModuleNotFoundError), self.assertRaisesRegex(
+            ValueError, "Install agent-workspace",
+        ):
+            Settings(_env_file=None, TASKONAUT_YOUTRACK_CLAIM_GRANT=self.grant.id)
+
+    @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+    async def test_holder_change_before_stamp_preserves_the_claim_journal(self):
+        await self.exercise_claim(conflict=True)
+
+    @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+    async def test_reclaim_retires_only_own_prior_comment_and_recovers_without_writes(self):
+        await self.exercise_claim(conflict=False)
+
+    @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+    async def test_release_uses_confirmed_holder_and_recovers_without_writes(self):
+        await self.exercise_claim(conflict=False, release="success")
+
+    @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+    async def test_release_refuses_another_holder_even_with_same_session_id(self):
+        await self.exercise_claim(conflict=False, release="changed")
+
+    @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+    async def test_release_does_not_consume_a_later_claim_by_the_same_session(self):
+        await self.exercise_claim(conflict=False, release="replaced")
+
+    @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+    async def test_edited_claim_is_not_a_release_receipt(self):
+        await self.exercise_claim(conflict=False, release="edited")
+
+    @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+    async def test_deleted_losing_claim_does_not_block_the_holder(self):
+        await self.exercise_claim(conflict=False, release="withdrawn")
+
+    @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+    async def test_release_refuses_an_unconfirmed_claim_comment(self):
+        await self.exercise_claim(conflict=False, release="tampered")
+
+    @unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+    async def test_lost_release_response_does_not_repeat_the_transition(self):
+        await self.exercise_claim(conflict=False, release="lost")
+
+    async def exercise_claim(self, *, conflict, release=None):
+        state = {"State": {"name": "Open"}, "Agent": None, "Agent Host": None, "Agent Session": None}
+        comments = []
+        writes = []
+        path = f"/api/issues/{ISSUE}"
+
+        def request(method, url, params, body):
+            if method == "GET":
+                if url == "/api/issues":
+                    return []
+                if url == path + "/comments":
+                    return comments
+                if url.startswith(path + "/comments/"):
+                    return next(row for row in comments if url.endswith("/" + row["id"]))
+                self.assertEqual(url, path)
+                return {**issue(), "created": 1, "customFields": [
+                    {"name": name, "value": value} for name, value in state.items()
+                ]}
+            writes.append((method, url))
+            if url == path + "/comments":
+                if body["text"].startswith("## Остановился"):
+                    self.assertEqual(state["State"]["name"], "Open")
+                    comments.append({"id": "7-3", "created": 20, "text": body["text"]})
+                    return comments[-1]
+                fresh = {"id": "7-1", "created": 10, "text": body["text"], "author": {"id": "2-1"},
+                         "updated": None, "deleted": False}
+                if not conflict:
+                    comments.extend([{**fresh, "id": "7-0", "created": 1}, {**fresh, "id": "7-2", "text": "Note"}])
+                comments.append(fresh)
+                return fresh
+            if method == "DELETE":
+                self.assertEqual(url, path + "/comments/7-0")
+                comments.pop(0)
+                return None
+            if url == path:
+                state.update({f["name"]: f["value"] for f in body["customFields"]})
+                return None
+            self.assertEqual(url, "/api/commands")
+            if body["query"] == "State: Open":
+                state["State"] = {"name": "Open"}
+                if release == "lost":
+                    raise TimeoutError
+                return None
+            state["State"] = {"name": "In Progress"}
+            if conflict:
+                state["Agent Session"] = "another-session"
+
+        with (
+            patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)),
+            patch("agent_workspace.youtrack.transport.http_transport", return_value=request),
+        ):
+            await self.select_issue()
+            graphs = self.database.graphs
+            expected = [("POST", path + "/comments"), ("POST", "/api/commands")]
+            if conflict:
+                with self.assertRaisesRegex(RuntimeError, "Operation failed"):
+                    await graphs.execute_deterministic(self.scope, "turn")
+                with self.assertRaisesRegex(ToolFailed, "will not be repeated"):
+                    await graphs.recover_deterministic(self.scope, "turn")
+            else:
+                result = await graphs.execute_deterministic(self.scope, "turn")
+                self.assertEqual(result.data["comment_id"], "7-1")
+                self.assertEqual(state["Agent Session"], self.scope.session_id)
+                recovered = await graphs.recover_deterministic(self.scope, "turn")
+                self.assertEqual(recovered.data, result.data)
+                self.assertEqual([row["id"] for row in comments], ["7-2", "7-1"])
+                expected.extend([("POST", path), ("DELETE", path + "/comments/7-0")])
+            self.assertEqual(writes, expected)
+            if release:
+                from pydantic_ai import Conversation, ConversationTypeAdapter
+
+                from taskonaut.storage import ObjectStore
+
+                conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id="turn")).decode()
+                await graphs.complete(self.scope, result, conversation, ObjectStore(self.database.settings, self.database.security))
+                await self.rebind()
+                self.assertEqual(self.scope.graph.node_id, "stop")
+                if release == "tampered":
+                    name = scoped_operation_name("youtrack", self.grant.id, "youtrack_issue_claim")
+                    async with self.database.sessions.begin() as db:
+                        row = (await db.scalars(select(Effect).where(Effect.tool_name == name))).one()
+                        evidence = load_evidence(self.database, row)
+                        evidence.acknowledgement = {"comment_id": "7-9"}
+                        row.resolution = self.database.security.seal(evidence.model_dump_json())
+                    with self.assertRaises((PermissionError, ToolFailed)):
+                        await graphs.execute_deterministic(self.scope, "turn")
+                    self.assertEqual(writes, expected)
+                    return
+                if release == "success":
+                    lookup = self.service.execution._confirmed_tracker_issue
+                    resealed = replace(self.grant, credential="different-envelope")
+                    confirmed = await lookup(self.scope, resealed, {"issue_id": ISSUE}, action="youtrack_issue_stop")
+                    self.assertEqual(confirmed["comment_id"], "7-1")
+                    changed = replace(self.grant, revision=self.grant.revision + 1)
+                    with self.assertRaises(PermissionError):
+                        await lookup(self.scope, changed, {"issue_id": ISSUE}, action="youtrack_issue_stop")
+                if release == "changed":
+                    state["Agent Host"] = "foreign"
+                if release == "replaced":
+                    comments.append({**comments[-1], "id": "7-4", "created": 30})
+                if release == "edited":
+                    comments[-1]["updated"] = 20
+                if release == "withdrawn":
+                    other = comments[-1]["text"].replace(f"`{self.scope.session_id}`", "`other`")
+                    comments.append({"id": "7-4", "text": other, "created": 15, "deleted": True})
+                if release in {"success", "withdrawn"}:
+                    stopped = await graphs.execute_deterministic(self.scope, "turn")
+                    self.assertEqual(stopped.data["comment_id"], "7-3")
+                    self.assertEqual(stopped.data["state"], "Open")
+                    self.assertEqual((await graphs.recover_deterministic(self.scope, "turn")).data, stopped.data)
+                    expected.extend([("POST", "/api/commands"), ("POST", path), ("POST", path + "/comments")])
+                else:
+                    with self.assertRaises(RuntimeError):
+                        await graphs.execute_deterministic(self.scope, "turn")
+                    if release == "lost":
+                        expected.append(("POST", "/api/commands"))
+                        with self.assertRaises(ToolFailed):
+                            await graphs.recover_deterministic(self.scope, "turn")
+                self.assertEqual(writes, expected)
+
+
+@unittest.skipUnless(find_spec("agent_workspace"), "Requires the optional WorkClient")
+class TrackerSettlementTests(WorkFixture):
+    settle = True
+
+    async def test_verified_delivery_reaches_done(self):
+        await self.exercise_settlement(accepted=True)
+
+    async def test_rejected_delivery_returns_to_open(self):
+        await self.exercise_settlement(accepted=False)
+
+    async def test_unrelated_delivery_does_not_submit(self):
+        await self.exercise_settlement(accepted=True, root="another")
+
+    async def test_lost_done_response_is_not_replayed(self):
+        await self.exercise_settlement(accepted=True, lost=True)
+
+    async def test_unacknowledged_review_command_reserves_the_claim_across_turns(self):
+        await self.exercise_settlement(accepted=True, uncertain=True)
+
+    async def test_edited_submission_prevents_done(self):
+        await self.exercise_settlement(accepted=True, edited="submission")
+
+    async def test_claim_edited_during_review_prevents_done(self):
+        await self.exercise_settlement(accepted=True, edited="claim")
+
+    async def exercise_settlement(self, *, accepted, root="turn", lost=False, uncertain=False, edited=False):
+        from pydantic_ai import Conversation, ConversationTypeAdapter
+
+        from taskonaut.storage import ObjectStore
+
+        decision = SimpleNamespace(
+            root_turn_id="delivery", claim_turn_id=root, issue_id=ISSUE, claim_comment_id="7-10",
+            reviewer_session_id="reviewer", accepted=accepted,
+            project_id=1, iid=5, sha="a" * 40, mr_url="https://git.example.test/a/b/-/merge_requests/5",
+            pipeline_url="https://git.example.test/a/b/-/pipelines/8",
+        )
+        path = f"/api/issues/{ISSUE}"
+        state = {"State": {"name": "Open"}, "Agent": None, "Agent Host": None, "Agent Session": None}
+        comments, activities, transitions = [], [], []
+
+        def request(method, url, params, body):
+            if method == "GET":
+                if url == "/api/issues":
+                    return []
+                if url == path + "/comments":
+                    return comments
+                if url == path + "/activities":
+                    return activities
+                if url.startswith(path + "/comments/"):
+                    return next(row for row in comments if url.endswith("/" + row["id"]))
+                self.assertEqual(url, path)
+                return {**issue(), "created": 1, "customFields": [
+                    {"name": name, "value": value, "projectCustomField": {"field": {"id": name}}}
+                    for name, value in state.items()
+                ]}
+            self.assertEqual(method, "POST")
+            timestamp = 10 + len(activities)
+            event = {"id": f"9-{timestamp}", "timestamp": timestamp}
+            if url == path + "/comments":
+                row = {"id": f"7-{timestamp}", "created": timestamp, "updated": None,
+                       "deleted": False, "text": body["text"]}
+                comments.append(row)
+                if edited == "claim" and len(comments) == 3:
+                    comments[0]["updated"] = timestamp
+                if edited == "submission" and len(comments) == 3:
+                    comments[1]["text"] = "Changed after verification"
+                activities.append({**event, "$type": "CommentActivityItem", "added": [row],
+                                   "target": {"id": row["id"]}, "removed": []})
+                return row
+            if url == path:
+                state.update({f["name"]: f["value"] for f in body["customFields"]})
+                return None
+            self.assertEqual(url, "/api/commands")
+            self.assertEqual(body["issues"], [{"id": ISSUE}])
+            destination = body["query"].removeprefix("State: ")
+            transitions.append(destination)
+            if uncertain and destination == "Review":
+                raise TimeoutError
+            state["State"] = {"name": destination}
+            activities.append({**event, "field": {"id": "State"}, "added": [state["State"]]})
+            if lost and destination == "Done":
+                raise TimeoutError
+            return None
+
+        with (
+            patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)),
+            patch("agent_workspace.youtrack.transport.http_transport", return_value=request),
+            patch("taskonaut.youtrack_delivery.delivery_decision", return_value=decision),
+        ):
+            await self.select_issue()
+            graphs = self.database.graphs
+            result = await graphs.execute_deterministic(self.scope, "turn")
+            conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id="turn")).decode()
+            await graphs.complete(self.scope, result, conversation, ObjectStore(self.database.settings, self.database.security))
+            await self.rebind()
+            if root != "turn":
+                with self.assertRaises((PermissionError, ToolFailed)):
+                    await graphs.execute_deterministic(self.scope, "turn")
+                self.assertEqual(transitions, ["In Progress"])
+                return
+            destination = "Done" if accepted else "Open"
+            if edited:
+                with self.assertRaises(RuntimeError):
+                    await graphs.execute_deterministic(self.scope, "turn")
+                self.assertEqual(transitions, ["In Progress", "Review"])
+                self.assertEqual(len(comments), 3)
+                return
+            if uncertain:
+                claims = self.database.target_claims
+                with patch.object(claims, "reserve_once", wraps=claims.reserve_once) as reserve, self.assertRaises(RuntimeError):
+                    await graphs.execute_deterministic(self.scope, "turn")
+                reserve.assert_awaited_once()
+                args = {k: v for k, v in reserve.await_args.kwargs.items() if k != "db"}
+                repeated = await claims.reserve_once(replace(self.scope, turn_id="next"), **args)
+                self.assertEqual(repeated.status, "already_reserved")
+                args["intent"] = "youtrack_issue_stop"
+                stopped = await claims.reserve_once(self.scope, **args)
+                self.assertEqual(stopped.status, "already_reserved")
+                self.assertEqual(transitions, ["In Progress", "Review"])
+                self.assertEqual(len(comments), 1)
+                return
+            if lost:
+                with self.assertRaises(RuntimeError):
+                    await graphs.execute_deterministic(self.scope, "turn")
+                with self.assertRaises(ToolFailed):
+                    await graphs.recover_deterministic(self.scope, "turn")
+            else:
+                result = await graphs.execute_deterministic(self.scope, "turn")
+                self.assertEqual(result.data["state"], destination)
+                self.assertEqual(state["Agent Session"], "reviewer")
+                self.assertEqual((await graphs.recover_deterministic(self.scope, "turn")).data, result.data)
+            self.assertEqual(transitions, ["In Progress", "Review", destination])
+            self.assertEqual(len(comments), 3)
+            self.assertIn(decision.sha, comments[1]["text"])
+            self.assertIn(decision.mr_url, comments[1]["text"])
+
+
+class TrackerChainTests(TrackerFixture):
     async def test_chain_selects_the_issue_and_comment_is_not_repeated(self):
         find_args = {"query": "needle", "summary": "Needle"}
         binding = await self.service.execution.tool(
@@ -310,7 +680,7 @@ class TrackerChainTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_created_receipt_survives_a_late_state_observation(self):
         self.project_issues = []
-        find_args = {"query": "missing", "summary": "Created"}
+        find_args = {"query": "created", "summary": "Created"}
         binding = await self.service.execution.tool(
             self.scope, self.grant, "youtrack_issue_find_or_create", find_args,
             host_invocation=self.host("youtrack_issue_find_or_create", find_args, 1),

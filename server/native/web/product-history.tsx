@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useMessageHighlight } from "./message-highlight"
 import { DocumentMarkdown } from "./document-markdown"
 import { ArrowRight, Copy, Download, FileText, History, LockKeyhole, MessageSquare, Plus, RefreshCw } from "lucide-react"
 import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogTitle, Textarea } from "@/components/ui"
@@ -7,7 +8,8 @@ import { Notice } from "@/components/ui/alert"
 import { Label } from "@/components/ui/label"
 import { ApiError, csrfToken } from "./api"
 import { useI18n, t, formatDate, formatNumber, localizedError, InterfaceError } from "./i18n"
-import { closeDetailsOnEscape } from "./disclosure"
+import { closeDetailsOnEscape, focusUnclaimed } from "./disclosure"
+import { RefreshButton } from "./product-list"
 import { PageControls, PagedText } from "./page-controls"
 import { appBrand, useDocumentTitle } from "./brand"
 import { AgentGraphSelectionControl, AgentGraphSelectionNotice, useAgentGraphSelection } from "./agent-graph-selection"
@@ -191,7 +193,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
   const recoveryButton = useRef<HTMLButtonElement>(null)
   const messagesSection = useRef<HTMLElement>(null)
   const targetHandled = useRef(""), targetPagesChecked = useRef(0)
-  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null)
+  const [highlightedMessageId, setHighlightedMessageId] = useMessageHighlight()
   const [targetStatus, setTargetStatus] = useState<"jumped" | "missing" | null>(null)
   const fileOpener = useRef<HTMLButtonElement>(null)
   const mounted = useRef(true)
@@ -210,7 +212,10 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
     async signal => (await listProductSessionFiles({ path, query: { limit: 20, offset: fileOffset }, signal })).data)
   const recovery = useJson(`${root}/continuation/files`, enabled && historicalOnly, revision,
     async signal => (await listProductContinuationFiles({ path, signal })).data)
-  const fatal = securityError || [detail.error, messages.error, children.error, files.error, recovery.error].find(denied)
+  const reads = [detail, messages, children, files, recovery]
+  const fatal = securityError || reads.find(read => denied(read.error))?.error
+  const loading = !fatal && reads.some(read => read.loading)
+  const retry = Boolean(fatal || reads.some(read => read.error))
   const session = fatal ? undefined : detail.data?.session
   const canContinue = Boolean(!historicalOnly && detail.data?.continuation_supported && session && !session.parent_session_id && onOpenSession)
   useDocumentTitle(historicalOnly || !active ? null : session?.title || t("workspace.historyExistingSession"))
@@ -239,8 +244,9 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
     if (!fatal) return
     setSecurityError(fatal)
     setSelectedFile(null)
-    focused.current = false
-    recoveryButton.current?.focus()
+    if (focusUnclaimed() || heading.current?.closest(".product-history")?.contains(document.activeElement)) {
+      recoveryButton.current?.focus()
+    }
   }, [fatal])
   useEffect(() => {
     if (!session || !enabled) return
@@ -255,6 +261,13 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
     }
   }, [session, enabled, historicalOnly, targetMessageId])
   useEffect(() => {
+    targetHandled.current = ""
+    targetPagesChecked.current = 0
+    setHighlightedMessageId(null)
+    setTargetStatus(null)
+    if (targetMessageId) setMessageOffset(0)
+  }, [sessionId, targetMessageId])
+  useEffect(() => {
     if (!targetMessageId || !enabled || messages.loading || messages.error || !messages.data) return
     const key = `${sessionId}:${targetMessageId}`
     if (targetHandled.current === key) return
@@ -268,8 +281,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
       node.focus({ preventScroll: true })
       setHighlightedMessageId(targetMessageId)
       setTargetStatus("jumped")
-      const timer = setTimeout(() => setHighlightedMessageId(current => current === targetMessageId ? null : current), 3000)
-      return () => clearTimeout(timer)
+      return
     }
     if (messages.data.next_offset != null && messages.data.next_offset > messageOffset && targetPagesChecked.current < 10) {
       targetPagesChecked.current += 1
@@ -281,6 +293,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
   }, [sessionId, targetMessageId, enabled, messages.loading, messages.error, messages.data, messageOffset])
 
   function refresh() {
+    focused.current = true
     setSecurityError(null); setSelectedFile(null); setActionError("")
     setRevision(value => value + 1)
   }
@@ -338,7 +351,9 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
         </>}
       </div>
       <div className="ph-actions">
-        <Button variant="ghost" size="sm" onClick={refresh} disabled={!visible || detail.loading}><RefreshCw size={15} />{t("workspace.refresh")}</Button>
+        <RefreshButton ref={recoveryButton} size="sm" loading={loading} disabled={!visible} onClick={refresh}>
+          {t(retry ? "workspace.retry" : "workspace.refresh")}
+        </RefreshButton>
         {session && <Button variant="ghost" size="sm" onClick={() => void copyLink()}><Copy size={15} />{t("workspace.historyCopyLink")}</Button>}
         {onStartNewNative && session && <Button variant={canContinue ? "ghost" : "outline"} size="sm" onClick={() => void startNew()} disabled={starting || !enabled}>
           <Plus size={15} />{starting ? t("workspace.historyOpening") : t("workspace.historyStartChat")}
@@ -347,8 +362,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
       </div>
     </header>
     <div className="ph-body">
-      {fatal ? <Notice error returnFocus={heading}>{localizedError(fatal)}<Button ref={recoveryButton} variant="outline" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
-        : detail.error ? <Notice error returnFocus={heading}>{localizedError(detail.error)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
+      {fatal || detail.error ? <Notice error>{localizedError(fatal || detail.error)}</Notice>
         : !session ? <p className="ph-muted" role="status">{visible ? t("workspace.historyLoading") : t("workspace.historyRefreshOnReturn")}</p>
         : <>
           <p className="ph-explanation">{historicalOnly ? t("workspace.historyEarlierExplanation") : t("workspace.historyLegacyExplanation")}
@@ -369,7 +383,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
             {targetStatus === "jumped" && <p className="visually-hidden" role="status" aria-live="polite">{t("chat.jumpedToMessage")}</p>}
             {targetStatus === "missing" && <Notice>{t("chat.targetMessageUnavailable")}</Notice>}
             {messages.loading ? <p className="ph-muted" role="status">{t("workspace.historyLoadingMessages")}</p>
-              : messages.error ? <Notice error returnFocus={heading}>{localizedError(messages.error)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
+              : messages.error ? <Notice error>{localizedError(messages.error)}</Notice>
               : messages.data?.messages.length ? messages.data.messages.map(message => <article className={`ph-message ph-${message.role}${highlightedMessageId === String(message.id) ? " message-target" : ""}`} data-message-id={String(message.id)} tabIndex={-1} key={message.id}>
                 <div className="ph-message-meta">{message.source === "slack" && <img src={slackLogo} width={14} height={14} alt="Slack" />}<strong>{message.role === "assistant" ? appBrand.name : message.is_self ? `${authorName(message.author_name) || ""}${message.author_name ? " · " : ""}${t("workspace.historyYou")}` : authorName(message.author_name) || t("workspace.historyUnknownSender")}</strong>
                   <time dateTime={message.created_at}>{timestamp(message.created_at)}</time>
@@ -407,7 +421,7 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
           </section>
           <section className="ph-section" aria-label={t("workspace.historySavedFiles")}>
             <h2>{t("workspace.files")}</h2>
-            {files.error ? <Notice error returnFocus={heading}>{localizedError(files.error)}<Button variant="outline" size="sm" onClick={refresh}>{t("workspace.retry")}</Button></Notice>
+            {files.error ? <Notice error>{localizedError(files.error)}</Notice>
               : files.loading ? <p className="ph-muted" role="status">{t("workspace.loadingFiles")}</p>
               : files.data ? <>
                 {!files.data.files.length && !files.data.sources.length && <p className="ph-muted">{t("workspace.historyNoFiles")}</p>}
@@ -557,9 +571,9 @@ function FilePreview({ sessionId, resource, active, onDenied, onDismiss }: {
 }) {
   const { t } = useI18n()
   const [revision, setRevision] = useState(0)
-  const previewUrl = productFileUrl(resource.preview_url, sessionId)
+  const previewUrl = resource.preview_supported === false ? undefined : productFileUrl(resource.preview_url, sessionId)
   const downloadUrl = productFileUrl(resource.download_url ?? resource.url, sessionId)
-  const preview = useJson(previewUrl ?? null, active && resource.preview_supported !== false, revision,
+  const preview = useJson(previewUrl ?? null, active, revision,
     async signal => (await getProductSessionFileContent({ path: { run_id: sessionId }, query: fileContentQuery(previewUrl ?? ""), signal })).data)
   useEffect(() => {
     if (preview.error instanceof ApiError && [401, 403].includes(preview.error.status)) onDenied(preview.error)
@@ -570,7 +584,9 @@ function FilePreview({ sessionId, resource, active, onDenied, onDismiss }: {
     <DialogDescription>{bytes(resource.size)} · {resource.media_type}</DialogDescription>
     <div className="ph-actions">
       {downloadUrl && <Button variant="outline" size="sm" asChild><a href={downloadUrl} download><Download size={15} />{t("workspace.downloadOriginal")}</a></Button>}
-      {previewUrl && <Button variant="ghost" size="sm" disabled={preview.loading || !active} onClick={() => setRevision(value => value + 1)}><RefreshCw size={15} />{t("workspace.refresh")}</Button>}
+      {previewUrl && <RefreshButton size="sm" loading={preview.loading} disabled={!active} onClick={() => setRevision(value => value + 1)}>
+        {t(preview.error ? "workspace.retry" : "workspace.refresh")}
+      </RefreshButton>}
     </div>
     {preview.loading ? <p className="ph-muted" role="status">{t("workspace.loadingPreview")}</p>
       : preview.error ? <Notice error>{localizedError(preview.error)}</Notice>

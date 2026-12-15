@@ -82,6 +82,25 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default=Path(".data"), validation_alias="DATA_DIR")
     installation_root: Path | None = Field(default=None, exclude=True)
     installation_id: str = Field(default="", validation_alias="TASKONAUT_INSTALLATION_ID")
+    youtrack_claim_grant: str = Field(default="", validation_alias="TASKONAUT_YOUTRACK_CLAIM_GRANT")
+
+    @model_validator(mode="after")
+    def claim_configuration(self):
+        if self.youtrack_claim_grant:
+            from importlib import import_module
+            from importlib.metadata import version
+
+            try:
+                if version("agent-workspace") != "0.2.0":
+                    raise ValueError("YouTrack claims require agent-workspace 0.2.0.")
+                import_module("agent_workspace.youtrack.work")
+                import_module("agent_workspace.youtrack.transport")
+            except ImportError as exc:
+                raise ValueError("Install agent-workspace 0.2.0 before enabling YouTrack claims.") from exc
+            if not self.installation_id:
+                raise ValueError("YouTrack claims require an installation identity.")
+        return self
+
     build_version: str = Field(default="", validation_alias="TASKONAUT_VERSION")
     database_url: str = Field(default="", validation_alias="TASKONAUT_DATABASE_URL")
     database_pool_size: int = Field(default=8, ge=1, le=256, validation_alias="TASKONAUT_DATABASE_POOL_SIZE")
@@ -190,6 +209,7 @@ class Settings(BaseSettings):
     runner_capacity: list[PreparedRunnerSlot] = Field(
         default_factory=list, max_length=256, validation_alias="TASKONAUT_RUNNER_CAPACITY",
     )
+    delivery_checks: bool = Field(default=False, validation_alias="TASKONAUT_DELIVERY_CHECKS")
     runner_identity_token_file: Path | None = Field(default=None, validation_alias="TASKONAUT_RUNNER_IDENTITY_TOKEN_FILE")
     runner_public_readiness_file: Path | None = Field(
         default=None, validation_alias="TASKONAUT_RUNNER_PUBLIC_READINESS_FILE",

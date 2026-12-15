@@ -17,6 +17,21 @@ apps/web/public/favicon.svg at IronRAG revision
 c5df28e0dffabb4533a0473f3428a584b10d6ee7 and carries its MIT notice in the SVG.
 Service marks identify the respective services.
 
+Additional marks from the service publishers:
+GlitchTip (converted to PNG): https://glitchtip.com/favicon.ico
+Planfix: https://planfix.com/favicon.svg
+Sentry: https://github.com/getsentry/sentry/blob/master/src/sentry/static/sentry/images/logos/logo-sentry.svg
+Grafana: https://github.com/grafana/grafana/blob/main/packages/grafana-ui/src/components/PageLoader/grafana_icon.svg
+VictoriaMetrics: https://github.com/VictoriaMetrics/VictoriaMetrics/blob/master/app/vmui/packages/vmui/assets/favicon.svg
+Prometheus: https://prometheus.io/icon.svg
+Zabbix: https://www.zabbix.com/favicon_48x48.png
+BookStack: https://www.bookstackapp.com/images/favicon-192x192.png
+
+The Confluence mark is extracted from @atlaskit/logo 23.4.1.
+Copyright 2019 Atlassian Pty Ltd. Licensed under the Apache License, Version
+2.0 (https://www.apache.org/licenses/LICENSE-2.0). The extraction retains the
+brand-colored icon and adds the SVG namespace.
+
 The server UI build generates THIRD-PARTY-LICENSES.json beside its static assets.
 That artifact records bundled third-party package versions, license identifiers,
 and upstream LICENSE, LICENCE, COPYING and NOTICE files. It is included in the

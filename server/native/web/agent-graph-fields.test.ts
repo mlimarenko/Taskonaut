@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { GraphPublication } from "./generated/api"
-import { compoundLiteralError, createGraphNode, deliveryDraftValue, eligibleDeliveryRevision, parseGraphNumber, renameGraphInput, setAgentPrimarySelection, supportedGraphNodeKinds, updatePendingFields } from "./agent-graph-fields-model.ts"
+import { compoundLiteralError, createGraphNode, deliveryDraftValue, eligibleDeliveryRevision, embeddedDeliveryDraftValue, parseGraphNumber, renameGraphInput, setAgentPrimarySelection, supportedGraphNodeKinds, updatePendingFields } from "./agent-graph-fields-model.ts"
 
 test("new nodes retain their discriminant and independent state after serialization", () => {
   for (const kind of supportedGraphNodeKinds) {
@@ -133,4 +133,32 @@ test("delivery revision chooser requires a terminal agent with both writes and c
   agent.tools.pop()
   agent.tools = agent.tools.filter(tool => tool.kind !== "builtin")
   assert.equal(eligibleDeliveryRevision(altered, "grant"), false)
+})
+
+test("an embedded executor keeps the gate on this process and revision", () => {
+  const node = createGraphNode("agent", "executor", "model")
+  if (node.kind !== "agent") throw new Error("expected agent")
+  node.tools = [
+    { kind: "connector", operation: "gitlab_create_commit", grant_id: "grant", required: true },
+    { kind: "connector", operation: "gitlab_create_merge_request", grant_id: "grant", required: true },
+    { kind: "builtin", name: "submit_acceptance_candidate", required: true },
+  ]
+  const definition = {
+    id: "delivery", name: "Delivery", internal: false, retired: false, entry_node_id: "gate", nodes: [],
+    executor: node,
+    edges: [], limits: { visits: 32, transitions: 32, model_steps: 100, inference_requests: 100, tool_calls: 256, deadline_seconds: 3600 },
+    allow_entry_override: false, require_youtrack_issue: false, result_contract: null, system_policy: "native-v1" as const,
+    artifact_outputs: [], needs: [], entries: [], parameters: [], starters: [],
+  }
+  const draft = {
+    enabled: true, artifact: "plan", process: "", grant: "grant", project: "", ref: "",
+    deadline: "2099-01-01T00:00:00Z", externalMarker: "taskonaut-decision", externalApprovers: "7 reviewer", followLatest: false,
+  }
+  assert.deepEqual(embeddedDeliveryDraftValue(draft, true, ["plan"], ["grant"], definition, 0), {
+    artifact_id: "plan", process_id: "delivery", process_revision: 1, follow_latest: true, grant_id: "grant",
+    project_id: null, target_ref: null, deadline: draft.deadline,
+    external_decision: { kind: "gitlab_review", marker: "taskonaut-decision", approvers: [{ user_id: 7, username: "reviewer" }] },
+  })
+  assert.equal(embeddedDeliveryDraftValue(draft, false, ["plan"], ["grant"], definition, 0), null)
+  assert.equal(embeddedDeliveryDraftValue({ ...draft, artifact: "other" }, true, ["plan"], ["grant"], definition, 0), null)
 })

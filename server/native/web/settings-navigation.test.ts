@@ -25,14 +25,14 @@ test("a page value keeps its section, alias and trailing graph id", () => {
 test("visibility follows role without hiding direct links", () => {
   const ids = (role: string) => visibleSettingsSections(role).map(section => section.id)
   assert.deepEqual(ids("admin"), SETTINGS_SECTIONS.map(section => section.id))
-  assert.deepEqual(ids("member"), ["connections", "general", "appearance", "secrets", "skills", "automations"])
+  assert.deepEqual(ids("member"), ["connections", "general", "appearance", "secrets", "skills", "automations", "agent-graphs"])
   assert.deepEqual(settingsNavigation("member").map(group => group.group.id), ["Workspace", "Agent"])
   assert.deepEqual(settingsNavigation("admin").map(group => group.group.id), SETTINGS_GROUPS.map(group => group.id))
   assert.deepEqual(settingsNavigation("admin").map(group => [group.group.id, group.sections.map(section => section.id)]), [
     ["Workspace", ["connections", "general", "appearance", "secrets"]],
     ["Agent", ["skills", "automations"]],
     ["Access", ["users", "authentication"]],
-    ["Reports", ["performance", "usage"]],
+    ["Reports", ["performance", "usage", "delivery-check-status"]],
   ])
   // The graph editor is the Processes main section, not a duplicate Settings entry.
   assert.equal(settingsNavigation("admin").flatMap(group => group.sections).some(section => section.id === "agent-graphs"), false)
@@ -44,9 +44,9 @@ test("visibility follows role without hiding direct links", () => {
 test("personal spending is listed in existing-product mode only", () => {
   const ids = (role: string, mode: "standalone" | "existing" = "standalone", individual = true) =>
     visibleSettingsSections(role, mode, individual).map(section => section.id)
-  assert.deepEqual(ids("member", "existing"), ["connections", "general", "appearance", "secrets", "skills", "automations", "usage"])
-  assert.deepEqual(ids("member"), ["connections", "general", "appearance", "secrets", "skills", "automations"])
-  assert.deepEqual(ids("member", "existing", false), ["connections", "general", "appearance", "secrets", "skills", "automations"])
+  assert.deepEqual(ids("member", "existing"), ["connections", "general", "appearance", "secrets", "skills", "automations", "usage", "agent-graphs"])
+  assert.deepEqual(ids("member"), ["connections", "general", "appearance", "secrets", "skills", "automations", "agent-graphs"])
+  assert.deepEqual(ids("member", "existing", false), ["connections", "general", "appearance", "secrets", "skills", "automations", "agent-graphs"])
   assert.deepEqual(settingsNavigation("member", "existing", true).map(group => [group.group.id, group.sections.map(section => section.id)]), [
     ["Workspace", ["connections", "general", "appearance", "secrets"]],
     ["Agent", ["skills", "automations"]],
@@ -61,6 +61,20 @@ test("personal spending is listed in existing-product mode only", () => {
   assert.equal(settingsSectionVisible(settingsSection("performance")!, "member", "existing", true), false)
   assert.equal(settingsSectionVisible(settingsSection("performance")!, "admin", "existing", false), true)
 })
+
+test("delivery checks are administrator only in navigation", () => {
+  const section = settingsSection("delivery-check-status")
+  assert.ok(section)
+  assert.equal(section.adminOnly, true)
+  assert.equal(settingsSectionVisible(section, "member"), false)
+  assert.equal(settingsSectionVisible(section, "admin"), true)
+  const adminIds = settingsNavigation("admin").flatMap(group => group.sections.map(s => s.id))
+  assert.ok(adminIds.includes("delivery-check-status"))
+  const memberIds = settingsNavigation("member").flatMap(group => group.sections.map(s => s.id))
+  assert.ok(!memberIds.includes("delivery-check-status"))
+  assert.equal(settingsSectionRoute("delivery-check-status"), "settings/delivery-check-status")
+})
+
 
 test("connection views keep only shared accounts and input channels", () => {
   assert.deepEqual(settingsPageTarget("connections/channels").path, ["channels"])

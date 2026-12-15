@@ -1,7 +1,7 @@
 .process-launch { display: flex; align-items: center; min-width: 0; max-width: 100%; }
-.process-launch-trigger { min-width: 0; max-width: 100%; gap: 6px; padding-inline: 8px; color: var(--ui-muted); font-size: 14px; }
+.process-launch-trigger { min-width: 0; max-width: 100%; height: auto; gap: 6px; padding-inline: 8px; color: var(--ui-muted); font-size: 14px; }
 .process-launch-trigger:hover { color: var(--ui-foreground); }
-.process-launch-trigger-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.process-launch-trigger-label { min-width: 0; white-space: normal; overflow-wrap: anywhere; line-height: 1.25; }
 .process-launch-dialog { max-height: min(80dvh, 640px); overflow-y: auto; }
 .process-launch-dialog .model-selection.model-selection-graph { width: 100%; }
 .process-launch-dialog .model-selection.model-selection-graph > .model-selection-graph-trigger { width: 100%; max-width: 100%; }
@@ -21,6 +21,3 @@
 .process-launch-details-list dt { color: var(--ui-muted); }
 .process-launch-details-list dd { margin: 0; color: var(--ui-foreground); font-family: var(--ui-font-mono); overflow-wrap: anywhere; }
 .launch-blocker-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-@media (max-width: 600px), (pointer: coarse) {
-  .process-launch-field :is(input, [data-slot="select-trigger"]) { min-height: 44px; font-size: 16px; }
-}

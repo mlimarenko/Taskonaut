@@ -3,17 +3,19 @@ import { AlertTriangle, ArrowLeft, Check, Copy, FileInput, Pencil, Plus, Refresh
 import { Tabs as TabsPrimitive } from "radix-ui"
 import { Label } from "@/components/ui/label"
 import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, TableCell, TableRow, TextField } from "@/components/ui"
+import { Card } from "@/components/ui/card"
+import { GraphLoadNotice, useGraphRetry } from "./agent-graph-retry"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
   createAgentGraph, getAgentGraphDraft, getDefaultAgentGraph, listAgentGraphDrafts, listAgentGraphMcpTools, listAgentGraphTools,
-  listConnections, listModelCatalog, listProductAutomations, listPublishedAgentGraphs, publishAgentGraph, retireAgentGraph, saveAgentGraphDraft, setDefaultAgentGraph, validateAgentGraph,
-  type AgentGraphDefinitionOutput, type AgentNodeOutput, type ConnectionView, type GraphDraft, type GraphLimitsOutput,
-  type GraphPublication, type ModelDescriptor, type GraphValidation,
+  listAgentGraphRevisions, listAgentGraphUsers, listConnections, listModelCatalog, listProductAutomations, listPublishedAgentGraphs, publishAgentGraph, retireAgentGraph, saveAgentGraphDraft, setDefaultAgentGraph, validateAgentGraph,
+  type AgentGraphDefinitionOutput, type AgentNodeOutput, type ConnectionView, type GraphAccess, type GraphDraft, type GraphLimitsOutput,
+  type GraphPublication, type GraphCatalogPublication, type ModelDescriptor, type GraphUser, type GraphValidation,
 } from "./generated/api"
 import { AgentGraphTopology, graphNodeGlyphs, type TopologyTransition } from "./agent-graph-topology"
 import { useMutation, useResource } from "./settings-state"
-import { ProductListEmpty, ProductRecordTable, ProductStatus } from "./product-list"
-import { useI18n, formatNumber } from "./i18n"
+import { ProductListEmpty, ProductListSearch, ProductRecordTable, ProductStatus, RefreshButton, useListSearch } from "./product-list"
+import { useI18n, formatNumber, formatDate } from "./i18n"
 import { ApiError } from "./api"
 import { GraphNodeFields } from "./agent-graph-fields"
 import { usePendingFieldReport } from "./agent-graph-pending-fields"
@@ -31,15 +33,19 @@ import { ResultContractFields } from "./agent-graph-result-fields"
 import { createGraphNode, graphIdentifierPattern, nodeKindLabelKeys, supportedGraphNodeKinds } from "./agent-graph-fields-model"
 import {
   blankWaitReasonNodeId, copyGraphDraft, describeNodeRemoval, nodeRemovalBlock, rebaseGraph, removeGraphNode, resolveValidationDisplay,
-  templateDraft, uneditableNumberPaths, waitReasonFieldId, type ValidationRecord,
+  templateDraft, uneditableNumberPaths, waitReasonFieldId, withEmbeddedDeliveryTarget, type ValidationRecord,
 } from "./agent-graph-editor-state"
 import { clearGraphEditorDraft, readGraphEditorDraft, writeGraphEditorDraft } from "./agent-graph-editor-draft"
 import { agentModelOptions, defaultAgentModel } from "./model-selection"
 import { downloadGraphDocument, readGraphPublication } from "./agent-graph-portable-data"
 import { WorkflowErrors } from "./workflow-errors"
 import { GraphVisibilityFields } from "./agent-graph-lifecycle"
+import { GraphAccessPanel, graphUserLabel } from "./agent-graph-access"
+import { GraphExecutionStages } from "./agent-graph-execution"
+import { graphLibraryFilters, graphMatchesFilter, graphVisibilityKey, type GraphLibraryFilter } from "./agent-graph-access-model"
 import { GraphImportDialog } from "./agent-graph-portable"
 import { PROCESS_STARTER_TEMPLATES, duplicateGraphNode, type ProcessStarterTemplate } from "./agent-graph-templates"
+import "./agent-graph-node-wiring.css"
 import "./agent-graphs.css"
 
 type Tool = AgentNodeOutput["tools"][number]
@@ -114,9 +120,16 @@ type GraphLibraryRow = {
   definition: AgentGraphDefinitionOutput
   nodeCount: number | undefined
   publishedRevision: number | null
-  publication?: GraphPublication
-  version: number
+  publication?: GraphCatalogPublication
+  version: number | null
   isDefault: boolean
+  access: GraphAccess | null
+  available: boolean
+  visibility: GraphAccess["visibility"] | null
+  ownerId: string | null
+  lastEditorId: string | null
+  internal: boolean
+  retired: boolean
 }
 
 /** The workbench keeps the stage and the inspector in one tree, swapping them below the breakpoint. */
@@ -129,20 +142,23 @@ function useCompact(breakpoint: string) {
   return React.useSyncExternalStore(subscribe, () => window.matchMedia(breakpoint).matches, () => false)
 }
 
-export function AgentGraphsPage({ graphId, revision, navigate, headingRef, productMode = "standalone" }: {
+export function AgentGraphsPage({ graphId, revision, navigate, headingRef, productMode = "standalone", userId, role }: {
   graphId?: string; revision?: string; navigate: (page: string) => void; headingRef?: React.RefObject<HTMLHeadingElement | null>; productMode?: "standalone" | "existing"
+  userId: string; role: string
 }) {
   const { t } = useI18n()
   const catalog = useResource("agent-graph-catalog", async signal => {
+    const connectionQuery = role === "admin" ? { shared: true, agent_catalog: true } : { shared: true }
     const [drafts, tools, publications, grants, deliveryGrants, selected] = await Promise.all([
       listAgentGraphDrafts({ signal }), listAgentGraphTools({ signal }),
       listPublishedAgentGraphs({ signal }),
-      listConnections({ query: { shared: true, agent_catalog: true }, signal }),
+      listConnections({ query: connectionQuery, signal }),
       listConnections({ signal }), getDefaultAgentGraph({ signal }),
     ])
     return { drafts: drafts.data, tools: tools.data, publications: publications.data, grants: grants.data, deliveryGrants: deliveryGrants.data, selected: selected.data.graph }
   })
   const models = useResource("agent-graph-model-catalog", signal => listModelCatalog({ signal }).then(result => result.data))
+  const members = useResource("agent-graph-members", signal => listAgentGraphUsers({ signal }).then(result => result.data))
   const directDraft = useResource(graphId && graphId !== "+new" && revision === undefined ? `graph-draft:${graphId}` : null,
     signal => getAgentGraphDraft({ path: { graph_id: graphId! }, signal }).then(result => result.data))
   const parsedRevision = revision !== undefined && /^[1-9]\d*$/.test(revision) ? Number(revision) : NaN
@@ -151,16 +167,20 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
   const events = useResource(productMode === "existing" ? "agent-graph-event-choices" : null,
     signal => listProductAutomations({ query: { limit: 1, offset: 0, instance_events: true }, signal }).then(result => result.data.event_choices))
   const startedNew = useRef(false)
-  const [search, setSearch] = useState("")
-  const [libraryFilter, setLibraryFilter] = useState<"all" | "published" | "drafts">("all")
+  const search = useListSearch()
+  const [libraryFilter, setLibraryFilter] = useState<GraphLibraryFilter>("available")
+  const [pendingDelete, setPendingDelete] = useState<GraphLibraryRow | null>(null)
   const [pendingDefault, setPendingDefault] = useState<string | null>(null)
   const defaultOpener = useRef<HTMLButtonElement>(null)
-  const searchInput = useRef<HTMLInputElement>(null)
   const mutation = useMutation()
-  if (catalog.error) return <div className="ns-empty" role="alert">
-    {graphId ? <GraphRouteHeading title={t("graphs.cannotLoad")} headingRef={headingRef} /> : <h2>{t("graphs.cannotLoad")}</h2>}
-    <p>{catalog.error}</p><Button variant="outline" onClick={catalog.refresh}><RefreshCw />{t("graphs.tryAgain")}</Button>
-  </div>
+  const catalogRetry = useGraphRetry(Boolean(catalog.error), catalog.loading, catalog.refresh, graphId ? headingRef : search.input)
+  if (catalogRetry) {
+    const title = catalog.loading ? t("graphs.loading") : t("graphs.cannotLoad")
+    return <div className="ns-empty" role={catalog.loading ? "status" : "alert"}>
+      {graphId ? <GraphRouteHeading title={title} headingRef={headingRef} /> : <h2>{title}</h2>}
+      {catalog.error && <p>{catalog.error}</p>}{catalogRetry}
+    </div>
+  }
   if (!catalog.data) return <p role="status">{t("graphs.loading")}</p>
   const data = catalog.data
   if (graphId && revision !== undefined) {
@@ -198,15 +218,22 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
       tools={data.tools} grants={data.grants} deliveryGrants={data.deliveryGrants} headingRef={headingRef}
       publications={data.publications}
       isDefault={data.selected?.id === graphId}
+      userId={userId} role={role}
+      users={members.data ?? []} usersLoading={members.loading} usersError={members.error} retryUsers={members.refresh}
       onSaved={id => { catalog.refresh(); directDraft.refresh(); if (isNew) navigate(`agent-graphs/${id}`) }}
       onViewRevision={(id, rev) => navigate(`agent-graphs/${id}/revisions/${rev}`)}
       onBack={() => navigate("agent-graphs")} />
   }
-  const query = search.trim().toLocaleLowerCase()
-  const publications = new Map(data.publications.map(item => [`${item.graph.id}:${item.graph.revision}`, item]))
+  const query = search.value.trim().toLocaleLowerCase()
+  const currentPublications = new Map<string, GraphCatalogPublication>()
+  for (const item of data.publications) {
+    const previous = currentPublications.get(item.graph.id)
+    if (!previous || item.graph.revision > previous.graph.revision) currentPublications.set(item.graph.id, item)
+  }
   const allRows: GraphLibraryRow[] = data.drafts.map(item => {
     const id = item.definition.id
-    const publication = item.published_revision != null ? publications.get(`${id}:${item.published_revision}`) : undefined
+    const current = currentPublications.get(id)
+    const publication = current && item.published_revision != null && current.graph.revision === item.published_revision ? current : undefined
     const definition = publication?.definition ?? item.definition
     return {
       id, name: definition.name || id, definition,
@@ -214,40 +241,64 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
       publishedRevision: item.published_revision,
       publication, version: item.version,
       isDefault: data.selected?.id === id && item.published_revision != null,
+      access: item.access,
+      available: Boolean(publication),
+      visibility: publication?.visibility ?? item.access.visibility,
+      ownerId: publication?.owner_id ?? item.access.owner_id,
+      lastEditorId: publication?.last_editor_id ?? item.access.last_editor_id,
+      internal: definition.internal,
+      retired: definition.retired,
     }
   })
-  const publishedCount = allRows.filter(row => row.publishedRevision != null).length
-  const draftCount = allRows.length - publishedCount
+  const draftIds = new Set(allRows.map(row => row.id))
+  for (const publication of currentPublications.values()) {
+    const id = publication.graph.id
+    if (draftIds.has(id)) continue
+    const definition = publication.definition
+    allRows.push({
+      id, name: definition.name || id, definition,
+      nodeCount: definition.nodes.length,
+      publishedRevision: publication.graph.revision,
+      publication, version: null,
+      isDefault: data.selected?.id === id,
+      access: null, available: true,
+      visibility: publication.visibility, ownerId: publication.owner_id, lastEditorId: publication.last_editor_id,
+      internal: false, retired: false,
+    })
+  }
+  const filters = graphLibraryFilters(role === "admin")
+  const filterCount = (filter: GraphLibraryFilter) => allRows.filter(row => graphMatchesFilter(row, filter, userId)).length
   const filtered = allRows.filter(row => {
     if (!`${row.name} ${row.id}`.toLocaleLowerCase().includes(query)) return false
-    if (libraryFilter === "published") return row.publishedRevision != null
-    if (libraryFilter === "drafts") return row.publishedRevision == null
-    return true
+    return graphMatchesFilter(row, libraryFilter, userId)
   })
   const rows = [...filtered].sort((left, right) =>
     Number(right.isDefault) - Number(left.isDefault)
     || Number(right.publishedRevision != null) - Number(left.publishedRevision != null)
     || left.name.localeCompare(right.name))
   const pendingDefaultRow = pendingDefault ? allRows.find(row => row.id === pendingDefault) : undefined
-  const currentDefaultPublication = data.selected && publications.get(`${data.selected.id}:${data.selected.revision}`)
+  const currentDefaultPublication = data.selected ? currentPublications.get(data.selected.id) : undefined
   const pendingDefaultPublication = pendingDefaultRow?.publication
   const currentDefaultName = currentDefaultPublication?.definition.name || data.selected?.id || t("graphs.changeDefaultNone")
   const pendingDefaultRevision = pendingDefaultPublication?.graph.revision
   const defaultUnavailable = pendingDefault !== null && !pendingDefaultPublication
+  const defaultNotShared = pendingDefaultRow?.visibility != null && pendingDefaultRow.visibility !== "shared"
   const superseded = mutation.reason instanceof ApiError && (
     (mutation.reason.status === 422 && mutation.reason.details === "Select the current published graph revision.") ||
     (mutation.reason.status === 409 && mutation.reason.details === "Select the current published revision.")
   )
-  const defaultDialogDescription = pendingDefaultPublication && pendingDefaultRevision != null
-    ? t("graphs.changeDefaultDescription", {
-      name: pendingDefaultPublication.definition.name || pendingDefaultPublication.graph.id,
-      revision: formatNumber(pendingDefaultRevision), current: currentDefaultName,
-    })
-    : t("graphs.changeDefaultUnavailable")
+  const defaultDialogDescription = defaultNotShared
+    ? t("graphs.sharedDefaultRequired")
+    : pendingDefaultPublication && pendingDefaultRevision != null
+      ? t("graphs.changeDefaultDescription", {
+        name: pendingDefaultPublication.definition.name || pendingDefaultPublication.graph.id,
+        revision: formatNumber(pendingDefaultRevision), current: currentDefaultName,
+      })
+      : t("graphs.changeDefaultUnavailable")
   const focusAfterDefault = () => {
     const opener = defaultOpener.current
     if (opener?.isConnected && !opener.disabled && opener.getClientRects().length > 0) opener.focus({ preventScroll: true })
-    else searchInput.current?.focus()
+    else search.input.current?.focus()
   }
   const closeDefault = () => {
     setPendingDefault(null)
@@ -264,20 +315,29 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
     }, () => openNewDraft(created))
   }
   const publishRow = (row: GraphLibraryRow) => {
-    if (row.publishedRevision != null) return
+    const version = row.version
+    if (row.retired || row.publishedRevision != null || version == null || !row.access?.can_manage) return
     void mutation.run(
-      () => publishAgentGraph({ path: { graph_id: row.id }, body: { expected_version: row.version } }),
+      () => publishAgentGraph({ path: { graph_id: row.id }, body: { expected_version: version } }),
       () => { catalog.refresh() },
     )
   }
+  const deleteRow = () => {
+    if (!pendingDelete?.access?.can_manage) return
+    const row = pendingDelete
+    void mutation.run(
+      () => retireAgentGraph({ path: { graph_id: row.id } }),
+      () => { setPendingDelete(null); catalog.refresh() },
+    )
+  }
   const requestDefault = (row: GraphLibraryRow, opener: HTMLButtonElement) => {
-    if (!row.publication || mutation.busy || catalog.loading) return
+    if (!row.publication || row.visibility !== "shared" || mutation.busy || catalog.loading) return
     defaultOpener.current = opener
     mutation.reset()
     setPendingDefault(row.id)
   }
   const confirmDefault = () => {
-    if (catalog.loading || !pendingDefaultPublication || pendingDefaultRow?.isDefault) return
+    if (catalog.loading || !pendingDefaultPublication || pendingDefaultRow?.isDefault || defaultNotShared) return
     const publication = pendingDefaultPublication
     void mutation.run(
       async () => {
@@ -291,23 +351,33 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
       () => { defaultOpener.current = null; closeDefault(); catalog.refresh() },
     )
   }
-  const emptyAction = query
-    ? <Button variant="outline" onClick={() => setSearch("")}>{t("graphs.clearSearch")}</Button>
-    : <Button onClick={() => navigate("agent-graphs/+new")}><Plus />{t("graphs.create")}</Button>
+  const filterLabel = (value: GraphLibraryFilter) => value === "all" ? t("graphs.filterAll")
+    : value === "available" ? t("graphs.filterAvailable")
+      : value === "mine" ? t("graphs.filterMine")
+        : value === "shared" ? t("graphs.filterShared")
+          : value === "internal" ? t("graphs.filterInternal") : t("graphs.filterArchived")
+  const emptyTitle = query ? t("graphs.noMatches")
+    : libraryFilter === "available" ? t("graphs.noAvailable")
+      : libraryFilter === "mine" ? t("graphs.noMine")
+        : libraryFilter === "shared" ? t("graphs.noShared")
+          : libraryFilter === "internal" ? t("graphs.noInternal")
+            : libraryFilter === "archived" ? t("graphs.noArchived") : t("graphs.noGraphs")
+  const emptyDescription = query ? t("graphs.trySearch")
+    : libraryFilter === "available" ? t("graphs.noAvailableDescription")
+      : libraryFilter === "mine" ? t("graphs.noMineDescription")
+        : libraryFilter === "shared" ? t("graphs.noSharedDescription")
+          : libraryFilter === "internal" ? t("graphs.noInternalDescription")
+            : libraryFilter === "archived" ? t("graphs.noArchivedDescription") : t("graphs.createDescription")
   return <div className="agent-graphs-page agent-graph-library">
     <div className="ns-toolbar agent-graphs-toolbar">
-      <Input ref={searchInput} className="agent-graphs-search" type="search" aria-label={t("graphs.searchGraphs")} placeholder={t("graphs.searchPlaceholder")} value={search} onChange={event => setSearch(event.target.value)} />
+      <ProductListSearch search={search} label={t("graphs.searchGraphs")} placeholder={t("graphs.searchPlaceholder")} />
       <div className="agent-graphs-filters" role="group" aria-label={t("shell.processes")}>
-        {(["all", "published", "drafts"] as const).map(value => {
-          const label = value === "all" ? t("graphs.filterAll") : value === "published" ? t("graphs.libraryPublished") : t("graphs.libraryDrafts")
-          const count = value === "all" ? allRows.length : value === "published" ? publishedCount : draftCount
-          return <Button key={value} type="button" variant="ghost" size="sm" aria-pressed={libraryFilter === value} onClick={() => setLibraryFilter(value)}>
-            {label}<span className="agent-graphs-filter-count">{formatNumber(count)}</span>
-          </Button>
-        })}
+        {filters.map(value => <Button key={value} type="button" variant="ghost" size="sm" aria-pressed={libraryFilter === value} onClick={() => setLibraryFilter(value)}>
+          {filterLabel(value)}<span className="agent-graphs-filter-count">{formatNumber(filterCount(value))}</span>
+        </Button>)}
       </div>
       <div className="agent-graphs-toolbar-actions">
-        <Button variant="ghost" size="icon-sm" aria-label={t("graphs.refresh")} title={t("graphs.refresh")} onClick={catalog.refresh} disabled={catalog.loading}><RefreshCw /></Button>
+        <RefreshButton size="icon-sm" aria-label={t("graphs.refresh")} title={t("graphs.refresh")} onClick={catalog.refresh} loading={catalog.loading} />
         <Button onClick={() => navigate("agent-graphs/+new")}><Plus />{t("graphs.create")}</Button>
         <GraphImportDialog drafts={data.drafts} onImported={(draft, asCopy) => {
           if (asCopy) openNewDraft(draft.definition.id)
@@ -315,39 +385,68 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
         }} trigger={<Button variant="outline"><FileInput />{t("graphs.importShort")}</Button>} />
       </div>
     </div>
-    {mutation.error && pendingDefault === null && <p role="alert" className="error">{mutation.error}</p>}
-    {rows.length ? <ProductRecordTable label={t("shell.processes")} className="ns-table agent-graph-table" headings={[t("graphs.tableProcess"), t("graphs.tableStatus"), t("graphs.tableComposition"), t("graphs.tableActions")]}>
+    {mutation.error && pendingDefault === null && pendingDelete === null && <p role="alert" className="error">{mutation.error}</p>}
+    {rows.length ? <ProductRecordTable label={t("shell.processes")} className="ns-table agent-graph-table" headings={[t("graphs.tableProcess"), t("graphs.tableAccess"), t("graphs.tableStatus"), t("graphs.tableComposition"), t("graphs.tableActions")]}>
       {rows.map(row => {
         const rowHref = row.publishedRevision != null
           ? `#settings/agent-graphs/${row.id}/revisions/${row.publishedRevision}`
           : `#settings/agent-graphs/${row.id}`
+        const editable = row.access?.can_edit === true
         const defaultRevision = row.isDefault && data.selected?.revision ? data.selected.revision : null
+        const ownerName = graphUserLabel(members.data ?? [], row.ownerId, t("graphs.ownerUnknown"))
+        const editorName = row.lastEditorId ? graphUserLabel(members.data ?? [], row.lastEditorId, t("graphs.ownerUnavailable")) : null
+        const sharedDefault = row.visibility === "shared" && row.publication != null
         return <TableRow key={row.id} data-default={row.isDefault ? "true" : undefined}>
-          <TableCell className="agent-graph-cell-name"><a className="agent-graph-table-link" href={rowHref}>{row.name}</a></TableCell>
+          <TableCell className="agent-graph-cell-name">
+            {editable ? <a className="agent-graph-table-link" href={rowHref}>{row.name}</a> : <strong>{row.name}</strong>}
+            {!editable && <small className="agent-graph-available-note">{t("graphs.availableToRun")}</small>}
+          </TableCell>
+          <TableCell className="agent-graph-cell-access">
+            <span className="agent-graph-access-label">{row.visibility ? t(graphVisibilityKey(row.visibility)) : t("graphs.visibilityShared")}</span>
+            <small>{row.ownerId ? t("graphs.ownerNamed", { name: ownerName }) : t("graphs.sharedWithYou")}</small>
+            {editorName && <small>{t("graphs.lastEditorNamed", { name: editorName })}</small>}
+          </TableCell>
           <TableCell className="agent-graph-cell-status">
             <div className="agent-graph-status-stack">
               <ProductStatus value={row.publishedRevision != null ? { tone: "success", label: t("graphs.statusPublished") } : { tone: "neutral", label: t("graphs.statusDraft") }} />
               {row.isDefault && <span className="ns-badge agent-graph-default-badge">{t("graphs.optionDefault")}</span>}
+              {row.internal && <span className="ns-badge">{t("graphs.internalBadge")}</span>}
+              {row.retired && <span className="ns-badge">{t("graphs.retiredBadge")}</span>}
+              {row.definition.executor && <span className="ns-badge">{t("graphs.executorBadge")}</span>}
             </div>
           </TableCell>
           <TableCell className="agent-graph-cell-composition">
             <span className="agent-graph-composition">{row.nodeCount === undefined ? t("graphs.currentRevisionUnavailable") : t("graphs.nodes", { count: row.nodeCount })}</span>
-            <small>{row.publishedRevision != null ? t("graphs.revision", { number: formatNumber(row.publishedRevision) }) : t("graphs.draftNumber", { number: formatNumber(row.version) })}{defaultRevision && defaultRevision !== row.publishedRevision ? <> · {t("graphs.revision", { number: formatNumber(defaultRevision) })}</> : null}</small>
+            <small>{row.publishedRevision != null ? t("graphs.revision", { number: formatNumber(row.publishedRevision) }) : row.version != null ? t("graphs.draftNumber", { number: formatNumber(row.version) }) : t("graphs.notPublished")}{defaultRevision && defaultRevision !== row.publishedRevision ? <> · {t("graphs.revision", { number: formatNumber(defaultRevision) })}</> : null}</small>
           </TableCell>
           <TableCell className="agent-graph-cell-actions">
             <div className="agent-graph-row-actions">
               <Button variant="ghost" size="icon-sm" aria-label={t("graphs.copyProcess")} title={t("graphs.copyProcess")} disabled={mutation.busy} onClick={() => copyRow(row)}><Copy /></Button>
-              {row.publishedRevision == null && <Button variant="ghost" size="icon-sm" className="agent-graph-publish-action" aria-label={t("graphs.publishDraft")} title={t("graphs.publishDraft")} disabled={mutation.busy} onClick={() => publishRow(row)}><Upload /></Button>}
-              {row.publishedRevision != null && <Button variant="ghost" size="icon-sm" aria-label={row.isDefault ? t("graphs.optionDefault") : t("graphs.makeDefault")} title={row.isDefault ? t("graphs.optionDefault") : t("graphs.makeDefault")} aria-pressed={row.isDefault} disabled={mutation.busy || catalog.loading || row.isDefault || !row.publication} onClick={event => requestDefault(row, event.currentTarget)}><Star size={16} fill={row.isDefault ? "currentColor" : "none"} /></Button>}
-              <Button variant="ghost" size="sm" className="agent-graph-edit-action" aria-label={row.publishedRevision != null ? t("graphs.editDraft") : t("graphs.edit")} title={row.publishedRevision != null ? t("graphs.editDraft") : t("graphs.edit")} onClick={() => navigate(`agent-graphs/${row.id}`)}><Pencil /><span className="agent-graph-action-label">{row.publishedRevision != null ? t("graphs.editDraft") : t("graphs.edit")}</span></Button>
+              {row.access?.can_manage && !row.retired && row.publishedRevision == null && <Button variant="ghost" size="icon-sm" className="agent-graph-publish-action" aria-label={t("graphs.publishDraft")} title={t("graphs.publishDraft")} disabled={mutation.busy} onClick={() => publishRow(row)}><Upload /></Button>}
+              {role === "admin" && row.publishedRevision != null && <Button variant="ghost" size="icon-sm" aria-label={row.isDefault ? t("graphs.optionDefault") : t("graphs.makeDefault")} title={!sharedDefault ? t("graphs.sharedDefaultRequired") : row.isDefault ? t("graphs.optionDefault") : t("graphs.makeDefault")} aria-pressed={row.isDefault} disabled={mutation.busy || catalog.loading || row.isDefault || !row.publication || !sharedDefault} onClick={event => requestDefault(row, event.currentTarget)}><Star size={16} fill={row.isDefault ? "currentColor" : "none"} /></Button>}
+              {editable && <Button variant="ghost" size="sm" className="agent-graph-edit-action" aria-label={row.publishedRevision != null ? t("graphs.editDraft") : t("graphs.edit")} title={row.publishedRevision != null ? t("graphs.editDraft") : t("graphs.edit")} onClick={() => navigate(`agent-graphs/${row.id}`)}><Pencil /><span className="agent-graph-action-label">{row.publishedRevision != null ? t("graphs.editDraft") : t("graphs.edit")}</span></Button>}
+              {row.access?.can_manage && <Button variant="ghost" size="icon-sm" aria-label={t("editor.retire")} title={t("editor.retire")} disabled={mutation.busy} onClick={() => setPendingDelete(row)}><Trash2 /></Button>}
             </div>
           </TableCell>
         </TableRow>
       })}
     </ProductRecordTable> : <ProductListEmpty kind={query ? "filter" : "records"}
-      title={query ? t("graphs.noMatches") : libraryFilter === "published" ? t("graphs.noPublished") : libraryFilter === "drafts" ? t("graphs.noDrafts") : t("graphs.noGraphs")}
-      description={query ? t("graphs.trySearch") : libraryFilter === "published" ? t("graphs.noPublishedDescription") : libraryFilter === "drafts" ? t("graphs.noDraftsDescription") : t("graphs.createDescription")}
-      action={emptyAction} />}
+      title={emptyTitle}
+      description={emptyDescription} />}
+    <Dialog open={pendingDelete !== null} onOpenChange={open => { if (!open && !mutation.busy) { setPendingDelete(null); mutation.reset() } }}>
+      <DialogContent closeLabel={t("common.close")}
+        onCloseAutoFocus={event => { event.preventDefault(); search.input.current?.focus({ preventScroll: true }) }}>
+        <DialogHeader>
+          <DialogTitle>{t("editor.retireConfirm")}</DialogTitle>
+          <DialogDescription>{t("editor.retireDescription")}</DialogDescription>
+        </DialogHeader>
+        {mutation.error && <p role="alert" className="error">{mutation.error}</p>}
+        <DialogFooter>
+          <Button variant="outline" disabled={mutation.busy} onClick={() => { setPendingDelete(null); mutation.reset() }}>{t("editor.cancel")}</Button>
+          <Button variant="destructive" disabled={mutation.busy} onClick={deleteRow}>{t("editor.retire")}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
     <Dialog open={pendingDefault !== null} onOpenChange={open => { if (!open && !mutation.busy) closeDefault() }}>
       <DialogContent closeLabel={t("common.close")}
         onCloseAutoFocus={event => {
@@ -358,11 +457,11 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
           <DialogTitle>{t("graphs.changeDefaultTitle")}</DialogTitle>
           <DialogDescription>{defaultDialogDescription}</DialogDescription>
         </DialogHeader>
-        {!defaultUnavailable && mutation.error && <p role="alert" className="error">
+        {!defaultUnavailable && !defaultNotShared && mutation.error && <p role="alert" className="error">
           {catalog.loading ? t("graphs.loading") : superseded ? t("graphs.defaultSuperseded") : mutation.error}
         </p>}
         <DialogFooter>
-          {defaultUnavailable
+          {defaultUnavailable || defaultNotShared
             ? <Button variant="outline" onClick={closeDefault}>{t("graphs.backToGraphs")}</Button>
             : <>
               <Button variant="outline" disabled={mutation.busy} onClick={closeDefault}>{t("editor.cancel")}</Button>
@@ -376,11 +475,12 @@ export function AgentGraphsPage({ graphId, revision, navigate, headingRef, produ
 
 type EditorAction = "save" | "publish" | "retire" | "validate" | "load" | "export"
 
-function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels, eventChoices, eventsLoading, eventsUnavailable, retryEvents, tools, grants, deliveryGrants, publications, headingRef, isDefault, onSaved, onViewRevision, onBack }: {
+function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels, eventChoices, eventsLoading, eventsUnavailable, retryEvents, tools, grants, deliveryGrants, publications, headingRef, isDefault, userId, role, users, usersLoading, usersError, retryUsers, onSaved, onViewRevision, onBack }: {
   initial?: GraphDraft; models: ModelDescriptor[]; tools: Tool[]; grants: ConnectionView[]; deliveryGrants: ConnectionView[]; publications: GraphPublication[]
   modelsLoading: boolean; modelsError: boolean; retryModels: () => void
   eventChoices: GraphEventChoices; eventsLoading: boolean; eventsUnavailable: boolean; retryEvents: () => void
   headingRef?: React.RefObject<HTMLHeadingElement | null>; isDefault: boolean; onSaved: (id: string) => void; onViewRevision: (id: string, revision: number) => void; onBack: () => void
+  userId: string; role: string; users: GraphUser[]; usersLoading: boolean; usersError: string; retryUsers: () => void
 }) {
   const { t, locale } = useI18n()
   const mcpGrants = grants.filter(grant => grant.enabled && grant.mcp_operation)
@@ -395,11 +495,19 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   const restored = initial ? readGraphEditorDraft(initial.definition.id, initial.version) : null
   const [definition, setDefinition] = useState<AgentGraphDefinitionOutput>(() => restored ? structuredClone(restored.definition) : initial ? structuredClone(initial.definition) : emptyGraph(defaultAgentModel(models)))
   const [version, setVersion] = useState(restored?.version ?? initial?.version ?? 0)
+  const [access, setAccess] = useState<GraphAccess>(() => initial?.access ?? {
+    owner_id: userId, last_editor_id: null,
+    visibility: role === "admin" ? "shared" : "private",
+    viewer_ids: [], editor_ids: [], can_edit: true, can_manage: true,
+  })
+  const revisions = useResource(version > 0 && access.can_edit ? `graph-revisions:${definition.id}:${version}` : null,
+    signal => listAgentGraphRevisions({ path: { graph_id: definition.id }, signal }).then(result => result.data))
   const [baseline, setBaseline] = useState<AgentGraphDefinitionOutput>(restored ? structuredClone(restored.baseline) : initial ? structuredClone(initial.definition) : definition)
   const [selected, setSelected] = useState(restored?.selected && definition.nodes.some(item => item.id === restored.selected) ? restored.selected : definition.entry_node_id)
   const [fieldRevision, setFieldRevision] = useState(0)
   const [pendingField, setPendingField] = useState<{ id: string | null } | null>(null)
   const [pendingLimitField, setPendingLimitField] = useState<{ id: string | null } | null>(null)
+  const [pendingParameter, setPendingParameter] = useState<string | null>(null)
   const [pendingRoute, setPendingRoute] = useState<string | null>(null)
   const { report: reportLimitPending } = usePendingFieldReport((pending, id) => setPendingLimitField(pending ? { id } : null))
   const [validation, setValidation] = useState<ValidationRecord>({ status: "idle" })
@@ -412,7 +520,7 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   const [pane, setPane] = useState<EditorPane>(restored?.pane ?? "stage")
   const [stageView, setStageView] = useState<"transitions" | "data">("transitions")
   const [reveal, setReveal] = useState(0)
-  const [requestedTransition, setRequestedTransition] = useState<{ nodeId: string; outcome: string; routeKey?: string; nonce: number } | null>(null)
+  const [requestedTransition, setRequestedTransition] = useState<{ nodeId: string; outcome: string; routeKey?: string; field?: string; nonce: number } | null>(null)
   const [outcomePicker, setOutcomePicker] = useState<TopologyTransition | PendingLink | null>(null)
   const [confirmRemoveNodeId, setConfirmRemoveNodeId] = useState<string | null>(null)
   const form = useRef<HTMLFormElement>(null)
@@ -429,12 +537,14 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   const [discardAction, setDiscardAction] = useState<"leave" | "reload" | null>(null)
   const [confirmAction, setConfirmAction] = useState<"publish" | "retire" | null>(null)
   const mutation = useMutation()
-  const pendingFields = pendingField !== null || pendingLimitField !== null || pendingRoute !== null
+  const pendingFields = pendingField !== null || pendingLimitField !== null || pendingParameter !== null || pendingRoute !== null
   const dirty = pendingFields || JSON.stringify(definition) !== JSON.stringify(baseline)
   const needsSave = version === 0 || dirty
   const conflict = mutation.reason instanceof ApiError && mutation.reason.status === 409
   const uneditable = uneditableNumberPaths(definition)
-  const locked = mutation.busy || Boolean(rebase) || uneditable.length > 0
+  const canEdit = access.can_edit
+  const canManage = access.can_manage
+  const locked = mutation.busy || Boolean(rebase) || uneditable.length > 0 || !canEdit
   const modelsAvailable = !modelsLoading && !modelsError && models.length > 0
   const agentModelsAvailable = modelsAvailable && agentModelOptions(models).length > 0
   const missingModels = definition.nodes.flatMap(node => {
@@ -446,6 +556,9 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   // Only agent steps consume model routes. A condition, wait, workspace or
   // deterministic process stays editable and publishable while the catalog is down.
   const needsModelRoutes = definition.nodes.some(node => node.kind === "agent")
+  const revisionHeading = useRef<HTMLHeadingElement>(null)
+  const inputsHeading = useRef<HTMLHeadingElement>(null)
+  const modelRetry = useGraphRetry(!modelsAvailable && !modelsLoading && needsModelRoutes, modelsLoading, retryModels, headingRef)
   const modelSelectionsAvailable = missingModels.length === 0
   const compact = useCompact(workbenchCompact)
   const touch = useCompact("(any-pointer: coarse)")
@@ -478,11 +591,17 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   const agentEntry = definition.nodes.find(item => item.id === definition.entry_node_id)?.kind === "agent"
   const formId = useId()
   const retireHintId = useId()
-  const openTransition = (source: string, outcome: string, routeKey?: string) => {
+  const openTransition = (source: string, outcome: string, routeKey?: string, field?: string) => {
     const index = definition.nodes.find(node => node.id === source)?.outcomes.indexOf(outcome) ?? -1
     if (pendingFields || locked || index < 0) return
     setSelected(source); setScope("block"); setBlockTab("transitions"); setPane("inspector")
-    setRequestedTransition(prev => ({ nodeId: source, outcome, routeKey, nonce: (prev?.nonce ?? 0) + 1 }))
+    setRequestedTransition(prev => ({ nodeId: source, outcome, routeKey, field, nonce: (prev?.nonce ?? 0) + 1 }))
+  }
+  const returnToCondition = () => {
+    if (requestedTransition?.nodeId !== current.id || !requestedTransition.field) return
+    setBlockTab("settings")
+    requestFocus({ field: requestedTransition.field })
+    setRequestedTransition(null)
   }
   const handleTraverse = (transition: TopologyTransition) => {
     const outcomes = transition.outcomes.filter(Boolean)
@@ -511,9 +630,10 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
       requestFocus({ field: pendingRoute })
       return
     }
-    if (!pendingField && pendingLimitField) {
+    if (!pendingField && (pendingParameter || pendingLimitField)) {
       setScope("graph"); setPane("inspector")
-      requestFocus(pendingLimitField.id ? { field: pendingLimitField.id } : "stage")
+      const field = pendingParameter ?? pendingLimitField?.id
+      requestFocus(field ? { field } : "stage")
       return
     }
     setScope("block"); setBlockTab("settings"); setPane("inspector")
@@ -634,10 +754,11 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
     void mutation.run(async () => {
       const body = { expected_version: version, definition }
       result = version ? (await saveAgentGraphDraft({ path: { graph_id: definition.id }, body })).data : (await createAgentGraph({ body })).data
-    }, () => { setVersion(result.version); setDefinition(result.definition); setBaseline(result.definition); setRebase(null); setNotice({ kind: "saved" }); onSaved(result.definition.id) })
+    }, () => { setVersion(result.version); setDefinition(result.definition); setBaseline(result.definition); setAccess(result.access); setRebase(null); setNotice({ kind: "saved" }); onSaved(result.definition.id) })
   }
   const publish = () => {
     setConfirmAction(null)
+    if (!canManage || definition.retired) return
     let result: GraphPublication
     setAction("publish")
     setNotice(null)
@@ -658,11 +779,22 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
     setNotice(null)
     void mutation.run(async () => { result = (await getAgentGraphDraft({ path: { graph_id: definition.id } })).data }, () => {
       history.reset()
-      setVersion(result.version); setDefinition(result.definition); setBaseline(result.definition); setRebase(null);
+      setVersion(result.version); setDefinition(result.definition); setBaseline(result.definition); setAccess(result.access); setRebase(null);
       setFieldRevision(value => value + 1)
       setPendingField(null)
       setSelected(result.definition.entry_node_id); setNotice({ kind: "loaded" }); setDiscardAction(null)
     })
+  }
+  const applyAccessDraft = (draft: GraphDraft) => {
+    setVersion(draft.version)
+    setAccess(draft.access)
+    setBaseline(draft.definition)
+    onSaved(draft.definition.id)
+  }
+  const reloadAccess = async () => {
+    const draft = (await getAgentGraphDraft({ path: { graph_id: definition.id } })).data
+    applyAccessDraft(draft)
+    return draft.access
   }
   const validate = () => {
     let result: GraphValidation
@@ -705,7 +837,7 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   const applyRebase = () => {
     if (!rebase) return
     history.reset()
-    setVersion(rebase.latest.version); setBaseline(rebase.latest.definition); setDefinition(rebase.definition); setRebase(null)
+    setVersion(rebase.latest.version); setBaseline(rebase.latest.definition); setDefinition(rebase.definition); setAccess(rebase.latest.access); setRebase(null)
     setFieldRevision(value => value + 1)
     setPendingField(null)
   }
@@ -805,23 +937,23 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
         </div>
       </div>
       <div className="agent-graph-bar-actions">
-        <Button type="submit" form={formId} name="action" value="validate" variant="ghost" size="sm" className="agent-graph-validate" title={validateState}
+        {canEdit && <Button type="submit" form={formId} name="action" value="validate" variant="ghost" size="sm" className="agent-graph-validate" title={validateState}
           aria-label={t("editor.validate")} disabled={locked || pendingFields}>
           <Check className="agent-graph-validate-icon" size={16} aria-hidden="true" />
           <span>{t("editor.validateShort")}</span>
-        </Button>
-        <Button type={needsSave ? "submit" : "button"} form={needsSave ? formId : undefined}
+        </Button>}
+        {canEdit && <Button type={needsSave ? "submit" : "button"} form={needsSave ? formId : undefined}
           name={needsSave ? "action" : undefined} value={needsSave ? "save" : undefined}
           size="sm" title={needsSave ? t("editor.saveHint") : publishHint}
           aria-label={t(needsSave ? "graphs.saveDraft" : "graphs.publishRevision")}
-          disabled={locked || pendingFields || conflict || (needsSave ? !dirty : !modelSelectionsAvailable)}
+          disabled={locked || pendingFields || conflict || definition.retired || (needsSave ? !dirty : !canManage || !modelSelectionsAvailable)}
           onClick={needsSave ? undefined : event => {
             dialogOpener.current = event.currentTarget
             setConfirmAction("publish")
           }}>
           {needsSave ? <Save /> : <Upload />}<span>{t(needsSave ? "editor.saveShort" : "editor.publishShort")}</span>
-        </Button>
-        <Button type="button" variant="outline" size="sm" disabled={!version || isDefault || mutation.busy}
+        </Button>}
+        {canManage && <Button type="button" variant="outline" size="sm" disabled={!version || isDefault || mutation.busy}
           title={isDefault ? t("editor.retireDefaultBlocked") : t("editor.retire")}
           aria-describedby={isDefault ? retireHintId : undefined}
           onClick={event => {
@@ -829,14 +961,17 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
             setConfirmAction("retire")
           }}>
           <Trash2 /><span>{t("editor.retire")}</span>
-        </Button>
+        </Button>}
       </div>
       {isDefault && <p id={retireHintId} className="agent-graph-retire-hint">{t("editor.retireDefaultBlocked")}</p>}
       {(changeStatus || checkStatus) && <div className="agent-graph-bar-status" role="status">
         {changeStatus && <span>{changeStatus}</span>}{checkStatus && <span>{checkStatus}</span>}
       </div>}
     </header>
-    {(mutation.reason || conflict || pendingFields || uneditable.length > 0 || rebase || history.removed !== null || history.error || (!modelsAvailable && needsModelRoutes) || (modelsAvailable && !modelSelectionsAvailable)) && <div className="agent-graph-notices">
+    {(!canEdit || mutation.reason || conflict || pendingFields || uneditable.length > 0 || rebase || history.removed !== null || history.error || (!modelsAvailable && needsModelRoutes) || (modelsAvailable && !modelSelectionsAvailable)) && <div className="agent-graph-notices">
+      {!canEdit && <section className="agent-graph-notice" role="status">
+        <p>{t("graphs.readOnlyAccess")}</p>
+      </section>}
       {history.error && <div className="agent-graph-inline-actions" role="alert">
         <span className="ns-error">{history.error}</span>
         <Button type="button" variant="ghost" size="icon-sm" aria-label={t("common.close")} onClick={() => history.setError(null)}><X aria-hidden="true" /></Button>
@@ -848,10 +983,10 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
           <Button type="button" variant="ghost" size="sm" aria-label={t("common.close")} onClick={history.dismiss}><X size={14} aria-hidden="true" /></Button>
         </div>
       </section>}
-      {!modelsAvailable && !modelsLoading && needsModelRoutes && <section className="agent-graph-notice" role="status">
-        <p>{modelsError ? t("editor.modelCatalogError") : t("editor.modelRoutesMissing")}</p>
-        {missingModels.length > 0 && <p><code>{[...new Set(missingModels)].join(", ")}</code></p>}
-        <Button type="button" variant="outline" size="sm" onClick={retryModels}><RefreshCw />{t("graphs.tryAgain")}</Button>
+      {modelRetry && <section className="agent-graph-notice" role="status">
+        <p>{modelsLoading ? t("nav.loading") : modelsError ? t("editor.modelCatalogError") : t("editor.modelRoutesMissing")}</p>
+        {!modelsLoading && missingModels.length > 0 && <p><code>{[...new Set(missingModels)].join(", ")}</code></p>}
+        {modelRetry}
       </section>}
       {modelsAvailable && !modelSelectionsAvailable && <p role="alert">{t("editor.modelSelectionsMissing")} <code>{[...new Set(missingModels)].join(", ")}</code></p>}
       {Boolean(mutation.reason) && !conflict && <section className="agent-graph-error">
@@ -942,7 +1077,11 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
             </div>
           </div>
           {removalBlocked && <p className="ns-error" id={`${formId}-removal`} role="status">{t("editor.nodeKeepsLastEntry")}</p>}
-          <TabsPrimitive.Root value={blockTab} onValueChange={value => { if (!pendingFields) setBlockTab(value === "transitions" ? "transitions" : value === "data" ? "data" : "settings") }} className="agent-graph-block-content">
+          <TabsPrimitive.Root value={blockTab} onValueChange={value => {
+            if (pendingFields) return
+            setRequestedTransition(null)
+            setBlockTab(value === "transitions" ? "transitions" : value === "data" ? "data" : "settings")
+          }} className="agent-graph-block-content">
           <TabsPrimitive.List className="agent-graph-block-tabs" aria-label={t("editor.stepPanel")}>
              <TabsPrimitive.Trigger asChild value="settings"><Button type="button" variant="ghost" size="sm">{t("editor.blockSettings")}</Button></TabsPrimitive.Trigger>
              <TabsPrimitive.Trigger asChild value="data" disabled={pendingFields}><Button type="button" variant="ghost" size="sm">{t("graphs.nodeData")}</Button></TabsPrimitive.Trigger>
@@ -951,8 +1090,9 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
           <TabsPrimitive.Content forceMount value="settings" hidden={blockTab !== "settings"} tabIndex={-1} data-editor-panel="settings" className="agent-graph-inspector-panel">
             <fieldset disabled={locked} className="agent-graph-fields">
               <legend className="visually-hidden">{t("editor.stepPanel")}</legend>
-              <GraphNodeFields key={`${current.id}:${fieldRevision}`} node={current} nodes={definition.nodes} definition={definition} graphLimits={definition.limits} models={models} tools={tools} grants={grants} deliveryGrants={deliveryGrants} publications={publications} onChange={updateNode}
+              <GraphNodeFields key={`${current.id}:${fieldRevision}`} node={current} nodes={definition.nodes} definition={definition} graphLimits={definition.limits} models={modelsLoading || modelsError ? null : models} tools={tools} grants={grants} deliveryGrants={deliveryGrants} publications={publications} onChange={updateNode}
                 catalogs={catalogs}
+                onOpenTransition={(outcome, opener) => openTransition(current.id, outcome, undefined, opener.id)}
                 onDefinitionChange={setDefinition} onPendingChange={(pending, id) => setPendingField(pending ? { id } : null)} />
             </fieldset>
           </TabsPrimitive.Content>
@@ -968,7 +1108,9 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
               disabled={locked || Boolean(pendingField || pendingLimitField)} onPending={setPendingRoute}
               onOpenTransition={(sourceId, outcome) => openTransition(sourceId, outcome)}
               requestedOutcome={requestedTransition && requestedTransition.nodeId === current.id ? { outcome: requestedTransition.outcome, nonce: requestedTransition.nonce } : null}
-              onEscapeRoute={() => returnFocusToEdge(requestedTransition?.routeKey)} />
+              onCloseRoute={requestedTransition?.field ? returnToCondition : undefined}
+              onEscapeRoute={requestedTransition?.field ? returnToCondition : requestedTransition?.routeKey
+                ? () => returnFocusToEdge(requestedTransition.routeKey) : undefined} />
           </TabsPrimitive.Content>
           </TabsPrimitive.Root>
         </TabsPrimitive.Content>
@@ -979,35 +1121,43 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
             <fieldset disabled={locked || pendingFields} className="agent-graph-fields">
               <legend className="visually-hidden">{t("editor.graphDetails")}</legend>
               <div className="agent-graph-form-grid"><div className="ns-field"><Label htmlFor={`${formId}-name`}>{t("graphs.graphName")}</Label><Input id={`${formId}-name`} required maxLength={200} value={definition.name} onChange={event => setDefinition({ ...definition, name: event.target.value })} /></div>
-                <div className="ns-field"><Label htmlFor={`${formId}-id`}>{t("graphs.graphId")}</Label><Input id={`${formId}-id`} required pattern={graphIdentifierPattern} maxLength={64} disabled={version > 0} value={definition.id} onChange={event => setDefinition({ ...definition, id: event.target.value })} /></div></div>
+                <div className="ns-field"><Label htmlFor={`${formId}-id`}>{t("graphs.graphId")}</Label><Input id={`${formId}-id`} required pattern={graphIdentifierPattern} maxLength={64} disabled={version > 0} value={definition.id} onChange={event => setDefinition(withEmbeddedDeliveryTarget({ ...definition, id: event.target.value }, event.target.value))} /></div></div>
               <div className="ns-field"><Label htmlFor={`${formId}-entry`}>{t("graphs.entryNode")}</Label><Select value={definition.entry_node_id} onValueChange={entry_node_id => setDefinition({ ...definition, entry_node_id, allow_entry_override: definition.nodes.find(item => item.id === entry_node_id)?.kind === "agent" && definition.allow_entry_override })}><SelectTrigger id={`${formId}-entry`}><SelectValue /></SelectTrigger><SelectContent>{definition.nodes.map(item => <SelectItem key={item.id} value={item.id}>{item.label} · {item.id}</SelectItem>)}</SelectContent></Select></div>
               <label className="agent-graph-check"><Checkbox checked={agentEntry && definition.allow_entry_override} disabled={!agentEntry} onChange={event => { if (agentEntry) setDefinition({ ...definition, allow_entry_override: event.target.checked }) }} />{t("graphs.allowOverride")}</label>
               <label className="agent-graph-check"><Checkbox checked={definition.require_youtrack_issue} onChange={event => setDefinition({ ...definition, require_youtrack_issue: event.target.checked })} />{t("graphs.requireYouTrackIssue")}</label>
-              <GraphVisibilityFields internal={definition.internal} retired={definition.retired} disabled={locked || pendingFields}
+              {role === "admin" && <GraphVisibilityFields internal={definition.internal} retired={definition.retired} disabled={locked || pendingFields}
                 internalLabel={t("editor.internal")} retiredLabel={t("editor.retired")}
-                onChange={(field, value) => setDefinition({ ...definition, [field]: value })} />
+                onChange={(field, value) => setDefinition({ ...definition, [field]: value })} />}
               {!agentEntry && <p className="ns-muted">{t("graphs.onlyAgentOverride")}</p>}
               <p className="ns-muted">{t("graphs.executionDescription")}</p>
             </fieldset>
           </section>
+          <GraphExecutionStages definition={definition} />
+          <GraphAccessPanel access={access} users={users} usersLoading={usersLoading} usersError={usersError} retryUsers={retryUsers}
+            graphId={definition.id} graphVersion={version} canManage={canManage} isDefault={isDefault} busy={mutation.busy}
+            onSaved={applyAccessDraft} reloadAccess={reloadAccess} />
           <section className="agent-graph-panel">
             <div className="agent-graph-panel-head"><h3>{t("parameters.title")}</h3><GraphPlanButton definition={definition} disabled={locked || pendingFields} /></div>
-            <GraphParametersPanel definition={definition} onChange={setDefinition} disabled={locked || pendingFields} />
+            <GraphParametersPanel definition={definition} onChange={setDefinition} onPending={setPendingParameter}
+              disabled={locked || (pendingFields && !pendingParameter)} />
           </section>
           <section className="agent-graph-panel">
-            <h3 id={`${formId}-inputs`} tabIndex={-1}>{t("graphFields.inputs")}</h3>
-            {eventsLoading && <p role="status">{t("nav.loading")}</p>}
-            {eventsUnavailable && <div role="alert"><p>{t("graphInputs.kindEvent")}: {t("settings.endpointUnavailable")}</p><Button type="button" variant="outline" size="sm" onClick={retryEvents}><RefreshCw />{t("graphs.tryAgain")}</Button></div>}
-            <GraphInputsPanel definition={definition} onChange={setDefinition} disabled={locked || pendingFields} connections={grants} eventChoices={eventChoices} eventsLoading={eventsLoading} eventsUnavailable={eventsUnavailable} retryEvents={retryEvents} />
+            <h3 ref={inputsHeading} id={`${formId}-inputs`} tabIndex={-1}>{t("graphFields.inputs")}</h3>
+            <GraphLoadNotice error={eventsUnavailable ? t("graphInputs.eventsUnavailable") : ""} loading={eventsLoading} refresh={retryEvents} target={inputsHeading} />
+            <GraphInputsPanel definition={definition} onChange={setDefinition} disabled={locked || pendingFields} connections={grants} eventChoices={eventChoices} />
           </section>
-          {!version && <section className="agent-graph-panel"><h3>{t("editor.starterGalleryTitle")}</h3><p>{t("editor.starterGalleryHelp")}</p>
+          {!version && <section className="agent-graph-panel"><h3>{t("editor.starterGalleryTitle")}</h3>
+            <p role="status">{agentModelsAvailable ? t("editor.starterGalleryHelp") : modelsLoading ? t("nav.loading")
+              : modelsError ? t("editor.modelCatalogError") : t("editor.starterModelRequired")}</p>
             <div className="agent-graph-template-grid">
               {PROCESS_STARTER_TEMPLATES.map(item => (
-                <button key={item.id} type="button" className="agent-graph-template-card" disabled={locked || pendingFields || !agentModelsAvailable}
-                  onClick={() => dirty ? setStarterTemplate(item) : applyStarterTemplate(item)}>
-                  <strong>{t(item.titleKey)}</strong>
-                  <span>{t(item.descriptionKey)}</span>
-                </button>
+                <Card key={item.id} asChild className="agent-graph-template-card">
+                  <button type="button" disabled={locked || pendingFields || !agentModelsAvailable}
+                    onClick={() => dirty ? setStarterTemplate(item) : applyStarterTemplate(item)}>
+                    <strong>{t(item.titleKey)}</strong>
+                    <span>{t(item.descriptionKey)}</span>
+                  </button>
+                </Card>
               ))}
             </div>
           </section>}
@@ -1083,13 +1233,23 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
               </Button>}
             </div>
           </details>
-          {definition.id && publishedRevision !== undefined && <details className="agent-graph-panel agent-graph-disclosure">
-            <summary>{t("graphs.publishedRevisions")}</summary>
-            <div className="agent-graph-panel-body">
-              <p>{t("graphs.revisionsDescription")}</p>
-              <ul className="agent-graph-revisions"><li><strong>{t("graphs.revision", { number: formatNumber(publishedRevision) })}</strong><Button type="button" variant="outline" size="sm" onClick={() => onViewRevision(definition.id, publishedRevision)}>{t("graphs.viewRevision")}</Button><Button type="button" variant="outline" size="sm" disabled={mutation.busy} onClick={() => exportRevision({ id: definition.id, revision: publishedRevision })}>{t("editor.export")}</Button></li></ul>
-            </div>
-          </details>}
+          {definition.id && version > 0 && canEdit && <section className="agent-graph-panel">
+            <h3 ref={revisionHeading} tabIndex={-1}>{t("graphs.publishedRevisions")}</h3>
+            <p>{t("graphs.revisionsDescription")}</p>
+            <GraphLoadNotice error={revisions.error} loading={revisions.loading} refresh={revisions.refresh} target={revisionHeading} />
+            {revisions.data && revisions.data.length > 0
+              ? <ul className="agent-graph-revisions">
+                {revisions.data.map(item => <li key={item.graph.revision}>
+                  <strong>{t("graphs.revision", { number: formatNumber(item.graph.revision) })}</strong>
+                  <small>{t("graphs.revisionAuthor", { name: graphUserLabel(users, item.author_id, t("graphs.ownerUnavailable")) })} · {formatDate(item.created_at, { dateStyle: "medium", timeStyle: "short" })}</small>
+                  <div className="agent-graph-inline-actions">
+                    <Button type="button" variant="outline" size="sm" onClick={() => onViewRevision(definition.id, item.graph.revision)}>{t("graphs.viewRevision")}</Button>
+                    <Button type="button" variant="outline" size="sm" disabled={mutation.busy} onClick={() => exportRevision({ id: definition.id, revision: item.graph.revision })}>{t("editor.export")}</Button>
+                  </div>
+                </li>)}
+              </ul>
+              : !revisions.loading && !revisions.error && <p className="ns-muted">{t("graphs.noRevisions")}</p>}
+          </section>}
           {version > 0 && <section className="agent-graph-panel">
             <h3>{t("editor.draftActions")}</h3>
             <p>{t("editor.reloadHelp")}</p>
@@ -1394,6 +1554,7 @@ function PublishedRevisionView({
               <li key={item.id}><strong>{item.name}</strong> (<code>{item.id}</code>)</li>
             ))}</ul>}
           </section>
+          <GraphExecutionStages definition={definition} />
           {siblings.length > 1 && <section className="agent-graph-panel">
             <h3>{t("graphs.otherRevisions")}</h3>
             <ul className="agent-graph-revisions">

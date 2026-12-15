@@ -26,7 +26,7 @@ class GitLabConnection:
     token: str = field(repr=False)
 
 
-def _endpoint(provider: str, credentials: Mapping[str, object]) -> tuple[str, str]:
+def installation_endpoint(provider: str, credentials: Mapping[str, object]) -> tuple[str, str]:
     base_url = credentials.get("base_url")
     token = credentials.get("token")
     message = "Configure an explicit HTTPS installation endpoint and credential."
@@ -59,7 +59,7 @@ def _endpoint(provider: str, credentials: Mapping[str, object]) -> tuple[str, st
 def gitlab_connection(credentials: Mapping[str, object]) -> GitLabConnection:
     if credentials.get("account_scope") != "full" or "project_ids" in credentials:
         raise ConnectorError("Reconnect GitLab with explicit account-wide consent; legacy project scopes cannot be expanded.", dispatched=False)
-    base_url, token = _endpoint("gitlab", credentials)
+    base_url, token = installation_endpoint("gitlab", credentials)
     return GitLabConnection(base_url, token)
 
 
@@ -88,7 +88,7 @@ def sonarqube_connection(credentials: Mapping[str, object]) -> SonarQubeConnecti
     write = credentials.get("write", False)
     if write is not False and write is not True:
         raise ConnectorError("SonarQube write consent must be explicit.", dispatched=False)
-    base_url, token = _endpoint("sonarqube", credentials)
+    base_url, token = installation_endpoint("sonarqube", credentials)
     return SonarQubeConnection(base_url, token, write=write)
 
 
@@ -105,7 +105,7 @@ def project_connection(provider: str, credentials: Mapping[str, object]) -> Proj
     """Validate the YouTrack project boundary without widening it."""
     if provider != "youtrack":
         raise ConnectorError("Unsupported project connection provider.", dispatched=False)
-    canonical, token = _endpoint(provider, credentials)
+    canonical, token = installation_endpoint(provider, credentials)
     write = credentials.get("write")
     if write is not None and not isinstance(write, bool):
         raise ConnectorError("Reconnect YouTrack with an explicit write consent.", dispatched=False)

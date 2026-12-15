@@ -11,7 +11,6 @@
 .pa-dialog .ns-row-actions > [data-slot="button"] { min-width: 0; max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
 .pa-dialog .ns-badge { padding: 3px 8px; border-radius: var(--ui-radius-action); background: var(--ui-secondary); color: var(--ui-foreground); font-size: 12px; }
 .pa-dialog .ns-notice { margin-bottom: 20px; color: var(--ui-foreground); font-size: 13px; }
-.pa-dialog .ns-link { color: var(--ui-primary); text-decoration: underline; text-underline-offset: 3px; }
 .pa-dialog .pa-confirm { padding-top: 16px; border-top: 1px solid var(--ui-border); }
 .pa-dialog .pa-confirm > p { margin-top: 8px; color: var(--ui-foreground); font-size: 13px; }
 .pa-dialog .pa-preserved { margin-block: 16px; padding-block: 16px; border-block: 1px solid var(--ui-border); }
@@ -21,7 +20,8 @@
 .pa-dialog pre { padding: 16px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-surface); background: var(--ui-subtle); max-height: 280px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .pa-dialog .pa-history { display: grid; gap: 12px; padding-top: 20px; border-top: 1px solid var(--ui-border); }
 .pa-dialog .pa-history h3 { display: flex; align-items: center; gap: 8px; }
-.pa-dialog .pa-history > button { justify-self: start; }
+.pa-dialog .pa-history h3:focus-visible { outline: 2px solid var(--ui-focus-border); outline-offset: 3px; }
+.pa-dialog .pa-history .ns-list-more { margin: 0; }
 .pa-dialog .pa-schedule { display: grid; gap: 12px; padding-top: 20px; border-top: 1px solid var(--ui-border); }
 .pa-dialog .pa-schedule h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .pa-dialog .pa-schedule h4 { font-size: 14px; }
@@ -44,9 +44,6 @@ fieldset.pa-timing > legend { margin-bottom: 8px; }
 .pa-dialog .pa-editor-section, .pa-dialog .pa-event-tools { margin-block: 24px; padding-top: 20px; border-top: 1px solid var(--ui-border); }
 .pa-dialog .pa-tool-form { margin-top: 16px; }
 .pa-dialog .pa-tool-form > button, .pa-dialog .pa-editor-section > button { justify-self: start; }
-.pa-dialog .pa-check { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
-.pa-dialog .pa-check > button { flex: none; margin-top: 3px; }
-.pa-dialog .pa-check > label { line-height: 1.5; overflow-wrap: anywhere; cursor: pointer; }
 .pa-dialog .pa-connection > details { margin: 8px 0 0 28px; font-size: 13px; color: var(--ui-foreground); }
 .pa-dialog .pa-connection ul { padding-inline-start: 20px; overflow-wrap: anywhere; }
 .pa-dialog .pa-metadata { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 12px; align-items: end; }
@@ -55,7 +52,6 @@ fieldset.pa-timing > legend { margin-bottom: 8px; }
 @media (max-width: 600px) {
   .pa-dialog .pa-actions > button, .pa-dialog .pa-confirm button { min-height: 44px; }
   .pa-timing { grid-template-columns: minmax(0, 1fr); }
-  .pa-event-fields input, .pa-event-fields [data-slot="select-trigger"] { min-height: 44px; }
   .pa-dialog .pa-schedule dl { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .pa-dialog .pa-schedule dd { margin-bottom: 8px; }
   .pa-dialog .pa-metadata { grid-template-columns: minmax(0, 1fr); }

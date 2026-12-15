@@ -33,7 +33,8 @@ OPERATIONS = frozenset({"gitlab_create_commit", "gitlab_remediation_commit",
                         "gitlab_create_release", "gitlab_api_write", "youtrack_article_create",
                         "youtrack_article_update",
                          "youtrack_issue_create", "youtrack_issue_update", "youtrack_issue_comment",
-                         "youtrack_issue_find_or_create",
+                         "youtrack_issue_find_or_create", "youtrack_issue_claim", "youtrack_issue_stop",
+                         "youtrack_issue_settle",
                          COMMENT_OPERATION,
                         "sonarqube_quality_gate_select", "sonarqube_project_exclusions_set",
                          "ssh_file_write", "ssh_service_restart", "kubernetes_patch", "api_write",
@@ -64,7 +65,9 @@ RECONCILIATION_READS: dict[str, str] = {
     "kubernetes_patch": "kubernetes_get",
     "api_write": "api_read",
 }
-MANUAL_RECONCILIATION_OPERATIONS = frozenset(MCP_OPERATIONS.values())
+MANUAL_RECONCILIATION_OPERATIONS = frozenset({
+    *MCP_OPERATIONS.values(), "youtrack_issue_claim", "youtrack_issue_stop", "youtrack_issue_settle",
+})
 """The requester checks the remote service before repeating an opaque call."""
 
 RETIRED_PIPING_LAUNCH = "piping_playbook_launch"
@@ -95,6 +98,7 @@ class ConnectorBinding(BaseModel):
 
 class ConnectorDispatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    claim_targets: tuple[str, ...] = ()
     method: Literal["POST", "PUT", "PATCH", "DELETE"]
     path: str
     payload: dict[str, Any]
@@ -252,11 +256,30 @@ class ConnectorEffect:
         if self.binding.operation == COMMENT_OPERATION and self.once_fence is None:
             raise ToolFailed("A Planfix comment requires its permanent publication fence.")
         await self.authorize()
+        claim_targets = []
         if self.claim_fence is not None:
             target, effect, digest = self.claim_fence
             await self.database.target_claims.verify_holder(
                 self.binding.scope, target=target, digest=digest, effect=effect,
             )
+            claim_targets.append(target)
+            if self.binding.operation == "gitlab_create_commit" and "start_sha" in payload:
+                from .target_claims import connector_claim_target
+
+                # The adapter names the branch after admission. Fence that name
+                # before POST as well as the original intent, even if the reply is lost.
+                if not self.desired or payload.get("branch") != self.desired.get("branch"):
+                    raise ToolFailed("The commit branch does not match the prepared change.")
+                branch_target = connector_claim_target(
+                    self.binding.operation, self.desired, grant_id=self.binding.grant_id, provider="gitlab",
+                )
+                if not branch_target.startswith(f"grant:{self.binding.grant_id}:gitlab-branch:"):
+                    raise ToolFailed("The prepared commit lacks an isolated branch.")
+                await self.database.target_claims.claim(
+                    self.binding.scope, target=branch_target, digest=digest, effect=effect,
+                    intent=self.binding.operation,
+                )
+                claim_targets.append(branch_target)
         async with self.database.sessions.begin() as db:
             # One barrier before any new Piping dispatch: a retained launch
             # without provider evidence fences every tools/call, independent of
@@ -284,6 +307,7 @@ class ConnectorEffect:
                     raise ToolFailed("This target was already reserved for a dispatch. It will never be resent.")
             value.phase = "dispatch_claimed"
             value.dispatch = ConnectorDispatch.model_validate({
+                "claim_targets": claim_targets,
                 "method": method, "path": path, "payload": payload, "params": params,
                 "before": self.before, "desired": self.desired, "claimed_at": now(),
             })

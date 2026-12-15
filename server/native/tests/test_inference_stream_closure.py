@@ -1,5 +1,6 @@
 """Graph output holds settle with the bytes the consumer actually received."""
 
+import asyncio
 import hashlib
 import io
 import json
@@ -77,12 +78,124 @@ def _capture(database, status):
         graph_output=("output", "fingerprint", 100), values={"request_key": "attempt", "status": status},
         span=trace.INVALID_SPAN,
         activity=SimpleNamespace(database=database, scope=SimpleNamespace(graph=None)),
-        admission=None, feed=lambda _chunk: None, end_attempt=lambda: None,
+        admission=None, streaming=True, feed=lambda _chunk: None, end_attempt=lambda: None,
         finish=AsyncMock(), persist=AsyncMock(), start_attempt=lambda _route: None,
     )
 
 
 class StreamClosureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_graph_stream_batches_fragments_without_changing_bytes_or_first_response(self):
+        class Tokens(_Stream):
+            async def __aiter__(self):
+                yield b"first"
+                for _ in range(1024):
+                    yield b"data: token fragment\n\n"
+
+        database = _Database()
+        capture = _capture(database, "completed")
+        expected = b"first" + b"data: token fragment\n\n" * 1024
+        capture.graph_output = ("output", "fingerprint", len(expected))
+        observed = []
+        capture.feed = observed.append
+        chunks = [chunk async for chunk in ObservedStream(Tokens(), capture)]
+        self.assertEqual(chunks[0], b"first")
+        self.assertLess(len(chunks), 100)
+        self.assertEqual(b"".join(chunks), expected)
+        self.assertEqual(b"".join(observed), expected)
+        self.assertEqual(database.authorize_scope.await_count, len(chunks) + 1)
+        receipt = database.graphs.settle_output.await_args.kwargs
+        self.assertEqual(receipt["actual_bytes"], len(expected))
+        self.assertEqual(receipt["result_digest"], hashlib.sha256(expected).hexdigest())
+
+    async def test_quiet_provider_flushes_pending_output_and_releases_read_on_close(self):
+        closed = asyncio.Event()
+
+        class Quiet(_Stream):
+            async def __aiter__(self):
+                yield b"abc"
+                yield b"def"
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+
+        database = _Database()
+        stream = ObservedStream(Quiet(), _capture(database, "pending"))
+        iterator = aiter(stream)
+        self.assertEqual(await anext(iterator), b"abc")
+        self.assertEqual(await asyncio.wait_for(anext(iterator), 1), b"def")
+        self.assertFalse(closed.is_set())
+        await stream.aclose()
+        self.assertTrue(closed.is_set())
+        self.assertEqual(database.graphs.settle_output.await_args.kwargs["actual_bytes"], 6)
+
+    async def test_read_finishing_during_authorization_does_not_double_count_processing(self):
+        release = asyncio.Event()
+        received = asyncio.Event()
+        clock = 0
+
+        class Delayed(_Stream):
+            async def __aiter__(self):
+                yield b"abc"
+                yield b"def"
+                await release.wait()
+                yield b"ghi"
+
+        def feed(chunk):
+            nonlocal clock
+            clock += 3
+            if chunk == b"ghi":
+                received.set()
+
+        async def authorize(_scope):
+            nonlocal clock
+            clock += 5
+            if clock == 16:
+                release.set()
+                await asyncio.wait_for(received.wait(), 1)
+
+        database = _Database()
+        database.authorize_scope.side_effect = authorize
+        capture = _capture(database, "completed")
+        capture.feed = feed
+        stream = ObservedStream(Delayed(), capture)
+        with patch("taskonaut.inference_usage.time.monotonic_ns", side_effect=lambda: clock):
+            self.assertEqual([chunk async for chunk in stream], [b"abc", b"def", b"ghi"])
+        self.assertEqual(stream._chunk_processing_ns, 3 * (3 + 5))
+        self.assertEqual(stream._upstream_wait_ns, 0)
+
+    async def test_received_usage_precedes_a_provider_failure(self):
+        class Broken(_Stream):
+            async def __aiter__(self):
+                yield b"first"
+                yield b'data: {"usage":{"total_tokens":10}}\n\n'
+                raise RuntimeError("interrupted")
+
+        capture = _capture(_Database(), "interrupted")
+        observed = []
+        capture.feed = observed.append
+        iterator = aiter(ObservedStream(Broken(), capture))
+        self.assertEqual(await anext(iterator), b"first")
+        receipt = await anext(iterator)
+        self.assertEqual(observed, [b"first", receipt])
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            await anext(iterator)
+        capture.finish.assert_awaited_once_with(exhausted=False)
+
+    async def test_revocation_prevents_delivery_of_buffered_graph_output(self):
+        database = _Database()
+        capture = _capture(database, "interrupted")
+        observed = []
+        capture.feed = observed.append
+        iterator = ObservedStream(_Stream(), capture).__aiter__()
+        self.assertEqual(await anext(iterator), b"abc")
+        database.authorize_scope.side_effect = PermissionError("revoked")
+        with self.assertRaisesRegex(PermissionError, "revoked"):
+            await anext(iterator)
+        capture.finish.assert_awaited_once_with(exhausted=False)
+        self.assertEqual(observed, [b"abc", b"def"])
+        self.assertEqual(database.graphs.settle_output.await_args.kwargs["actual_bytes"], 6)
+
     async def test_admitted_stream_records_disjoint_intervals_before_finishing(self):
         for boundary, upstream_ns in (("eof", 18), ("closed", 7), ("interrupted", 18)):
             with self.subTest(boundary=boundary):

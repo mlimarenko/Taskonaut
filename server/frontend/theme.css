@@ -91,7 +91,6 @@
   --ui-code-title: #adc1d6;
   --ui-code-number: #d7bc95;
   --ui-code-comment: #9b9b9f;
-  --ui-code-gutter: #8b8b92;
   --ui-chart-teal: #8fd9d2;
   --ui-chart-violet: #c4b8ee;
   --ui-font: "Medeo Sans", "Geist", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -139,7 +138,6 @@ html[data-theme="light"] {
   --ui-code-title: #315e8c;
   --ui-code-number: #895424;
   --ui-code-comment: #64646b;
-  --ui-code-gutter: #74747b;
   --ui-chart-teal: #25746e;
   --ui-chart-violet: #795aa5;
   --ui-headline-accent: #315bcb;
@@ -202,7 +200,7 @@ html:is([data-brand-accent="teal"], [data-brand-accent="plum"]) {
    component boundary and portalled surfaces. No Tailwind preflight reset. */
 [data-dialog-body]:not([hidden]), [data-popover-body]:not([hidden]) { display: contents; }
 [data-overlay-root] { display: contents; }
-[data-slot="dialog-overlay"] { z-index: 1000; background: var(--ui-overlay); }
+[data-slot="dialog-overlay"] { z-index: 1001; background: var(--ui-overlay); }
 [data-slot="dialog-content"] {
   z-index: 1001;
   background: var(--ui-glass-elevated); background-image: var(--ui-glass-sheen); -webkit-backdrop-filter: var(--ui-glass-blur); backdrop-filter: var(--ui-glass-blur); color: var(--ui-foreground);
@@ -213,7 +211,15 @@ html:is([data-brand-accent="teal"], [data-brand-accent="plum"]) {
 [data-slot="popover-content"] { background: var(--ui-glass-elevated); background-image: var(--ui-glass-sheen); -webkit-backdrop-filter: var(--ui-glass-blur); backdrop-filter: var(--ui-glass-blur); z-index: 1002; }
 @media (hover: none), (pointer: coarse), (max-width: 600px) {
   :root { --ui-utility-size: 44px; --ui-utility-glyph: 18px; }
+  [data-slot="input"], [data-slot="select-trigger"], label:has(> [data-slot="checkbox"]) {
+    min-block-size: var(--ui-utility-size);
+  }
+  [data-slot="input"], [data-slot="textarea"], [data-slot="select-trigger"] {
+    font-size: var(--ui-text-body) !important;
+  }
   [data-slot="button"][data-size^="icon"] {
+    inline-size: var(--ui-utility-size);
+    block-size: var(--ui-utility-size);
     min-inline-size: var(--ui-utility-size);
     min-block-size: var(--ui-utility-size);
     padding: 0;
@@ -245,6 +251,10 @@ html:is([data-brand-accent="teal"], [data-brand-accent="plum"]) {
   }
 }
 .ta-button:is(:disabled, [aria-disabled="true"]) { border-color: transparent; }
+[data-slot="card"][data-inset] > summary:is(:hover, :active),
+[data-slot="card"][data-inset] .ta-button[data-variant="ghost"]:enabled:is(:hover, :active, [aria-pressed="true"]) {
+  background-color: var(--ui-background);
+}
 .ta-button.utility-action {
   flex: none;
   inline-size: var(--ui-utility-size);
@@ -265,7 +275,9 @@ html:is([data-brand-accent="teal"], [data-brand-accent="plum"]) {
   outline: 2px solid var(--ui-focus-color, var(--ui-primary));
   outline-offset: 3px;
 }
-[data-slot="input"] { height: 36px; }
+.check-label { display: flex; align-items: center; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
+label:has(> [data-slot="checkbox"]:enabled) { cursor: pointer; }
+label:has(> [data-slot="checkbox"]:disabled) { cursor: not-allowed; }
 [data-slot="checkbox"] {
   margin: 0;
   background-position: center;
@@ -326,9 +338,11 @@ html[data-theme="light"] [data-slot="checkbox"]:indeterminate {
   padding: 0;
   border-radius: var(--ui-radius-field);
 }
-[data-slot="switch"]:enabled:hover { background: var(--ui-secondary); }
-[data-slot="switch"]:enabled:active { background: var(--ui-selection); }
-[data-slot="switch"]:disabled { cursor: not-allowed; opacity: 0.58; }
+[data-slot="switch"]:enabled:not([aria-disabled="true"]):hover { background: var(--ui-secondary); }
+[data-slot="switch"]:enabled:not([aria-disabled="true"]):active { background: var(--ui-selection); }
+[data-slot="switch"]:is(:disabled, [aria-disabled="true"]) { cursor: not-allowed; }
+[data-slot="switch"]:is(:disabled, [aria-disabled="true"]) [data-slot="switch-track"] { opacity: 0.58; }
+[data-slot="switch"][aria-busy="true"] { cursor: progress; }
 [data-slot="switch-track"] {
   display: flex;
   inline-size: 36px;
@@ -396,25 +410,29 @@ select:not([multiple]):dir(rtl) {
   font-size: var(--ui-text-control); line-height: 1.45; white-space: normal; overflow-wrap: anywhere;
 }
 [data-slot="select-item"][data-highlighted] { background: var(--ui-secondary); color: var(--ui-foreground); }
+[data-slot="select-item"]:focus-visible { outline: 2px solid var(--ui-focus-color, var(--ui-focus-border)); outline-offset: -2px; }
 [data-slot="select-item"][data-state="checked"] { font-weight: 500; }
 [data-slot="select-error"] { display: block; margin-block-start: 4px; color: var(--settings-danger, var(--ui-danger)); font-size: var(--ui-text-meta); }
 @media (max-width: 850px) {
   [data-slot="select-item"] { min-height: 44px; }
 }
 @media (pointer: coarse) {
-  :is([data-slot="select-trigger"], [data-slot="select-item"], [data-slot="dropdown-menu-radio-item"]) { min-height: 44px; }
+  :is([data-slot="select-item"], [data-slot="dropdown-menu-radio-item"]) { min-height: 44px; }
 }
 @media (forced-colors: active) {
   :root { --ui-focus-color: Highlight; }
   :is(.ta-button, summary):active { outline: 2px solid Highlight; outline-offset: -2px; }
   .ta-button[aria-pressed="true"] { text-decoration: underline; }
+  [role="tab"][aria-selected="true"] { text-decoration: underline 2px; text-underline-offset: 3px; }
+  .ta-tabs__trigger:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
   [data-slot="switch-track"] { outline: 1px solid ButtonText; }
   [data-slot="switch-thumb"] { background: ButtonText; }
   [data-slot="select-item"][data-highlighted] { outline: 2px solid Highlight; outline-offset: -2px; }
 }
 @media (forced-colors: active) and (pointer: coarse) and (hover: none) {
   /* Chromium paints an opaque tap highlight on pointer cursors in forced colors. */
-  button.ta-button:enabled, :root details > summary { cursor: auto; }
+  button.ta-button:enabled, :root details > summary,
+  [data-slot="select-trigger"]:enabled, [data-slot="select-item"]:not([data-disabled]) { cursor: auto; }
 }
 @media (prefers-reduced-motion: reduce) {
   [data-slot] { animation: none !important; transition: none !important; }

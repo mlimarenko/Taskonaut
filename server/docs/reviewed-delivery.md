@@ -101,6 +101,23 @@ delivery requires the split/product setup with its existing connection and
 identity authority. Native-only standalone without the connector service cannot
 dispatch this delivery.
 
+## MR-only processes
+
+The deterministic `gitlab_create_merge_request` step uses one confirmed
+`gitlab_create_commit` receipt for a new branch on the same GitLab grant. The
+receipt supplies `project_id` and `branch` (used as `source_branch`). This
+process requests a Draft MR by passing the step a title prefixed with
+`Draft:`. The connector does not automatically make all MRs drafts. The MR
+receipt records `source_sha`. Native `gitlab_merge_request_ci` checks the same
+open MR at that exact SHA and reports required and advisory checks separately.
+
+A confirmed `script_failure` in a required job can send work back for one
+repair. The repair adds a direct child of the failed head only if the same
+source branch still points to that head. CI then checks the same MR at the new
+SHA.
+
+This path does not merge the MR, deploy changes, or accept the task.
+
 ## Delivery process
 
 1. The executor creates bounded changes with `gitlab_create_commit` and opens a

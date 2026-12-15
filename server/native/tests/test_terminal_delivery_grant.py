@@ -69,6 +69,7 @@ class TerminalDeliveryGrantTests(unittest.IsolatedAsyncioTestCase):
             actor = await db.get(User, "actor")
             draft = await self.database.graphs.save(target, 0, actor, transaction=db)
             await self.database.graphs.publish(target.id, draft.version, actor, transaction=db)
+            await self.database.graphs.save(source, 0, actor, transaction=db)
         actor = await self.database.user("actor")
 
         async def make_pin(identity, definition, *, source_grants=()):

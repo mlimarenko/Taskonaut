@@ -51,8 +51,10 @@ from .glitchtip import GlitchTip, glitchtip_connection, pkce_challenge, pkce_ver
 from .ironrag import READS as IRONRAG_READS
 from .ironrag import TOOLS as IRONRAG_TOOLS
 from .ironrag import IronRAG
+from .knowledge_pages import BookStack, Confluence
 from .kubernetes_operations import TOOLS as KUBERNETES_TOOLS
 from .kubernetes_operations import Kubernetes
+from .monitoring import Grafana, Sentry, Zabbix
 from .personal_slack import PersonalSlack
 from .piping_mcp import TOOLS as PIPING_TOOLS
 from .piping_mcp import PipingMCP, piping_mcp_connection
@@ -60,6 +62,7 @@ from .planfix import READS as PLANFIX_READS
 from .planfix import TOOLS as PLANFIX_TOOLS
 from .planfix import Planfix, planfix_connection
 from .project_connections import project_connection, sonarqube_connection
+from .promql import Prometheus, VictoriaMetrics
 from .slack_origin import metadata as slack_metadata
 from .slack_origin import verify_organization_installation
 from .sonarqube import READS as SONARQUBE_READS
@@ -73,14 +76,22 @@ from .youtrack_tools import TOOLS as YOUTRACK_TOOLS
 from .youtrack_tools import YouTrack
 
 Provider = Literal["github", "linear", "notion", "slack", "gitlab", "youtrack", "ironrag", "glitchtip",
-                   "ssh", "kubernetes", "api", "piping", "sonarqube", "planfix"]
+                   "ssh", "kubernetes", "api", "piping", "sonarqube", "planfix",
+                   "sentry", "grafana", "victoriametrics", "prometheus", "zabbix", "bookstack", "confluence"]
 PROVIDERS = get_args(Provider)
 OAUTH_PROVIDERS = frozenset({"linear", "notion", "slack", "glitchtip"})
+READ_SERVICES = {
+    service.provider: service for service in (Sentry, Grafana, VictoriaMetrics, Prometheus, Zabbix, BookStack, Confluence)
+}
+SERVICE_TOOLS = {name: tool for service in READ_SERVICES.values() for name, tool in service.tools().items()}
 SCOPED_ADAPTERS = {"gitlab": GitLab, "youtrack": YouTrack, "ironrag": IronRAG,
                     "ssh": SSH, "kubernetes": Kubernetes, "api": API,
                     "piping": PipingMCP, "sonarqube": SonarQube, "glitchtip": GlitchTip,
-                    "planfix": Planfix}
-ACCOUNT_SCOPED_ADAPTERS = {"sonarqube": sonarqube_connection}
+                    "planfix": Planfix, **READ_SERVICES}
+ACCOUNT_SCOPED_ADAPTERS = {
+    "sonarqube": sonarqube_connection,
+    **{name: service.configuration for name, service in READ_SERVICES.items()},
+}
 INFRASTRUCTURE_PROVIDERS = ("ssh", "kubernetes", "api")
 
 
@@ -104,7 +115,7 @@ def connection_settings(provider: str, credentials: dict[str, object]) -> dict[s
             "project_ids": list(projects) if isinstance(projects, list) else None,
             "write": credentials.get("write") is True,
         }
-    if provider in {"gitlab", "piping", "sonarqube"}:
+    if provider in {"gitlab", "piping"} or provider in ACCOUNT_SCOPED_ADAPTERS:
         settings: dict[str, object] = {"base_url": credentials.get("base_url"), "account_scope": "full"}
         if provider == "piping":
             settings["verification_device_id"] = credentials.get("verification_device_id")
@@ -216,6 +227,7 @@ TOOLS = {
     **PIPING_TOOLS,
     **PLANFIX_TOOLS,
     **SONARQUBE_TOOLS,
+    **SERVICE_TOOLS,
     **SSH_TOOLS,
     **KUBERNETES_TOOLS,
     **API_TOOLS,
@@ -253,6 +265,7 @@ TOOLS = {name: build_descriptor(name, spec) for name, spec in TOOLS.items()}
 RETRY_SAFE_READS = frozenset({
     *GITLAB_READS, *YOUTRACK_READS,
     *IRONRAG_READS, *GLITCHTIP_READS, *SONARQUBE_READS, *PLANFIX_READS,
+    *SERVICE_TOOLS,
     *notion_tools.READS, *slack_tools.READS, 'linear_options',
     *GITHUB_CODING_READS,
     'github_rulesets', 'github_ruleset', 'github_repositories', 'github_repository',
@@ -428,7 +441,7 @@ class Connectors:
             if provider == "piping" and connected:
                 try:
                     piping_mcp_connection(credentials)
-                    identity = 'Piping MCP · token permissions'
+                    identity = 'Piping · token permissions'
                 except ConnectorError:
                     reconnect_required = True
                     identity = 'Reconnect to delegate the Piping token permissions'
@@ -486,7 +499,7 @@ class Connectors:
                 github = self.github.for_instance(instance_id)
                 details = {"repositories": github.repository_options(credentials),
                            "app_registered": bool(github.app_config())}
-            result.append({"id": instance_id, "provider": provider, "name": row["name"],
+            result.append({"id": instance_id, "provider": provider, "name": row["name"], "generation": row["generation"],
                            "connected": connected, "scope": "organization",
                            "oauth_configured": self.configured_oauth(provider),
                            "label": row["label"], "updated_at": row["updated_at"],
@@ -515,6 +528,8 @@ class Connectors:
 
     def _read_only_enforced(self, row):
         provider = row["provider"]
+        if provider in READ_SERVICES:
+            return True
         if provider == "planfix":
             if row["encrypted"] is None:
                 return True

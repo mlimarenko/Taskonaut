@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.0.9
+
+- The connection picker and README now show service logos for monitoring,
+  issue tracking and documentation tools.
+- Install the Docker Compose bundle with one curl command from the release's
+  root `install.sh`. Existing installation directories are never overwritten.
+
+### Runs and delivery
+
+- Run pre-push delivery checks in a queue of isolated containers before writing
+  to GitLab, with an administrator check monitor in Settings and separate GitLab
+  locks per branch and merge request.
+- Restrict process access, archive processes, execute an approved plan in the
+  same process revision, and track confirmed issue claims alongside independent
+  merge request decisions.
+
+### Processes, integrations, and MCP
+
+- Build branch conditions visually from structured checks in the process editor.
+- Added read-only connectors for Prometheus (PromQL), Sentry, Grafana, Zabbix,
+  BookStack, and Confluence with version checks, bounded reads, and bilingual
+  EN/RU setup guides.
+- Extended personal MCP access with explicit process, revision history,
+  automation, skill, and task management scopes, plus administrator-selectable
+  token lifetimes up to 365 days.
+
+### Interface and settings
+
+- Improved keyboard focus management, high-contrast styling, nested dialogs,
+  branding validation, and compact touch footer layout across desktop and mobile
+  screens.
+
 ## 0.0.8
 
 ### Runs and chat

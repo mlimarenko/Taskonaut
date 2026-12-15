@@ -10,7 +10,7 @@ dependencies = [
     "openai==3.45.0",
     "pydantic-ai-harness[code-mode,coder,github,linear,modal,notion,playwright,skills,slack,temporal]==0.59.0",
     "modal>=1.6.3,<2",
-    "fastapi>=0.115,<1",
+    "fastapi>=0.162,<1",
     "mcp>=2.3,<3",
     "uvicorn[standard]>=0.34,<1",
     "httpx>=0.28,<1",

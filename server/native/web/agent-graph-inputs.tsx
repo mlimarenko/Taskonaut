@@ -41,15 +41,12 @@ function description(entry: GraphEntry, connection: ConnectionView | undefined, 
  * source and the step it starts; firing stays with the automations system, so
  * the panel never schedules, polls or delivers anything itself.
  */
-export function GraphInputsPanel({ definition, onChange, disabled = false, connections = [], eventChoices = {}, eventsLoading = false, eventsUnavailable = false, retryEvents }: {
+export function GraphInputsPanel({ definition, onChange, disabled = false, connections = [], eventChoices = {} }: {
   definition: AgentGraphDefinitionOutput
   onChange: (definition: AgentGraphDefinitionOutput) => void
   disabled?: boolean
   connections?: readonly ConnectionView[]
   eventChoices?: GraphEventChoices
-  eventsLoading?: boolean
-  eventsUnavailable?: boolean
-  retryEvents?: () => void
 }) {
   const { t } = useI18n()
   const layoutId = useId()
@@ -145,8 +142,6 @@ export function GraphInputsPanel({ definition, onChange, disabled = false, conne
                   </SelectContent>
                 </Select>
                 {entry.connection_id && !connection && <p role="alert">{t("graphInputs.connectionMissing", { id: entry.connection_id })} <a className="ns-link" href="#settings/connections">{t("settings.connections")}</a></p>}
-                {eventsLoading && <p role="status" className="ns-muted">{t("graphInputs.eventsLoading")}</p>}
-                {!eventsLoading && eventsUnavailable && <p role="alert">{t("graphInputs.eventsUnavailable")}{retryEvents && <> <Button type="button" variant="outline" size="sm" onClick={retryEvents}>{t("graphInputs.retryEvents")}</Button></>}</p>}
               </div>
               {entry.event && (webhook || entry.event.provider === connection?.kind)
                 ? <EventFields event={entry.event} choices={[...(eventChoices[entry.event.provider] ?? [])].map(([value, label]) => [value, label])}

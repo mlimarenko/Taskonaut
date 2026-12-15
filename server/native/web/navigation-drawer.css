@@ -1,3 +1,2 @@
-.mobile-menu, .navigation-drawer-close { inline-size: var(--ui-utility-size); block-size: var(--ui-utility-size); }
 .navigation-drawer-close { position: fixed; top: 6px; inset-inline-end: 6px; z-index: 60; }
 .navigation-drawer:focus { outline: none; }

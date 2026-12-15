@@ -3598,7 +3598,7 @@ requires-dist = [
     { name = "boto3", specifier = ">=1.43,<2" },
     { name = "cryptography", specifier = ">=44" },
     { name = "dnspython", specifier = ">=2.9,<3" },
-    { name = "fastapi", specifier = ">=0.115,<1" },
+    { name = "fastapi", specifier = ">=0.162,<1" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "itsdangerous", specifier = ">=2.2,<3" },
     { name = "markdown-it-py", specifier = ">=4,<5" },

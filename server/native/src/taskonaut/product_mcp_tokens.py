@@ -6,11 +6,10 @@ import hmac
 import re
 import secrets
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated
-from uuid import uuid4
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 from sqlalchemy import delete, select
 
 from .api_views import ApiView
@@ -22,10 +21,29 @@ from .product_routes import Reader
 if TYPE_CHECKING:
     from .runtime import Runtime
 
+# Portal actions run as the actual user, so bind consent to the role at issue.
+# The two authenticated prefixes are disjoint from all existing hex ids.
+_MEMBER = "p"
+_ADMIN = "w"
+_TOKEN_ID = rf"[0-9a-f{_MEMBER}{_ADMIN}][0-9a-f]{{31}}"
+
+
+def has_portal_access(token_id: str) -> bool:
+    return token_id.startswith((_MEMBER, _ADMIN))
+
+
+def _role_matches(token_id: str, role: str) -> bool:
+    if not has_portal_access(token_id):
+        return True
+    return role == ("admin" if token_id.startswith(_ADMIN) else "member")
+
 
 class PersonalMcpTokenCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     name: str = Field(min_length=1, max_length=80, pattern=r"^[^\p{Cc}]+$")
+    portal_access: bool = Field(default=False, strict=True)
+    admin_access: bool = Field(default=False, strict=True)
+    lifetime_days: Literal[30, 365] = 30
 
 
 class PersonalMcpTokenInfo(ApiView):
@@ -33,6 +51,16 @@ class PersonalMcpTokenInfo(ApiView):
     name: str
     created_at: datetime
     expires_at: datetime
+
+    @computed_field
+    @property
+    def portal_access(self) -> bool:
+        return has_portal_access(self.id)
+
+    @computed_field
+    @property
+    def admin_access(self) -> bool:
+        return self.id.startswith(_ADMIN)
 
     @field_validator("created_at", "expires_at")
     @classmethod
@@ -81,23 +109,33 @@ def routes(runtime: Runtime, actor) -> APIRouter:
         body: PersonalMcpTokenCreate, request: Request, user: User = Depends(owner),
     ) -> PersonalMcpTokenIssued:
         principal: ProductPrincipal | None = getattr(request.state, "product_principal", None)
+        if body.admin_access and not body.portal_access:
+            raise HTTPException(422, "Administrator actions require portal access.")
         issued = datetime.now(UTC)
-        info = PersonalMcpTokenInfo(id=uuid4().hex, name=body.name, created_at=issued,
-                                    expires_at=issued + timedelta(days=30))
+        token_id = secrets.token_hex(16)
+        if body.portal_access:
+            token_id = (_ADMIN if body.admin_access else _MEMBER) + token_id[1:]
+        info = PersonalMcpTokenInfo(id=token_id, name=body.name, created_at=issued,
+                                    expires_at=issued + timedelta(days=body.lifetime_days))
         token = f"tnmcp_{info.id}.{secrets.token_urlsafe(32)}"
         async with runtime.database.sessions.begin() as db:
             if runtime.product_identity is not None and principal is not None:
-                await runtime.product_identity.authorize_admission(db, principal.grant)
+                principal = await runtime.product_identity.authorize_admission(db, principal.grant)
             current = await db.get(User, user.id, with_for_update=True)
             if current is None or not current.enabled or current.auth_version != user.auth_version:
                 raise HTTPException(401, "Your session expired.")
-            db.add(PersonalMcpToken(**info.model_dump(), user_id=user.id,
+            role = (principal or current).role
+            if body.lifetime_days == 365 and role != "admin":
+                raise HTTPException(403, "Only administrators can issue a 365-day token.")
+            if not _role_matches(token_id, role):
+                raise HTTPException(403, "Confirm portal access for your current role.")
+            db.add(PersonalMcpToken(**info.model_dump(exclude_computed_fields=True), user_id=user.id,
                                     digest=_digest(runtime, user, principal, token)))
         return PersonalMcpTokenIssued(credential=info, token=token)
 
     @router.delete("/{token_id}", operation_id="revokePersonalMcpToken", status_code=204)
     async def revoke(
-        token_id: Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")], user: User = Depends(owner),
+        token_id: Annotated[str, Path(pattern=rf"^{_TOKEN_ID}$")], user: User = Depends(owner),
     ) -> Response:
         async with runtime.database.sessions.begin() as db:
             removed = await db.scalar(delete(PersonalMcpToken).where(
@@ -114,7 +152,7 @@ async def authenticate(runtime: Runtime, request: Request) -> tuple[Reader, str]
     """Resolve the token's current owner, never a browser or delegated machine principal."""
     headers = request.headers.getlist("authorization")
     header = headers[0] if len(headers) == 1 else ""
-    match = re.fullmatch(r"(?i:Bearer) (tnmcp_([0-9a-f]{32})\.[A-Za-z0-9_-]{43})", header)
+    match = re.fullmatch(rf"(?i:Bearer) (tnmcp_({_TOKEN_ID})\.[A-Za-z0-9_-]{{43}})", header)
     refused = HTTPException(401, "An active personal MCP token is required.")
     if not match or ProductIdentityAdapter.delegation_header in request.headers or request.query_params:
         raise refused
@@ -140,7 +178,9 @@ async def authenticate(runtime: Runtime, request: Request) -> tuple[Reader, str]
             user = await identity.read_native_user(db, principal)
     else:
         user = await runtime.database.user(row.user_id)
-    if user is None or not hmac.compare_digest(row.digest, _digest(runtime, user, principal, match[1])):
+    if user is None or not _role_matches(row.id, user.role) or not hmac.compare_digest(
+        row.digest, _digest(runtime, user, principal, match[1]),
+    ):
         raise refused
     return Reader(user, principal), row.id
 

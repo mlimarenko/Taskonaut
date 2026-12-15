@@ -73,6 +73,19 @@ def default_graph(*, tools=(), connector_tools_default=True, connector_reads_onl
     )
 
 
+def draft_row(definition):
+    """A draft row as the service reads it: ownership lives beside the definition."""
+    serialized = definition.model_dump_json()
+    return SimpleNamespace(
+        definition=serialized,
+        graph_id="graph",
+        revision=1,
+        document=AgentGraphDraft.encode(serialized, {
+            "owner_id": "actor", "last_editor_id": "actor", "visibility": "shared",
+        }),
+    )
+
+
 class PolicyAndSearchTests(unittest.TestCase):
     def test_graph_picker_exposes_only_operations_permitted_by_each_account(self):
         from taskonaut.api_views import ConnectionView
@@ -415,8 +428,8 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
         database = await self.database()
         service = AgentGraphs(database)
         definition = default_graph(allow_entry_override=False)
-        row = SimpleNamespace(definition=definition.model_dump_json(), graph_id="graph", revision=1)
-        actor = SimpleNamespace(role="admin")
+        row = draft_row(definition)
+        actor = SimpleNamespace(role="admin", enabled=True)
         with (
             patch.object(service, "retained", AsyncMock(return_value=row)),
             patch.object(service, "executable_pinned_revision", AsyncMock(return_value=None)),
@@ -434,8 +447,8 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
         database = await self.database()
         service = AgentGraphs(database)
         definition = default_graph(allow_entry_override=True)
-        row = SimpleNamespace(definition=definition.model_dump_json(), graph_id="graph", revision=1)
-        actor = SimpleNamespace(role="admin")
+        row = draft_row(definition)
+        actor = SimpleNamespace(role="admin", enabled=True)
         with (
             patch.object(service, "retained", AsyncMock(return_value=row)),
             patch.object(service, "executable_pinned_revision", AsyncMock(return_value=None)),
@@ -472,7 +485,7 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
         service = AgentGraphs(database)
         definition = default_graph(allow_entry_override=True)
         stored = ModelSelection(model="test")
-        row = SimpleNamespace(definition=definition.model_dump_json())
+        row = draft_row(definition)
         with (
             patch.object(service, "executable", AsyncMock(return_value=row)),
             patch.object(service, "stored_entry", AsyncMock(return_value=(
@@ -480,7 +493,8 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
             ))),
         ):
             _, resolved, _target = await service.resolve(
-                AsyncMock(get=AsyncMock(return_value=row)), SimpleNamespace(role="admin"), "session", None, None,
+                AsyncMock(get=AsyncMock(return_value=row)), SimpleNamespace(role="admin", enabled=True),
+                "session", None, None,
             )
         entry = resolved.node("worker")
         assert isinstance(entry, AgentNode)
@@ -490,7 +504,7 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
         database = await self.database()
         service = AgentGraphs(database)
         definition = default_graph(allow_entry_override=True)
-        row = SimpleNamespace(definition=definition.model_dump_json())
+        row = draft_row(definition)
         with (
             patch.object(service, "executable", AsyncMock(return_value=row)),
             patch.object(service, "stored_entry", AsyncMock(return_value=(
@@ -499,8 +513,8 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertRaises(HTTPException),
         ):
             await service.resolve(
-                AsyncMock(get=AsyncMock(return_value=row)), SimpleNamespace(role="admin"), "session", None,
-                ModelSelection(model="not-a-route"),
+                AsyncMock(get=AsyncMock(return_value=row)), SimpleNamespace(role="admin", enabled=True),
+                "session", None, ModelSelection(model="not-a-route"),
             )
 
 

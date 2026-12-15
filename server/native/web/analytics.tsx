@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { ArrowDown, ArrowUp, ArrowUpDown, Download, RefreshCw, Search } from "lucide-react"
-import { ActionGroup, Button, Input, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui"
+import { ArrowDown, ArrowUp, ArrowUpDown, Download } from "lucide-react"
+import { ProductListEmpty, ProductListSearch, RefreshButton, useListSearch, type ListSearch } from "./product-list"
+import { ActionGroup, Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRegion, TableRow, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ApiError } from "./api"
 import { getBillingReport, getSettingsPerformance, getSettingsUsage, getSpendReport } from "./generated/api"
@@ -388,30 +389,32 @@ const userColumns = (): { key?: UserSortKey; label: string; note?: string }[] =>
   { key: "cost_per_merge", label: t("usage.costPerPr") },
 ]
 
-export function UsersReport({ data, search, onSearch, sort, onSort }: {
-  data: AnalyticsReport; search: string; onSearch: (value: string) => void; sort: UserSort; onSort: (value: UserSort) => void
+export function UsersReport({ data, search, sort, onSort }: {
+  data: AnalyticsReport; search: ListSearch; sort: UserSort; onSort: (value: UserSort) => void
 }) {
   const { t, locale } = useI18n()
   const allRows = useMemo(() => combinedUserRows(data.by_user ?? [], data.users), [data.by_user, data.users, locale])
   const prAvailable = data.capabilities?.pr_analytics === true
+  const query = search.value.trim().toLocaleLowerCase()
   const rows = useMemo(() => sortUserRows(allRows.filter(row =>
-    row.search.includes(search.trim().toLocaleLowerCase())), sort, prAvailable), [allRows, search, sort, prAvailable])
+    row.search.includes(query)), sort, prAvailable), [allRows, query, sort, prAvailable])
   function changeSort(key: UserSortKey) {
     onSort({ key, direction: sort.key === key ? sort.direction === "asc" ? "desc" : "asc" : key === "user" ? "asc" : "desc" })
   }
   return <>
     <section className="analytics-section analytics-users">
       <div className="analytics-section-heading"><h2>{t("usage.users")}</h2>
-        <div className="analytics-user-search"><Search size={16} /><Input type="search" aria-label={t("usage.searchUsers")} placeholder={t("usage.searchUsersPlaceholder")} value={search} onChange={event => onSearch(event.target.value)} />
-          {search && <Button variant="ghost" size="sm" onClick={() => onSearch("")}>{t("usage.clear")}</Button>}
-        </div>
+        <ProductListSearch label={t("usage.searchUsers")} placeholder={t("usage.searchUsersPlaceholder")} search={search} />
       </div>
       {!data.by_user ? <p className="analytics-status">{t("usage.usersUnavailable")}</p>
-        : !rows.length ? <p className="analytics-status" role="status">{t(search ? "usage.noMatchingUsers" : "usage.noUserActivity")}</p>
+        : !rows.length ? <p className="analytics-status" role="status">{t(query ? "usage.noMatchingUsers" : "usage.noUserActivity")}</p>
           : <TableRegion className="analytics-table-frame analytics-users-table" aria-label={t("usage.byUser")}>
             <Table><TableHeader><TableRow>{userColumns().map(column => <TableHead key={column.key ?? "pr-statuses"} scope="col"
               aria-sort={column.key ? sort.key === column.key ? sort.direction === "asc" ? "ascending" : "descending" : "none" : undefined}>
               {column.key ? <Button variant="ghost" size="sm" className="analytics-user-sort" aria-label={t("usage.sortBy", { name: column.label })}
+                onFocus={event => {
+                  if (event.currentTarget.matches(":focus-visible")) event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })
+                }}
                 onClick={() => changeSort(column.key!)}>
                 <span>{column.label}</span>{sort.key !== column.key ? <ArrowUpDown size={12} /> : sort.direction === "asc" ? <ArrowUp size={12} /> : <ArrowDown size={12} />}
               </Button> : column.label}{column.note && <small>{column.note}</small>}
@@ -471,7 +474,12 @@ function UsageHistory({ data, exportUrl }: { data: AnalyticsReport; exportUrl: (
 
 function TurnTable({ data, performance, onOffset, loading }: { data: AnalyticsReport; performance: boolean; onOffset: (offset: number) => void; loading: boolean }) {
   const { t } = useI18n()
+  const hidden = Boolean(data.coverage?.private_activity_details_omitted)
+  if (!data.rows.length && !data.offset) {
+    return <p className="analytics-status" role="status">{t(hidden ? "usage.privateActivity" : "usage.noTurnsMatch")}</p>
+  }
   return <>
+    {hidden && <p className="analytics-status">{t("usage.privateActivity")}</p>}
     <ReportTable label={t(performance ? "usage.turnPerformance" : "usage.turnUsage")} columns={[t("usage.turn"), t("usage.user"), t("usage.modelStatus"), ...(performance ? [t("usage.startup"), t("usage.startupBreakdown"), t("usage.computerReady"), t("usage.duration")] : [t("usage.requests"), t("usage.tokens"), t("usage.reportedCost")])]}>
       {data.rows.map(row => <TableRow key={row.id}>
         <TableCell><details><summary>{row.id.slice(0, 8)}</summary><code>{row.id}</code><small>{t("usage.toolCalls", { value: spendCount(row.tool_calls) })}</small><small>{t("usage.cacheTokens", { read: spendCount(row.cache_read_tokens), write: spendCount(row.cache_write_tokens) })}</small>{row.usage_role === "steering_input" && <small>{t("usage.steeringCost")}</small>}{Boolean(row.cost_models?.length) && <small>{t("usage.inferenceModels", { models: row.cost_models!.join(", ") })}</small>}</details><small>{localDate(row.created_at)}</small></TableCell>
@@ -484,7 +492,6 @@ function TurnTable({ data, performance, onOffset, loading }: { data: AnalyticsRe
         </> : <><TableCell>{spendCount(row.requests)}</TableCell><TableCell>{spendCount(row.total_tokens)}</TableCell><TableCell>{dollars(row.cost_usd)}<small>{stateLabel(row.pricing_status)}</small></TableCell></>}
       </TableRow>)}
     </ReportTable>
-    {!data.rows.length && <p className="analytics-status">{t(data.coverage?.private_activity_details_omitted ? "usage.privateActivity" : "usage.noTurnsMatch")}</p>}
     <ReportPager label="usage.turnPage" offset={data.offset} limit={data.limit}
       total={data.total} shown={data.rows.length} onOffset={onOffset} loading={loading} />
   </>
@@ -551,7 +558,9 @@ export function AnalyticsPage({ kind, productMode, role, headingRef }: { kind: R
   const [filters, setFilters] = useState<Filters>(() => initialState.filters)
   const [view, setView] = useState<ReportView>(() => initialState.view)
   const activeView: ReportView = availableViewIds.includes(view) ? view : "overall"
-  const [offset, setOffset] = useState(0), [revision, setRevision] = useState(0), [search, setSearch] = useState("")
+  const [offset, setOffset] = useState(0), [revision, setRevision] = useState(0)
+  const search = useListSearch()
+  const { setValue: setSearch } = search
   const [chargeOffset, setChargeOffset] = useState(0)
   const [csvError, setCsvError] = useState<unknown>(null)
   const pageOffset = activeView === "charges" ? chargeOffset : offset
@@ -607,7 +616,7 @@ export function AnalyticsPage({ kind, productMode, role, headingRef }: { kind: R
     setFilters(allFilters); setOffset(0); setChargeOffset(0); setSearch(""); setCsvError(null)
     if (nextView !== urlStateRef.current.view) setView(nextView)
     syncHash({ view: nextView, range: urlStateRef.current.range, filters: allFilters }, true)
-  }, [syncHash, availableViewIds])
+  }, [syncHash, availableViewIds, setSearch])
   const resetFilters = useCallback(() => {
     setFilters(allFilters)
     setOffset(0)
@@ -684,10 +693,12 @@ export function AnalyticsPage({ kind, productMode, role, headingRef }: { kind: R
     : activeView === "users" ? "users" : "daily"
   const exportLabel = t(analyticsExportLabelKey(exportKind))
   const csvAvailable = Boolean(acceptedActivity) && !resource.loading && !resource.error
+    && (exportKind !== "turns" || Boolean(acceptedActivity?.total))
     && (exportKind !== "requests" || Boolean(acceptedBilling?.request_total))
   const exportUrl = (format: string) => `/api${endpoint}?${params}&format=csv&export=${encodeURIComponent(format)}`
+  const retry = Boolean(resource.error)
   const report = <>
-      {resource.error ? <div className="ns-empty" role="alert"><h2>{t("usage.loadFailed")}</h2><p>{localizedError(resource.error)}</p><Button variant="outline" onClick={refresh}>{t("usage.retry")}</Button></div>
+      {resource.error ? <ProductListEmpty kind="unavailable" title={t("usage.loadFailed")} description={localizedError(resource.error)} />
         : !acceptedActivity && !acceptedBilling ? <p className="analytics-status" role="status">{t("usage.loading")}</p> : <>
           {admin && acceptedBilling?.standing_budget && <StandingBudget budget={acceptedBilling.standing_budget} />}
           {kind === "performance" ? <>
@@ -695,11 +706,15 @@ export function AnalyticsPage({ kind, productMode, role, headingRef }: { kind: R
             {!emptyReport && <ProcessExplorer range={range} filters={filters} revision={revision} />}
           </> : activeView === "overall"
             ? admin ? <OverallReport data={acceptedActivity!} /> : <PersonalOverview billing={acceptedBilling!} csv={personalCsv} />
-            : activeView === "users" ? <UsersReport data={acceptedActivity!} search={search} onSearch={setSearch} sort={userSort} onSort={setUserSort} />
+            : activeView === "users" ? <UsersReport data={acceptedActivity!} search={search} sort={userSort} onSort={setUserSort} />
             : activeView === "history" ? <UsageHistory data={acceptedActivity!} exportUrl={exportUrl} />
             : <ChargesReport billing={acceptedBilling!} admin={admin} onOffset={setChargeOffset} loading={resource.loading} />}
           {kind === "performance" ? !emptyReport && <section className="analytics-section"><h2>{t("usage.turns")}</h2><TurnTable data={acceptedActivity!} performance onOffset={setOffset} loading={resource.loading} /></section>
-            : activeView === "history" && acceptedActivity && <details className="analytics-breakdown"><summary>{t(acceptedActivity.capabilities?.unified_billing ? "usage.turnDetails" : "usage.turns")}</summary><Button asChild variant="ghost" size="sm"><a href={exportUrl("turns")} download><Download size={14} />{t("usage.exportTurnsCsv")}</a></Button><TurnTable data={acceptedActivity} performance={false} onOffset={setOffset} loading={resource.loading} /></details>}
+            : activeView === "history" && acceptedActivity && <details className="analytics-breakdown">
+              <summary>{t(acceptedActivity.capabilities?.unified_billing ? "usage.turnDetails" : "usage.turns")}</summary>
+              {acceptedActivity.total > 0 && exportKind !== "turns" && <Button asChild variant="ghost" size="sm"><a href={exportUrl("turns")} download><Download size={14} />{t("usage.exportTurnsCsv")}</a></Button>}
+              <TurnTable data={acceptedActivity} performance={false} onOffset={setOffset} loading={resource.loading} />
+            </details>}
           {(kind !== "usage" || activeView !== "users") && <details className="analytics-methodology"><summary>{t("usage.aboutData")}</summary>
             <p>{t("usage.missingMethod")}</p>
             {kind === "usage" ? <><p>{t("usage.spendMethod")}</p>
@@ -715,12 +730,13 @@ export function AnalyticsPage({ kind, productMode, role, headingRef }: { kind: R
       <h1 ref={headingRef} tabIndex={-1}>{t(kind === "performance" ? "usage.performance" : bill && !admin ? "usage.personalSpend" : "usage.spendUsage")}</h1>
       <ActionGroup className="analytics-actions" align="end">
         <AnalyticsDatePicker value={range} onChange={updateRange} />
-        <Button className="analytics-refresh" variant="ghost" disabled={resource.loading} onClick={refresh} aria-label={t("usage.refresh")} title={t("usage.refresh")}><RefreshCw size={16} /><span>{t("usage.refresh")}</span></Button>
-        {bill && !admin
+        <RefreshButton className={retry ? undefined : "analytics-refresh"} loading={resource.loading} retry={retry}
+          onClick={refresh} aria-label={t("usage.refresh")} title={retry ? undefined : t("usage.refresh")}>{t("usage.refresh")}</RefreshButton>
+        {!retry && (bill && !admin
           ? <PersonalCsvButton kind={exportKind} csv={personalCsv} />
           : csvAvailable
             ? <Button asChild><a href={exportUrl(exportKind)} download><Download size={16} />{exportLabel}</a></Button>
-            : <Button disabled><Download size={16} />{exportLabel}</Button>}
+            : <Button disabled><Download size={16} />{exportLabel}</Button>)}
       </ActionGroup>
     </header>
     <div className="analytics-filters" ref={filtersRef}>

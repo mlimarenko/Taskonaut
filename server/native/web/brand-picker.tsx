@@ -135,7 +135,7 @@ function AssetUploadSlot({
       ref={inputRef}
       type="file"
       accept={ACCEPTED_IMAGE_TYPES}
-      className="visually-hidden"
+      hidden
       aria-labelledby={inputId}
       disabled={disabled}
       onChange={event => {
@@ -146,6 +146,7 @@ function AssetUploadSlot({
     />
     <div className="wl-asset-actions">
       <Button type="button" variant="outline" size="sm" disabled={disabled}
+        aria-label={`${t("shell.brandChooseFile")}: ${label}`}
         onClick={() => inputRef.current?.click()}>
         <Upload size={14} aria-hidden="true" />
         <span>{t("shell.brandChooseFile")}</span>
@@ -188,6 +189,8 @@ export function AppearancePage({ canEdit = true }: { canEdit?: boolean }) {
   const syncedRevisionRef = useRef<string>("")
 
   const hexInputId = useId()
+  const hexErrorId = useId()
+  const invalidHex = normalizeHexAccent(hexInput) === null
   const colorPickerId = useId()
 
   useEffect(() => {
@@ -279,7 +282,7 @@ export function AppearancePage({ canEdit = true }: { canEdit?: boolean }) {
 
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
-    if (!canEdit || busy) return
+    if (!canEdit || busy || invalidHex) return
     if (!valid) {
       setError(t("shell.brandInvalid"))
       return
@@ -387,9 +390,9 @@ export function AppearancePage({ canEdit = true }: { canEdit?: boolean }) {
     <Card asChild><section className="wl-card" aria-labelledby="wl-accent-heading">
       <div className="wl-card-head">
         <h2 id="wl-accent-heading" className="wl-card-title">{t("shell.brandAccent")}</h2>
-        <span className="wl-contrast-badge" title={t("shell.brandContrastHint")}>
-          WCAG AA · {palette.light.contrastOnSurface}:1 / {palette.dark.contrastOnSurface}:1
-        </span>
+        <p className="wl-hint">{t("shell.brandContrastHint", {
+          light: palette.light.contrastOnSurface, dark: palette.dark.contrastOnSurface,
+        })}</p>
       </div>
 
       <div className="wl-presets-grid" role="group" aria-label={t("shell.brandAccent")}>
@@ -432,11 +435,11 @@ export function AppearancePage({ canEdit = true }: { canEdit?: boolean }) {
           type="text"
           className="wl-hex-input"
           value={hexInput}
-          maxLength={7}
           spellCheck={false}
           autoComplete="off"
           disabled={controlsDisabled}
-          aria-invalid={hexInput.trim().length > 0 && normalizeHexAccent(hexInput) === null}
+          aria-invalid={invalidHex}
+          aria-describedby={invalidHex ? hexErrorId : undefined}
           placeholder="#315bcb"
           onChange={event => changeCustomHex(event.target.value)}
         />
@@ -451,6 +454,8 @@ export function AppearancePage({ canEdit = true }: { canEdit?: boolean }) {
         </Button>}
       </div>
 
+      {invalidHex && <p id={hexErrorId} className="wl-error" role="status">{t("shell.brandHexError")}</p>}
+
       <div className="wl-dual-preview">
         <DualThemePreviewCard mode="light" preview={preview} />
         <DualThemePreviewCard mode="dark" preview={preview} />
@@ -459,7 +464,7 @@ export function AppearancePage({ canEdit = true }: { canEdit?: boolean }) {
 
     <div className="wl-footer">
       {canEdit && <div className="wl-footer-actions">
-        <Button type="submit" disabled={!valid || !isDirty || busy}>
+        <Button type="submit" disabled={!valid || invalidHex || !isDirty || busy}>
           {busy ? t("settings.saving") : t("shell.brandApply")}
         </Button>
         <Button type="button" variant="outline" disabled={(!customized && !isDirty) || busy} onClick={() => { void reset() }}>

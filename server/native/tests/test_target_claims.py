@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
-from sqlalchemy import text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic_ai.exceptions import ToolFailed
@@ -60,7 +60,11 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.database.engine.dispose()
 
-    async def scope(self, session_id: str, turn_id: str, *, contract: bool = True) -> RunScope:
+    async def scope(
+        self, session_id: str, turn_id: str, *, contract: bool = True,
+        effects: tuple[str, ...] = ("read", "write"), targets: tuple[str, ...] | None = None,
+        database: Database | None = None,
+    ) -> RunScope:
         scope = RunScope(
             session_id, turn_id, "actor", self.settings.default_model,
             [Grant(id="grant", kind="gitlab", revision=1, credential="sealed")],
@@ -69,8 +73,8 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
         snapshot = None
         if contract:
             terms = EngineeringGoalTerms(
-                version=1, allowed_targets=(f"workspace:{session_id}", "grant:grant"),
-                allowed_effects=("read", "write"),
+                version=1, allowed_targets=targets or (f"workspace:{session_id}", "grant:grant"),
+                allowed_effects=effects,
                 deadline=datetime.now(UTC) + timedelta(minutes=10), acceptance_phase="source",
             )
             snapshot = GoalContractSnapshot(
@@ -78,7 +82,8 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
             )
             scope.goal_generation = 1
             scope.goal_contract = snapshot
-        async with self.database.sessions.begin() as db:
+        store = database or self.database
+        async with store.sessions.begin() as db:
             db.add(Session(id=session_id, owner_id="actor", model=self.settings.default_model,
                            visibility="private", surface="web", status="running"))
             await db.flush()
@@ -101,9 +106,13 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
             session.active_turn = turn_id
         return scope
 
-    async def claim_row(self, target: str) -> TargetClaim | None:
-        async with self.database.sessions() as db:
+    async def claim_row(self, target: str, *, database: Database | None = None) -> TargetClaim | None:
+        async with (database or self.database).sessions() as db:
             return await db.get(TargetClaim, target)
+
+    async def claim_rows(self, *, database: Database | None = None) -> list[TargetClaim]:
+        async with (database or self.database).sessions() as db:
+            return list(await db.scalars(select(TargetClaim)))
 
     async def test_two_competing_tasks_have_one_writer(self):
         first = await self.scope("first", "turn-first")
@@ -127,20 +136,229 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
         assert claim is not None
         self.assertEqual((claim.epoch, claim.state, claim.session_id), (1, "claimed", "first"))
 
-    async def test_uncontracted_publish_uses_the_same_grant_fence(self):
-        first = await self.scope("first", "turn-first", contract=False)
-        second = await self.scope("second", "turn-second", contract=False)
-        args = {"project_id": "1", "merge_request_iid": 2}
+    async def test_distinct_gitlab_projects_and_branches_share_one_grant(self):
+        scopes = [
+            await self.scope("first", "turn-first"),
+            await self.scope("second", "turn-second"),
+            await self.scope("third", "turn-third"),
+        ]
+        requests = [
+            {"project_id": "1", "branch": "taskonaut/one", "start_sha": "a" * 40, "actions": []},
+            {"project_id": "1", "branch": "taskonaut/two", "start_sha": "a" * 40, "actions": []},
+            {"project_id": "2", "branch": "taskonaut/one", "start_sha": "a" * 40, "actions": []},
+        ]
+        for scope, args in zip(scopes, requests):
+            await self.database.authorize_goal_tool(scope, "gitlab_create_commit", args, grant_id="grant")
+        rows = await self.claim_rows()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(len({row.target for row in rows}), 3)
+        self.assertEqual({row.session_id for row in rows}, {"first", "second", "third"})
+        self.assertTrue(all(row.target.startswith("grant:grant:gitlab-branch:") for row in rows))
+
+    async def test_one_gitlab_branch_or_merge_request_conflicts(self):
+        effects = ("read", "write", "publish")
+        first = await self.scope("first", "turn-first", effects=effects)
+        second = await self.scope("second", "turn-second", effects=effects)
+        commit = {"project_id": "1", "branch": "taskonaut/one", "start_sha": "a" * 40, "actions": []}
+        await self.database.authorize_goal_tool(first, "gitlab_create_commit", commit, grant_id="grant")
+        with self.assertRaises(PermissionError):
+            await self.database.authorize_goal_tool(
+                second, "gitlab_create_commit", commit, grant_id="grant",
+            )
         await self.database.authorize_goal_tool(
-            first, "gitlab_merge_merge_request", args, grant_id="grant",
+            second, "gitlab_create_commit", {**commit, "branch": "taskonaut/two"}, grant_id="grant",
+        )
+        merge_request = {"project_id": "1", "iid": 2}
+        await self.database.authorize_goal_tool(
+            first, "gitlab_merge_merge_request", merge_request, grant_id="grant",
         )
         with self.assertRaises(PermissionError):
             await self.database.authorize_goal_tool(
-                second, "gitlab_merge_merge_request", args, grant_id="grant",
+                second, "gitlab_merge_merge_request", merge_request, grant_id="grant",
             )
-        claim = await self.claim_row("grant:grant")
-        assert claim is not None
-        self.assertEqual((claim.effect, claim.session_id), ("publish", "first"))
+        await self.database.authorize_goal_tool(
+            second, "gitlab_merge_merge_request", {**merge_request, "iid": 3}, grant_id="grant",
+        )
+        create = {"project_id": "1", "source_branch": "taskonaut/one", "target_branch": "main", "title": "T"}
+        await self.database.authorize_goal_tool(
+            first, "gitlab_create_merge_request", create, grant_id="grant",
+        )
+        with self.assertRaises(PermissionError):
+            await self.database.authorize_goal_tool(
+                second, "gitlab_create_merge_request", create, grant_id="grant",
+            )
+
+    async def test_commit_and_merge_request_from_one_branch_share_a_target(self):
+        effects = ("read", "write", "publish")
+        first = await self.scope("first", "turn-first", effects=effects)
+        second = await self.scope("second", "turn-second", effects=effects)
+        commit = {"project_id": "1", "branch": "taskonaut/one", "start_sha": "a" * 40, "actions": []}
+        create = {
+            "project_id": "1", "source_branch": "taskonaut/one", "target_branch": "main", "title": "T",
+        }
+        await self.database.authorize_goal_tool(first, "gitlab_create_commit", commit, grant_id="grant")
+        with self.assertRaises(PermissionError):
+            await self.database.authorize_goal_tool(
+                second, "gitlab_create_merge_request", create, grant_id="grant",
+            )
+        rows = await self.claim_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0].target.startswith("grant:grant:gitlab-branch:"))
+
+    async def test_foreign_pending_effect_blocks_the_merge_request_update(self):
+        effects = ("read", "write", "publish")
+        first = await self.scope("first", "turn-first", effects=effects)
+        second = await self.scope("second", "turn-second", effects=effects)
+        update = {"project_id": "1", "iid": 2, "before_image": "a" * 64, "title": "T"}
+        await self.database.authorize_goal_tool(
+            first, "gitlab_update_merge_request", update, grant_id="grant",
+        )
+        async with self.database.sessions.begin() as db:
+            turn = await db.get(Turn, "turn-first")
+            assert turn is not None
+            turn.status = "completed"
+            db.add(Effect(
+                id="pending-update", session_id="first", turn_id="turn-first", actor_id="actor",
+                tool_name="gitlab_update_merge_request", arguments=self.security.seal("{}"),
+                fingerprint="f" * 64, state="pending",
+            ))
+        with self.assertRaisesRegex(PermissionError, "unresolved effect"):
+            await self.database.authorize_goal_tool(
+                second, "gitlab_update_merge_request", update, grant_id="grant",
+            )
+        await self.database.authorize_goal_tool(
+            second, "gitlab_update_merge_request", {**update, "iid": 3}, grant_id="grant",
+        )
+
+    async def test_first_commits_from_one_base_are_isolated_and_repeats_conflict(self):
+        first = await self.scope("first", "turn-first")
+        second = await self.scope("second", "turn-second")
+        third = await self.scope("third", "turn-third")
+        base = {
+            "project_id": "1", "start_sha": "a" * 40, "commit_message": "feat: one",
+            "actions": [{"action": "create", "file_path": "one.py", "content": "one"}],
+        }
+        other = {
+            "project_id": "1", "start_sha": "a" * 40, "commit_message": "feat: two",
+            "actions": [{"action": "create", "file_path": "two.py", "content": "two"}],
+        }
+        await self.database.authorize_goal_tool(first, "gitlab_create_commit", base, grant_id="grant")
+        await self.database.authorize_goal_tool(second, "gitlab_create_commit", other, grant_id="grant")
+        with self.assertRaises(PermissionError):
+            await self.database.authorize_goal_tool(
+                third, "gitlab_create_commit", base, grant_id="grant",
+            )
+        rows = await self.claim_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(row.target.startswith("grant:grant:gitlab-commit-base:") for row in rows))
+
+    async def test_gitlab_claim_still_requires_the_allowed_grant(self):
+        scope = await self.scope(
+            "first", "turn-first", targets=("workspace:first", "grant:other"),
+        )
+        with self.assertRaises(PermissionError):
+            await self.database.authorize_goal_tool(
+                scope, "gitlab_create_commit",
+                {"project_id": "1", "branch": "taskonaut/one", "start_sha": "a" * 40, "actions": []},
+                grant_id="grant",
+            )
+        self.assertEqual(await self.claim_rows(), [])
+
+    def test_out_of_scope_gitlab_writes_keep_the_grant_fence(self):
+        from taskonaut.target_claims import connector_claim_target
+
+        for name, provider, args in (
+            ("gitlab_create_release", "gitlab", {"project_id": "1", "tag_name": "v1"}),
+            ("gitlab_play_review_job", "gitlab", {"project_id": "1", "job_id": 2}),
+            ("gitlab_api_write", "gitlab", {"path": "/projects/1/repository/commits"}),
+            ("youtrack_issue_update", "youtrack", {"issue_id": "TSK-1"}),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    connector_claim_target(name, args, grant_id="grant", provider=provider),
+                    "grant:grant",
+                )
+
+    def test_claim_target_uses_real_project_branch_and_iid_fields(self):
+        from taskonaut.target_claims import connector_claim_target
+
+        commit = connector_claim_target(
+            "gitlab_create_commit", {"project_id": "1", "branch": "taskonaut/one"},
+            grant_id="grant", provider="gitlab",
+        )
+        create = connector_claim_target(
+            "gitlab_create_merge_request",
+            {"project_id": "1", "source_branch": "taskonaut/one", "target_branch": "main"},
+            grant_id="grant", provider="gitlab",
+        )
+        self.assertEqual(commit, create)
+        self.assertNotEqual(
+            connector_claim_target(
+                "gitlab_update_merge_request", {"project_id": "1", "iid": 2},
+                grant_id="grant", provider="gitlab",
+            ),
+            connector_claim_target(
+                "gitlab_update_merge_request", {"project_id": "1", "iid": 3},
+                grant_id="grant", provider="gitlab",
+            ),
+        )
+        # A namespace path can alias the numeric project, so it keeps the
+        # grant-wide fence instead of opening a second key for one project.
+        self.assertEqual(
+            connector_claim_target(
+                "gitlab_update_merge_request", {"project_id": "group/project", "iid": 2},
+                grant_id="grant", provider="gitlab",
+            ),
+            "grant:grant",
+        )
+
+    async def test_gitlab_branch_claim_fence_matches_the_admitted_target(self):
+        from taskonaut.goals import Goals
+        from taskonaut.target_claims import inputs_digest
+
+        scope = await self.scope("first", "turn-first")
+        args = {"project_id": "1", "branch": "taskonaut/one", "start_sha": "a" * 40, "actions": []}
+        await self.database.authorize_goal_tool(scope, "gitlab_create_commit", args, grant_id="grant")
+        admission = Goals.uncontracted_admission(scope, "gitlab_create_commit", args, grant_id="grant")
+        assert admission is not None
+        self.assertEqual(admission.target, "grant:grant")
+        assert admission.claim_target is not None
+        self.assertTrue(admission.claim_target.startswith("grant:grant:gitlab-branch:"))
+        fingerprint = hashlib.sha256(
+            f"gitlab_create_commit:{json.dumps(args, sort_keys=True, default=str)}".encode()
+        ).hexdigest()
+        evidence = ConnectorEvidence(
+            binding=ConnectorBinding(
+                scope=scope, operation="gitlab_create_commit", grant_id="grant",
+                run_id="run", call_id="call", input_id="turn-first",
+            ),
+            requester_auth_version=1, requester_role="admin",
+        )
+        async with self.database.sessions.begin() as db:
+            db.add(Effect(
+                id="branch-effect", session_id=scope.session_id, turn_id=scope.turn_id,
+                actor_id=scope.actor_id, tool_name="gitlab_create_commit",
+                arguments=self.security.seal(json.dumps(args)), fingerprint=fingerprint,
+                resolution=self.security.seal(evidence.model_dump_json()), state="pending",
+            ))
+
+        async def authorize() -> None:
+            return None
+
+        effect = ConnectorEffect(
+            self.database, "branch-effect", evidence.binding, "gitlab_create_commit", args, authorize,
+        )
+        effect.claim_fence = (
+            admission.claim_target or admission.target, admission.effect,
+            inputs_digest("gitlab_create_commit", args, grant_id="grant"),
+        )
+        await effect.prepare(None, {"ok": True})
+        await effect.claim("POST", "/projects/1/repository/commits", {})
+        async with self.database.sessions() as db:
+            row = await db.get(Effect, "branch-effect")
+            assert row is not None
+            retained = ConnectorEvidence.model_validate_json(self.security.unseal(row.resolution or ""))
+        self.assertEqual(retained.phase, "dispatch_claimed")
 
     async def test_routine_workspace_write_gets_bounded_pre_authorization(self):
         scope = await self.scope("first", "turn-first")
@@ -618,6 +836,154 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
             scope, target="workspace:first", digest=one, effect="write",
         )
 
+    async def isolated_database(self) -> Database:
+        directory = tempfile.TemporaryDirectory(prefix="target-claims-file-")
+        self.addCleanup(directory.cleanup)
+        settings = Settings(
+            _env_file=None, data_dir=Path(directory.name),
+            database_url=f"sqlite+aiosqlite:///{Path(directory.name) / 'claims.sqlite'}",
+            product_mode="standalone", database_schema="",
+        )
+        database = Database(settings, self.security)
+        self.addAsyncCleanup(database.engine.dispose)
+        async with database.engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with database.sessions.begin() as db:
+            db.add(User(id="actor", username="actor", display_name="Actor", password="unused", role="admin"))
+            await db.flush()
+            db.add(Connection(id="grant", owner_id="actor", kind="gitlab", name="GitLab",
+                              credential="sealed", read_only=False, revision=1, policy="{}"))
+        return database
+
+    async def test_general_and_scoped_writes_cannot_both_claim_one_account(self):
+        await self.check_mixed_claims(await self.isolated_database())
+
+    async def check_mixed_claims(self, database):
+        from taskonaut.target_claims import connector_claim_target
+
+        first = await self.scope("first", "turn-first", database=database)
+        second = await self.scope("second", "turn-second", database=database)
+        update = {"project_id": "1", "iid": 2}
+        target = connector_claim_target("gitlab_update_merge_request", update, grant_id="grant", provider="gitlab")
+
+        async def broad():
+            return await database.target_claims.admit(
+                first, target="grant:grant", effect="write", name="gitlab_api_write",
+                args={"path": "/projects/1/merge_requests/2"}, grant_id="grant",
+            )
+
+        async def narrow():
+            return await database.target_claims.admit(
+                second, target=target, effect="write", name="gitlab_update_merge_request", args=update, grant_id="grant",
+            )
+
+        for calls in ((broad, narrow), (narrow, broad)):
+            winner = await calls[0]()
+            with self.assertRaises(TargetClaimRefused):
+                await calls[1]()
+            await database.target_claims.release(first if calls[0] is broad else second,
+                                                  target=winner.target, epoch=winner.epoch)
+        results = await asyncio.gather(broad(), narrow(), return_exceptions=True)
+        self.assertEqual(sum(isinstance(item, TargetClaimRefused) for item in results), 1)
+        self.assertEqual(sum(not isinstance(item, Exception) for item in results), 1)
+
+    async def test_pending_general_write_keeps_the_whole_account_fenced(self):
+        first = await self.scope("first", "turn-first")
+        second = await self.scope("second", "turn-second")
+        name = "gitlab_api_write"
+        await self.database.target_claims.admit(
+            first, target="grant:grant", effect="write", name=name, args={}, grant_id="grant",
+        )
+        binding = ConnectorBinding(scope=first, operation=name, grant_id="grant", run_id="run",
+                                   call_id="general", input_id=first.turn_id)
+        evidence = ConnectorEvidence(
+            binding=binding, requester_auth_version=1, requester_role="admin", phase="dispatch_claimed",
+            dispatch=ConnectorDispatch(method="PUT", path="/projects/1/merge_requests/2", claim_targets=("grant:grant",),
+                                       payload={}, before=None, desired={}, claimed_at=now()),
+        )
+        async with self.database.sessions.begin() as db:
+            await db.execute(update(Turn).where(Turn.id == first.turn_id).values(status="completed"))
+            db.add(Effect(id=binding.effect_id(), session_id=first.session_id, turn_id=first.turn_id,
+                          actor_id="actor", tool_name=name, arguments=self.security.seal("{}"), fingerprint="d" * 64,
+                          resolution=self.security.seal(evidence.model_dump_json()), state="pending"))
+        with self.assertRaisesRegex(TargetClaimRefused, "unresolved"):
+            await self.database.authorize_goal_tool(
+                second, "gitlab_create_commit", {"project_id": "1", "branch": "topic"}, grant_id="grant",
+            )
+
+    async def test_unknown_commit_blocks_only_its_branch_and_general_writes(self):
+        from taskonaut.target_claims import connector_claim_target
+
+        first = await self.scope("first", "turn-first")
+        second = await self.scope("second", "turn-second")
+        await self.database.target_claims.admit(
+            first, target="grant:grant", effect="write", name="gitlab_api_write", args={}, grant_id="grant",
+        )
+        async with self.database.sessions.begin() as db:
+            db.add(Effect(id="general", session_id=first.session_id, turn_id=first.turn_id, actor_id="actor",
+                          tool_name="gitlab_api_write", arguments=self.security.seal("{}"), fingerprint="d" * 64,
+                          state="confirmed", settled_at=now()))
+        name = "gitlab_create_commit"
+        for branch, state in (("confirmed", "confirmed"), ("unknown", "pending")):
+            args = {"project_id": "1", "branch": branch, "start_sha": "a" * 40, "actions": []}
+            await self.database.authorize_goal_tool(first, name, args, grant_id="grant")
+            target = connector_claim_target(name, args, grant_id="grant", provider="gitlab")
+            binding = ConnectorBinding(scope=first, operation=name, grant_id="grant", run_id="run",
+                                       call_id=branch, input_id=first.turn_id)
+            evidence = ConnectorEvidence(
+                binding=binding, requester_auth_version=1, requester_role="admin", phase="dispatch_claimed",
+                dispatch=ConnectorDispatch(method="POST", path="/projects/1/repository/commits", claim_targets=(target,),
+                                           payload={"branch": branch}, before=None, desired=args, claimed_at=now()),
+            )
+            async with self.database.sessions.begin() as db:
+                db.add(Effect(
+                    id=binding.effect_id(), session_id=first.session_id, turn_id=first.turn_id, actor_id="actor",
+                    tool_name=name, arguments=self.security.seal(json.dumps(args)), fingerprint="f" * 64,
+                    resolution=self.security.seal(evidence.model_dump_json()), state=state,
+                ))
+        async with self.database.sessions.begin() as db:
+            await db.execute(update(Turn).where(Turn.id == first.turn_id).values(status="completed"))
+        with self.assertRaisesRegex(TargetClaimRefused, "unresolved"):
+            await self.database.authorize_goal_tool(second, name, args, grant_id="grant")
+        with self.assertRaisesRegex(TargetClaimRefused, "unresolved"):
+            await self.database.target_claims.admit(
+                second, target="grant:grant", effect="write", name="gitlab_api_write", args={}, grant_id="grant",
+            )
+        await self.database.authorize_goal_tool(second, name, {**args, "branch": "confirmed"}, grant_id="grant")
+        await self.database.authorize_goal_tool(second, name, {**args, "branch": "independent"}, grant_id="grant")
+
+    async def test_concurrent_distinct_branch_admissions_are_not_serialised_by_the_grant(self):
+        database = await self.isolated_database()
+        first = await self.scope("first", "turn-first", database=database)
+        second = await self.scope("second", "turn-second", database=database)
+        one = {"project_id": "1", "branch": "taskonaut/one", "start_sha": "a" * 40, "actions": []}
+        two = {"project_id": "1", "branch": "taskonaut/two", "start_sha": "a" * 40, "actions": []}
+        results = await asyncio.gather(
+            database.authorize_goal_tool(first, "gitlab_create_commit", one, grant_id="grant"),
+            database.authorize_goal_tool(second, "gitlab_create_commit", two, grant_id="grant"),
+            return_exceptions=True,
+        )
+        self.assertEqual([isinstance(value, BaseException) for value in results], [False, False])
+        rows = await self.claim_rows(database=database)
+        self.assertEqual({row.session_id for row in rows}, {"first", "second"})
+        self.assertEqual(len({row.target for row in rows}), 2)
+
+    async def test_concurrent_same_branch_admissions_have_one_writer(self):
+        database = await self.isolated_database()
+        first = await self.scope("first", "turn-first", database=database)
+        second = await self.scope("second", "turn-second", database=database)
+        args = {"project_id": "1", "branch": "taskonaut/one", "start_sha": "a" * 40, "actions": []}
+        results = await asyncio.gather(
+            database.authorize_goal_tool(first, "gitlab_create_commit", args, grant_id="grant"),
+            database.authorize_goal_tool(second, "gitlab_create_commit", args, grant_id="grant"),
+            return_exceptions=True,
+        )
+        failures = [value for value in results if isinstance(value, BaseException)]
+        self.assertEqual(len(failures), 1)
+        self.assertIsInstance(failures[0], PermissionError)
+        rows = await self.claim_rows(database=database)
+        self.assertEqual(len(rows), 1)
+
     async def record_confirmed_effect(self, scope: RunScope) -> None:
         binding = ConnectorBinding(
             scope=scope, operation="gitlab_create_commit", grant_id="grant",
@@ -661,6 +1027,9 @@ class PostgresReviewJobFenceTests(unittest.IsolatedAsyncioTestCase):
     scope = TargetClaimTests.scope
     review_effect = TargetClaimTests.review_effect
     claim_row = TargetClaimTests.claim_row
+
+    async def test_gitlab_general_and_scoped_race(self):
+        await TargetClaimTests.check_mixed_claims(self, self.database)
 
     async def asyncSetUp(self):
         directory = tempfile.TemporaryDirectory(prefix="review-job-fence-")

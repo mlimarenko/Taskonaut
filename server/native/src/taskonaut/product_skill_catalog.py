@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import now
 from .product_identity import ProductGrant, ProductIdentityAdapter, ProductPrincipal
+from .product_mcp_library import mcp_product_principal
 
 NOTE = "Select a skill with / in chat. The original library, revisions and supporting files are retained."
 METADATA = ("id", "name", "description", "scope", "icon", "revision", "archived", "created_at", "updated_at")
@@ -513,7 +514,7 @@ def routes(catalog: ProductSkillCatalog, database: Any) -> APIRouter:
 
     async def mutate(request: Request, body: ProductSkillCreate | ProductSkillUpdate | ProductSkillArchive,
                      skill_id: str | None = None) -> ProductSkillMutation:
-        actor = await catalog.identity.authenticate(request, mutation=True)
+        actor = await mcp_product_principal(request, catalog.identity, mutation=True)
         if actor.machine:
             raise HTTPException(403, "A user sign-in is required.")
         try:
@@ -577,7 +578,7 @@ def routes(catalog: ProductSkillCatalog, database: Any) -> APIRouter:
 
     @router.get("/creations/{request_key}", operation_id="getCreatedProductSkill")
     async def created_skill(request_key: UUID, request: Request, response: Response) -> ProductSkillDetail:
-        principal = await catalog.identity.authenticate(request)
+        principal = await mcp_product_principal(request, catalog.identity)
         if principal.machine:
             raise HTTPException(403, "A user sign-in is required.")
         try:
@@ -605,14 +606,14 @@ def routes(catalog: ProductSkillCatalog, database: Any) -> APIRouter:
         q: str = Query("", max_length=MAX_SKILL_QUERY),
         scope: Literal["all", "personal", "organization"] = "all",
     ) -> ProductSkillLibrary:
-        principal = await catalog.identity.authenticate(request)
+        principal = await mcp_product_principal(request, catalog.identity)
         return ProductSkillLibrary.model_validate(
             await catalog.listing(principal.grant, archived=archived, offset=offset, limit=limit, q=q, scope=scope),
         )
 
     @router.get("/{skill_id}", operation_id="getProductSkill")
     async def detail(skill_id: str, request: Request, revision: int | None = Query(None, ge=1)) -> ProductSkillDetail:
-        principal = await catalog.identity.authenticate(request)
+        principal = await mcp_product_principal(request, catalog.identity)
         return ProductSkillDetail.model_validate(await catalog.detail(principal.grant, skill_id, revision=revision))
 
     @router.get("/{skill_id}/files/{path:path}")

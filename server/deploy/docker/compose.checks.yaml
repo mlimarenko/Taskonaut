@@ -1,0 +1,19 @@
+services:
+  worker:
+    environment:
+      TASKONAUT_DELIVERY_CHECKS: "true"
+    volumes:
+      - type: bind
+        source: /var/lib/taskonaut-checks/worker
+        target: /run/taskonaut-checks
+        read_only: true
+        bind:
+          create_host_path: false
+  api:
+    volumes:
+      - type: bind
+        source: /var/lib/taskonaut-checks/status
+        target: /run/taskonaut-checks
+        read_only: true
+        bind:
+          create_host_path: false

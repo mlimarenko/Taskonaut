@@ -330,7 +330,7 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
                 }},
             })
             db.add(Goal(
-                session_id="delivery", owner_id=ACTOR, auth_version=actor.auth_version, source_turn_id="delivery-turn",
+                session_id="delivery", owner_id=ACTOR, auth_version=actor.auth_version, source_turn_id="run",
                 objective=self.security.seal("Deliver"), model=MODEL, grants_key="0" * 64,
                 status="blocked", acceptance_summary=self.security.seal(summary.model_dump_json()),
             ))
@@ -414,7 +414,7 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.prepare(ordinal, claimed.id)).scope.graph.node_id, "author")
 
     async def test_return_carries_only_approved_data_from_settled_needs(self):
-        from taskonaut.agent_graph_delivery_return import unchanged_upstream
+        from taskonaut.agent_graph_delivery_return import unchanged_upstream, verify_return_step
         from taskonaut.agent_graph_evidence import subject_version
 
         value = parallel_rework_graph().model_dump(mode="json")
@@ -469,6 +469,22 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(await unchanged_upstream(db, self.database, root, "apply")), {
                 "plan": "Upstream plan",
             })
+            root.request_key = "graph-delivery-return:previous"
+            db.add(Turn(id="previous", session_id=root.session_id, actor_id=ACTOR, model=MODEL,
+                        status="completed", request_key="previous", request_fingerprint="previous",
+                        prompt=self.security.seal("Original request"), workflow_id="workflow-previous"))
+            await db.flush()
+            db.add(Event(
+                session_id=root.session_id, turn_id="previous", identity=root.request_key, kind="graph_delivery_return",
+                content=self.security.seal(json.dumps({
+                    "request": {"step": "author", "reason": "Recheck plan", "head": "a" * 40, "submission_id": "b" * 64},
+                    "result": {"session_id": root.session_id, "turn_id": root.id},
+                })),
+            ))
+            await db.flush()
+            await verify_return_step(db, self.database, root, source, source.node("gate"))
+            with self.assertRaisesRegex(PermissionError, "skipped"):
+                await verify_return_step(db, self.database, root, source, source.node("other_gate"))
 
     async def test_terminal_delivery_pin_is_sealed_exact_and_idempotent(self):
         from taskonaut.contracts import ExecutionContext, Grant
@@ -499,6 +515,7 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
             actor = await db.get(User, ACTOR)
             draft = await self.graphs.save(target, 0, actor, transaction=db)
             publication = await self.graphs.publish(target.id, draft.version, actor, transaction=db)
+            await self.graphs.save(graph, 0, actor, transaction=db)
             turn = Turn(
                 id="run", session_id="session", actor_id=ACTOR, model=MODEL,
                 status="running",
@@ -584,7 +601,8 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
             admission = await db.get(AgentGraphAdmission, "run")
             gate = graph.node("gate")
             scope = RunScope("session", "run", ACTOR, MODEL, graph=self.graphs.pin(admission, gate, 4))
-            author = NodeResult(outcome="ready", summary="Plan", data={"plan": "Approved implementation plan"})
+            plan = "Approved implementation plan"
+            author = NodeResult(outcome="ready", summary="Plan", data={"plan": plan})
             raw_author = author.model_dump_json()
             db.add(AgentGraphVisit(
                 turn_id="run", ordinal=1, node_id="author", output=self.security.seal(raw_author),
@@ -989,7 +1007,7 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.graphs.status(db, "run")).state, "active")
                 self.assertEqual((await self.graphs.status(db, child.scope.turn_id)).state, "stopped")
             with self.assertRaises(HTTPException) as active:
-                await self.graphs.retire("decision-graph")
+                await self.graphs.retire("decision-graph", actor)
             self.assertEqual(active.exception.status_code, 409)
         await self.database.stop(actor, "session")
         async with self.database.sessions() as db:
@@ -1002,7 +1020,7 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await db.get(AgentGraphRun, "run")).state, "stopped")
             self.assertIsNone((await db.get(Session, "session")).active_turn)
             self.assertIsNotNone(await db.get(AgentGraphAdmission, child.scope.turn_id))
-        await self.graphs.retire("decision-graph")
+        await self.graphs.retire("decision-graph", actor)
 
     async def test_evidence_child_acknowledged_before_root(self):
         await self.evidence_stop_order(child_first=True)

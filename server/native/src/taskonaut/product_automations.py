@@ -68,6 +68,7 @@ with workflow.unsafe.imports_passed_through():
     from .product_continuation_models import ProductContinuation, ProductExecutionContext
     from .product_continuation_workspace import fingerprint as workspace_fingerprint
     from .product_identity import ProductGrant
+    from .product_mcp_library import mcp_product_principal
 
 MAX_TRIGGERS = 16
 MAX_AUTOMATION_QUERY = 200
@@ -2059,7 +2060,7 @@ def routes(service: ProductAutomationService | None) -> APIRouter:
         return router
 
     async def principal(request: Request, *, mutation: bool = False):
-        actor = await service.identity.authenticate(request, mutation=mutation)
+        actor = await mcp_product_principal(request, service.identity, mutation=mutation)
         if getattr(actor, "machine", False):
             # Machine durable execution is bounded only by an explicit, typed
             # execution delegation; product automations are a separate owner.

@@ -235,10 +235,18 @@ class PlanEndpointTests(unittest.IsolatedAsyncioTestCase):
         response = await self.plan(historical)
         self.assert_authoring_error(response, "Graph contains a cycle: 'start' -> 'loop' -> 'start'")
 
-    async def test_plan_is_admin_only_and_reuses_validation_fences(self):
+    async def test_plan_checks_the_actor_model_role_and_reuses_validation_fences(self):
+        # Authoring is not administrator-only; the model route still decides
+        # which role may plan, and its permission error stays a 403.
+        self.route = InferenceRoute(
+            alias="test", model="test", transport="litellm", roles=("admin",),
+        )
         self.actor.role = "member"
-        self.assertEqual((await self.plan(fan_graph())).status_code, 403)
+        denied_role = await self.plan(fan_graph())
+        self.assertEqual(denied_role.status_code, 403)
+        self.assertIn("not permitted for this role", denied_role.json()["detail"])
         self.actor.role = "admin"
+        self.assertEqual((await self.plan(fan_graph())).status_code, 200)
 
         def refuse(alias):
             def authorize(role):

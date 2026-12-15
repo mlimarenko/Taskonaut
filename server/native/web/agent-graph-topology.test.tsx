@@ -43,7 +43,7 @@ test("classifyNodeRole distinguishes start, intermediate, terminal end, mixed, s
   )
 })
 
-test("topology renders an open legend, places nodes before edge buttons in DOM order with roving tabindex, and never rotates captions 90 degrees", () => {
+test("topology starts with a compact legend, roving node focus and horizontal captions", () => {
   const markup = renderToStaticMarkup(
     <Tooltip.Provider><AgentGraphTopology
       nodes={[
@@ -65,8 +65,8 @@ test("topology renders an open legend, places nodes before edge buttons in DOM o
     /></Tooltip.Provider>,
   )
 
-  // Legend is open by default; model labels stay out of the card face.
-  assert.match(markup, /aria-label="Hide legend"[^>]*aria-expanded="true"/)
+  assert.match(markup, /height:76px/)
+  assert.match(markup, /aria-label="Show legend"[^>]*aria-expanded="false"/)
   assert.match(markup, /<th scope="row">Links<\/th>/)
   assert.match(markup, /<th scope="row">Steps<\/th>/)
   assert.match(markup, /Into the selected step/)
@@ -100,12 +100,12 @@ test("topology renders an open legend, places nodes before edge buttons in DOM o
   assert.match(markup, /agent-graph-role-start/)
   assert.match(markup, /agent-graph-role-end/)
   assert.match(markup, /agent-graph-node-unconfigured/)
+  assert.match(markup, /agent-graph-node-flag-warning[^>]*aria-label="Transition missing"/)
   assert.match(markup, /Transition missing/)
-  // A gate that starts delivery says so on its face; the preparation graph stays read-only.
-  assert.match(markup, /agent-graph-node-delivery[^>]*title="Approval starts the delivery process/)
-  assert.match(markup, />MR delivery</)
+  // A gate that starts delivery says so on its icon row; the preparation graph stays read-only.
+  assert.match(markup, /agent-graph-node-flag-delivery[^>]*aria-label="MR delivery"[^>]*title="Approval starts the delivery process/)
   assert.match(markup, /data-topology-node="finish"[^>]*aria-label="Finish[^"]*MR delivery/)
-  assert.doesNotMatch(markup, /data-graph-connect|agent-graph-node-actions/)
+  assert.doesNotMatch(markup, /data-graph-connect|agent-graph-node-actions|data-editable/)
 })
 
 test("only editable transition diagrams expose step actions, with a single keyboard anchor", () => {
@@ -125,8 +125,14 @@ test("only editable transition diagrams expose step actions, with a single keybo
   assert.match(diagram, /tabindex="-1"[^>]*data-graph-connect="a"[^>]*aria-label="Connect from “Intake”"/)
   assert.match(diagram, /tabindex="0"[^>]*data-graph-connect="b"[^>]*aria-label="Connect from “Review”"/)
   assert.match(diagram, /aria-label="Remove step “Review”"/)
+  assert.match(diagram, /data-editable="true"/)
+  assert.doesNotMatch(diagram, /data-actions=/)
+  assert.match(diagram, /height:84px/)
+  assert.doesNotMatch(diagram, /height:124px/)
   assert.doesNotMatch(render("data", "diagram"), /data-graph-connect|agent-graph-node-actions/)
   const list = render("transitions", "list")
-  assert.doesNotMatch(list, /data-graph-connect|agent-graph-node-actions/)
-  for (const view of [diagram, list]) assert.equal(view.match(/>MR delivery</g)?.length, 1)
+  assert.doesNotMatch(list, /data-graph-connect|agent-graph-node-actions|data-editable/)
+  assert.match(list, />MR delivery</)
+  assert.match(diagram, /agent-graph-node-flag-delivery[^>]*aria-label="MR delivery"/)
+  assert.doesNotMatch(diagram, />MR delivery</)
 })

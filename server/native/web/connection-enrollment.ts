@@ -1,10 +1,36 @@
-import type { ApiConnectionBody, ConnectionSettings, ConnectionSettingsChangeWritable, KubernetesConnectionBody, PlanfixTokenConnectionWritable, SshConnectionBody } from "./generated/api"
+import type { ApiConnectionBody, ConnectionSettings, ConnectionSettingsChangeWritable, ConnectionType, KubernetesConnectionBody, PlanfixTokenConnectionWritable, SshConnectionBody } from "./generated/api"
 import { InterfaceError } from "./i18n"
 
 export type ScopedProvider = "ssh" | "kubernetes" | "api"
 const scopedProviders: readonly ScopedProvider[] = ["ssh", "kubernetes", "api"]
 export function isScopedProvider(value: string): value is ScopedProvider {
   return (scopedProviders as readonly string[]).includes(value)
+}
+
+export const readOnlyAccountHints = {
+  sentry: "connections.sentryTokenHelp",
+  grafana: "connections.grafanaTokenHelp",
+  victoriametrics: "connections.metricsTokenHelp",
+  prometheus: "connections.metricsTokenHelp",
+  zabbix: "connections.zabbixTokenHelp",
+  bookstack: "connections.bookstackTokenHelp",
+  confluence: "connections.confluenceTokenHelp",
+} as const satisfies Partial<Record<ConnectionType["provider"], string>>
+
+export function isReadOnlyAccountProvider(provider: string): provider is keyof typeof readOnlyAccountHints {
+  return Object.hasOwn(readOnlyAccountHints, provider)
+}
+
+export function validateReadOnlyAccountTarget(base: string, previous: string | undefined, credential: string): void {
+  let url: URL
+  try { url = new URL(base) } catch { throw new InterfaceError("connections.invalidInstallationUrl") }
+  if (url.protocol !== "https:" || url.username || url.password || /[?#\\%\s]/.test(base)
+    || /\/(?:api(?:\/.*)?|api_jsonrpc\.php)\/?$/i.test(url.pathname) || /\/\.{1,2}(?:\/|$)/.test(base)) {
+    throw new InterfaceError("connections.invalidInstallationUrl")
+  }
+  if (previous !== undefined && base.trim() !== previous.trim() && !credential.trim()) {
+    throw new InterfaceError("connections.changedUrlTokenRequired")
+  }
 }
 
 const MAX_PLANFIX_PROJECTS = 100

@@ -128,6 +128,34 @@ records the settlement. The chat shows `awaiting_decision` and the MR link.
 - **Rework** names producer steps that may be revisited; it is bounded and does not
   reuse an old decision for a new artifact.
 
+## Step timing
+
+Timing belongs to the run's pinned published revision. Draft edits and later
+publications do not change the revision of an active run.
+
+In the chat, open **Steps and process map** and select a visit on the **Steps**
+tab or the **Graph** tab if available. Find the pinned revision under
+**Run service data → Technical details**.
+
+In **Settings → Performance → Process runs**, select the run and expand a step
+to see its attempts.
+
+- **Total turn duration.** For a finished turn, the panel uses
+  `turn.finished_at - turn.created_at`, not the first and last visits or
+  `updated_at`. A turn from 10:00 to 10:10 lasts 10 minutes even if visits are
+  only visible from 10:00:01 to 10:09. Without valid start and finish timestamps,
+  there is no final duration.
+- **Node visit.** Use `GraphStep.ordinal` to distinguish repeated visits to the
+  same node within a turn. `GraphStep.started_at` marks the visit start;
+  `updated_at` marks the last update, not a confirmed finish.
+- **Model attempt.** Use `GraphStepAttempt.finished_at - GraphStepAttempt.started_at`
+  only if both timestamps for that attempt are confirmed and the finish does not
+  precede the start. `not_dispatched` does not imply a zero duration.
+
+`performance.v1.received` is a separate request receipt timestamp, not a
+substitute for `turn.created_at`. Do not attribute unknown intervals to queueing,
+model work, or waiting for a resource.
+
 ## Validate and publish
 
 1. Add blocks and connect each outcome to a target or `End`.

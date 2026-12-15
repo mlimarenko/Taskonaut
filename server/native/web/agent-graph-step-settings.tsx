@@ -42,8 +42,8 @@ function OutputSource({ source, field, name, label }: {
   </>
 }
 
-function InputSource({ binding, definition, name, source }: {
-  binding: Binding; definition: AgentGraphDefinitionOutput; name: string; source?: GraphStep
+function InputSource({ binding, definition, name, source, delegated }: {
+  binding: Binding; definition: AgentGraphDefinitionOutput; name: string; source?: GraphStep; delegated?: boolean
 }) {
   const { t } = useI18n()
   switch (binding.kind) {
@@ -54,6 +54,7 @@ function InputSource({ binding, definition, name, source }: {
       return <OutputSource source={source} name={name} field={binding.field} label={step?.label || binding.node_id} />
     }
     case "input": {
+      if (delegated) return <>{t("graphs.parentInput")} · <code>{binding.key}</code></>
       const parameter = definition.parameters.find(item => item.key === binding.key)
       if (parameter) return <>{t("graphs.stepInputParameter", { label: parameter.label })} · <code>{binding.key}</code></>
       if (binding.key === "prompt") return <>{t("graphs.stepRunPrompt")}</>
@@ -83,7 +84,7 @@ export function StepInputs({ step, definition, visit, steps = [] }: {
   return inputs.length || handoffs.length ? <dl className="agent-graph-step-inputs">
     {inputs.map(([name, binding]) => <div key={name}>
       <dt><code>{name}</code></dt>
-      <dd>{definition && <InputSource binding={binding} definition={definition} name={name} source={sourceFor(binding)} />}</dd>
+      <dd>{definition && <InputSource binding={binding} definition={definition} name={name} source={sourceFor(binding)} delegated={visit?.delegated} />}</dd>
     </div>)}
     {handoffs.map(([field]) => <div key={`graph_outputs.${field}`}>
       <dt><code>graph_outputs.{field}</code></dt>

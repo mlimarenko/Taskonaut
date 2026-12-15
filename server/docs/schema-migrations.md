@@ -15,9 +15,10 @@ The native schema digest is the manifest of the current ORM inventory written by
 Current published process heads live in one mutable
 `taskonaut_agent_graph_publications` row per graph; publishing replaces that row
 under the draft version guard and the selection advisory lock. The immutable
-`taskonaut_agent_graph_revisions` relation is the execution-only retention
-owner: publish never archives its own superseded revision, but it retains the
-exact targets of fixed dependency, delivery and return references. Admission
+`taskonaut_agent_graph_revisions` relation retains the previous head before
+replacement or withdrawal and the exact targets of fixed dependency, delivery
+and return references. History cannot recover earlier discarded heads and
+does not make old revisions selectable for new chats. Admission
 retains only pins reachable from its selected entry and preserves the admitted
 original publication. Admitted runs retain their exact manifest in
 `taskonaut_agent_graph_admissions` and their pinned dependency bytes in

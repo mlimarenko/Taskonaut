@@ -62,11 +62,13 @@ export class ApiError extends Error {
     if (this.kind === "response") return t("common.errorResponse")
     return responseFailure(this.status)
   }
-  private knownDetailKey(): "budget.errorIncomplete" | "budget.errorExhausted" | "budget.errorPersonalAccount" | "chat.deliveryPrivateOnly" | "chat.processInstanceConflict" | "graphs.idConflict" | null {
+  private knownDetailKey() {
     if (this.details === "The standing inference budget has incomplete coverage.") return "budget.errorIncomplete"
     if (this.details === "The standing inference budget is exhausted.") return "budget.errorExhausted"
     if (this.details === "Personal spending requires the current individual account.") return "budget.errorPersonalAccount"
     if (this.status === 409 && this.details === "This process requires a private chat.") return "chat.deliveryPrivateOnly"
+    if (this.status === 409 && this.details === "Resume the swarm before sending more work.") return "chat.resumeTeamFirst"
+    if (this.status === 409 && this.details === "The computer changed. Cancel this request and ask Taskonaut to reopen the sign-in page.") return "chat.signInComputerChanged"
     if (this.isProcessInstanceConflict()) return "chat.processInstanceConflict"
     if (this.status === 409 && this.details === "Graph already exists.") return "graphs.idConflict"
     return null

@@ -1,84 +1,57 @@
 import React, { useEffect, useId, useState } from "react"
 import { Label } from "@/components/ui/label"
-import { Button, Checkbox, Input } from "@/components/ui"
+import { Button, Checkbox, Input, TextField } from "@/components/ui"
+import { usePendingField, usePendingFieldReport, type PendingChange } from "./agent-graph-pending-fields"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import type { AgentGraphDefinitionOutput } from "./generated/api"
 import { useI18n } from "./i18n"
 import {
   authoredParameters, addGraphParameter, addParameterChoice, changeGraphParameterType, graphParameterIssueKeys,
-  graphParameterIssues, maxGraphParameters, maxParameterChoices, maxParameterInteger, maxParameterStringLength,
+  graphParameterIssues, maxGraphParameters, maxParameterChoices, maxParameterStringLength,
   parseParameterInteger, removeGraphParameter, removeParameterChoice, setParameterDefault, setParameterDefaultValue,
   updateGraphParameter, updateParameterChoice, type GraphParameter, type GraphParameterValue,
 } from "./agent-graph-parameters-model"
 
-function IntegerValueField({ id, label, value, disabled, onChange }: {
-  id: string; label: string; value: number; disabled: boolean; onChange: (value: number) => void
+function IntegerValueField({ id, label, value, disabled, onChange, report }: {
+  id: string; label: string; value: number; disabled: boolean; onChange: (value: number) => void; report: PendingChange
 }) {
   const { t } = useI18n()
+  const pending = usePendingField(report, id)
   const [text, setText] = useState(String(value))
-  useEffect(() => { setText(String(value)) }, [value])
+  useEffect(() => { setText(String(value)); pending(false) }, [value, pending])
   const parsed = parseParameterInteger(text)
-  return <div className="ns-field">
-    <Label htmlFor={id}>{label}</Label>
-    <Input id={id} inputMode="numeric" value={text} disabled={disabled} aria-invalid={parsed === null}
-      onChange={event => {
-        setText(event.target.value)
-        const next = parseParameterInteger(event.target.value)
-        if (next !== null) onChange(next)
-      }} />
-    {parsed === null && <p role="alert">{t("parameters.invalidInteger")}</p>}
-  </div>
+  return <TextField id={id} label={label} inputMode="numeric" value={text} disabled={disabled}
+    error={parsed === null && t("parameters.invalidInteger")} onChange={event => {
+      setText(event.target.value)
+      const next = parseParameterInteger(event.target.value)
+      pending(next === null)
+      if (next !== null) onChange(next)
+    }} />
 }
 
-function DefaultValue({ parameter, disabled, onChange }: {
-  parameter: GraphParameter; disabled: boolean; onChange: (value: GraphParameterValue) => void
+function ParameterValue({ type, label, value, disabled, onChange, report }: {
+  type: GraphParameter["type"]; label: string; value: GraphParameterValue; disabled: boolean
+  onChange: (value: GraphParameterValue) => void; report: PendingChange
 }) {
-  const { t } = useI18n()
   const id = useId()
-  if (parameter.type === "boolean") {
-    return <div className="ns-field"><Label htmlFor={id}>{t("parameters.defaultValue")}</Label>
-      <Select value={String(parameter.default ?? false)} disabled={disabled} onValueChange={value => onChange(value === "true")}>
+  if (type === "boolean") {
+    return <div className="ns-field"><Label htmlFor={id}>{label}</Label>
+      <Select value={String(value)} disabled={disabled} onValueChange={value => onChange(value === "true")}>
         <SelectTrigger id={id}><SelectValue /></SelectTrigger>
         <SelectContent><SelectItem value="true">true</SelectItem><SelectItem value="false">false</SelectItem></SelectContent>
       </Select>
     </div>
   }
-  if (parameter.type === "integer") {
-    return <IntegerValueField id={id} label={t("parameters.defaultValue")} value={typeof parameter.default === "number" ? parameter.default : 0}
-      disabled={disabled} onChange={onChange} />
+  if (type === "integer") {
+    return <IntegerValueField id={id} label={label} value={Number(value)} report={report} disabled={disabled} onChange={onChange} />
   }
-  return <div className="ns-field"><Label htmlFor={id}>{t("parameters.defaultValue")}</Label>
-    <Input id={id} maxLength={maxParameterStringLength} disabled={disabled}
-      value={typeof parameter.default === "string" ? parameter.default : ""}
-      onChange={event => onChange(event.target.value)} />
-  </div>
+  return <TextField id={id} label={label} maxLength={maxParameterStringLength} disabled={disabled}
+    value={String(value)} onChange={event => onChange(event.target.value)} />
 }
 
-function ChoiceValue({ parameter, index, disabled, onChange }: {
-  parameter: GraphParameter; index: number; disabled: boolean; onChange: (value: GraphParameterValue) => void
-}) {
-  const id = useId()
-  const [text, setText] = useState(String(parameter.choices[index] ?? 0))
-  useEffect(() => { setText(String(parameter.choices[index] ?? 0)) }, [parameter.choices, index])
-  if (parameter.type === "boolean") {
-    return <Select value={String(parameter.choices[index])} disabled={disabled} onValueChange={value => onChange(value === "true")}>
-      <SelectTrigger id={id}><SelectValue /></SelectTrigger>
-      <SelectContent><SelectItem value="true">true</SelectItem><SelectItem value="false">false</SelectItem></SelectContent>
-    </Select>
-  }
-  if (parameter.type === "integer") {
-    return <Input id={id} inputMode="numeric" disabled={disabled} value={text}
-      onChange={event => {
-        setText(event.target.value)
-        const next = parseParameterInteger(event.target.value)
-        if (next !== null) onChange(next)
-      }} />
-  }
-  return <Input id={id} maxLength={maxParameterStringLength} disabled={disabled}
-    value={String(parameter.choices[index] ?? "")} onChange={event => onChange(event.target.value)} />
-}
-
-function ParameterRow({ parameter, parameters, definition, disabled, onChange, onRemove }: {
+function ParameterRow({ parameter, parameters, definition, disabled, onChange, onRemove, report, pending }: {
+  report: PendingChange
+  pending: boolean
   parameter: GraphParameter
   parameters: readonly GraphParameter[]
   definition: AgentGraphDefinitionOutput
@@ -120,34 +93,39 @@ function ParameterRow({ parameter, parameters, definition, disabled, onChange, o
     <label className="agent-graph-check"><Checkbox checked={parameter.required} onChange={event => onChange({ required: event.target.checked })} /><span>{t("parameters.required")}</span></label>
     <p className="ns-muted">{t("parameters.requiredHelp")}</p>
     <label className="agent-graph-check"><Checkbox checked={parameter.default !== null} onChange={event => onChange(setParameterDefault(parameter, event.target.checked))} /><span>{t("parameters.useDefault")}</span></label>
-    {parameter.default !== null && <DefaultValue parameter={parameter} disabled={disabled} onChange={value => onChange(setParameterDefaultValue(parameter, value))} />}
+    {parameter.default !== null && <ParameterValue type={parameter.type} label={t("parameters.defaultValue")} value={parameter.default}
+      report={report} disabled={disabled} onChange={value => onChange(setParameterDefaultValue(parameter, value))} />}
     <section className="agent-graph-node-fields">
       <h3>{t("parameters.choices")}</h3>
       <p className="ns-muted">{parameter.choices.length ? t("parameters.choicesHelp") : t("parameters.noChoices")}</p>
-      {parameter.choices.map((_, index) => <div className="agent-graph-output-row" key={index}>
-        <ChoiceValue parameter={parameter} index={index} disabled={disabled} onChange={value => onChange(updateParameterChoice(parameter, index, value))} />
-        <Button type="button" variant="outline" onClick={() => onChange(removeParameterChoice(parameter, index))}>{t("parameters.removeChoice")}</Button>
+      {parameter.choices.map((choice, index) => <div className="agent-graph-output-row" key={index}>
+        <ParameterValue type={parameter.type} label={t("parameters.choice", { number: index + 1 })} value={choice}
+          report={report} disabled={disabled} onChange={value => onChange(updateParameterChoice(parameter, index, value))} />
+        <Button type="button" variant="outline" disabled={pending} aria-label={t("parameters.removeChoice", { number: index + 1 })}
+          onClick={() => onChange(removeParameterChoice(parameter, index))}>{t("graphFields.remove")}</Button>
       </div>)}
       <Button type="button" variant="outline" disabled={parameter.choices.length >= maxParameterChoices}
         onClick={() => onChange(addParameterChoice(parameter))}>{t("parameters.addChoice")}</Button>
     </section>
     {issues.length > 0 && <div role="alert">{issues.map(issue => <p key={issue}>{t(graphParameterIssueKeys[issue])}</p>)}</div>}
-    <Button type="button" variant="outline" onClick={onRemove}>{t("parameters.remove")}</Button>
+    <Button type="button" variant="outline" disabled={pending} onClick={onRemove}>{t("parameters.remove")}</Button>
   </fieldset>
 }
 
-export function GraphParametersPanel({ definition, onChange, disabled }: {
+export function GraphParametersPanel({ definition, onChange, disabled, onPending }: {
+  onPending?: (field: string | null) => void
   definition: AgentGraphDefinitionOutput
   onChange: (definition: AgentGraphDefinitionOutput) => void
   disabled: boolean
 }) {
   const { t } = useI18n()
   const parameters = authoredParameters(definition)
+  const { pending, report } = usePendingFieldReport((_, field) => onPending?.(field))
   return <div className="agent-graph-parameters">
     <p className="ns-muted">{t("parameters.help")}</p>
     {parameters.length === 0 && <p className="agent-graph-wiring-empty">{t("parameters.empty")}</p>}
     {parameters.map((parameter, index) => <ParameterRow key={index} parameter={parameter} parameters={parameters} definition={definition}
-      disabled={disabled}
+      disabled={disabled} pending={pending} report={report}
       onChange={patch => onChange(updateGraphParameter(definition, index, patch))}
       onRemove={() => onChange(removeGraphParameter(definition, index))} />)}
     <Button type="button" variant="outline" disabled={disabled || parameters.length >= maxGraphParameters}

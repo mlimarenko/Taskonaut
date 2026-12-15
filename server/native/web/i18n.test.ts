@@ -32,12 +32,12 @@ test("only supported literal preferences cross the boundary", () => {
 test("explicit account preference wins without mutating the public choice", () => {
   const values = new Map<string, string>()
   const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value) }, removeItem: (key: string) => { values.delete(key) } }
-  writePublicLocale(storage, "ru")
+  assert.equal(writePublicLocale(storage, "ru"), true)
   assert.equal(readPublicLocale(storage), "ru")
   assert.equal(resolveLocale("en", readPublicLocale(storage), ["ru-RU"]), "en")
   assert.equal(resolveLocale(null, readPublicLocale(storage), ["en-US"]), "ru")
   assert.equal(readPublicLocale(storage), "ru")
-  writePublicLocale(storage, null)
+  assert.equal(writePublicLocale(storage, null), true)
   assert.equal(resolveLocale(null, readPublicLocale(storage), ["en-US"]), "en")
   storage.setItem(localeStorageKey, '{"locale":"ru"}')
   assert.equal(readPublicLocale(storage), null)
@@ -48,8 +48,11 @@ test("unavailable and denied browser storage never break locale selection", () =
   const denied = { getItem: () => { throw new Error("denied") }, setItem: () => { throw new Error("denied") }, removeItem: () => { throw new Error("denied") } }
   assert.equal(readPublicLocale(undefined), null)
   assert.equal(readPublicLocale(denied), null)
-  assert.doesNotThrow(() => writePublicLocale(denied, "ru"))
-  assert.doesNotThrow(() => writePublicLocale(denied, null))
+  const ignored = { getItem: () => "en", setItem() {}, removeItem() {} }
+  for (const storage of [undefined, denied, ignored, { ...ignored, getItem: denied.getItem }]) {
+    assert.equal(writePublicLocale(storage, "ru"), false)
+    assert.equal(writePublicLocale(storage, null), false)
+  }
 })
 
 test("every bundled message has matching Russian keys and interpolation names", () => {
@@ -151,6 +154,8 @@ test("known tool labels switch without modifying unknown tool identifiers", () =
     assert.equal(toolLabel("read_file"), t("workspace.toolReadFile"))
     assert.equal(toolLabel("provider__Read_exact_code"), "provider__Read_exact_code")
     assert.equal(toolLabel("search_conversation_history"), t("workspace.toolSearchHistory"))
+    assert.equal(toolLabel("piping_b5400c9d_mcp"), "Piping")
+    assert.equal(toolLabel("confluence_page"), `Confluence · ${t("connections.readPage")}`)
   }
 })
 
@@ -160,6 +165,8 @@ test("connection-scoped tool names keep their grant out of the label", () => {
   assert.equal(toolLabel("gitlab_b5400c9d_projects"), "GitLab · Projects")
   assert.equal(toolLabel("gitlab_api_read"), "GitLab · API read")
   assert.equal(toolLabel("gitlab_ci_checks"), "GitLab · CI checks")
+  assert.equal(toolLabel("piping_b5400c9d_read"), "Piping · Read")
+  assert.equal(toolLabel("victoriametrics_b5400c9d_query"), `VictoriaMetrics · ${t("connections.instantQuery")}`)
   assert.equal(toolLabel("read_file"), t("workspace.toolReadFile"))
   assert.doesNotMatch(toolLabel("unknown_b5400c9d_operation"), /b5400c9d/)
 })
@@ -209,6 +216,8 @@ test("API errors keep diagnostics but show only the localized explanation", () =
     assert.equal(new SendFailure(budgetRateLimited).localizedMessage(), t("budget.errorExhausted"))
     assert.equal(new SendFailure(budget).localizedMessage(), t("budget.errorIncomplete"))
     assert.equal(new SendFailure(process).localizedMessage(), t("chat.processInstanceConflict"))
+    assert.equal(new SendFailure(new ApiError("Resume the swarm before sending more work.", 409)).localizedMessage(), t("chat.resumeTeamFirst"))
+    assert.equal(localizedError(new ApiError("The computer changed. Cancel this request and ask Taskonaut to reopen the sign-in page.", 409)), t("chat.signInComputerChanged"))
     assert.equal(new SendFailure(network).localizedMessage(), t("common.errorNetwork"))
     assert.equal((new SendFailure(rateLimited).cause as ApiError).status, 429)
     assert.equal((new SendFailure(rateLimited).cause as ApiError).traceId, "6ba7b8109dad11d180b400c04fd430c8")

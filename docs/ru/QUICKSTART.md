@@ -18,8 +18,7 @@ PostgreSQL, приватное S3-совместимое хранилище и T
 создаст пароль сам. Версию определяет тег в URL:
 
 ```sh
-VERSION=0.0.8
-curl -fsSL "https://raw.githubusercontent.com/mlimarenko/taskonaut/v${VERSION}/server/deploy/docker/install.sh" | sh
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.9/install.sh | bash
 ```
 
 Установщик запросит адрес шлюза, ключ и псевдоним модели, затем проверит

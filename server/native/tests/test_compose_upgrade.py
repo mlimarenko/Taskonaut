@@ -193,6 +193,7 @@ class ComposeUpgrade(unittest.TestCase):
             source = root / "server/deploy/docker"
             source.mkdir(parents=True)
             for name in module.FILES:
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(PACKAGE / name, source / name)
             for path, _ in module.NOTICES:
                 target = root / "server" / path

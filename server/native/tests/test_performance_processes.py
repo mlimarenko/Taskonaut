@@ -61,6 +61,25 @@ class PerformanceProcessTests(unittest.TestCase):
         self.assertEqual(view["other_ms"], 20_000)
         self.assertIsNone(view["attempts"][0]["duration_ms"])
 
+    def test_overlapping_attempts_count_once_without_covering_the_gap(self):
+        step = SimpleNamespace(
+            ordinal=1, node_id="deliver", node_kind="agent", operation=None,
+            selection=None, started_at="2026-01-01T00:00:00+00:00",
+            attempts=(
+                attempt("2026-01-01T00:00:03+00:00", "2026-01-01T00:00:07+00:00"),
+                attempt("2026-01-01T00:00:08+00:00", "2026-01-01T00:00:09+00:00"),
+                attempt("2026-01-01T00:00:01+00:00", "2026-01-01T00:00:05+00:00"),
+            ),
+            inference_requests=3, attempts_limited=False,
+            input_tokens=30, output_tokens=15, reasoning_tokens=6,
+            cost=cost("complete", "0.30", priced=3),
+        )
+        view = _performance_step(step, "2026-01-01T00:00:10+00:00", None, "2026-01-01T00:01:00+00:00")
+        self.assertEqual(view["duration_ms"], 10_000)
+        self.assertEqual(view["model_ms"], 7_000)
+        self.assertEqual(view["other_ms"], 3_000)
+        self.assertEqual([row["duration_ms"] for row in view["attempts"]], [4_000, 1_000, 4_000])
+
     def test_cost_coverage_never_turns_unknown_into_zero(self):
         unknown = SimpleNamespace(cost=cost("unknown"))
         partial = SimpleNamespace(cost=cost("partial", "0.20", priced=1, unpriced=1))

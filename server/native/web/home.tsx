@@ -46,7 +46,7 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
   const privateSession = privateOverride ?? initiallyPrivate
   const isPrivate = individual && privateSession
   const privacyIssue = deliveryRequiresIndividual && !individual ? "chat.deliveryIndividualSignIn" : null
-  const connections = useTaskConnections(authScope, graph.reference, isPrivate ? "private" : "shared", undefined, {
+  const connections = useTaskConnections(authScope, graph.connectionGraph, isPrivate ? "private" : "shared", undefined, {
     initial: initialDraft.current.youtrackIssue,
     onChange: setSavedIssue,
   })

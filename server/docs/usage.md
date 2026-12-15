@@ -216,17 +216,19 @@ ordinary goals without engineering terms.
 ## Answering questions
 
 Question cards use the chat's compact typography and numbered vertical options.
-Click a single choice to submit it immediately, or write a response and press
-Enter. Shift+Enter adds a new line. Number keys activate a focused question's
-options; arrow keys move between single choices without submitting. Digits typed
-in the response field remain text. For multi-select questions, choose the
-checkboxes and press Enter when finished. Multiple questions submit once every
-question is answered. Accompanying approvals and credential requests retain
-their explicit Continue step.
+For one single-choice question, selecting an option submits it immediately.
+For multiple questions, review the answers and select **Reply**. For one
+multi-select question, check the options and select **Submit selection**.
+You can also press Enter in a response field or on a checkbox. Shift+Enter
+adds a new line. Accompanying approvals and credential requests retain their
+explicit **Continue** step.
 
-If sending fails, your answer and keyboard focus are preserved so you can retry.
-If the answer was accepted but refreshing fails, **Refresh conversation** reloads
-the conversation without sending the answer again.
+Number keys activate a focused question's options. Arrow keys move between
+single choices without submitting. Digits typed in a response field remain text.
+
+If an answer needs a correction, the form keeps your text and keyboard focus.
+If the request is stale or the conversation fails to reload after submission,
+**Refresh conversation** checks the current state without resending the answer.
 
 ## Attachments and the computer
 

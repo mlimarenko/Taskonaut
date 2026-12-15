@@ -1,29 +1,30 @@
 import { ApiError } from "./api"
 
-/** One cancellable read at a time; hidden tabs resume with a fresh read. */
+/** Only readers with an explicit background condition can run in a hidden tab. */
 export function pollVisible(
   read: (signal: AbortSignal) => Promise<unknown>,
   delay: () => number,
   onError: (reason: unknown) => void | false,
-  resumeEvent?: string,
+  { resumeEvent, whileHidden }: { resumeEvent?: string; whileHidden?: () => boolean } = {},
 ) {
   let stopped = false, paused = false, generation = 0
   let timer: ReturnType<typeof setTimeout> | undefined
   let controller: AbortController | undefined
+  const allowed = () => !stopped && !paused && (!document.hidden || whileHidden?.())
   const cancel = () => { generation++; clearTimeout(timer); controller?.abort() }
   const poll = async () => {
-    if (stopped || paused || document.hidden) return
+    if (!allowed()) return
     const version = ++generation, request = new AbortController()
     controller = request
     try { await read(request.signal) }
     catch (reason) { if (!request.signal.aborted && version === generation) paused = onError(reason) === false }
-    if (!stopped && !paused && !document.hidden && version === generation) timer = setTimeout(poll, delay())
+    if (version === generation && allowed()) timer = setTimeout(poll, delay())
   }
-  const visibility = () => { cancel(); if (!document.hidden) void poll() }
+  const visibility = () => { cancel(); void poll() }
   const resume = () => {
     if (!paused || stopped) return
     paused = false
-    if (!document.hidden) timer = setTimeout(poll, delay())
+    if (allowed()) timer = setTimeout(poll, delay())
   }
   document.addEventListener("visibilitychange", visibility)
   if (resumeEvent) window.addEventListener(resumeEvent, resume)
@@ -38,7 +39,7 @@ export function pollPullRequestStatuses(read: (signal: AbortSignal) => Promise<u
       if (reason.sessionRefreshed) return
       return false
     }
-  }, "taskonaut:credential-rotated")
+  }, { resumeEvent: "taskonaut:credential-rotated" })
 }
 
 export const activeSession = (status?: string) =>

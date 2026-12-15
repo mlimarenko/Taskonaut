@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
+from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 from pydantic_ai import Conversation, ConversationTypeAdapter
@@ -111,6 +112,22 @@ def conversation_entry(*, direct_read: bool = False) -> ColumnElement[bool]:
     return and_(conversation, ~review.exists())
 
 
+def _session_list_query(actor: User, *, archived: bool = False, deleted: bool = False):
+    query = select(Session).where(
+        Session.deleted.is_(deleted),
+        conversation_entry(),
+        or_(Session.owner_id == actor.id, Session.visibility == "shared"),
+    )
+    if not deleted:
+        query = query.where(
+            Session.archived.is_(archived),
+            ~select(SwarmMember.session_id).where(
+                SwarmMember.session_id == Session.id, SwarmMember.position > 0,
+            ).exists(),
+        )
+    return query
+
+
 @dataclass(frozen=True)
 class CancelledRun:
     """Turns stopped by one run-scoped cancel and the workflows to fence."""
@@ -179,6 +196,8 @@ class Database:
         if settings.sqlalchemy_url.startswith("sqlite"):
             @event.listens_for(self.engine.sync_engine, "connect")
             def configure_sqlite(connection, _record):
+                # SQLite's built-in lower() only handles ASCII.
+                connection.create_function("unicode_lower", 1, str.lower, deterministic=True)
                 cursor = connection.cursor()
                 cursor.execute("PRAGMA foreign_keys=ON")
                 cursor.execute("PRAGMA busy_timeout=5000")
@@ -519,20 +538,12 @@ class Database:
 
     async def list_sessions(self, actor: User, *, archived: bool = False, deleted: bool = False) -> list[Session]:
         async with self.sessions() as db:
-            query = select(Session).where(
-                Session.deleted.is_(deleted),
-                conversation_entry(),
-                or_(Session.owner_id == actor.id, Session.visibility == "shared"),
-            ).order_by(Session.updated_at.desc()).limit(100)
-            if not deleted:
-                query = query.where(
-                    Session.archived.is_(archived),
-                    ~select(SwarmMember.session_id).where(
-                        SwarmMember.session_id == Session.id, SwarmMember.position > 0,
-                    ).exists(),
-                )
+            query = _session_list_query(actor, archived=archived, deleted=deleted).order_by(
+                Session.updated_at.desc(),
+            ).limit(100)
             ids = list(await db.scalars(query.with_only_columns(Session.id)))
-        ids = [session_id for session_id in ids if session_id in await self.machine_readable(db, actor, ids)]
+            readable = await self.machine_readable(db, actor, ids)
+            ids = [session_id for session_id in ids if session_id in readable]
         await self.prefetch_session_audiences(actor, ids, deleted=deleted)
         async with self.sessions() as db:
             visible = []
@@ -552,6 +563,54 @@ class Database:
                 else:
                     visible.append(session)
             return visible
+
+    async def search_sessions(
+        self, actor: User, *, parent_id: str, query: str, limit: int, cursor: str | None = None,
+    ) -> tuple[list[Session], str | None]:
+        """Search one bounded candidate page, then revalidate its prepared audience."""
+        q = _session_list_query(actor).where(Session.id != parent_id).order_by(
+            Session.updated_at.desc(), Session.id.desc(),
+        )
+        if query:
+            lower = func.unicode_lower if self.engine.dialect.name == "sqlite" else func.lower
+            q = q.where(lower(Session.title).contains(query.lower(), autoescape=True))
+        scope = hashlib.sha256(json.dumps([actor.id, parent_id, query]).encode()).hexdigest()
+        if cursor is not None:
+            try:
+                position = json.loads(self.security.unseal(cursor))
+                if not isinstance(position, dict) or position.get("session_search") != scope:
+                    raise ValueError
+                updated, last_id = position["updated"], position["id"]
+            except (InvalidToken, ValueError, KeyError):
+                raise HTTPException(422, "Invalid search cursor. Restart the search.") from None
+            q = q.where(or_(Session.updated_at < updated, and_(Session.updated_at == updated, Session.id < last_id)))
+        async with self.sessions() as db:
+            planned = list((await db.execute(
+                q.with_only_columns(Session.id, Session.updated_at).limit(limit + 1)
+            )).all())
+        candidates = planned[:limit]
+        ids = [row.id for row in candidates]
+        await self.prefetch_session_audiences(actor, ids, deleted=False)
+        async with self.sessions() as db:
+            readable = await self.machine_readable(db, actor, ids)
+            visible = []
+            rows = await db.scalars(q.where(Session.id.in_(ids)).options(*SESSION_METADATA))
+            for session in rows:
+                if session.id not in readable:
+                    continue
+                try:
+                    await self.allowed_session(db, session.id, actor)
+                except HTTPException as error:
+                    if error.status_code != 404:
+                        raise
+                else:
+                    visible.append(session)
+            # The last planned row can be hidden by the audience check. Never expose its ID.
+            next_cursor = None
+            if len(planned) > limit:
+                last = candidates[-1]
+                next_cursor = self.security.seal({"session_search": scope, "updated": last.updated_at, "id": last.id})
+            return visible, next_cursor
 
     async def session(self, actor: User, session_id: str, *, metadata_only: bool = False) -> Session:
         await self.prefetch_session_audiences(actor, [session_id])
@@ -846,6 +905,21 @@ class Database:
                         trusted=trusted_graph,
                         selection_source="retained" if retained_selection else "chat",
                     )
+                    if trusted_graph and body.request_key.startswith("terminal-delivery:") and manifest.executor is not None:
+                        root_id = body.request_key.removeprefix("terminal-delivery:")
+                        root, parent_admission, parent_manifest, _ = await self.graphs.read_terminal_delivery_pin(
+                            transaction, root_id,
+                        )
+                        if (
+                            root.actor_id != actor.id or parent_admission.graph_id != revision.graph_id
+                            or parent_admission.revision != revision.revision
+                            or parent_admission.revision_digest != revision.digest
+                            or parent_manifest.executor != manifest.executor
+                        ):
+                            raise PermissionError("The delivery executor does not match the pinned parent.")
+                        manifest = self.graphs.terminal_executor_projection(manifest)
+                        self.graphs.validate_pinned(manifest, actor)
+                        entry_node_id = manifest.entry_node_id
                 model = manifest.record_model(self.settings.default_model, entry_node_id)
                 member = await transaction.get(SwarmMember, session_id) if mission is not None else None
                 if member is not None and model != member.model:
@@ -875,11 +949,12 @@ class Database:
             elif dialog:
                 from .agent_graph_connections import resolve_process_connections
 
+                initial_ids = instance.connection_ids if instance else body.connections if selection_is_retained else None
                 grants = await resolve_process_connections(
                     self, transaction, actor, revision, manifest, context,
-                    initial_ids=instance.connection_ids if instance else None, youtrack_issue=issue,
+                    initial_ids=initial_ids, youtrack_issue=issue,
                 )
-                if body.connections and set(body.connections) != {grant.id for grant in grants}:
+                if (body.connections or selection_is_retained) and set(body.connections) != {grant.id for grant in grants}:
                     raise HTTPException(422, "Chat connections are determined by the selected process.")
             else:
                 grants = await self.resolve_grants(
@@ -990,7 +1065,9 @@ class Database:
                     reference = GraphReference(id=revision.graph_id, revision=revision.revision)
                     prior, prior_model, _ = await self.graphs.stored_entry(transaction, session_id)
                     model_override = body.selection or (prior_model if prior == reference and manifest.allow_entry_override else None)
-                    await self.graphs.persist_selection(transaction, session_id, reference, model_override)
+                    await self.graphs.persist_selection(
+                        transaction, session_id, reference, model_override, retained=selection_is_retained,
+                    )
                 if (dialog and instance is None) or manifest.parameters or issue is not None:
                     record_inputs(
                         self, transaction, turn, LaunchInputs(parameters=parameters, youtrack_issue=issue),
@@ -1793,7 +1870,7 @@ class Database:
         )
         if admission is not None and claim:
             await self.target_claims.admit(
-                scope, target=admission.target, effect=admission.effect,
+                scope, target=admission.claim_target or admission.target, effect=admission.effect,
                 name=name, args=args, grant_id=grant_id,
             )
         return grants

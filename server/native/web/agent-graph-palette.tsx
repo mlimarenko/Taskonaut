@@ -28,6 +28,7 @@ export function GraphBlockPalette({ source, trigger, tabIndex, disabled, atLimit
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState("")
   const search = useRef<HTMLInputElement>(null)
+  const results = useRef<HTMLUListElement>(null)
   const picked = useRef(false)
   const label = source === undefined ? t("editor.addBlockLabel") : t("editor.addAfter", { name: source })
   const button = <PopoverTrigger asChild><Button ref={trigger} type="button" tabIndex={tabIndex}
@@ -51,13 +52,17 @@ export function GraphBlockPalette({ source, trigger, tabIndex, disabled, atLimit
       onCloseAutoFocus={event => { if (picked.current) event.preventDefault() }}>
       <div className="agent-graph-palette-head">
         <Input ref={search} type="search" aria-label={t("editor.paletteSearch")} placeholder={t("editor.paletteSearch")} value={query}
-          onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === "Enter") event.preventDefault() }} />
+          onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+            if (event.nativeEvent.isComposing || !["Enter", "ArrowDown"].includes(event.key)) return
+            event.preventDefault()
+            results.current?.querySelector<HTMLButtonElement>("button:enabled")?.focus()
+          }} />
         <Button type="button" variant="ghost" size="icon" aria-label={t("editor.closePalette")} onClick={() => setOpen(false)}><X /></Button>
       </div>
       <p>{source === undefined ? t("editor.addBlockHelp") : label}</p>
       {modelNotice && <p>{modelNotice}</p>}
       {matches.length
-        ? <ul className="agent-graph-palette-list">{matches.map(item => <li key={item.kind}>
+        ? <ul ref={results} className="agent-graph-palette-list">{matches.map(item => <li key={item.kind}>
           <Button type="button" variant="ghost" disabled={item.kind === "agent" && !agentAvailable} onClick={() => {
             picked.current = true
             setOpen(false)

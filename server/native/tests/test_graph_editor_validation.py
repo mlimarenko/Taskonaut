@@ -24,6 +24,7 @@ class EditorValidationTests(unittest.IsolatedAsyncioTestCase):
             "test": route,
             "reserve": InferenceRoute(alias="reserve", model="reserve", transport="litellm"),
             "member-model": InferenceRoute(alias="member-model", model="member-model", transport="litellm", roles=("member",)),
+            "admin-model": InferenceRoute(alias="admin-model", model="admin-model", transport="litellm", roles=("admin",)),
             "decision-model": InferenceRoute(alias="decision-model", model="decision-model", transport="litellm", protocol="decisions"),
         }
 
@@ -150,7 +151,12 @@ class EditorValidationTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/api/settings/agent-graphs/validate", json=definition)
         self.assertEqual(response.status_code, 422)
 
-    async def test_preflight_is_admin_only(self):
+    async def test_preflight_checks_the_actor_model_role(self):
         self.actor.role = "member"
-        response = await self.client.post("/api/settings/agent-graphs/validate", json=BASE_GRAPH)
-        self.assertEqual(response.status_code, 403)
+        allowed = await self.client.post("/api/settings/agent-graphs/validate", json=BASE_GRAPH)
+        self.assertEqual(allowed.status_code, 200, allowed.text)
+        definition = copy.deepcopy(BASE_GRAPH)
+        definition["nodes"][0]["selection"]["model"] = "admin-model"
+        denied = await self.client.post("/api/settings/agent-graphs/validate", json=definition)
+        self.assertEqual(denied.status_code, 403)
+        self.assertIn("not permitted for this role", denied.json()["detail"])

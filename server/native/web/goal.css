@@ -53,9 +53,8 @@
 .goal-editor-artifact-row .ns-field input { width: 100%; min-width: 0; margin: 0; }
 .goal-editor > .error, .goal-editor > .notice { margin: 8px 12px; }
 @media (hover: none), (pointer: coarse), (max-width: 600px) {
-  .goal-summary, .goal-editor :is(button, summary, input:not([type="checkbox"])) { min-height: 44px; }
+  .goal-summary, .goal-editor :is(button, summary) { min-height: 44px; }
   .goal-editor summary { padding-block: 10px; }
-  .goal-editor input, .goal-editor textarea { font-size: 16px; }
   .goal-editor-options label:has(> input[type="checkbox"]) { min-height: 44px; }
   .goal-editor-artifact-row { grid-template-columns: minmax(0, 1fr) auto; }
   .goal-editor-artifact-row > .ns-field { grid-column: 1 / -1; }

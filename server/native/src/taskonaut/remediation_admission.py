@@ -71,8 +71,10 @@ def requires_host_only(operation: str) -> bool:
     """True only for operations that must never dispatch from a model tool call."""
     from app.gitlab import PIPELINE_CI_COMPARISON_OPERATION, PREPARE_COMMIT_OPERATION, REVIEW_JOB_OPERATION
     from app.planfix import COMMENT_OPERATION
+    from app.youtrack_tools import WORK_OPERATIONS
 
     return operation in HOST_ONLY_OPERATIONS or operation in {
+        *WORK_OPERATIONS,
         PIPELINE_CI_COMPARISON_OPERATION, PREPARE_COMMIT_OPERATION, REVIEW_JOB_OPERATION, COMMENT_OPERATION,
     }
 

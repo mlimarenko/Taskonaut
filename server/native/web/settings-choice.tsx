@@ -12,13 +12,14 @@ import { useLoadMoreFocus } from "./use-load-more-focus"
 
 export type Option = { value: string; label: string }
 
-export function Choice({ label, value, onChange, options, disabled, id, describedBy, selectedLabel, open, onOpenChange }: {
+export function Choice({ label, value, onChange, options, disabled, busy, id, describedBy, selectedLabel, open, onOpenChange, onListFocus }: {
   label: string; value: string; onChange: (value: string) => void; options: Option[]
-  disabled?: boolean; id?: string; describedBy?: string; selectedLabel?: string; open?: boolean; onOpenChange?: (open: boolean) => void
+  disabled?: boolean; busy?: boolean; id?: string; describedBy?: string; selectedLabel?: string; open?: boolean; onOpenChange?: (open: boolean) => void
+  onListFocus?: React.FocusEventHandler<HTMLDivElement>
 }) {
-  return <Select value={value} onValueChange={onChange} disabled={disabled} open={open} onOpenChange={onOpenChange}>
-    <SelectTrigger id={id} aria-label={label} aria-describedby={describedBy} title={selectedLabel ?? options.find(option => option.value === value)?.label}><SelectValue placeholder={label}>{selectedLabel}</SelectValue></SelectTrigger>
-    <SelectContent className="native-settings-select">{options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
+  return <Select value={value} onValueChange={busy ? undefined : onChange} disabled={disabled} open={busy ? false : open} onOpenChange={busy ? undefined : onOpenChange}>
+    <SelectTrigger id={id} aria-label={label} aria-disabled={busy || undefined} aria-describedby={describedBy} title={selectedLabel ?? options.find(option => option.value === value)?.label}><SelectValue placeholder={label}>{selectedLabel}</SelectValue></SelectTrigger>
+    <SelectContent className="native-settings-select" onFocus={onListFocus}>{options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
   </Select>
 }
 
@@ -164,6 +165,7 @@ export function SessionChoice({ sessions, label, name = label, value, selectedLa
   const { t } = useI18n()
   const id = useId()
   const [open, setOpen] = useState(false)
+  const focusMatch = React.useRef(false)
   const { search, options, loaded, loading, notice, error, more } = sessions
   const filtered = Boolean(search.value.trim())
   const empty = loaded && !error && !notice && !options.length && !more
@@ -183,7 +185,7 @@ export function SessionChoice({ sessions, label, name = label, value, selectedLa
   })
   const create = { value: "__new__", label: t("automation.newChatEachRun") }
   const items = !allowNew ? options : filtered ? [...options, create] : [create, ...options]
-  return <div className="ns-field ns-session-choice">
+  return <div className="ns-field">
     <label htmlFor={id}>{label}</label>
     <div className="ns-toolbar">
       <ProductListSearch search={search} label={t("settings.searchSessionTitle")} placeholder={t("settings.searchSessionTitle")}
@@ -192,17 +194,27 @@ export function SessionChoice({ sessions, label, name = label, value, selectedLa
           if (event.key === "Escape" && search.value) { event.preventDefault(); search.clear(); return }
           if (!["Enter", "ArrowDown"].includes(event.key)) return
           event.preventDefault()
-          if (!loading && options.length) setOpen(true)
+          if (!loading && options.length) {
+            focusMatch.current = filtered
+            setOpen(true)
+          }
         } }} />
     </div>
     <Choice id={id} label={name} open={open} onOpenChange={setOpen} describedBy={status ? `${id}-status` : undefined}
+      onListFocus={event => {
+        if (!focusMatch.current) return
+        focusMatch.current = false
+        event.currentTarget.querySelector<HTMLElement>('[role="option"]')?.focus()
+      }}
       value={value || (allowNew ? create.value : "")} selectedLabel={sessions.selected?.label ?? sessions.selectedLabel ?? selectedLabel}
       disabled={disabled || !items.length} options={items} onChange={next => {
         if (items.some(item => item.value === next)) onChange(next === create.value ? "" : next)
       }} />
     {status && <p id={`${id}-status`} tabIndex={-1} role={error && !loading ? "alert" : "status"} className={error && !loading ? "ns-error" : "ns-help"}>{status}</p>}
     {(canRetry || more) && <ActionGroup align="start">
-      {canRetry && <Button type="button" variant="outline" {...retryFocus.buttonProps}>{t("settings.retrySessions")}</Button>}
+      {canRetry && <Button type="button" variant="outline" {...retryFocus.buttonProps} aria-busy={loading}>
+        {t(empty ? "settings.refreshSessions" : "settings.retrySessions")}
+      </Button>}
       {more && <Button type="button" variant="outline" {...moreFocus.buttonProps}>{t("settings.loadMoreSessions")}</Button>}
     </ActionGroup>}
   </div>

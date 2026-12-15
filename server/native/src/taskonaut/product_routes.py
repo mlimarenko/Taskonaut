@@ -14,12 +14,12 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 from urllib.parse import quote
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import MISSING
+from pydantic import MISSING, Field
 from sqlalchemy import and_, case, column, false, func, or_, select, table
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased
@@ -54,6 +54,7 @@ Source = Literal["native", "legacy"]
 Sources = Literal["all", "native", "legacy"]
 NavigationScope = Literal["all", "mine"]
 SearchTarget = Literal["all", "root_titles", "personal_root_titles", "automation_chats"]
+HistoryTurnId = Annotated[str, Field(min_length=1, max_length=36)]
 SEARCH_ROWS = 1000
 SEARCH_BYTES = 4 * 1024 * 1024
 CIPHER_CHARS = 180_000
@@ -101,8 +102,14 @@ class ProductContinuationResult(ResponseModel):
     recent_history: bool
 
 
+class HistoryTurnStatus(ResponseModel):
+    id: str
+    status: str
+
+
 class HistorySessionDetail(ResponseModel):
     session: SourcedHistorySession
+    turn_statuses: list[HistoryTurnStatus] | MISSING = absent()
     # Earlier-product sessions only.
     turns: list[Any] | MISSING = absent()
     effects: list[Any] | MISSING = absent()
@@ -727,12 +734,16 @@ class ProductReadService:
                     "legacy_message_prefix_chars": pages.get("legacy", {}).get("searched_message_prefix_chars"),
                 } if search_messages else None}
 
-    async def detail(self, reader: Reader, run_id: str, source: Source) -> dict[str, Any]:
+    async def detail(
+        self, reader: Reader, run_id: str, source: Source, *, turn_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
         await self.current(reader)
         if source == "native":
             await self.require_machine_read(reader, run_id)
             await self.runtime.database.prefetch_session_audiences(reader.user, [run_id])
         if source == "legacy":
+            if turn_ids:
+                raise HTTPException(422, "Turn status is only available for native conversations.")
             if self.history is None or reader.principal is None:
                 raise HTTPException(503, "Existing product history is not configured.")
             result = await self.history.detail(reader.principal, run_id)
@@ -745,12 +756,26 @@ class ProductReadService:
         else:
             async with self.runtime.database.sessions() as db:
                 await prepare_history_query(db)
-                row = (await db.execute(self.native_query(reader).where(
+                query = self.native_query(reader).where(
                     self.visible(reader, direct_read=True), Session.id == run_id,
-                ))).mappings().first()
-            if row is None or run_id not in await self.native_recheck(reader, [run_id], direct_read=True):
+                )
+                if turn_ids:
+                    # The dispatcher can switch the active turn between statements.
+                    watched = aliased(Turn)
+                    query = query.outerjoin(watched, and_(
+                        watched.session_id == Session.id, watched.id.in_(turn_ids),
+                    )).add_columns(watched.id.label("turn_id"), watched.status.label("turn_status"))
+                rows = (await db.execute(query)).mappings().all()
+            if not rows or run_id not in await self.native_recheck(reader, [run_id], direct_read=True):
                 raise HTTPException(404, "Conversation not found.")
-            result = {"session": self.native_view(row)}
+            row = dict(rows[0])
+            result = {}
+            if turn_ids:
+                del row["turn_id"], row["turn_status"]
+                result["turn_statuses"] = [
+                    {"id": item["turn_id"], "status": item["turn_status"]} for item in rows if item["turn_id"] is not None
+                ]
+            result["session"] = self.native_view(row)
             async with self.runtime.database.sessions() as db:
                 result["session"]["can_manage"] = await self.runtime.database.same_person(db, reader.user, row["owner_id"])
                 result["session"]["capabilities"]["rename"] = result["session"]["can_manage"]
@@ -831,8 +856,11 @@ def routes(runtime: Runtime, actor) -> APIRouter:
                                      session_id=session_id)
 
     @router.get("/api/history/sessions/{run_id}", operation_id="getHistorySession", response_model=HistorySessionDetail)
-    async def detail(run_id: str, source: Source, current: Reader = Depends(reader)):
-        return await service.detail(current, run_id, source)
+    async def detail(
+        run_id: str, source: Source, current: Reader = Depends(reader),
+        turn_id: Annotated[list[HistoryTurnId] | None, Query(max_length=100)] = None,
+    ):
+        return await service.detail(current, run_id, source, turn_ids=turn_id)
 
     @router.get(
         "/api/history/sessions/{run_id}/messages", operation_id="listHistoryMessages",

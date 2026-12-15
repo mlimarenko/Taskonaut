@@ -4,6 +4,43 @@ import { ApiError, resetAuthority, send, setAuthority } from "./api"
 import { definitiveReadDenial } from "./conversation-read-state"
 import { pollPullRequestStatuses, pollVisible } from "./polling"
 
+test("only an opted-in reader continues while hidden and checks again before each read", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const previous = globalThis.document
+  const document = Object.assign(new EventTarget(), { hidden: false })
+  Object.assign(globalThis, { document })
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve))
+  const reads: AbortSignal[] = []
+  let allowed = true, foreground = 0
+  const unexpected = (reason: unknown) => { throw reason }
+  const stop = pollVisible(async signal => { reads.push(signal) }, () => 4000, unexpected, { whileHidden: () => allowed })
+  const stopOther = pollVisible(async () => { foreground++ }, () => 4000, unexpected)
+  try {
+    document.hidden = true
+    document.dispatchEvent(new Event("visibilitychange"))
+    await settle()
+    assert.ok(reads[0].aborted)
+    assert.equal(reads.length, 2)
+    t.mock.timers.tick(4000)
+    await settle()
+    assert.equal(reads.length, 3)
+    allowed = false
+    t.mock.timers.tick(4000)
+    await settle()
+    assert.equal(reads.length, 3)
+    assert.equal(foreground, 1)
+    document.hidden = false
+    document.dispatchEvent(new Event("visibilitychange"))
+    await settle()
+    assert.equal(reads.length, 4)
+    assert.equal(foreground, 2)
+  } finally {
+    stop()
+    stopOther()
+    Object.assign(globalThis, { document: previous })
+  }
+})
+
 test("PR polling pauses on an unrecovered denial and resumes on a proven rotation", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const previousWindow = globalThis.window, previousDocument = globalThis.document, previousFetch = globalThis.fetch

@@ -4,6 +4,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Settings2 } from "lucide-react"
 import type { GraphParameterOutput } from "./generated/api"
 import { AgentGraphSelectionControl, type useAgentGraphSelection } from "./agent-graph-selection"
+import { visibleGraphChoices } from "./agent-graph-selection-state"
 import { FixedModelLabel, ModelSelectionControl } from "./model-selection"
 import { useI18n } from "./i18n"
 import {
@@ -108,7 +109,7 @@ export function ProcessLaunchSettingsBody({ graph, parameters, connections, disa
   const pinned = graph.catalog.data?.instance ?? false
   const reference = graph.reference
   if (!graph.catalog.data) return null
-  const name = graph.publication?.definition.name ?? reference?.id ?? t("graphs.choose")
+  const name = graph.publication?.definition.name ?? graph.pin?.name ?? reference?.id ?? t("graphs.choose")
   const values = pinned ? graph.catalog.data.parameters : parameters.raw
   const processKey = reference ? `${reference.id}:${reference.revision}` : "none"
   return <>
@@ -124,8 +125,8 @@ export function ProcessLaunchSettingsBody({ graph, parameters, connections, disa
     {pinned && graph.catalog.data.youtrackIssue && <p>{t("connections.onlyIssue")}: {graph.catalog.data.youtrackIssue.issue_id}</p>}
     <LaunchParameterFields declarations={parameters.declarations} values={values} disabled={disabled || pinned}
       scope={processKey} legend={t("parameters.title")} onChange={parameters.setValue} />
-    <TaskConnectionsSettings state={connections} pinned={pinned} pinnedIssue={graph.catalog.data.youtrackIssue}
-      issueScoped={Boolean(graph.publication?.definition.require_youtrack_issue)} />
+    {graph.connectionGraph && <TaskConnectionsSettings state={connections} pinned={pinned} pinnedIssue={graph.catalog.data.youtrackIssue}
+      issueScoped={Boolean(graph.publication?.definition.require_youtrack_issue)} />}
     {reference && <details className="process-launch-details">
       <summary>{t("graphs.launchDetails")}</summary>
       <dl className="process-launch-details-list">
@@ -152,7 +153,7 @@ export function ProcessLaunchControl({ graph, parameters, connections, disabled 
   open?: boolean; onOpenChange?: (open: boolean) => void; focusTarget?: LaunchFocusTarget | null
 }) {
   const { t } = useI18n()
-  const triggerRef = useRef<HTMLButtonElement>(null)
+  const triggerRef = graph.controlRef
   const contentRef = useRef<HTMLDivElement>(null)
   const appliedFocus = useRef(0)
   const pinned = graph.catalog.data?.instance ?? false
@@ -161,14 +162,14 @@ export function ProcessLaunchControl({ graph, parameters, connections, disabled 
     if (!open || !focusTarget || focusTarget.seq === appliedFocus.current) return
     if (focusLaunchField(contentRef.current, focusTarget.field)) appliedFocus.current = focusTarget.seq
   }, [open, focusTarget])
-  if (!graph.catalog.data || (!reference && !graph.choices.length)) return null
+  if (!graph.catalog.data || (!reference && !visibleGraphChoices(graph.choices, hiddenGraphIds, reference).length)) return null
+  const action = t(reference ? "graphs.launchSettings" : "graphs.choose")
   return <div className="process-launch">
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogTrigger asChild>
-        <Button ref={triggerRef} type="button" variant="ghost" size="sm" className="process-launch-trigger" disabled={disabled}
-          aria-label={t("graphs.launchSettings")}>
+        <Button ref={triggerRef} type="button" variant="ghost" size="sm" className="process-launch-trigger" disabled={disabled}>
           <Settings2 size={16} aria-hidden="true" />
-          <span className="process-launch-trigger-label">{t("graphs.launchSettings")}</span>
+          <span className="process-launch-trigger-label">{action}</span>
         </Button>
       </DialogTrigger>
       <DialogContent ref={contentRef} className="process-launch-dialog" closeLabel={t("common.close")}

@@ -35,6 +35,7 @@ from .agent_graph_contracts import (
 from .agent_graph_models import AgentGraphPublicationRow
 from .connection_policy import ConnectionPolicy
 from .contracts import ExecutionContext, Grant
+from .general_preferences import general_preferences
 from .models import Connection, User
 from .youtrack_issue_scope import check_issue_grant, supports_youtrack_issue_scope
 
@@ -86,6 +87,7 @@ _GAP_PRIORITY: dict[str, int] = {
     "ambiguous": 4,
     "unavailable": 5,
     "issue_ineligible": 6,
+    "excluded": 7,
 }
 _REFUSALS: dict[str, tuple[int, str]] = {
     "issue_required": (422, "Select a YouTrack issue before running this process."),
@@ -101,6 +103,7 @@ _REFUSALS: dict[str, tuple[int, str]] = {
         ),
     ),
     "issue_ineligible": (403, "Select one read-only, account-wide YouTrack product grant for this issue."),
+    "excluded": (403, "Allow the required connection in General settings or choose another process."),
 }
 
 
@@ -376,6 +379,12 @@ async def _plan(
             by_grant.setdefault(item.grant_id, []).append(item)
     issue_views = set(selection.required_issue) | set(selection.preview_issue) if preview else set()
     lookup = set(selection.ids) | issue_views
+    excluded: set[str] = set()
+    if lookup and initial_ids is None and context.surface == "web":
+        raw = await db.scalar(select(User.preferences).where(User.id == actor.id))
+        allowed = general_preferences(raw)["connection_ids"]
+        if allowed is not None:
+            excluded = lookup.difference(allowed)
     unconfigured = bool(lookup) and database.product_connections is None and database.product_authority_enabled
     if lookup and not unconfigured:
         try:
@@ -402,6 +411,8 @@ async def _plan(
             # One account decision: never count both a provider mismatch and an
             # issue-eligibility gap for the selected account.
             code = _issue_gap(grant_id, available, unconfigured)
+            if code is None and grant_id in excluded:
+                code = "excluded"
             if code is None:
                 item = available[grant_id]
                 usable.append((grant_id, True))
@@ -424,6 +435,9 @@ async def _plan(
         if item.instances != 1:
             gaps[("ambiguous", required)] = gaps.get(("ambiguous", required), 0) + 1
             continue
+        if grant_id in excluded:
+            gaps[("excluded", required)] = gaps.get(("excluded", required), 0) + 1
+            continue
         usable.append((grant_id, required))
         views[grant_id] = _connection(grant_id, item)
     if not preview and selection.required_issue:
@@ -436,6 +450,8 @@ async def _plan(
         else:
             for grant_id in selection.required_issue:
                 code = _issue_gap(grant_id, available, unconfigured)
+                if code is None and grant_id in excluded:
+                    code = "excluded"
                 if code is None:
                     item = available[grant_id]
                     views[grant_id] = GraphProcessConnection(
@@ -445,6 +461,8 @@ async def _plan(
                 else:
                     gaps[(code, True)] = gaps.get((code, True), 0) + 1
             for grant_id in selection.preview_issue:
+                if grant_id in excluded:
+                    continue
                 item = available.get(grant_id)
                 if item is None or item.instances != 1 or item.kind != "youtrack":
                     continue
@@ -574,6 +592,9 @@ async def preview_process_connections(
         connections=plan.views,
         missing_required=plan.missing_required,
         missing_optional=plan.missing_optional,
+        required_excluded=bool(plan.missing_required) and all(
+            code == "excluded" for code, required, _ in plan.gaps if required
+        ),
         issue_required=plan.issue_required,
     )
 

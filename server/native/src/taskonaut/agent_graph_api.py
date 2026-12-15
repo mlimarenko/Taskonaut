@@ -10,13 +10,16 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from .agent_graph_contracts import (
+    MAX_GRAPH_REQUEST_BYTES,
     RETIRED_BUILTIN_TOOLS,
     AgentGraphDefinition,
     AgentNode,
     BuiltinToolName,
     BuiltinToolRef,
     ConnectorToolRef,
+    GraphAccessUpdate,
     GraphCatalogPresence,
+    GraphCatalogPublication,
     GraphConnectionsPreview,
     GraphDefault,
     GraphDefaultRequest,
@@ -32,11 +35,13 @@ from .agent_graph_contracts import (
     GraphPublication,
     GraphPublish,
     GraphReference,
+    GraphRevisionSummary,
     GraphRunStatus,
     GraphSave,
     GraphSelectionRequest,
     GraphSessionConfiguration,
     GraphSteps,
+    GraphUser,
     GraphValidation,
     LaunchReceipt,
     ToolRef,
@@ -50,10 +55,16 @@ from .agent_graph_delivery_return import (
     start_return,
 )
 from .agent_graph_instance import chat_instance
-from .agent_graph_models import AgentGraphAdmission, AgentGraphDraft
+from .agent_graph_models import (
+    AgentGraphAdmission,
+    AgentGraphDraft,
+    AgentGraphPublication,
+    AgentGraphRevision,
+)
 from .agent_graph_plan import build_plan
 from .agent_graph_predicates import validate_json_value
 from .contracts import ExecutionContext, Grant
+from .delivery_check_status import DeliveryCheckStatus, fetch_delivery_check_status
 from .gateway_catalog import GatewayCatalogError
 from .model_catalog import ModelDescriptor, describe_model, validate_selection
 from .models import Session, Turn, User
@@ -73,6 +84,17 @@ def _authoring_validation():
         ]) from error
 
 
+def validate_graph_import(raw: bytes) -> None:
+    if len(raw) > MAX_GRAPH_REQUEST_BYTES:
+        raise HTTPException(413, "Graph import exceeds the request size limit.")
+    try:
+        value = parse_persisted_content(raw)
+        # Two envelope levels surround the already bounded definition.
+        validate_json_value(value, max_items=100010, max_size=4_001_000, max_depth=34)
+    except ValueError:
+        raise HTTPException(422, "Graph import must be a bounded, unambiguous JSON object.") from None
+
+
 class GraphImportRoute(APIRoute):
     """Validate the original bytes before FastAPI decodes the typed body."""
 
@@ -82,15 +104,10 @@ class GraphImportRoute(APIRoute):
         async def strict_import(request: Request):
             raw = bytearray()
             async for chunk in request.stream():
-                if len(raw) + len(chunk) > 4_100_000:
+                if len(raw) + len(chunk) > MAX_GRAPH_REQUEST_BYTES:
                     raise HTTPException(413, "Graph import exceeds the request size limit.")
                 raw.extend(chunk)
-            try:
-                value = parse_persisted_content(bytes(raw))
-                # Two envelope levels surround the already bounded definition.
-                validate_json_value(value, max_items=100010, max_size=4_001_000, max_depth=34)
-            except ValueError:
-                raise HTTPException(422, "Graph import must be a bounded, unambiguous JSON object.") from None
+            validate_graph_import(bytes(raw))
 
             sent = False
 
@@ -142,7 +159,6 @@ def routes(runtime, actor) -> APIRouter:
     async def tools(user: User = Depends(actor)) -> list[ToolRef]:
         from app.connectors import TOOLS as CANONICAL_TOOLS
 
-        admin(user)
         return [
             *(BuiltinToolRef(name=name) for name in get_args(BuiltinToolName) if name not in RETIRED_BUILTIN_TOOLS),
             *(ConnectorToolRef(operation=name) for name in sorted(CANONICAL_TOOLS)),
@@ -159,7 +175,6 @@ def routes(runtime, actor) -> APIRouter:
         from .connection_policy import ConnectionPolicy
         from .connections import SelectedConnection, admitted_catalog_operation
 
-        admin(user)
         product = getattr(runtime, "product_connections", None)
         if product is None:
             raise HTTPException(503, "MCP connections are not configured.")
@@ -198,14 +213,28 @@ def routes(runtime, actor) -> APIRouter:
 
     @router.get("/api/settings/agent-graphs", operation_id="listAgentGraphDrafts")
     async def drafts(user: User = Depends(actor)) -> list[GraphDraft]:
-        admin(user)
         async with database.sessions() as db:
-            values = [service.draft(row) for row in await db.scalars(select(AgentGraphDraft).order_by(AgentGraphDraft.id))]
-            return [value for value in values if not value.definition.internal and not value.definition.retired]
+            result = []
+            for row in await db.scalars(select(AgentGraphDraft).order_by(AgentGraphDraft.id)):
+                draft = service.draft(row, user)
+                if user.role == "admin" or (
+                    draft.access.can_edit and not draft.definition.internal and not draft.definition.retired
+                ):
+                    result.append(draft)
+            return result
+
+    @router.get("/api/settings/agent-graph-users", operation_id="listAgentGraphUsers")
+    async def graph_users(user: User = Depends(actor)) -> list[GraphUser]:
+        async with database.sessions() as db:
+            return [GraphUser(id=row.id, username=row.username, display_name=row.display_name)
+                    for row in await db.scalars(select(User).where(User.enabled.is_(True)).order_by(User.username))]
+
+    @router.patch("/api/settings/agent-graphs/{graph_id}/access", operation_id="updateAgentGraphAccess")
+    async def access(graph_id: str, body: GraphAccessUpdate, user: User = Depends(actor)) -> GraphDraft:
+        return await service.change_access(graph_id, body, user)
 
     @router.post("/api/settings/agent-graphs", operation_id="createAgentGraph")
     async def create(body: GraphSave, user: User = Depends(actor)) -> GraphDraft:
-        admin(user)
         if body.expected_version != 0:
             raise HTTPException(422, "Creation requires expected_version zero.")
         try:
@@ -216,7 +245,6 @@ def routes(runtime, actor) -> APIRouter:
 
     @router.post("/api/settings/agent-graphs/validate", operation_id="validateAgentGraph")
     async def validate(body: AgentGraphDefinition, user: User = Depends(actor)) -> GraphValidation:
-        admin(user)
         with _authoring_validation():
             service.validate_execution_support(body)
             service.validate(body, user, authoring=True)
@@ -224,7 +252,6 @@ def routes(runtime, actor) -> APIRouter:
 
     @router.post("/api/settings/agent-graphs/plan", operation_id="previewAgentGraphPlan")
     async def plan(body: GraphPlanRequest, user: User = Depends(actor)) -> GraphPlan:
-        admin(user)
         with _authoring_validation():
             service.validate(body.definition, user)
             try:
@@ -264,7 +291,6 @@ def routes(runtime, actor) -> APIRouter:
 
     @import_router.post("/api/settings/agent-graphs/import", operation_id="importAgentGraph")
     async def import_graph(body: GraphImport, user: User = Depends(actor)) -> GraphDraft:
-        admin(user)
         try:
             with _authoring_validation():
                 return await service.import_document(body, user)
@@ -273,20 +299,44 @@ def routes(runtime, actor) -> APIRouter:
 
     router.include_router(import_router)
 
+    @router.get("/api/settings/agent-graphs/{graph_id}/revisions", operation_id="listAgentGraphRevisions")
+    async def revisions(
+        graph_id: str, before: int | None = Query(None, ge=1, le=2_147_483_647), limit: int = Query(50, ge=1, le=100),
+        user: User = Depends(actor),
+    ) -> list[GraphRevisionSummary]:
+        async with database.sessions() as db:
+            service.require_access(await db.get(AgentGraphDraft, graph_id), user, "edit")
+            def summaries(model):
+                return select(model.revision, model.digest, model.author_id, model.created_at).where(
+                    model.graph_id == graph_id,
+                )
+
+            head = select(AgentGraphPublication.revision).where(AgentGraphPublication.graph_id == graph_id)
+            history = summaries(AgentGraphRevision).where(
+                AgentGraphRevision.revision.not_in(head),
+            ).union_all(summaries(AgentGraphPublication)).subquery()
+            query = select(history).order_by(history.c.revision.desc()).limit(limit)
+            if before is not None:
+                query = query.where(history.c.revision < before)
+            return [GraphRevisionSummary(
+                graph=GraphReference(id=graph_id, revision=row.revision),
+                digest=row.digest, author_id=row.author_id, created_at=row.created_at,
+            ) for row in await db.execute(query)]
+
     @router.get("/api/settings/agent-graphs/{graph_id}/revisions/{revision}", operation_id="getAgentGraphPublication")
     async def read_publication(graph_id: str, revision: int, user: User = Depends(actor)) -> GraphPublication:
-        admin(user)
         try:
             reference = GraphReference(id=graph_id, revision=revision)
         except ValueError:
             raise HTTPException(422, "Invalid graph revision.") from None
         async with database.sessions() as db:
-            return service.publication(await service.retained(db, reference))
+            service.require_access(await db.get(AgentGraphDraft, graph_id), user, "edit")
+            return service.publication(await service.retained(db, reference, include_withdrawn=True))
 
     @router.get("/api/settings/agent-graphs/{graph_id}/revisions/{revision}/export", operation_id="exportAgentGraph")
     async def export_graph(graph_id: str, revision: int, user: User = Depends(actor)) -> GraphPortable:
-        admin(user)
         async with database.sessions() as db:
+            service.require_access(await db.get(AgentGraphDraft, graph_id), user, "edit")
             try:
                 reference = GraphReference(id=graph_id, revision=revision)
             except ValueError:
@@ -295,16 +345,14 @@ def routes(runtime, actor) -> APIRouter:
 
     @router.get("/api/settings/agent-graphs/{graph_id}", operation_id="getAgentGraphDraft")
     async def read(graph_id: str, user: User = Depends(actor)) -> GraphDraft:
-        admin(user)
         async with database.sessions() as db:
             row = await db.get(AgentGraphDraft, graph_id)
-            if row is None:
-                raise HTTPException(404, "Graph not found.")
-            return service.draft(row)
+            service.require_access(row, user, "edit")
+            assert row is not None
+            return service.draft(row, user)
 
     @router.put("/api/settings/agent-graphs/{graph_id}", operation_id="saveAgentGraphDraft")
     async def save(graph_id: str, body: GraphSave, user: User = Depends(actor)) -> GraphDraft:
-        admin(user)
         if graph_id != body.definition.id or body.expected_version < 1:
             raise HTTPException(422, "Graph identity and expected version must match the saved draft.")
         with _authoring_validation():
@@ -312,19 +360,16 @@ def routes(runtime, actor) -> APIRouter:
 
     @router.post("/api/settings/agent-graphs/{graph_id}/publish", operation_id="publishAgentGraph")
     async def publish(graph_id: str, body: GraphPublish, user: User = Depends(actor)) -> GraphPublication:
-        admin(user)
         with _authoring_validation():
             return await service.publish(graph_id, body.expected_version, user)
 
     @router.post("/api/settings/agent-graphs/{graph_id}/unpublish", operation_id="unpublishAgentGraph")
     async def unpublish(graph_id: str, body: GraphPublish, user: User = Depends(actor)) -> GraphDraft:
-        admin(user)
-        return await service.unpublish(graph_id, body.expected_version)
+        return await service.unpublish(graph_id, body.expected_version, user)
 
     @router.post("/api/settings/agent-graphs/{graph_id}/retire", operation_id="retireAgentGraph", status_code=204)
     async def retire(graph_id: str, user: User = Depends(actor)) -> Response:
-        admin(user)
-        await service.retire(graph_id)
+        await service.retire(graph_id, user)
         return Response(status_code=204)
 
     @router.put(
@@ -336,7 +381,7 @@ def routes(runtime, actor) -> APIRouter:
         return Response(status_code=204)
 
     @router.get("/api/agent-graphs", operation_id="listPublishedAgentGraphs")
-    async def published(user: User = Depends(actor)) -> list[GraphPublication]:
+    async def published(user: User = Depends(actor)) -> list[GraphCatalogPublication]:
         async with database.sessions() as db:
             return await service.available_publications(db, user)
 
@@ -396,10 +441,11 @@ def routes(runtime, actor) -> APIRouter:
         admin(user)
         reference = GraphReference(id=body.id, revision=body.revision)
         async with database.sessions.begin() as db:
+            await service.lock_selection(db)
+            draft = await db.get(AgentGraphDraft, reference.id)
             publication = await service.available(db, reference)
             service.validate(service.publication(publication).definition, user)
             if body.latest:
-                draft = await db.get(AgentGraphDraft, reference.id)
                 if draft is None or draft.published_revision != reference.revision:
                     raise HTTPException(409, "Select the current published revision.")
                 await service.persist_selection(db, None, reference, None, latest=True)
@@ -413,6 +459,7 @@ def routes(runtime, actor) -> APIRouter:
             await database.allowed_session(db, session_id, user)
             instance = await chat_instance(database, db, session_id)
             if instance is not None:
+                service.require_access(await db.get(AgentGraphDraft, instance.graph.id), user)
                 return GraphSessionConfiguration(
                     graph=instance.graph, selection=instance.selection, instance=True,
                     parameters=instance.inputs.parameters, youtrack_issue=instance.inputs.youtrack_issue,
@@ -432,6 +479,8 @@ def routes(runtime, actor) -> APIRouter:
             await db.execute(update(Session).where(Session.id == session_id).values(revision=Session.revision))
             if await chat_instance(database, db, session_id) is not None:
                 raise HTTPException(409, "Start a new chat to use another process configuration.")
+            await service.lock_selection(db)
+            service.require_access(await db.get(AgentGraphDraft, body.graph.id), user)
             publication = await service.published(db, body.graph)
             definition = service.publication(publication).definition
             service.validate(definition, user)
@@ -475,6 +524,26 @@ def routes(runtime, actor) -> APIRouter:
             return await start_return(database, user, session_id, body)
         except PermissionError:
             raise HTTPException(409, "The retained delivery can no longer be returned.") from None
+
+    @router.get("/api/settings/delivery-check-status", operation_id="getSettingsDeliveryCheckStatus")
+    async def delivery_check_status(user: User = Depends(actor)) -> DeliveryCheckStatus:
+        """Status of the local GitLab delivery check service, for administrators.
+
+        The local check service serves its status on a Unix domain socket. A
+        missing socket means the service is not configured.
+        """
+        admin(user)
+        status = await fetch_delivery_check_status()
+        if status.jobs:
+            # Terminal deliveries are private, including when the parent chat is shared.
+            async with database.sessions() as db:
+                owned = set(await db.scalars(select(Session.id).where(
+                    Session.id.in_({job.session_id for job in status.jobs}),
+                    Session.owner_id == user.id, Session.deleted.is_(False),
+                )))
+            for job in status.jobs:
+                job.can_open_session = job.session_id in owned
+        return status
 
     @router.get("/api/turns/{turn_id}/agent-graph/steps", operation_id="getAgentGraphSteps")
     async def steps(

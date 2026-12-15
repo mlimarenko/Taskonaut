@@ -7,6 +7,6 @@ export function GraphVisibilityFields({ internal, retired, disabled, internalLab
 }) {
   return <>
     <label className="agent-graph-check"><Checkbox checked={internal} disabled={disabled} onChange={event => onChange("internal", event.target.checked)} />{internalLabel}</label>
-    <label className="agent-graph-check"><Checkbox checked={retired} disabled={disabled} onChange={event => onChange("retired", event.target.checked)} />{retiredLabel}</label>
+    {retired && <label className="agent-graph-check"><Checkbox checked disabled={disabled} onChange={event => onChange("retired", event.target.checked)} />{retiredLabel}</label>}
   </>
 }

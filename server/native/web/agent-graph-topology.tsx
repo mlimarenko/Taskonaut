@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
-  AlertTriangle, ArrowRightFromLine, ArrowRightToLine, Bot, ChevronDown, ChevronUp, Clock, FolderCode, GitBranch, Layers, List, Map as MapIcon,
+  AlertTriangle, ArrowRightFromLine, ArrowRightToLine, Bot, Clock, Eye, EyeOff, FolderCode, GitBranch, GitPullRequest, Layers, List, Map as MapIcon,
   MoveUpRight, Play, RotateCcw, Shapes, ShieldCheck, Split, Square, Terminal, Trash2, Waypoints, X, type LucideIcon,
 } from "lucide-react"
 import { Button } from "@/components/ui"
@@ -96,7 +96,6 @@ function RoleMark({ kind, label }: { kind: RoleMarkKind; label?: string }) {
 }
 
 const narrowBreakpoint = 380
-const legendOpenWidth = 560
 
 const routeTones = ["next", "loop", "end", "incoming", "outgoing"] as const
 const directionMarks = {
@@ -149,7 +148,7 @@ export function AgentGraphTopology({
   const drag = useRef<CanvasPan | null>(null)
   const [available, setAvailable] = useState(0)
   const [panning, setPanning] = useState(false)
-  const [legendChoice, setLegendChoice] = useState<boolean | null>(null)
+  const [legendOpen, setLegendOpen] = useState(false)
   const [viewChoice, setViewChoice] = useState<"diagram" | "list" | null>(null)
   const [highlightedRouteKey, setHighlightedRouteKey] = useState<string | null>(null)
   const [rovingTarget, setRovingTarget] = useState<string | null>(null)
@@ -174,7 +173,6 @@ export function AgentGraphTopology({
   const { link } = connection
   const linkError = useMemo(() => link?.target && editing
     ? editing.connectionError(link.source, link.target) : null, [editing, link?.source, link?.target])
-  const legendOpen = legendChoice ?? (available === 0 || available >= legendOpenWidth)
   const canFocusRoutes = viewMode === "diagram" || Boolean(onTraverse)
   const endLabel = t("graphs.end")
   const legendAction = legendOpen ? t("graphs.hideLegend") : t("graphs.showLegend")
@@ -225,12 +223,24 @@ export function AgentGraphTopology({
     setPanning(false)
   }
 
-  const actionPlacement = !editing ? undefined
-    : editing.touch || nodes.some(node => node.delivery) ? "bottom" : "top"
+  const editable = Boolean(editing)
   const { layout, routes } = useMemo(() => planGraphTopology({
     nodes, edges, entry, available, selected, endLabel, touchTarget: captionTouchTarget,
-    overrides: actionPlacement && { nodeHeight: actionPlacement === "bottom" ? 124 : 84 },
-  }), [nodes, edges, entry, available, selected, endLabel, actionPlacement])
+    overrides: editable ? { nodeHeight: 84 } : undefined,
+  }), [nodes, edges, entry, available, selected, endLabel, editable])
+  // Only a selection change should reveal the rail. Background refreshes recreate actions and layout.
+  useLayoutEffect(() => {
+    if (!editable || !selected) return
+    const viewport = region.current
+    const actions = viewport?.querySelector<HTMLElement>(
+      `[data-graph-step="${CSS.escape(selected)}"] .agent-graph-node-actions`)
+    if (!viewport || !actions) return
+    const view = viewport.getBoundingClientRect()
+    const box = actions.getBoundingClientRect()
+    const margin = 8
+    if (box.bottom > view.bottom - margin) viewport.scrollTop += box.bottom - view.bottom + margin
+    else if (box.top < view.top + margin) viewport.scrollTop -= view.top + margin - box.top
+  }, [selected, editable])
   const { nodeWidth, nodeHeight } = layout.metrics
   const byId = new Map(nodes.map(node => [node.id, node]))
   const linkStart = link && layout.placements.get(link.source)
@@ -354,27 +364,50 @@ export function AgentGraphTopology({
     </span>
   }
 
-  const renderNodeContent = (node: TopologyNode, summary: NodeRoleSummary, count: number) => {
+  const unconfiguredText = (summary: NodeRoleSummary) => summary.unconfiguredCount === 1
+    ? t("graphs.role.unconfigured")
+    : t("graphs.role.unconfiguredCount", { count: summary.unconfiguredCount })
+
+  // The canvas keeps its compact face: status flags stay on the icon row and the
+  // name gets two readable lines, so no card reserves an empty actions row.
+  // The list has room for the full text badges.
+  const renderNodeContent = (node: TopologyNode, summary: NodeRoleSummary, count: number, surface: "diagram" | "list") => {
     const Glyph = node.kind ? graphNodeGlyphs[node.kind] : Shapes
     return <>
       <span className="agent-graph-node-head">
         <span className="agent-graph-node-icons">
           <span className="agent-graph-node-glyph"><Glyph aria-hidden="true" /></span>
           {renderRoleMarkers(summary)}
-          {node.delivery && <span className="agent-graph-node-delivery" title={t("graphs.deliveryHint")}>{t("graphs.deliveryBadge")}</span>}
+          {surface === "diagram" && <>
+            {node.delivery && <span className="agent-graph-node-flag agent-graph-node-flag-delivery"
+              role="img" aria-label={t("graphs.deliveryBadge")} title={t("graphs.deliveryHint")}>
+              <GitPullRequest aria-hidden="true" />
+            </span>}
+            {summary.unconfiguredCount > 0 && <span className="agent-graph-node-flag agent-graph-node-flag-warning"
+              role="img" aria-label={unconfiguredText(summary)} title={unconfiguredText(summary)}>
+              <AlertTriangle aria-hidden="true" />
+            </span>}
+            {active?.has(node.id) && <span className="agent-graph-node-flag agent-graph-node-flag-active"
+              role="img" aria-label={t("graphs.running")} title={t("graphs.running")}>
+              <Play aria-hidden="true" />
+            </span>}
+            {count > 0 && <span className="agent-graph-node-count"
+              title={t("graphs.visits", { count })}>{formatNumber(count)}</span>}
+          </>}
         </span>
         <span className="agent-graph-node-name">{node.label}</span>
       </span>
-      <span className="agent-graph-node-state">
+      {surface === "list" && <span className="agent-graph-node-state">
+        {node.delivery && <span className="agent-graph-node-delivery" title={t("graphs.deliveryHint")}>{t("graphs.deliveryBadge")}</span>}
         {summary.unconfiguredCount > 0 && <span className="agent-graph-node-badge agent-graph-node-badge-warning">
           <AlertTriangle size={12} aria-hidden="true" />
-          {summary.unconfiguredCount === 1 ? t("graphs.role.unconfigured") : t("graphs.role.unconfiguredCount", { count: summary.unconfiguredCount })}
+          {unconfiguredText(summary)}
         </span>}
         {active?.has(node.id) && <span className="agent-graph-node-badge agent-graph-node-badge-active">{t("graphs.running")}</span>}
-        {viewMode === "list" && visits !== undefined && count === 0
+        {visits !== undefined && count === 0
           ? <span className="agent-graph-node-badge agent-graph-node-badge-unvisited">{t("graphRun.nodeNotExecuted")}</span>
           : count > 0 && <span className="agent-graph-node-badge" title={t("graphs.visits", { count })}>{formatNumber(count)}</span>}
-      </span>
+      </span>}
     </>
   }
 
@@ -394,36 +427,34 @@ export function AgentGraphTopology({
       {historyControls}
     </div>}
 
-    {viewMode === "diagram" && <div className="agent-graph-topology-legend" onKeyDown={event => {
+    {link && <div className="agent-graph-link-prompt" data-invalid={Boolean(linkError)}>
+      <span role="status">{linkError ?? (link.target
+        ? t("editor.linkTo", { name: byId.get(link.target)?.label ?? link.target })
+        : t("editor.linkPrompt", { name: byId.get(link.source)?.label ?? link.source }))}</span>
+      <Button type="button" size="sm" variant="ghost" onClick={connection.cancel}>
+        <X aria-hidden="true" />{t("editor.cancel")}
+      </Button>
+    </div>}
+    {viewMode === "diagram" && !link && <div className="agent-graph-topology-legend" onKeyDown={event => {
       if (event.key !== "Escape" || !legendOpen) return
       event.preventDefault()
-      legendToggle.current?.focus()
-      setLegendChoice(false)
+      legendToggle.current?.focus({ preventScroll: true })
+      setLegendOpen(false)
     }}>
-      <div className="agent-graph-legend-summary">
-        {link && <div className="agent-graph-link-prompt" data-invalid={Boolean(linkError)}>
-          <span role="status">{linkError ?? (link.target
-            ? t("editor.linkTo", { name: byId.get(link.target)?.label ?? link.target })
-            : t("editor.linkPrompt", { name: byId.get(link.source)?.label ?? link.source }))}</span>
-          <Button type="button" size="sm" variant="ghost" onClick={connection.cancel}>
-            <X aria-hidden="true" />{t("editor.cancel")}
-          </Button>
-        </div>}
+      <Button ref={legendToggle} type="button" size="icon-sm" variant="ghost"
+        className="agent-graph-legend-toggle" aria-label={legendAction} title={legendAction}
+        aria-expanded={legendOpen} aria-controls={legendId} onClick={() => setLegendOpen(!legendOpen)}>
+        {legendOpen ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+      </Button>
+      {legendOpen && <strong>{t("graphs.legend")}</strong>}
+      <div id={legendId} hidden={!legendOpen} className="agent-graph-legend-body" role="region" aria-label={t("graphs.legend")} tabIndex={0}>
         <ul className="agent-graph-legend-items">
           {(["incoming", "outgoing"] as const).map(direction => {
             const { Icon, label } = directionMarks[direction]
             return <li key={direction}><Icon data-route-tone={direction} size={18} aria-hidden="true" />{t(label)}</li>
           })}
         </ul>
-        <Button ref={legendToggle} type="button" size="sm" variant="ghost"
-          className="agent-graph-legend-toggle" aria-label={legendAction}
-          aria-expanded={legendOpen} aria-controls={legendId} onClick={() => setLegendChoice(!legendOpen)}>
-          <span id={`${legendId}-title`}>{t("graphs.legend")}</span>
-          {legendOpen ? <ChevronUp aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
-        </Button>
-      </div>
-      <div id={legendId} hidden={!legendOpen} className="agent-graph-legend-body" role="region" aria-labelledby={`${legendId}-title`} tabIndex={0}>
-        <table aria-labelledby={`${legendId}-title`}><tbody>
+        <table aria-label={t("graphs.legend")}><tbody>
           <tr><th scope="row">{t("graphs.legendEdges")}</th><td><ul className="agent-graph-legend-items">
             <li><span className="agent-graph-legend-line" aria-hidden="true" />{t(mode === "data" ? "graphs.legendEdgeData" : "graphs.legendEdgeNext")}</li>
             {(mode === "transitions" || routes.some(route => route.loop)) && <li>
@@ -465,7 +496,7 @@ export function AgentGraphTopology({
               onFocus={() => setRovingTarget(id)}
               onKeyDown={event => handleNodeKeyDown(event, id)}
               onClick={() => { if (!unvisited) onSelect(id, viewMode) }}>
-              {renderNodeContent(node, summary, count)}
+              {renderNodeContent(node, summary, count, "list")}
             </button>
             {nodeRoutes.length > 0 && <ul className="agent-graph-list-routes">
               {nodeRoutes.map(route => {
@@ -540,31 +571,41 @@ export function AgentGraphTopology({
             summary.role === "end" || summary.role === "start-end" ? t("graphs.role.end") : null,
             summary.mixed ? t("graphs.role.mixed") : null,
           ].filter(Boolean).join(" · ")
-          const title = [node.label, roleText, kindText && kindText !== node.modelLabel ? kindText : null, node.modelLabel,
+          const detail = [roleText, kindText && kindText !== node.modelLabel ? kindText : null, node.modelLabel,
             node.delivery ? t("graphs.deliveryBadge") : null,
             summary.unconfiguredCount > 0 ? t("graphs.role.unconfiguredCount", { count: summary.unconfiguredCount }) : null,
             visitText].filter(Boolean).join(" · ")
+          const title = [node.label, detail].filter(Boolean).join(" · ")
           const actionTab = activeTabTarget === id && !link ? 0 : -1
           const removeError = editing?.removalError(id)
           const connectLabel = t("editor.linkFrom", { name: node.label })
           const removeLabel = t("editor.removeStepNamed", { name: node.label })
           return <div key={id} data-graph-step={id} data-selected={selected === id}
-            data-actions={actionPlacement}
+            data-editable={editing ? "true" : undefined}
             data-link={link?.source === id ? "source" : link?.target === id ? linkError ? "invalid" : "target" : undefined}
             style={{ left: point.x, top: point.y, width: nodeWidth, height: nodeHeight }}
             onPointerEnter={() => connection.aim(id)} onPointerLeave={() => connection.aim()}>
-          <Button type="button" variant="outline" disabled={selectionDisabled || unvisited}
-            data-topology-node={id} data-node-id={id}
-            tabIndex={activeTabTarget === id ? 0 : -1}
-            className={`agent-graph-node agent-graph-role-${summary.role}${isEntry ? " agent-graph-node-entry" : ""}${isActive ? " agent-graph-node-active" : ""}${count ? " agent-graph-node-visited" : ""}${unvisited ? " agent-graph-node-unvisited" : ""}${summary.unconfiguredCount > 0 ? " agent-graph-node-unconfigured" : ""}${isRouteSource ? " agent-graph-node-route-source" : ""}${isRouteTarget ? " agent-graph-node-route-target" : ""}`}
-            title={title} aria-label={title} aria-pressed={unvisited ? undefined : selected === id}
-            onFocus={() => { setRovingTarget(id); connection.aim(id) }}
-            onKeyDown={event => handleNodeKeyDown(event, id)}
-            onClick={() => { if (link) connection.choose(id); else if (!unvisited) onSelect(id, viewMode) }}>
-            {incoming.has(id) && <span className="agent-graph-node-port agent-graph-node-port-in" aria-hidden="true" />}
-            {renderNodeContent(node, summary, count)}
-            {outgoing.has(id) && <span className="agent-graph-node-port agent-graph-node-port-out" aria-hidden="true" />}
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button type="button" variant="outline" disabled={selectionDisabled || unvisited}
+                data-topology-node={id} data-node-id={id}
+                tabIndex={activeTabTarget === id ? 0 : -1}
+                className={`agent-graph-node agent-graph-role-${summary.role}${isEntry ? " agent-graph-node-entry" : ""}${isActive ? " agent-graph-node-active" : ""}${count ? " agent-graph-node-visited" : ""}${unvisited ? " agent-graph-node-unvisited" : ""}${summary.unconfiguredCount > 0 ? " agent-graph-node-unconfigured" : ""}${isRouteSource ? " agent-graph-node-route-source" : ""}${isRouteTarget ? " agent-graph-node-route-target" : ""}`}
+                aria-label={title} aria-pressed={unvisited ? undefined : selected === id}
+                onFocus={() => { setRovingTarget(id); connection.aim(id) }}
+                onKeyDown={event => handleNodeKeyDown(event, id)}
+                onClick={() => { if (link) connection.choose(id); else if (!unvisited) onSelect(id, viewMode) }}>
+                {incoming.has(id) && <span className="agent-graph-node-port agent-graph-node-port-in" aria-hidden="true" />}
+                {renderNodeContent(node, summary, count, "diagram")}
+                {outgoing.has(id) && <span className="agent-graph-node-port agent-graph-node-port-out" aria-hidden="true" />}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent container={surface.current} className="agent-graph-node-tooltip" side="top"
+              collisionPadding={8} sideOffset={6} hideWhenDetached>
+              <strong>{node.label}</strong>
+              {detail && <span>{detail}</span>}
+            </TooltipContent>
+          </Tooltip>
           {editing && <div className="agent-graph-node-actions" role="group" aria-label={node.label}>
             <Tooltip>
               <TooltipTrigger asChild>

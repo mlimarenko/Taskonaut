@@ -5,7 +5,7 @@ import type { GraphRunStatus, GraphStep } from "./generated/api"
 import { dollars } from "./analytics-format"
 import { formatDate, formatNumber, useI18n } from "./i18n"
 import { closeLayerOnEscape } from "./disclosure"
-import { formatDuration } from "./agent-graph-run-presentation"
+import { formatDuration, type VisitLabel } from "./agent-graph-run-presentation"
 import { visitState } from "./agent-graph-step-state"
 import { visitTiming, type VisitActivity } from "./agent-graph-timeline-model"
 import { costView } from "./agent-graph-usage"
@@ -15,9 +15,13 @@ export const visitStateLabels = {
   error: "graphs.traceVisit.error", waiting: "graphs.traceVisit.waiting",
   unfinished: "graphs.traceVisit.unfinished", finished: "workspace.statusCompleted",
   stopped: "workspace.statusStopped", running: "graphs.traceInProgress",
+  registered: "graphRun.registered", cancelled: "status.lane.step.cancelled",
 } as const
 
-const icons = { error: CircleX, waiting: Clock, unfinished: CircleDashed, finished: Check, stopped: CircleStop, running: Play }
+const icons = {
+  error: CircleX, waiting: Clock, unfinished: CircleDashed, finished: Check, stopped: CircleStop,
+  running: Play, cancelled: CircleStop, registered: Clock,
+}
 
 function Elapsed({ start }: { start: number }) {
   const [now, setNow] = useState(Date.now)
@@ -46,7 +50,7 @@ export function RunPath({ steps, state, current, running, expanded, labelFor, ac
   current: number | null
   running: readonly GraphStep[]
   expanded: number | null
-  labelFor: (step: GraphStep) => { label: string; isFallback: boolean }
+  labelFor: (step: GraphStep) => VisitLabel
   activity: Map<number, VisitActivity>
   onSelect: (ordinal: number | null) => void
   children: React.ReactNode
@@ -69,7 +73,7 @@ export function RunPath({ steps, state, current, running, expanded, labelFor, ac
         const recorded = visitState(step, state)
         const status = active && recorded === "unfinished" ? "running" : recorded
         const Icon = icons[status]
-        const { label, isFallback } = labelFor(step)
+        const { label, isFallback, branch } = labelFor(step)
         const { start, durationMs } = visitTiming(step)
         const cost = costView(step)
         const calls = activity.get(ordinal)?.tools ?? []
@@ -90,6 +94,7 @@ export function RunPath({ steps, state, current, running, expanded, labelFor, ac
               <Icon size={15} aria-hidden="true" />
               <span className="run-path-label">
                 <span className="agent-graph-step-label">{isFallback && !step.delegated ? t(nodeKindLabelKeys[step.node_kind]) : label}</span>
+                {branch && <span className="run-path-branch">{branch}</span>}
                 <span className={status === "finished" ? "visually-hidden" : "run-path-status"}>{t(visitStateLabels[status])}</span>
                 {failed > 0 && <span className="work-tool-error">{t("chat.failedActions", { total: formatNumber(failed) })}</span>}
               </span>

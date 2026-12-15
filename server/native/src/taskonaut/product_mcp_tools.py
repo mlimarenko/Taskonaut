@@ -13,7 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .agent_graph_contracts import GraphId, GraphPublication, GraphReference
 from .analytics import report_range
 from .analytics_service import report as analytics_report
-from .product_routes import ProductReadService, Reader
+from .product_history import MAX_OFFSET, MAX_PAGE
+from .product_routes import HistoryMessagePage, ProductReadService, Reader
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -48,6 +49,17 @@ class _SessionSummaryArguments(_Arguments):
     source: Literal["native", "legacy"] = "native"
 
 
+class _HistoryArguments(_SessionSummaryArguments):
+    offset: int = Field(default=0, strict=True, ge=0, le=MAX_OFFSET)
+    limit: int = Field(default=50, strict=True, ge=1, le=MAX_PAGE)
+
+
+class _SkillFileArguments(_Arguments):
+    skill_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    path: str = Field(min_length=1)
+    revision: int = Field(strict=True, ge=1, le=2_147_483_647)
+
+
 class _AnalyticsArguments(_Arguments):
     preset: Literal["24h", "7d", "30d", "custom"] = "7d"
     start: str | None = Field(default=None, max_length=64)
@@ -72,7 +84,7 @@ def _admin(reader: Reader) -> bool:
     return reader.user.enabled and reader.user.role == "admin"
 
 
-def available_tools(reader: Reader) -> list[mcp_types.Tool]:
+def available_tools(reader: Reader, *, portal: bool = False) -> list[mcp_types.Tool]:
     tools = [
         _tool(
             "list_processes",
@@ -81,8 +93,8 @@ def available_tools(reader: Reader) -> list[mcp_types.Tool]:
         ),
         _tool(
             "get_process",
-            "Read one visible process revision: entry, node count and digest. "
-            "Instructions, tools and the graph body are never returned.",
+            "Read a selectable process revision and its full definition." if portal else
+            "Read one visible process revision: entry, node count and digest. No instructions or graph body.",
             _ProcessArguments,
         ),
         _tool(
@@ -97,6 +109,16 @@ def available_tools(reader: Reader) -> list[mcp_types.Tool]:
             _SessionSummaryArguments,
         ),
     ]
+    if portal:
+        if reader.principal is not None:
+            tools.append(_tool(
+                "get_skill_file", "Read a supporting text file by path and current revision from get_skill.",
+                _SkillFileArguments,
+            ))
+        tools.append(_tool(
+            "get_chat_history", "Page through a visible chat using its session_id and source from list_sessions.",
+            _HistoryArguments,
+        ))
     if _admin(reader):
         tools.append(_tool(
             ANALYTICS_TOOL,
@@ -131,7 +153,7 @@ async def _list_processes(runtime: Runtime, reader: Reader) -> dict[str, Any]:
     return {"processes": [_process_view(value) for value in publications]}
 
 
-async def _get_process(runtime: Runtime, reader: Reader, args: _ProcessArguments) -> dict[str, Any]:
+async def _get_process(runtime: Runtime, reader: Reader, args: _ProcessArguments, *, portal: bool) -> dict[str, Any]:
     reference = GraphReference(id=args.graph_id, revision=args.revision)
     async with runtime.database.sessions() as db:
         publications = await runtime.database.graphs.available_publications(db, reader.user)
@@ -142,6 +164,7 @@ async def _get_process(runtime: Runtime, reader: Reader, args: _ProcessArguments
         pinned = runtime.database.graphs.pinned_revision(row)
     return {"process": {
         **_process_view(visible),
+        **({"definition": visible.definition.model_dump(mode="json")} if portal else {}),
         "entry": pinned.entry.model_dump(mode="json"),
         "allow_entry_override": pinned.allow_entry_override,
         "require_youtrack_issue": visible.definition.require_youtrack_issue,
@@ -186,9 +209,11 @@ async def _analytics_summary(runtime: Runtime, reader: Reader, args: _AnalyticsA
     }
 
 
-async def call_tool(runtime: Runtime, reader: Reader, name: str, arguments: dict) -> dict[str, Any]:
+async def call_tool(
+    runtime: Runtime, reader: Reader, name: str, arguments: dict, *, portal: bool = False,
+) -> dict[str, Any]:
     """Dispatch one advertised tool; every path is a bounded read."""
-    if name not in {tool.name for tool in available_tools(reader)}:
+    if name not in {tool.name for tool in available_tools(reader, portal=portal)}:
         if name == ANALYTICS_TOOL:
             raise HTTPException(403, "Administrator access is required.")
         raise HTTPException(404, "Unknown tool.")
@@ -196,7 +221,20 @@ async def call_tool(runtime: Runtime, reader: Reader, name: str, arguments: dict
         _Arguments.model_validate(arguments)
         return await _list_processes(runtime, reader)
     if name == "get_process":
-        return await _get_process(runtime, reader, _ProcessArguments.model_validate(arguments))
+        return await _get_process(runtime, reader, _ProcessArguments.model_validate(arguments), portal=portal)
+    if name == "get_skill_file":
+        args = _SkillFileArguments.model_validate(arguments)
+        if reader.principal is None or runtime.product_skill_catalog is None:
+            raise HTTPException(404)
+        return {"result": await runtime.product_skill_catalog.file(
+            reader.principal.grant, args.skill_id, args.path, revision=args.revision,
+        )}
+    if name == "get_chat_history":
+        args = _HistoryArguments.model_validate(arguments)
+        service = ProductReadService(runtime)
+        await service.current(reader)
+        page = await service.messages(reader, args.session_id, args.source, limit=args.limit, offset=args.offset)
+        return {"result": HistoryMessagePage.model_validate(page).model_dump(mode="json")}
     if name == "list_sessions":
         return await _list_sessions(runtime, reader, _SessionListArguments.model_validate(arguments))
     if name == "get_session_summary":
