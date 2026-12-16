@@ -20,7 +20,8 @@ from .input_identity import input_identity
 from .models import User
 
 INSTRUCTIONS = """
-This conversation has an explicit persistent goal. Call get_goal to inspect it.
+This conversation has an explicit persistent goal. If get_goal is available,
+read it once per step. Reuse its result unless new guidance changes the goal.
 Keep working until that objective is achieved. The host will continue after a
 saved turn while the goal is active. Incorporate follow-up messages as steering;
 do not replace the objective or consider a status question a cancellation.
@@ -30,6 +31,8 @@ An explicit human Pause or Stop separately revokes execution authority.
 Use update_goal(status="complete", evidence=...) only after verifying the whole
 objective is achieved and no required work remains. Then provide the final answer.
 For an engineering contract, include its acceptance_phase in a completion report.
+Use only the tools available in this step. If the step submits a candidate,
+return the submission result without reading the goal or submitting again.
 The phase and your evidence text are progress reports, not trusted acceptance.
 For engineering completion, call submit_acceptance_candidate with the exact Git
 SHA, or retain the research report and evidence without a SHA. Owner policy
@@ -46,8 +49,8 @@ on consecutive blocked turns. The host requires three consecutive blocked turns,
 including the original turn, before stopping. A resumed goal starts a fresh audit.
 Do not claim a blocker merely because work is difficult, slow, or incomplete.
 Use the question tool when a required answer is missing. Never bypass approvals.
-Do not mark a goal complete because its budget is nearly exhausted. Token limits
-take precedence; report observed usage. Only the human can pause, edit, resume,
+An absent token_budget imposes no goal token cap. A budget limit is not proof
+of completion. Report observed usage. Only the human can pause, edit, resume,
 or clear a goal. Explain /goal pause when they want to pause.
 """
 

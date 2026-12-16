@@ -1,14 +1,4 @@
-"""Standing product inference budget: finite output and provable gateway spend.
-
-`InferenceAcceptance` qualifies one finite, time-boxed deployment. Ordinary
-product mode needs the same guarantees without an expiry: every admitted route
-states its output ceiling at the wire, reserves its worst case before dispatch
-and never falls back to an unpriced request.
-
-Only gateway routes with an operator-declared tariff are admitted. The pinned
-Codex subscription profile drops `max_tokens`, so a subscription route cannot
-prove the required output ceiling and is refused rather than left unbounded.
-"""
+"""Reserve metered requests at their native worst case before dispatch."""
 
 from __future__ import annotations
 
@@ -20,19 +10,13 @@ from decimal import Decimal
 from itertools import pairwise
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+from .inference_routes import NativeModelWindow
 from .inference_wire import MAX_DECISION_REQUEST_BYTES, validate_decision_wire, validate_wire
 
-# One response must be able to carry a bounded file-writing tool call: the
-# connector commit schema embeds the complete new file bodies, which exceeds
-# 1024 tokens for any non-trivial source change. The request ceiling still
-# bounds every response; the standing cost ceiling is unchanged.
-DEFAULT_OUTPUT_LIMIT = 8192
-# One owner-approved operating grant may cover up to this ceiling. A new
-# acceptance or a recorded maintenance approval is still required to raise an
-# existing grant; the ceiling itself never widens by restart or amendment alone.
-MAX_OPERATING_COST_USD = Decimal(50)
+MAX_OUTPUT_LIMIT = 16384
+MAX_INITIAL_OPERATING_COST_USD = Decimal(50)
 
 
 class StandingInferenceBudget(BaseModel):
@@ -52,6 +36,8 @@ class StandingInferenceBudget(BaseModel):
     exhausted: bool
     admission_blocked: bool
     block_reason: Literal["incomplete_coverage", "exhausted", "no_fitting_reservation"] | None
+    _active_reservations_usd: Decimal = PrivateAttr(default=Decimal(0))
+    _active_included: list[str] = PrivateAttr(default_factory=list)
 
 
 class RouteTariff(BaseModel):
@@ -64,6 +50,25 @@ class RouteTariff(BaseModel):
     # A provider may charge only input and report free output tokens. Zero is
     # admitted only where the route's bound and reservation reserve input alone.
     output_usd_per_million: Decimal = Field(ge=0, allow_inf_nan=False)
+    # Omit absent metadata from canonical grants, including nested predecessors.
+    native: NativeModelWindow | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def native_prices(self):
+        if native := self.native:
+            if native.shared_context and not 0 < native.output_tokens <= native.input_tokens:
+                raise ValueError("A shared context must contain the full response allowance.")
+            if (native.output_tokens == 0) != (self.output_usd_per_million == 0):
+                raise ValueError("Only input-priced Decisions may reserve zero output.")
+            if (
+                native.peak_input_usd_per_million is not None
+                and native.peak_input_usd_per_million < self.input_usd_per_million
+            ) or (
+                native.peak_output_usd_per_million is not None
+                and (self.output_usd_per_million == 0 or native.peak_output_usd_per_million < self.output_usd_per_million)
+            ):
+                raise ValueError("Peak prices must cover the route's paid tariff.")
+        return self
 
 
 class InferenceBudget(BaseModel):
@@ -71,8 +76,8 @@ class InferenceBudget(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    output_limit: int = Field(default=DEFAULT_OUTPUT_LIMIT, ge=1, le=DEFAULT_OUTPUT_LIMIT, strict=True)
-    max_input_tokens: int = Field(ge=1024, strict=True)
+    output_limit: int | None = Field(default=None, ge=1, le=MAX_OUTPUT_LIMIT, strict=True)
+    max_input_tokens: int | None = Field(default=None, ge=1024, strict=True)
     # Optional Decisions byte bound. Responses are bounded by the model's own
     # context window and the graph node's compaction policy, never by a global
     # request-byte cap. None uses the protocol's Decisions limit.
@@ -103,39 +108,62 @@ class InferenceBudget(BaseModel):
     def tariff(self, alias: str) -> RouteTariff | None:
         return next((tariff for tariff in self.tariffs if tariff.alias == alias), None)
 
+    def context_window(self, alias: str) -> int | None:
+        tariff = self.tariff(alias)
+        if tariff is None or tariff.native is None:
+            return self.max_input_tokens
+        window = tariff.native.input_tokens
+        return min(window, self.max_input_tokens) if self.max_input_tokens is not None else window
+
     def reservation(
         self, alias: str, *, input_tokens: int | None = None, output_tokens: int | None = None,
     ) -> Decimal | None:
-        """Worst-case USD charge for one admitted request; None without a tariff.
-
-        An output-priced route reserves the installation's input ceiling plus
-        its documented output bound. A free-output route reserves the
-        documented input ceiling only; its reported output tokens cost nothing
-        but are still recorded. A zero output reservation is refused when the
-        tariff charges output, so a missing bound cannot hide spend.
-        """
+        """Only verified Decisions bounds can narrow a quoted provider window."""
         tariff = self.tariff(alias)
         if tariff is None:
             return None
+        native = tariff.native
+        # Compaction is a trigger, not proof of the next request's input size.
+        inputs = native.input_tokens if native else self.max_input_tokens
+        outputs = self.output_limit
+        if native:
+            outputs = native.output_tokens if outputs is None else min(outputs, native.output_tokens)
+        if tariff.output_usd_per_million == 0:
+            outputs = 0
+        if inputs is None or (outputs is None and output_tokens is None):
+            return None
         if input_tokens is None:
-            input_tokens = self.max_input_tokens
-        if type(input_tokens) is not int or not 1 <= input_tokens <= self.max_input_tokens:
+            input_tokens = inputs
+        if type(input_tokens) is not int or not 1 <= input_tokens <= inputs:
             raise ValueError("The reserved input bound is outside the admitted ceiling.")
         if output_tokens is None:
-            output_tokens = self.output_limit
-        if type(output_tokens) is not int or not 0 <= output_tokens <= self.output_limit:
+            output_tokens = outputs
+        if type(output_tokens) is not int or output_tokens < 0 or (outputs is not None and output_tokens > outputs):
             raise ValueError("The reserved output bound is outside the admitted ceiling.")
         if output_tokens == 0 and tariff.output_usd_per_million != 0:
             raise ValueError("A zero output reservation needs a free output tariff.")
-        return (
-            Decimal(input_tokens) * tariff.input_usd_per_million
-            + Decimal(output_tokens) * tariff.output_usd_per_million
-        ) / Decimal(1_000_000)
+        input_rate = tariff.input_usd_per_million
+        output_rate = tariff.output_usd_per_million
+        if native:
+            input_rate = native.peak_input_usd_per_million or input_rate
+            output_rate = native.peak_output_usd_per_million or output_rate
+            if native.shared_context:
+                # Maximise cost over input + output <= the shared provider window.
+                excess = max(0, input_tokens + output_tokens - native.input_tokens)
+                if output_rate > input_rate:
+                    input_tokens -= excess
+                else:
+                    output_tokens -= excess
+        return (Decimal(input_tokens) * input_rate + Decimal(output_tokens) * output_rate) / Decimal(1_000_000)
 
     def validate_wire(self, alias: str, body: dict[str, Any]) -> None:
-        if self.tariff(alias) is None:
-            raise ValueError("This model route has no admitted tariff.")
-        validate_wire(body, output_limit=self.output_limit)
+        tariff = self.tariff(alias)
+        if tariff is None or not tariff.output_usd_per_million or self.reservation(alias) is None:
+            raise ValueError("This model route has no bounded Responses tariff.")
+        native = tariff.native
+        if native is not None and body.get("model") != native.model:
+            raise ValueError("The provider model differs from its admitted window.")
+        validate_wire(body, output_limit=self.output_limit, native_output=native.output_tokens if native else None)
         if (
             type(body.get("num_retries")) is not int
             or body["num_retries"] != 0
@@ -162,13 +190,21 @@ class InferenceBudget(BaseModel):
         if input_tokens is not None:
             if tariff.output_usd_per_million != 0:
                 raise ValueError("An input-only Decisions bound needs a free output tariff.")
-            if type(input_tokens) is not int or not 1 <= input_tokens <= self.max_input_tokens:
+            if type(input_tokens) is not int or input_tokens < 1 or (
+                self.max_input_tokens is not None and input_tokens > self.max_input_tokens
+            ):
                 raise ValueError("The Decisions input bound is outside the admitted ceiling.")
         else:
             if tariff.output_usd_per_million <= 0:
                 raise ValueError("An output-bound Decisions route needs an output tariff.")
-            if type(output_tokens) is not int or not 1 <= output_tokens <= self.output_limit:
+            if type(output_tokens) is not int or output_tokens < 1 or (
+                self.output_limit is not None and output_tokens > self.output_limit
+            ):
                 raise ValueError("The Decisions bound is outside the admitted output ceiling.")
+        if tariff.native and tariff.native.model != body.get("model"):
+            raise ValueError("The Decisions model differs from its admitted window.")
+        if self.reservation(alias, input_tokens=input_tokens, output_tokens=output_tokens or 0) is None:
+            raise ValueError("The Decisions price is missing a reservation bound.")
         if byte_count > min(self.request_bytes or MAX_DECISION_REQUEST_BYTES, MAX_DECISION_REQUEST_BYTES):
             raise ValueError("The Decisions request exceeds the admitted input bound.")
         validate_decision_wire(body, output_tokens=output_tokens)
@@ -197,10 +233,10 @@ class OperatingInferenceGrant(BaseModel):
         if (
             self.budget.since is None
             or self.budget.since.utcoffset() != timedelta(0)
-            or self.budget.max_cost_usd > MAX_OPERATING_COST_USD
-            or (self.budget.request_bytes is not None
+            or (self.budget.request_bytes is not None and self.budget.max_input_tokens is not None
                 and self.budget.max_input_tokens < self.budget.request_bytes * 4)
             or not self.budget.tariffs
+            or any(self.budget.reservation(t.alias) is None for t in self.budget.tariffs)
             or self.budget.digest != self.budget_digest
             or self.predecessor_budget.digest != self.predecessor_digest
         ):
@@ -245,13 +281,15 @@ def validate_amendment(previous: OperatingInferenceGrant, amended: OperatingInfe
         or amended.owner_reference != previous.owner_reference
         or amended.acceptance_reference == previous.acceptance_reference
         or amended_budget.since != previous_budget.since
-        # A new owner acceptance may raise the ceiling up to the hard cap; it
+        # A new owner acceptance may raise the finite ceiling; it
         # may never lower the ceiling or silently rewrite another protected term.
         or amended_budget.max_cost_usd < previous_budget.max_cost_usd
-        or amended_budget.output_limit < previous_budget.output_limit
+        or (previous_budget.output_limit is not None and amended_budget.output_limit is not None
+            and amended_budget.output_limit < previous_budget.output_limit)
         or amended.predecessor_digest != previous.budget_digest
         or amended.predecessor_budget != previous_budget
-        or amended_budget.max_input_tokens > previous_budget.max_input_tokens
+        or (previous_budget.max_input_tokens is not None and amended_budget.max_input_tokens is not None
+            and amended_budget.max_input_tokens > previous_budget.max_input_tokens)
         or (previous_budget.request_bytes is None) != (amended_budget.request_bytes is None)
         or (
             amended_budget.request_bytes is not None
@@ -260,6 +298,7 @@ def validate_amendment(previous: OperatingInferenceGrant, amended: OperatingInfe
         )
         or (
             amended_budget.request_bytes is not None
+            and amended_budget.max_input_tokens is not None
             and amended_budget.max_input_tokens < amended_budget.request_bytes * 4
         )
         or amended_budget.digest == previous_budget.digest
@@ -267,13 +306,21 @@ def validate_amendment(previous: OperatingInferenceGrant, amended: OperatingInfe
         raise ValueError("The operating grant amendment changes protected terms.")
     retained = {tariff.alias: tariff for tariff in previous_budget.tariffs}
     amended_tariffs = {tariff.alias: tariff for tariff in amended_budget.tariffs}
-    if any(amended_tariffs.get(alias) != tariff for alias, tariff in retained.items()):
-        raise ValueError("An amendment must retain every existing tariff alias at its exact price.")
+    for alias, tariff in retained.items():
+        candidate = amended_tariffs.get(alias)
+        if candidate is None or candidate.model_copy(update={"native": tariff.native}) != tariff:
+            raise ValueError("An amendment must retain every existing tariff alias at its exact price.")
+        if tariff.native is not None and candidate.native != tariff.native:
+            raise ValueError("An amendment cannot replace an admitted provider window.")
 
 
 def validate_grant_chain(grants: Sequence[OperatingInferenceGrant]) -> None:
     """Validate the append-only grant chain from its oldest grant to the current one."""
     if not grants:
         raise ValueError("An operating grant chain requires at least one grant.")
+    if grants[0].budget.max_cost_usd > MAX_INITIAL_OPERATING_COST_USD:
+        raise ValueError("The initial operating grant exceeds its cost ceiling.")
+    if len({grant.acceptance_reference for grant in grants}) != len(grants):
+        raise ValueError("Each operating grant requires a distinct owner acceptance.")
     for previous, amended in pairwise(grants):
         validate_amendment(previous, amended)

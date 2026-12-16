@@ -115,10 +115,23 @@ async def check(
                         listed = catalog if catalog is not None else await fetch_gateway_models(
                             configured.gateway_url, configured.gateway_key,
                         )
-                        # Bind the fetched list before reading the route table: an
+                        included_listed: tuple[str, ...] = ()
+                        if configured.included_routes:
+                            included_listed = await fetch_gateway_models(
+                                configured.gateway_url,
+                                configured.gateway_key_for(configured.included_routes[0]),
+                            )
+                            available = set(included_listed)
+                            if any(
+                                route.model not in available for route in configured.included_routes
+                            ):
+                                raise InstallationError(
+                                    "An included-only model route is not listed by its gateway credential."
+                                )
+                        # Bind the fetched lists before reading the route table: an
                         # unprovisioned Settings has no models and must not skip the check.
-                        configured.provision_models(listed)
-                        require_listed(configured, listed)
+                        configured.provision_models(listed, included_ids=included_listed)
+                        require_listed(configured, listed, included_models=included_listed)
                     except GatewayCatalogError as error:
                         raise InstallationError(str(error)) from None
                     except ValueError as error:

@@ -20,7 +20,7 @@ from sqlalchemy.exc import IntegrityError
 
 from .inference_usage import InferenceUsage, money
 from .models import Event, Turn, now
-from .product_inference import ProductInferenceRequest
+from .product_inference import INCLUDED_COST_SOURCE, ProductInferenceRequest, included_attempt
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -101,6 +101,10 @@ class ProductInferenceRecovery:
     async def _response_case(
         self, db: AsyncSession, row: ProductInferenceRequest | None, usage: InferenceUsage | None, turn: Turn | None,
     ) -> str | None:
+        if row is not None and row.status == "completed" and usage is not None and turn is not None:
+            if self._missing_included_source(row, usage, turn):
+                return "missing_included_source"
+            return None
         if not (
             row is not None and row.status == "unknown" and row.finished_at and self.matches(row)
             and turn is not None and turn.id == row.turn_id
@@ -145,6 +149,56 @@ class ProductInferenceRecovery:
             return "failed_incomplete_tool_call"
         return None
 
+    def _missing_included_source(self, row: ProductInferenceRequest, usage: InferenceUsage, turn: Turn) -> bool:
+        if (
+            turn.status != "failed" or not turn.finished_at or turn.result_accepted is True
+            or (turn.id, turn.actor_id, turn.session_id) != (row.turn_id, row.actor_id, row.session_id)
+            or not row.finished_at or (usage.created_at, usage.finished_at) != (row.created_at, row.finished_at)
+            or row.id != row.gateway_id or usage.provider_request_id != row.gateway_id
+            or usage.operation != "inference" or usage.response_model != row.model or usage.response_id is not None
+            or (usage.authority_root_id, usage.authority_id) != (row.authority_root_id, row.authority_id)
+            or row.recovery_attempts or any(item is not None for item in (
+                row.reserved_usd, row.cost_usd, usage.cost_usd, row.cost_source, usage.cost_source,
+                row.cost_receipt_id, row.receipt_key, usage.receipt_key, row.recovery_error, row.next_attempt_at,
+            ))
+        ):
+            return False
+        try:
+            route = self.service.database.settings.policy_route(row.model)
+        except ValueError:
+            return False
+        if not route.included_only or self.service.route_scope(route) != (row.gateway_scope, row.key_hash):
+            return False
+        # The only missing part of the ordinary paired proof must be attribution.
+        return included_attempt(
+            {**vars(row), "cost_source": INCLUDED_COST_SOURCE},
+            {**vars(usage), "cost_source": INCLUDED_COST_SOURCE},
+        )
+
+    @staticmethod
+    def _included_receipt(row, usage, record, attestation, ended) -> bool:
+        """A trusted operator confirms the route independently of LiteLLM's default zero spend."""
+        if (
+            not isinstance(attestation, dict) or set(attestation) != {"billing", "model_id", "single_dispatch"}
+            or attestation["billing"] != "included-only" or attestation["single_dispatch"] is not True
+            or not isinstance(attestation["model_id"], str) or not attestation["model_id"].strip()
+            or record.get("model_id") != attestation["model_id"] or record.get("model_group") != row.model
+            or record.get("litellm_call_id") != row.id or record.get("status") != "success"
+            or record["metadata"].get("error_information") not in (None, {})
+            or record.get("spend") != "0"
+        ):
+            return False
+        tokens = (record.get("prompt_tokens"), record.get("completion_tokens"), record.get("total_tokens"))
+        if (any(type(n) is not int or n < 0 for n in tokens) or tokens[0] + tokens[1] != tokens[2]
+                or not tokens[2] or tokens != (usage.input_tokens, usage.output_tokens, usage.total_tokens)):
+            return False
+        try:
+            started = datetime.fromisoformat(record["startTime"])
+            return (datetime.fromisoformat(row.created_at) <= started <= ended <= datetime.fromisoformat(row.finished_at)
+                    and started.replace(microsecond=0) <= datetime.fromisoformat(usage.provider_timestamp) <= ended)
+        except (KeyError, ValueError, TypeError):
+            return False
+
     async def reconcile_failed_response(self, request_id: str, evidence: dict, evidence_sha256: str) -> bool:
         """Settle a local response failure using an operator-verified terminal receipt.
 
@@ -156,7 +210,7 @@ class ProductInferenceRecovery:
 
         fields = {"format", "source", "gateway_scope", "gateway_pod_uid", "collected_at", "record"}
         if (
-            set(evidence) != fields or type(evidence.get("format")) is not int or evidence["format"] != 1
+            set(evidence) - {"included_route"} != fields or type(evidence.get("format")) is not int or evidence["format"] != 1
             or evidence.get("source") != "litellm_database_readonly"
             or not isinstance(evidence.get("gateway_pod_uid"), str) or not evidence["gateway_pod_uid"]
         ):
@@ -179,17 +233,25 @@ class ProductInferenceRecovery:
                 return False
         if evidence["gateway_scope"] != row.gateway_scope:
             raise ReceiptError("scope_mismatch")
+        included = case == "missing_included_source"
+        if included != ("included_route" in evidence):
+            return False
         raw_record = evidence["record"]
-        if not isinstance(raw_record, dict) or set(raw_record) - {
+        record_fields = {
             "request_id", "api_key", "litellm_call_id", "metadata", "status", "endTime", "spend",
-        }:
+        }
+        if included:
+            record_fields.update(("model_group", "model_id", "startTime", "prompt_tokens", "completion_tokens", "total_tokens"))
+        if not isinstance(raw_record, dict) or set(raw_record) - record_fields:
             raise ReceiptError("invalid_operator_evidence")
         record = receipt_identity(raw_record, {
             "id": row.id, "gateway_id": row.gateway_id or "", "key_hash": row.key_hash,
         })
         error = record["metadata"].get("error_information")
         recovered_cost = None
-        if case == "gateway_rejection":
+        if included:
+            evidence_kind = "operator_verified_included_route"
+        elif case == "gateway_rejection":
             if (
                 record.get("status") != "failure" or not isinstance(error, dict)
                 or error.get("error_class") != "BadRequestError" or error.get("error_code") != "400"
@@ -242,6 +304,23 @@ class ProductInferenceRecovery:
                 return False
             if binding(row) != original_scope:
                 return False
+            if included:
+                if not self._included_receipt(row, usage, record, evidence["included_route"], ended):
+                    return False
+                self._bind_receipt(row, usage, record["request_id"])
+                row.cost_source = usage.cost_source = INCLUDED_COST_SOURCE
+                db.add(Event(
+                    session_id=row.session_id, turn_id=row.turn_id,
+                    kind="inference_included_route_reconciled",
+                    identity=f"inference-included-route:{row.id}",
+                    content=json.dumps({
+                        "request_id": row.id, "gateway_receipt_id": row.cost_receipt_id,
+                        "previous_cost_source": None, "cost_source": INCLUDED_COST_SOURCE,
+                        "cost": "missing", "evidence": evidence_kind,
+                        "evidence_sha256": evidence_sha256, "gateway_pod_uid": evidence["gateway_pod_uid"],
+                    }),
+                ))
+                return True
             row.status = "failed"
             if case != "gateway_rejection":
                 # The response was not delivered; only the gateway's terminal
@@ -362,18 +441,22 @@ class ProductInferenceRecovery:
             ).isoformat() if retryable else None
 
     @staticmethod
-    def _record_charge(
-        row: ProductInferenceRequest, usage: InferenceUsage, receipt_id: str, cost: str,
-    ) -> None:
+    def _bind_receipt(row: ProductInferenceRequest, usage: InferenceUsage, receipt_id: str) -> None:
         key = hashlib.sha256(f"{row.gateway_scope}/{row.key_hash}/{receipt_id}".encode()).hexdigest()
         row.receipt_key = usage.receipt_key = key
-        row.cost_usd = usage.cost_usd = cost
-        row.cost_source = usage.cost_source = "gateway_recovery"
         # Keep long Responses IDs addressable within the existing column width.
         row.cost_receipt_id = (
             receipt_id if len(receipt_id) <= 200
             else "sha256:" + hashlib.sha256(receipt_id.encode()).hexdigest()
         )
+
+    @classmethod
+    def _record_charge(
+        cls, row: ProductInferenceRequest, usage: InferenceUsage, receipt_id: str, cost: str,
+    ) -> None:
+        cls._bind_receipt(row, usage, receipt_id)
+        row.cost_usd = usage.cost_usd = cost
+        row.cost_source = usage.cost_source = "gateway_recovery"
         row.recovery_error, row.next_attempt_at = None, None
         usage.cost_status = "actual"
 

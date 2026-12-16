@@ -89,7 +89,7 @@ class UserRoles:
             from .authentication import _native_enabled, policy_in, readiness_in, source_user_enabled, supported_modes
             policy = policy_in(conn)
             method = actor.get('method')
-            if method != 'cloudflare' and not policy.permits('password' if method == 'local' else method):
+            if not policy.permits('oidc' if method == 'cloudflare' else method):
                 raise HTTPException(401, 'Sign-in authority changed.')
             if actor.get('method') in {'oidc', 'cloudflare'}:
                 actor_id = self.store.external_actor_in(conn, actor['identity'])
@@ -98,10 +98,15 @@ class UserRoles:
                     raise HTTPException(403, 'An organization administrator must perform this action.')
                 actor_label = actor_email
             else:
-                if actor.get('role') != 'admin' or actor.get('method') not in {'local', 'password'}:
+                from .database import identifier
+                actor_id = actor.get('user_id', '')
+                if method != 'password' or not actor_id.startswith('local:'):
                     raise HTTPException(403, 'An organization administrator must perform this action.')
-                actor_id = f"shared:{method}:admin"
-                actor_label = 'Local preview admin' if actor['method'] == 'local' else 'Shared password admin'
+                table = identifier(self.settings.taskonaut_native_schema) + '."taskonaut_users"'
+                local = conn.execute(f'SELECT username,role,auth_version FROM {table} WHERE id=?', (actor_id,)).fetchone()
+                if not local or local['role'] != 'admin' or local['auth_version'] != actor.get('auth_version'):
+                    raise HTTPException(403, 'An administrator must perform this action.')
+                actor_label = local['username']
             row = conn.execute('SELECT * FROM users WHERE id=?', (actor_id,)).fetchone() if actor_id else None
             if not row or not source_user_enabled(row) or not _native_enabled(conn, self.settings.taskonaut_native_schema, actor_id):
                 raise HTTPException(401, 'The administrator account is unavailable.')

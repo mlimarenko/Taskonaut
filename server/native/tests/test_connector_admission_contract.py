@@ -144,8 +144,31 @@ class PolicyAndSearchTests(unittest.TestCase):
         self.assertLessEqual(len(ranked), 64)
         self.assertIn("gitlab_abcdef12_projects", ranked)
 
+    def test_exact_operation_preserves_repeated_words_and_grant(self):
+        read = "gitlab_abcdef12_merge_request"
+        write = "gitlab_abcdef12_merge_merge_request"
+        other = "gitlab_fedcba98_merge_request"
+        tools = [
+            tool(write, "Merge a merge request.", read=False),
+            tool(read, "Read a GitLab merge request."),
+            tool(other, "Read a GitLab merge request."),
+        ]
+        for query, expected in (
+            ("merge_request", read), ("gitlab merge request", read), (other, other),
+            ("merge_merge_request", write), ("merge merge request", write),
+        ):
+            with self.subTest(query=query):
+                ranked = connection_search(SimpleNamespace(), [query], tools)
+                self.assertEqual(ranked[0], expected)
+                self.assertCountEqual(ranked, [read, write, other])
+
 
 class ContractTests(unittest.TestCase):
+    def test_toolbox_never_grants_a_whole_source(self):
+        ref = ConnectorToolRef(operation="toolbox_mcp", grant_id="grant")
+        with self.assertRaisesRegex(ValueError, "Choose the MCP tools"):
+            default_graph(connector_tools_default=False, tools=(ref,))
+
     def test_default_all_rejects_explicit_connector_refs(self):
         with self.assertRaises(ValueError):
             default_graph(tools=(ConnectorToolRef(operation="gitlab_projects"),))
@@ -192,7 +215,7 @@ class ContractTests(unittest.TestCase):
             policy={"excluded_tools": []},
         )]
         with self.assertRaises(PermissionError):
-            ProductConnections._check_grants(scope, current)
+            ProductConnections.check_grants(scope, current)
 
     def test_baseline_registers_the_selection_column(self):
         from taskonaut.product_schema import application_metadata
@@ -273,6 +296,132 @@ class AdmissionDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 db, await db.get(Turn, "turn"), revision,
                 definition, grants=[grant], context=ExecutionContext("private", "web"),
             )
+
+    async def toolbox_scope(self, config, operation, selected):
+        from dataclasses import replace
+
+        from app.toolbox import envelope, resolve
+
+        from taskonaut.agent_graph_models import AgentGraphAdmission
+
+        database = await self.database()
+        graphs = database.graphs
+        graph = default_graph(connector_tools_default=False, tools=(
+            ConnectorToolRef(operation=operation, grant_id="grant", mcp_tools=selected, required=True),
+        ))
+        async with database.sessions.begin() as db:
+            row = await db.get(Connection, "grant")
+            row.kind, row.shared, row.read_only = "toolbox", True, config.read_only
+            row.credential = self.security.seal(envelope(config, resolve(config.source)))
+            row.policy = ConnectionPolicy(allowed_tools=[operation], require_approval=False).model_dump_json()
+            turn = await db.get(Turn, "turn")
+            turn.status = "queued"
+            db.add(AgentGraphDraft(id=graph.id, version=1, definition=graph.model_dump_json(), published_revision=1))
+            await db.flush()
+            grants = await database.resolve_grants(db, "actor", [row.id])
+            revision = AgentGraphPublication(
+                graph_id=graph.id, revision=1, definition=graph.model_dump_json(),
+                digest=persisted_content_digest(graph.model_dump_json()), author_id="actor",
+            )
+            await graphs.admit(db, turn, revision, graph, grants=grants, context=ExecutionContext("private", "web"))
+            binding, _ = await graphs.binding(db, turn.id)
+            scope = RunScope("session", turn.id, "actor", "test", grants=grants, graph=binding, visibility="private")
+            authority = await graphs.admit_root_authority(
+                db, await db.get(AgentGraphAdmission, turn.id), scope, GraphAuthorityPolicy(
+                    models=("test",), tools=(operation,), capability_pins=graphs.capability_pins((operation,)),
+                    grants=("grant",), deadline=datetime.now(UTC) + timedelta(minutes=5), visits=32,
+                    transitions=32, model_steps=3, inference_requests=3, tool_calls=3, output_bytes=10000,
+                ),
+            )
+            scope = replace(scope, authority_id=authority.id)
+            turn.status = "running"
+        return database, scope
+
+    async def test_previous_remote_grant_keeps_step_selection_but_cannot_dispatch_without_a_receipt(self):
+        from app.toolbox_models import ToolboxPublish
+        from pydantic_ai.exceptions import ToolFailed
+        from pydantic_ai.models.test import TestModel
+
+        from taskonaut.connections import connection_tools
+
+        config = ToolboxPublish.model_validate({
+            "source": {"kind": "remote", "base_url": "https://data.example.com", "toolset": "reports",
+                       "token": "synthetic-remote-credential"},
+            "tools": [{"name": name, "description": name, "input_schema": {"type": "object"}}
+                      for name in ("orders", "other")],
+            "generation": 1,
+        })
+        database, scope = await self.toolbox_scope(config, "toolbox_mcp", ("orders",))
+
+        ctx = RunContext(deps=scope, model=TestModel(), usage=RunUsage())
+        with (patch("taskonaut.runtime.current", return_value=SimpleNamespace(database=database)),
+              patch("app.toolbox_remote.invoke") as send):
+            dynamic = await connection_tools(self.security).get_toolset().for_run(ctx)
+            dynamic = await dynamic.for_run_step(ctx)
+            name = "toolbox_grant_mcp"
+            exposed = await dynamic.get_tools(ctx)
+
+            async def call(**args):
+                return await dynamic.call_tool(name, args, ctx, exposed[name])
+
+            catalog = await call(method="tools/list")
+            self.assertEqual([item["name"] for item in catalog["tools"]], ["orders"])
+            self.assertNotIn("synthetic-remote-credential", repr(catalog))
+            with self.assertRaisesRegex(ToolFailed, "Republish"):
+                await call(method="tools/call", name="orders", arguments={})
+            with self.assertRaises(PermissionError):
+                await call(method="tools/call", name="other", arguments={})
+            async with database.sessions.begin() as db:
+                (await db.get(Connection, "grant")).revision += 1
+            with self.assertRaises(PermissionError):
+                await call(method="tools/call", name="orders", arguments={})
+            send.assert_not_awaited()
+
+    async def test_toolbox_execution_requires_one_effect_and_never_resends_on_replay(self):
+        from app.toolbox_models import ToolboxPublish
+        from pydantic_ai.exceptions import ToolFailed
+        from pydantic_ai.models.test import TestModel
+
+        from taskonaut.agent import Authority
+        from taskonaut.connections import connection_tools
+        from taskonaut.effects import EffectReceipts, effect_id
+
+        config = ToolboxPublish.model_validate({
+            "source": {"kind": "remote", "base_url": "https://data.example.com", "toolset": "orders",
+                       "token": "synthetic-remote-credential"},
+            "tools": [{"name": "dispatch", "description": "Dispatch", "input_schema": {"type": "object"},
+                       "read_only": False}],
+            "generation": 1,
+        })
+        database, scope = await self.toolbox_scope(config, "toolbox_execute_mcp", ("dispatch",))
+        ctx = RunContext(deps=scope, model=TestModel(), usage=RunUsage(), run_id="run", tool_call_id="call")
+        name = "toolbox_grant_execute_mcp"
+        args = {"method": "tools/call", "name": "dispatch", "arguments": {}}
+        call = ToolCallPart(name, args, tool_call_id="call")
+        effects = EffectReceipts(database)
+
+        async def send(source, tool, arguments, *, before_call):
+            await before_call()
+            return {"structuredContent": {"count": 1}}
+
+        with (patch("taskonaut.runtime.current", return_value=SimpleNamespace(database=database)),
+              patch("app.toolbox_remote.invoke", side_effect=send) as sent):
+            dynamic = await connection_tools(self.security).get_toolset().for_run(ctx)
+            dynamic = await dynamic.for_run_step(ctx)
+            exposed = await dynamic.get_tools(ctx)
+            self.assertNotIn("toolbox_grant_mcp", exposed)
+            definition = exposed[name].tool_def
+            self.assertEqual(definition.metadata["taskonaut_connection"]["approval"], "never")
+            with self.assertRaises(ToolFailed):
+                await dynamic.call_tool(name, args, ctx, exposed[name])
+            await Authority(database).before_tool_execute(ctx, call=call, tool_def=definition, args=args)
+            await effects.before_tool_execute(ctx, call=call, tool_def=definition, args=args)
+            result = await dynamic.call_tool(name, args, ctx, exposed[name])
+            self.assertEqual(result["structuredContent"], {"count": 1})
+            self.assertEqual(await effects.connector_state(effect_id(ctx, call)), "confirmed")
+            with self.assertRaises(ToolFailed):
+                await dynamic.call_tool(name, args, ctx, exposed[name])
+            sent.assert_awaited_once()
 
     async def test_standalone_rename_keeps_the_admitted_account(self):
         import httpx
@@ -571,11 +720,15 @@ class _Graphs:
     async def authorize(self, _db, _scope):
         return self.node
 
-    async def authorize_authority(self, _db, _scope, *, operation=None, grant_id=None, tool_definition=None):
-        if operation not in self.policy.tools or grant_id not in self.policy.grants:
+    async def authorize_authority(self, _db, _scope):
+        return self.policy
+
+    async def check_operation(self, _db, _scope, node, policy, operation, grant_id, _definition):
+        if node is not self.node or policy is not self.policy:
+            raise PermissionError("The catalog must use the authorized node and policy.")
+        if operation not in policy.tools or grant_id not in policy.grants:
             raise PermissionError("The operation is outside the admitted authority.")
         self.calls.append((operation, grant_id))
-        return self.policy
 
 
 class _Database:

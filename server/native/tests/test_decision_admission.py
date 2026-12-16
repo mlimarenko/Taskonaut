@@ -5,23 +5,26 @@ usage transport the product uses, with an in-memory ledger and a recording
 underlying transport, so a request that is not admitted can be proven unsent.
 """
 
+import asyncio
 import json
+import tempfile
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx2
 from app.security import digest
 from app.spend import gateway_scope
-from native.tests.test_inference_budget import AdmissionSession
+from native.tests.test_inference_budget import AdmissionSession, grant
 from opentelemetry.trace import INVALID_SPAN
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from taskonaut.agent_graph_models import AgentGraphAdmission
-from taskonaut.inference_budget import InferenceBudget, RouteTariff
+from taskonaut.deployment_config import write_state
+from taskonaut.inference_budget import InferenceBudget, RouteTariff, grant_history_entry
 from taskonaut.inference_routes import DecisionBound, InferenceRoute
 from taskonaut.inference_usage import (
     INFERENCE_ACTIVITY,
@@ -147,6 +150,7 @@ class DecisionAdmissionTests(unittest.IsolatedAsyncioTestCase):
             sessions=self.sessions,
             settings=SimpleNamespace(
                 inference_acceptance=None, inference_budget=self.budget, product_mode="existing",
+                model_timeout_seconds=300,
                 models=[ALIAS], model_routes=(self.route,),
                 route_for=lambda _alias: self.route,
             ),
@@ -261,6 +265,53 @@ class DecisionAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def test_budget_above_fifty_dollars_refuses_before_dispatch(self):
         self.database.settings.inference_budget = self.budget.model_copy(update={"max_cost_usd": Decimal("50.01")})
         await self.refused()
+
+    async def test_approved_amendment_above_fifty_allows_one_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            previous = self.budget.model_copy(update={
+                "since": datetime.now(UTC) - timedelta(minutes=1), "request_bytes": None,
+                "output_limit": 1024,
+            })
+            raised = previous.model_copy(update={"max_cost_usd": Decimal("50.01")})
+            original = grant(previous)
+            amended = grant(raised, predecessor=previous, acceptance="acceptance/raised")
+            write_state({"DATA_DIR": directory}, {
+                "version": 2, "scope_protocol": 2, "scope": "scope", "product_schema": "product",
+                "native_schema": "native", "phase": "initialized",
+                "secrets": {name: "fixture" for name in (
+                    "WORKSPACE_PASSWORD", "SESSION_SECRET", "ENCRYPTION_KEY", "TASKONAUT_NATIVE_ENCRYPTION_KEY",
+                )},
+                "operating_inference_grant": amended.model_dump(mode="json"),
+                "operating_inference_grant_history": [grant_history_entry(original)],
+            })
+            self.database.settings.installation_root = directory
+            self.database.settings.inference_budget = raised
+            await self.send()
+            self.assertEqual(len(self.sent), 1)
+
+    async def test_active_hold_waits_then_dispatches_once(self):
+        async with self.sessions.begin() as db:
+            db.add(ProductInferenceRequest(
+                id="hold", request_key="hold", logical_key="hold", session_id="session", turn_id="turn",
+                actor_id="actor", authority_version="v1", model=ALIAS, gateway_scope=GATEWAY,
+                key_hash=KEY_HASH, status="dispatching", created_at=datetime.now(UTC).isoformat(),
+                reserved_usd="9.99", owner_pid=1, owner_started=datetime.now(UTC).isoformat(),
+            ))
+        with patch("taskonaut.product_inference.BUDGET_HOLD_WAIT_SECONDS", 2), \
+             patch("taskonaut.product_inference.BUDGET_HOLD_POLL_SECONDS", 0.01):
+            task = asyncio.create_task(self.send())
+            for _ in range(100):
+                if self.service.slots.release_async.await_count:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertFalse(task.done())
+            self.assertEqual(self.sent, [])
+            async with self.sessions.begin() as db:
+                row = await db.get(ProductInferenceRequest, "hold")
+                row.status, row.cost_usd, row.cost_source = "completed", "1", "gateway"
+            await asyncio.wait_for(task, 1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.rows_before_send), 2)
 
     async def test_allowed_choice_reserves_the_bound_before_transport(self):
         await self.send()

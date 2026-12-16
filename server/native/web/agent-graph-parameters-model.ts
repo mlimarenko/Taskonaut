@@ -70,7 +70,8 @@ export function removeGraphParameter(definition: AgentGraphDefinitionOutput, ind
 /** A type change clears values that no longer match; it never coerces them. */
 export function changeGraphParameterType(parameter: GraphParameter, type: GraphParameterType): GraphParameter {
   if (parameter.type === type) return parameter
-  return { ...parameter, type, default: null, choices: [] }
+  const { folder_defaults, ...rest } = parameter
+  return { ...rest, type, default: null, choices: [] }
 }
 
 export function setParameterDefault(parameter: GraphParameter, enabled: boolean): GraphParameter {

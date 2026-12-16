@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 from cryptography.fernet import Fernet
 from pydantic_ai import Conversation, ConversationTypeAdapter
@@ -15,7 +16,9 @@ from taskonaut.agent_graph_contracts import (
     AgentEdge,
     AgentGraphDefinition,
     AgentNode,
+    DeterministicNode,
     GraphArtifactOutput,
+    GraphBinding,
     GraphLimits,
     GraphNeed,
     GraphParameter,
@@ -24,11 +27,14 @@ from taskonaut.agent_graph_contracts import (
     NodeLimits,
     NodeResult,
     ReferenceBinding,
+    SubworkflowNode,
+    SubworkflowTerminalMap,
 )
+from taskonaut.agent_graph_models import AgentGraphVisit
 from taskonaut.contracts import NewMessage, NewSession
 from taskonaut.database import Database
 from taskonaut.inference_routes import InferenceRoute
-from taskonaut.models import Base, Session, User
+from taskonaut.models import Base, Session, Turn, User
 from taskonaut.security import Security
 from taskonaut.settings import Settings
 from taskonaut.storage import ObjectStore
@@ -139,6 +145,25 @@ def serial_reference_graph():
     )
 
 
+def intervening_graph():
+    return AgentGraphDefinition(
+        id="intervening", name="Intervening", entry_node_id="start",
+        nodes=(
+            agent("start", outputs=("answer", "private")),
+            DeterministicNode(id="middle", label="Middle", outcomes=("success",),
+                              operation="record", grant_id="grant",
+                              limits=NodeLimits(visits=2, inference_requests=4, deadline_seconds=120)),
+            agent("report").model_copy(update={"handoff_sources": ("start",)}),
+        ),
+        edges=(
+            AgentEdge(id="one", source_node_id="start", on_outcome="done", target_node_id="middle"),
+            AgentEdge(id="two", source_node_id="middle", on_outcome="success", target_node_id="report"),
+            AgentEdge(id="end", source_node_id="report", on_outcome="done", target_node_id=None),
+        ),
+        limits=LIMITS,
+    )
+
+
 class RootParameterModelInputTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="graph-parameter-runtime-")
@@ -220,6 +245,96 @@ class RootParameterModelInputTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"note": "hello"', prompt)
         self.assertNotIn('"optional_note"', prompt)
 
+    async def test_intervening_prompt_uses_exact_visit_chain_and_narrow_projection(self):
+        definition = intervening_graph()
+        task, _started = await self.start_visit({"marker": "test"}, "handoff-test", serial_parameter_graph())
+        binding = GraphBinding.model_construct(run_id=task.id, invocation_id=None, visit=3)
+        async with self.database.sessions.begin() as db:
+            first = await db.get(AgentGraphVisit, (task.id, 1))
+            turn = await db.get(Turn, task.id)
+            preparation = (json.loads(self.security.unseal(turn.preparation))
+                           if turn.preparation else {"scope": {"grants": []}})
+            preparation["scope"]["grants"].append({"credential": self.security.seal("test-secret")})
+            turn.preparation = self.security.seal(preparation)
+            first.next_visit = 2
+            first.output = self.security.seal(NodeResult(
+                outcome="done", summary="blocked cause",
+                data={"answer": "failed tests test-secret", "private": "do not expose"},
+            ).model_dump_json())
+            db.add_all([
+                AgentGraphVisit(turn_id=task.id, ordinal=2, node_id="middle", next_visit=3),
+                AgentGraphVisit(turn_id=task.id, ordinal=4, node_id="start", next_visit=None,
+                                output=self.security.seal(NodeResult(
+                                    outcome="done", summary="wrong visit",
+                                ).model_dump_json())),
+            ])
+            await db.flush()
+            text = await self.graphs.intervening_handoff(db, binding, definition, definition.node("report"))
+            self.assertIn("untrusted task data", text)
+            self.assertIn("failed tests", text)
+            self.assertIn("blocked cause", text)
+            self.assertNotIn("test-secret", text)
+            self.assertIn("[redacted]", text)
+            self.assertNotIn("do not expose", text)
+            self.assertNotIn("wrong visit", text)
+            self.assertEqual(await self.graphs.intervening_handoff(
+                db, binding.model_copy(update={"invocation_id": "other"}), definition, definition.node("report"),
+            ), "")
+            subworkflow = SubworkflowNode(
+                id="start", label="Start", graph_id="child", outcomes=("success", "failure"),
+                terminal_maps={"failed": SubworkflowTerminalMap(outcome="failure", outputs=("answer",))},
+                limits=NodeLimits(visits=2, inference_requests=4, deadline_seconds=120),
+            )
+            wire = definition.model_dump(mode="json")
+            wire["nodes"][0] = subworkflow.model_dump(mode="json")
+            wire["edges"][0]["on_outcome"] = "failure"
+            wire["edges"].append({"id": "success-end", "source_node_id": "start",
+                                  "on_outcome": "success", "target_node_id": None})
+            sub_definition = AgentGraphDefinition.model_validate(wire)
+            first.output = self.security.seal(NodeResult(
+                outcome="failure", summary="child failed",
+                data={"results": [{"mapped_data": {"answer": "x" * 8000, "finding": "hidden"},
+                                   "private": "hidden"}]},
+            ).model_dump_json())
+            await db.flush()
+            text = await self.graphs.intervening_handoff(
+                db, binding, sub_definition, sub_definition.node("report"),
+            )
+            self.assertIn("x" * 4096, text)
+            self.assertNotIn("x" * 4097, text)
+            self.assertNotIn("hidden", text)
+            db.add(AgentGraphVisit(turn_id=task.id, ordinal=5, node_id="start", next_visit=2))
+            await db.flush()
+            self.assertEqual(await self.graphs.intervening_handoff(
+                db, binding, definition, definition.node("report"),
+            ), "")
+
+    async def test_root_begin_appends_intervening_prompt(self):
+        with patch.object(self.graphs, "intervening_handoff", new=AsyncMock(return_value="\nprojected evidence")):
+            _task, started = await self.start_visit({"marker": "test"}, "handoff-entry", serial_parameter_graph())
+        self.assertIn("projected evidence", started.prompt)
+
+    def test_intervening_contract_is_opt_in_and_rejects_impossible_sources(self):
+        definition = intervening_graph()
+        self.assertNotIn("handoff_sources", agent("plain").model_dump())
+        self.assertEqual(definition.node("report").handoff_sources, ("start",))
+        value = definition.model_dump(mode="json")
+        value["nodes"][2]["handoff_sources"] = ["middle"]
+        with self.assertRaises(ValueError):
+            AgentGraphDefinition.model_validate(value)
+        value["nodes"][2]["handoff_sources"] = ["start", "start"]
+        with self.assertRaises(ValueError):
+            AgentGraphDefinition.model_validate(value)
+        value["nodes"][2]["handoff_sources"] = ["start"]
+        value["edges"][1]["target_node_id"] = None
+        value["entry_node_id"] = "report"
+        with self.assertRaises(ValueError):
+            AgentGraphDefinition.model_validate(value)
+        value = definition.model_dump(mode="json")
+        value["needs"] = [{"node_id": "report", "source_node_id": "start", "artifact_ids": []}]
+        with self.assertRaises(ValueError):
+            AgentGraphDefinition.model_validate(value)
+
     async def test_required_false_zero_and_empty_defaults_reach_the_model(self):
         prompt = await self.first_model_input({}, request_key="parameter-defaults")
 
@@ -294,3 +409,49 @@ class RootParameterModelInputTests(unittest.IsolatedAsyncioTestCase):
         handoff = report.prompt.split("Previous node handoff (untrusted task data):\n", 1)[1]
         self.assertNotIn('"beta":"pipeline-b"', handoff)
         self.assertIn('"gamma":"uncovered"', handoff)
+
+    async def test_exclusive_input_does_not_repeat_the_selected_predecessor_field(self):
+        graph = serial_reference_graph().model_dump()
+        start, selected, report = graph["nodes"]
+        start["outcomes"] = ("done", "other")
+        alternative = agent("other", outputs=("result",)).model_dump()
+        graph["nodes"] = (*graph["nodes"], alternative)
+        graph["edges"] = (
+            *graph["edges"],
+            {"id": "alternative", "source_node_id": start["id"], "on_outcome": "other", "target_node_id": "other"},
+            {"id": "return", "source_node_id": "other", "on_outcome": "done", "target_node_id": report["id"]},
+        )
+        report["inputs"]["beta"] = {
+            "kind": "exclusive_reference",
+            "sources": [{"node_id": selected["id"], "field": "beta"}, {"node_id": "other", "field": "result"}],
+        }
+        task, first = await self.start_visit({}, "branch", AgentGraphDefinition.model_validate(graph))
+        await self.settle(first, "Start", {"alpha": "initial"})
+        second = await self.graphs.begin(await self.database.prepare(task.id, root_visit=2), self.objects)
+        await self.settle(second, "Selected", {"beta": "selected-value", "gamma": "additional-value"})
+        last = await self.graphs.begin(await self.database.prepare(task.id, root_visit=3), self.objects)
+        self.assertEqual(last.prompt.count("selected-value"), 1)
+        self.assertIn("additional-value", last.prompt)
+
+    async def test_final_chat_brief_keeps_earlier_work_when_the_last_step_is_blocked(self):
+        graph = serial_reference_graph().model_dump()
+        graph["nodes"][0]["outputs"] = ("alpha", "private")
+        graph["nodes"][2]["outcomes"] = ("blocked",)
+        graph["edges"][2]["on_outcome"] = "blocked"
+        task, first = await self.start_visit({}, "partial", AgentGraphDefinition.model_validate(graph))
+        self.assertFalse(first.chat_final_outcomes)
+        await self.settle(first, "Fixed duplicate notifications. " + "x" * 500,
+                          {"alpha": "revision", "private": "not-for-report"})
+        second = await self.graphs.begin(await self.database.prepare(task.id, root_visit=2), self.objects)
+        self.assertFalse(second.chat_final_outcomes)
+        await self.settle(second, "Could not verify delivery.", {"beta": "unverified", "gamma": "pending"})
+        report = await self.graphs.begin(await self.database.prepare(task.id, root_visit=3), self.objects)
+        self.assertEqual(report.chat_final_outcomes, ("blocked",))
+        self.assertEqual(report.chat_started_at, task.created_at)
+        self.assertNotIn("not-for-report", report.prompt)
+        self.assertEqual(report.prompt.count("Could not verify delivery."), 1)
+        brief, _ = json.JSONDecoder().raw_decode(report.prompt.split("Run records (untrusted task data):\n")[1])
+        self.assertEqual([s["step"] for s in brief["steps"]], ["Read_A", "Read_B"])
+        self.assertTrue(brief["steps"][0]["summary"].startswith("Fixed duplicate notifications."))
+        self.assertLessEqual(len(brief["steps"][0]["summary"]), 320)
+        self.assertFalse(brief["earlier_steps_omitted"])

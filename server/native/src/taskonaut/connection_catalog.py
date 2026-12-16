@@ -32,9 +32,9 @@ class ConnectionDefinitionChanged(ToolFailed):
     """Provider discovery must refresh before another dispatch."""
 
 
-def _search_words(value: str) -> set[str]:
-    """Tokenize any script: Cyrillic, Greek and Latin words share one matcher."""
-    return set(re.findall(r"[^\W_]+", value.casefold(), re.UNICODE))
+def _words(value: str) -> list[str]:
+    """Ordered word tokens: underscore splits words, repetitions are preserved."""
+    return re.findall(r"[^\W_]+", value.casefold(), re.UNICODE)
 
 
 def _is_read_tool(tool: ToolDefinition) -> bool:
@@ -87,27 +87,30 @@ def connection_search(
     query that shares no token with the catalog browses the admitted operations
     in a bounded, provider-balanced order instead of returning nothing.
     """
-    documents = {tool.name: _search_words(f"{tool.name} {tool.description or ''}") for tool in tools}
+    documents = {tool.name: set(_words(f"{tool.name} {tool.description or ''}")) for tool in tools}
     frequencies: dict[str, int] = {}
     for terms in documents.values():
         for term in terms:
             frequencies[term] = frequencies.get(term, 0) + 1
     ranked = []
     for query in queries:
-        terms = _search_words(query)
+        query_words = _words(query)
+        query_terms = set(query_words)
         scores = []
         for tool in tools:
-            overlap = terms & documents[tool.name]
+            overlap = query_terms & documents[tool.name]
             if not overlap:
                 continue
-            name_words = _search_words(tool.name)
+            name_words = _words(tool.name)
             score = sum((3 if word in name_words else 1) * math.log(2 + len(tools) / frequencies[word]) for word in overlap)
             operation = re.sub(r"^[a-z]+_[a-z0-9]{8}_", "", tool.name).removeprefix("github_")
-            operation_terms = _search_words(operation)
-            exact_operation = bool(operation_terms) and operation_terms <= terms
+            provider = tool.name.split("_", 1)[0]
+            operation_words = _words(operation)
+            # Repeated words distinguish operations such as merge_request and merge_merge_request.
+            exact_operation = query_words in (name_words, [provider, *operation_words], operation_words)
             repository = re.match(r"Connected GitHub repository: (.*?)\. ", tool.description or "")
             if repository:
-                score += 20 * len(terms & _search_words(repository[1]))
+                score += 20 * len(query_terms & set(_words(repository[1])))
             # Operation matches precede repository-label matches regardless of
             # the number of words in a repository name.
             scores.append((exact_operation, score, tool.name))

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Archive, ChevronDown, FolderPlus, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, Inbox, Pencil, Pin, Trash2 } from "lucide-react"
+import { Archive, ChevronDown, FolderPlus, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, Inbox, MessageSquarePlus, Pencil, Pin, Trash2 } from "lucide-react"
 import { Button, Popover, PopoverContent, PopoverTrigger } from "@/components/ui"
 import { ActionItem, ActionMenu, SessionMenu, sessionHash, sessionIsReadOnly, sessionKey, useSessionActions } from "./session-actions"
 import type { SessionFolder, SidebarSession } from "./session-actions"
@@ -176,8 +176,20 @@ function readExpansion(key: string, version: number, fallback: string[]): string
   return fallback
 }
 
-export function SessionSidebar({ sessions, folders, selected, userId, view, onViewChange, onOpenPullRequest, onOpenSideChat, pageKeys, hasMore, loading, loaded, failed, notice, partial, sources, onLoadMore, onRetry }: {
-  sessions: SidebarSession[]; folders: SessionFolder[]; selected: string; userId: string
+export function FolderActionItems({ busy, individual, close, onCreateChat, onRename, onRemove }: {
+  busy: boolean; individual: boolean; close: () => void
+  onCreateChat: () => void; onRename: () => void; onRemove: () => void
+}) {
+  const { t } = useI18n()
+  return <>
+    {individual && <ActionItem disabled={busy} onClick={() => { close(); onCreateChat() }}><MessageSquarePlus />{t('nav.newPrivateChat')}</ActionItem>}
+    <ActionItem disabled={busy} onClick={() => { close(); onRename() }}><Pencil />{t('nav.renameFolder')}</ActionItem>
+    <ActionItem disabled={busy} onClick={() => { close(); onRemove() }}><Trash2 />{t('nav.removeFolder')}</ActionItem>
+  </>
+}
+
+export function SessionSidebar({ sessions, folders, selected, userId, individual, view, onViewChange, onOpenPullRequest, onOpenSideChat, pageKeys, hasMore, loading, loaded, failed, notice, partial, sources, onLoadMore, onRetry }: {
+  sessions: SidebarSession[]; folders: SessionFolder[]; selected: string; userId: string; individual: boolean
   view: SessionListView; onViewChange: (view: SessionListView) => void
   onOpenPullRequest?: OpenPullRequest
   onOpenSideChat?: (session: SidebarSession) => void
@@ -185,7 +197,7 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
   partial: boolean; sources: HistorySourceStates; onLoadMore: () => void; onRetry: () => void
 }) {
   const { t } = useI18n()
-  const { openEditor, edit, busy, userId: actionsUserId } = useSessionActions()
+  const { openEditor, edit, createFolderChat, busy, userId: actionsUserId } = useSessionActions()
   const titleOffsets = useMemo(() => sharedTitlePrefixes(sessions), [sessions])
   const activeDrag = useRef<SessionDrag | null>(null)
   const current = useRef<SidebarDragContext>({ userId, actionsUserId, view, busy, sessions, folders })
@@ -551,10 +563,11 @@ export function SessionSidebar({ sessions, folders, selected, userId, view, onVi
       onDragLeave={event => leaveDrop(event, dropKey)}
       onDrop={event => { if (target) drop(event, target) }}>
       <div className="session-group-heading"><Button variant="ghost" className="session-group-toggle" aria-expanded={expanded} aria-controls={`sessions-${encodeURIComponent(key)}`} onClick={() => toggle(key)}><ChevronDown className={expanded ? "" : "closed"} size={12} /><span className="session-group-label">{label}</span>{(items.length > 0 || complete) && <small className="session-group-count">{formatNumber(items.length)}</small>}</Button>
-        {folder && <ActionMenu label={t('nav.folderActions', { name: folder.name })}>{close => <>
-          <ActionItem disabled={busy} onClick={() => { close(); openEditor({ action: "folder-rename", folder }) }}><Pencil />{t('nav.renameFolder')}</ActionItem>
-          <ActionItem disabled={busy} onClick={() => { close(); openEditor({ action: "folder-remove", folder, fallbackFocus: listAction }) }}><Trash2 />{t('nav.removeFolder')}</ActionItem>
-        </>}</ActionMenu>}
+        {folder && <ActionMenu label={t('nav.folderActions', { name: folder.name })}>{close => <FolderActionItems
+          busy={busy} individual={individual} close={close}
+          onCreateChat={() => void createFolderChat(folder)}
+          onRename={() => openEditor({ action: "folder-rename", folder })}
+          onRemove={() => openEditor({ action: "folder-remove", folder, fallbackFocus: listAction })} />}</ActionMenu>}
       </div>
       <div id={`sessions-${encodeURIComponent(key)}`} hidden={!expanded}>{rows(items)}{complete && !items.length && <p className="folder-empty">{folder ? t('nav.folderEmpty') : t('nav.sectionEmpty')}</p>}</div>
     </section>

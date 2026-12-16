@@ -40,8 +40,9 @@ export type GoalPolicyDraft = {
   ref: string
   pipeline: string
   checks: string
-  deliveryIdentity: Pick<DeliveryAcceptancePolicyOutput, "pinned_candidate" | "sonar_project">
+  deliveryIdentity: Pick<DeliveryAcceptancePolicyOutput, "pinned_candidate" | "sonar_project" | "default_branch_push" | "tracker_completion_stage">
   expectedTargetProtected: boolean
+  advisoryCI: boolean
   externalDecision: boolean
   structuredReview: boolean
   externalMarker: string
@@ -77,6 +78,8 @@ export function goalPolicyDraft(terms: EngineeringGoalTermsOutput | null | undef
   const deliveryIdentity: GoalPolicyDraft["deliveryIdentity"] = {}
   if (policy?.kind === "delivery") {
     if (policy.pinned_candidate) deliveryIdentity.pinned_candidate = policy.pinned_candidate
+    if (policy.default_branch_push) deliveryIdentity.default_branch_push = policy.default_branch_push
+    if (policy.tracker_completion_stage) deliveryIdentity.tracker_completion_stage = policy.tracker_completion_stage
     if (policy.sonar_project !== undefined) deliveryIdentity.sonar_project = policy.sonar_project
   }
   return {
@@ -87,6 +90,7 @@ export function goalPolicyDraft(terms: EngineeringGoalTermsOutput | null | undef
     pipeline: shared?.pipeline_source ?? "",
     checks: shared?.extra_required_checks.join("\n") ?? "", deliveryIdentity,
     expectedTargetProtected: policy?.kind === "delivery" ? policy.expected_target_protected : true,
+    advisoryCI: policy?.kind === "delivery" && policy.advisory_ci?.kind === "all_advisory",
     externalDecision: policy?.kind === "delivery" && Boolean(policy.external_decision),
     structuredReview: policy?.kind === "delivery" && Boolean(policy.structured_review),
     externalMarker: policy?.kind === "delivery" && policy.external_decision ? policy.external_decision.marker : "taskonaut-decision",
@@ -196,7 +200,7 @@ export function policyAllowed(draft: Pick<GoalPolicyDraft, "runtime" | "deployme
 }
 export function applyPolicy(draft: GoalPolicyDraft, policy: GoalPolicyDraft["policy"]): GoalPolicyDraft {
   const phase = phaseForPolicy(policy, draft.phase)
-  const next = selectPhase({ ...draft, policy }, phase)
+  const next = selectPhase({ ...draft, policy, advisoryCI: policy === draft.policy && draft.advisoryCI }, phase)
   if (policy === "browser") return { ...next, browserPolicySeen: true, browserArtifacts: seededBrowserArtifacts(draft) }
   if (policy === "delivery") return { ...next, pipeline: draft.pipeline || "merge_request_event" }
   return next
@@ -243,6 +247,7 @@ function compatible({ policy, results: { phase }, requirement }: Conditions, bas
 function mergeConditions(base: Conditions, mine: Conditions, theirs: Conditions, conflicts: RebaseConflict[]) {
   const variants = [mine, theirs]
   const samePolicy = variants.every(({ policy }) => policy.policy === base.policy.policy &&
+    policy.advisoryCI === base.policy.advisoryCI &&
     policy.externalDecision === base.policy.externalDecision && policy.verifyStand === base.policy.verifyStand)
   const sameKind = variants.every(({ requirement }) => targetRequirementKind(requirement) === targetRequirementKind(base.requirement))
   return mergeFields(base, mine, theirs, "", conflicts, {
@@ -417,10 +422,23 @@ export function goalPolicyTerms(draft: GoalPolicyDraft, now: number, original?: 
   if (external && stand) throw new InterfaceError("goalPolicy.externalExcludesStand")
   const structured = draft.policy === "delivery" && draft.structuredReview ? { kind: "technical_product" as const } : null
   if (structured && !external) throw new InterfaceError("goalPolicy.structuredRequiresExternal")
+  if (draft.advisoryCI && (draft.policy !== "delivery" || external || draft.pipeline !== "merge_request_event")) {
+    throw new InterfaceError("goalPolicy.invalidAdvisoryCI")
+  }
+  const push = draft.policy === "delivery" && draft.deliveryIdentity.default_branch_push
+  if (draft.policy === "delivery" && draft.deliveryIdentity.tracker_completion_stage &&
+    (external || stand || draft.pipeline !== "merge_request_event")) {
+    throw new InterfaceError("goalPolicy.invalidCombination")
+  }
+  if (push && (draft.advisoryCI || external || draft.checks.trim() || !draft.expectedTargetProtected ||
+    draft.ref.trim() !== push.target_branch || draft.pipeline !== "merge_request_event")) {
+    throw new InterfaceError("goalPolicy.invalidCombination")
+  }
   const acceptance_policy: EngineeringGoalTermsInput["acceptance_policy"] = draft.policy === "delivery" ? {
     ...draft.deliveryIdentity, kind: "delivery", grant_id: identifier(draft.grant), project_id: identifier(draft.project),
     target_branch: identifier(draft.ref), pipeline_source: identifier(draft.pipeline),
     expected_target_protected: draft.expectedTargetProtected, extra_required_checks: lines(draft.checks, Infinity),
+    ...(draft.advisoryCI ? { advisory_ci: { kind: "all_advisory" as const } } : {}),
     stand, external_decision: external, structured_review: structured,
   } : draft.policy === "git" ? {
     kind: "git", grant_id: identifier(draft.grant), project_id: identifier(draft.project), ref: identifier(draft.ref),

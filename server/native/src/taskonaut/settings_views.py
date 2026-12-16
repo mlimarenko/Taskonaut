@@ -33,7 +33,6 @@ class SettingsAuthentication(View):
     revision: int | None
     mutable: bool
     supported_modes: list[Literal["local", "sso", "both"]]
-    local_credential_kind: Literal["accounts", "workspace"]
     local_admin_ready: bool
     sso_ready: bool
     sso_display_name: str

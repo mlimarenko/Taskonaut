@@ -119,6 +119,66 @@ async def latest_turn_snapshot(
     return None
 
 
+@dataclass(frozen=True)
+class TurnSnapshots:
+    """Newest snapshot per run lineage plus registered runs without history."""
+
+    snapshots: tuple[ContinuableSnapshot, ...]
+    missing_runs: tuple[str, ...] = ()
+
+
+def _run_lineage(run_id: str) -> str:
+    head, separator, tail = run_id.rpartition(":segment:")
+    if separator and tail.isascii() and tail.isdecimal() and int(tail) > 0:
+        return head
+    return run_id
+
+
+async def turn_snapshots(
+    runtime: Runtime, turn_id: str, *, include_interrupted: bool = False,
+) -> TurnSnapshots:
+    """Latest snapshot for every node and segment lineage of one authorized turn.
+
+    A graph turn executes several visits under separate run ids, and
+    continue-as-new adds :segment:N runs of one visit. The newer snapshot of a
+    lineage already contains the earlier segment messages, so return one per
+    lineage instead of replaying overlapping copies. Only run ids recorded on
+    this turn's own events are read.
+    """
+    latest: dict[str, ContinuableSnapshot] = {}
+    missing: list[str] = []
+    get_run = getattr(runtime.stores.steps, "get_run", None)
+    list_events = getattr(runtime.stores.steps, "list_events", None)
+    for run_id in await turn_run_ids(runtime, turn_id):
+        try:
+            snapshot = await runtime.stores.steps.latest_snapshot(
+                run_id=run_id, include_interrupted=include_interrupted,
+            )
+            if snapshot is None:
+                if get_run is not None:
+                    recorded = await get_run(run_id=run_id) is not None
+                else:
+                    recorded = list_events is not None and bool(await list_events(run_id=run_id))
+                if recorded:
+                    missing.append(run_id)
+                continue
+        except Exception:  # noqa: BLE001 - a damaged visit must not hide other readable visits.
+            missing.append(run_id)
+            continue
+        lineage = _run_lineage(run_id)
+        current = latest.get(lineage)
+        if current is None or (
+            snapshot.timestamp, snapshot.step_index, len(snapshot.messages)
+        ) > (
+            current.timestamp, current.step_index, len(current.messages)
+        ):
+            latest[lineage] = snapshot
+    return TurnSnapshots(
+        tuple(sorted(latest.values(), key=lambda item: (item.timestamp, item.run_id))),
+        tuple(missing),
+    )
+
+
 async def turn_events(runtime: Runtime, turn_id: str) -> list[StepEvent]:
     runs = await turn_run_ids(runtime, turn_id)
     batches = await asyncio.gather(*(runtime.stores.steps.list_events(run_id=run_id) for run_id in runs))

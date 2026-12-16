@@ -233,7 +233,10 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(kind=kind):
                 await self._mcp_dispatch(kind, operation)
 
-    async def _mcp_dispatch(self, kind, operation_name):
+    async def test_failing_native_read_is_not_dispatched_again(self):
+        await self._mcp_dispatch("toolbox", "toolbox_mcp", fail_read=True)
+
+    async def _mcp_dispatch(self, kind, operation_name, *, fail_read=False):
         """The sandboxed NodePolicy admission must not break the durable connector call.
 
         ``NodePolicy.before_tool_execute`` runs in workflow code before the SDK's
@@ -260,7 +263,7 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         from taskonaut.connection_catalog import ConnectionToolSearch, connection_search
         from taskonaut.connections import connection_tools
         from taskonaut.contracts import Grant, NativeToolInvocation
-        from taskonaut.effects import requires_receipt
+        from taskonaut.effects import EffectReceipts, requires_receipt
         from taskonaut.model_catalog import ModelSelection
         from taskonaut.product_connections import ProductConnections
         from taskonaut.settings import Settings
@@ -269,11 +272,14 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
 
         admitted, unadmitted = "testgrant", "sparegrant"
         tool_name = f"{kind}_{admitted[:8]}_mcp"
+        read_only = kind == "toolbox"
         seen: list[object] = []
         dispatched: list[tuple[str, dict]] = []
 
         async def dispatch(scope, grant, name, args, *, ctx):
             dispatched.append((name, dict(args)))
+            if fail_read:
+                raise TimeoutError("read timed out")
             if args.get("method") == "tools/list":
                 return {
                     "tools": [{"name": "read_inventory", "inputSchema": {"type": "object"}}],
@@ -288,6 +294,9 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
             if not returns:
                 seen.append([tool.name for tool in info.function_tools])
                 yield {0: DeltaToolCall(tool_name, '{"method":"tools/list"}', tool_call_id="list")}
+            elif fail_read:
+                seen.append(returns[-1].content)
+                yield "done"
             elif len(returns) == 1:
                 seen.append(returns[-1].content)
                 yield {0: DeltaToolCall(
@@ -315,11 +324,16 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
             async def authorize(self, _db, _scope):
                 return self.node
 
-            async def authorize_authority(self, _db, _scope, *, operation=None, grant_id=None,
-                                          tool_definition=None):
+            async def authorize_authority(self, _db, _scope):
+                return operation_name, admitted
+
+            async def check_operation(self, _db, _scope, node, policy, operation, grant_id, _definition):
                 self.calls.append((operation, grant_id))
-                if operation != operation_name or grant_id != admitted:
+                if node is not self.node or (operation, grant_id) != policy:
                     raise PermissionError("The operation is outside the admitted authority.")
+
+            async def inference_request_counts(self, _db, _scope, _node, *, product, lineage=None):
+                return 0, 0
 
         class _Database:
             def __init__(self, node):
@@ -339,7 +353,7 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
 
                 descriptor = descriptor_for(operation_name)
                 if (definition.name != tool_name or descriptor is None
-                        or not requires_receipt(definition)
+                        or requires_receipt(definition) == read_only
                         or definition.parameters_json_schema != descriptor.schema.model_json_schema()):
                     raise PermissionError("The prepared connector schema changed.")
                 common = {"operation": operation_name, "grant_id": admitted,
@@ -365,12 +379,19 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         )
         database = _Database(node)
         authority = _Authority(SimpleNamespace(authorize_scope=database.authorize_scope, tracer=None))
-        authority.tool_caller = ToolCaller()
+        class _ReadCaller(ToolCaller):
+            async def call(self, *args, **kwargs):
+                if fail_read and not kwargs.get("once_only"):
+                    raise AssertionError("Native connector read was not marked once-only.")
+                return await super().call(*args, **kwargs)
+
+        authority.tool_caller = _ReadCaller()
         agent = Agent(function_model, name="taskonaut", deps_type=RunScope, capabilities=[
             connection_tools(SimpleNamespace()),
             ConnectionToolSearch(strategy=connection_search, max_results=6),
             authority,
             NodePolicy(database),
+            *([EffectReceipts(database)] if read_only else []),
             make_durability(Settings(), {function_model.model_name: function_model}, computer=False),
         ])
         services = SimpleNamespace(execution=SimpleNamespace(tool=dispatch))
@@ -378,7 +399,8 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         ConnectorDispatchWorkflow.__pydantic_ai_agents__ = [agent]
 
         def grant(identity):
-            return Grant(id=identity, kind=kind, revision=1, credential="test-only", read_only=False,
+            return Grant(id=identity, kind=kind, revision=1, credential="test-only",
+                         read_only=read_only,
                          policy={"product": {"provider": kind, "account_scope": "full"},
                                  "allowed_tools": [operation_name]})
 
@@ -422,6 +444,11 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "done")
         # NodePolicy advertises only the admitted grant's connector.
         self.assertEqual(seen[0], [tool_name])
+        if fail_read:
+            self.assertIn("timed out", str(seen[1]))
+            self.assertEqual(dispatched, [(operation_name, {"method": "tools/list"})])
+            self.assertEqual(len([name for name in activities if name.endswith("__call_tool")]), 1)
+            return
         self.assertIsInstance(seen[1], dict)
         self.assertEqual(seen[1]["nextCursor"], "page-2")
         self.assertEqual(seen[1]["tools"][0]["name"], "read_inventory")
@@ -433,5 +460,51 @@ class ConnectorSandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 2)
         self.assertTrue(any(name.endswith("node_policy__permitted_tools") for name in activities))
         self.assertTrue(any(name.endswith("node_policy__permitted_tool") for name in activities))
-        self.assertTrue(any(name.endswith("node_policy__context_effect") for name in activities))
+        from app.capabilities import descriptor_for
+
+        context_effect = any(name.endswith("node_policy__context_effect") for name in activities)
+        if descriptor_for(operation_name).effect == "read":
+            self.assertFalse(context_effect)
+        else:
+            self.assertTrue(context_effect)
         self.assertEqual(set(database.graphs.calls), {(operation_name, admitted)})
+
+    async def test_toolbox_selected_read_passes_read_only_goal_and_rejects_unselected_tool(self):
+        from taskonaut.agent_graph_contracts import AgentNode, ConnectorToolRef
+        from taskonaut.connections import explicit_connector_selection
+        from taskonaut.contracts import Grant, RunScope
+        from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
+        from taskonaut.goals import Goals
+        from taskonaut.model_catalog import ModelSelection
+
+        operation = "toolbox_mcp"
+        grant = Grant(
+            id="toolbox-grant", kind="toolbox", revision=1, credential="", read_only=True,
+            policy={"product": {"provider": "toolbox"}, "allowed_tools": [operation]},
+        )
+        target = f"grant:{grant.id}"
+        scope = RunScope(
+            session_id="session", turn_id="turn", actor_id="actor", model="test",
+            grants=[grant], goal_generation=1,
+            goal_contract=GoalContractSnapshot(
+                generation=1, session_id="session", objective="Read the selected query",
+                terms=EngineeringGoalTerms(
+                    version=1, allowed_targets=(target,), allowed_effects=("read",),
+                    deadline=None, acceptance_phase="source",
+                ),
+            ),
+        )
+        selected = {"method": "tools/call", "name": "read_inventory", "arguments": {}}
+        admitted = Goals.authorize_tool(scope, operation, selected, [grant], grant_id=grant.id)
+        self.assertEqual((admitted.target, admitted.effect), (target, "read"))
+        node = AgentNode(
+            id="answer", label="Answer", outcomes=("answered",),
+            selection=ModelSelection(model="test"),
+            tools=(ConnectorToolRef(operation=operation, grant_id=grant.id, mcp_tools=("read_inventory",)),),
+        )
+        self.assertEqual(explicit_connector_selection(node, grant.id, operation, selected), {"read_inventory"})
+        with self.assertRaisesRegex(PermissionError, "not selected"):
+            explicit_connector_selection(
+                node, grant.id, operation,
+                {"method": "tools/call", "name": "other_tool", "arguments": {}},
+            )

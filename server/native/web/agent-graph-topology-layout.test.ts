@@ -25,6 +25,43 @@ function overlaps(layout: TopologyLayout, a: string, b: string) {
     && left.y < other.y + layout.metrics.nodeHeight && other.y < left.y + layout.metrics.nodeHeight
 }
 
+type Point = { x: number; y: number }
+type CubicSegment = { from: Point; c1: Point; c2: Point; to: Point }
+
+function pathSegments(path: string): CubicSegment[] {
+  const commands = path.match(/[A-Za-z]/g) ?? []
+  assert.ok(commands.every(command => command === "M" || command === "C"),
+    `route path uses smooth cubic segments only: ${path}`)
+  const segments: CubicSegment[] = []
+  let current: Point | undefined
+  for (const raw of path.match(/[MC][^MC]*/g) ?? []) {
+    const values = (raw.slice(1).match(/-?(?:\d+(?:\.\d+)?|\.\d+)/g) ?? []).map(Number)
+    if (raw[0] === "M") {
+      current = { x: values[0], y: values[1] }
+      continue
+    }
+    assert.equal(values.length, 6, raw)
+    const segment = {
+      from: current!,
+      c1: { x: values[0], y: values[1] },
+      c2: { x: values[2], y: values[3] },
+      to: { x: values[4], y: values[5] },
+    }
+    segments.push(segment)
+    current = segment.to
+  }
+  assert.ok(segments.length > 0, `route has cubic geometry: ${path}`)
+  return segments
+}
+
+function pointOnSegment(segment: CubicSegment, t: number): Point {
+  const u = 1 - t
+  return {
+    x: u ** 3 * segment.from.x + 3 * u * u * t * segment.c1.x + 3 * u * t * t * segment.c2.x + t ** 3 * segment.to.x,
+    y: u ** 3 * segment.from.y + 3 * u * u * t * segment.c1.y + 3 * u * t * t * segment.c2.y + t ** 3 * segment.to.y,
+  }
+}
+
 test("the entry step is placed first and reachability decides the forward direction", () => {
   const layout = layoutGraphTopology(
     [node("deliver"), node("plan"), node("review")],
@@ -320,4 +357,138 @@ test("a wrapped branch keeps room to reach the next row without drawing across a
   assert.ok(narrow.laneX !== null && narrow.laneX < narrow.width)
   assert.ok(bottom(narrow, "a") < y(narrow, "b"))
   for (const id of narrow.order) assert.ok(right(narrow, id) < narrow.laneX)
+})
+
+const editorMetrics = { nodeWidth: 248, nodeHeight: 96 }
+
+test("multiple incoming links spread across a card's top edge with at least 16px between heads", () => {
+  const dense = {
+    nodes: ["intake", "triage", "work", "review", "verify", "finish"].map(id => block(id, id)),
+    edges: [
+      outcome("intake", "triage", "start"), outcome("triage", "work", "assign"),
+      outcome("work", "review", "submit"), outcome("review", "verify", "approve"),
+      outcome("verify", "finish", "pass"), outcome("finish", null, "done"),
+      outcome("triage", "triage", "retry_triage"), outcome("work", "intake", "escalate_intake"),
+      outcome("review", "work", "request_changes"), outcome("review", "intake", "reopen_intake"),
+      outcome("verify", "work", "failed_checks"), outcome("finish", "intake", "reopen_from_finish"),
+    ],
+  }
+  for (const overrides of [undefined, editorMetrics]) {
+    for (const available of [1200, 900, 640, 420, 360, 320, 296, 248]) {
+      for (const touchTarget of [0, captionTouchTarget]) {
+        const plan = planGraphTopology({ ...dense, entry: "intake", available, endLabel: "End", touchTarget, overrides })
+        const incoming = new Map<string, typeof plan.routes[number][]>()
+        for (const route of plan.routes) {
+          if (route.target === null) continue
+          const list = incoming.get(route.target) ?? []
+          list.push(route)
+          incoming.set(route.target, list)
+        }
+        for (const [target, list] of incoming) {
+          if (list.length < 2) continue
+          const to = plan.layout.placements.get(target)!
+          const positions = list.map(route => route.tip.x).sort((a, b) => a - b)
+          for (const position of positions) {
+            assert.ok(position >= to.x && position <= to.x + plan.layout.metrics.nodeWidth,
+              `${available}px: ${target} keeps every arrowhead on its top edge`)
+          }
+          for (let index = 1; index < positions.length; index++) {
+            assert.ok(positions[index] - positions[index - 1] >= 16 - 0.01,
+              `${available}px: ${target} separates incoming heads by at least 16px, got ${positions[index] - positions[index - 1]}`)
+          }
+        }
+      }
+    }
+  }
+})
+
+test("every route keeps smooth tangents at joins, flows through the gutter and stays clear of cards", () => {
+  const dense = {
+    nodes: ["intake", "triage", "work", "review", "verify", "finish"].map(id => block(id, id)),
+    edges: [
+      outcome("intake", "triage", "start"), outcome("triage", "work", "assign"),
+      outcome("work", "review", "submit"), outcome("review", "verify", "approve"),
+      outcome("verify", "finish", "pass"), outcome("finish", null, "done"),
+      outcome("triage", "triage", "retry_triage"), outcome("work", "intake", "escalate_intake"),
+      outcome("review", "work", "request_changes"), outcome("review", "intake", "reopen_intake"),
+      outcome("verify", "work", "failed_checks"), outcome("finish", "intake", "reopen_from_finish"),
+    ],
+  }
+  const graphs = [{ graph: { ...reviewFlow }, entry: "sort" }, { graph: dense, entry: "intake" }]
+  for (const overrides of [undefined, editorMetrics]) {
+    for (const available of [1200, 900, 640, 420, 320]) {
+      for (const { graph, entry } of graphs) {
+        const plan = planGraphTopology({ ...graph, entry, available, endLabel: "End", touchTarget: captionTouchTarget, overrides })
+        const cards = cardBoxes(plan)
+        for (const route of plan.routes) {
+          const segments = pathSegments(route.path)
+          const first = segments[0]
+          assert.ok(Math.hypot(first.from.x - route.start.x, first.from.y - route.start.y) < 0.02,
+            `${available}px: ${route.key} starts at its card port`)
+          const last = segments[segments.length - 1]
+          assert.ok(Math.hypot(last.to.x - route.tip.x, last.to.y - route.tip.y) < 0.02,
+            `${available}px: ${route.key} lands on its tip`)
+          // Every cubic joint keeps the same tangent direction.
+          for (let index = 1; index < segments.length; index++) {
+            const previous = segments[index - 1]
+            const next = segments[index]
+            const incoming = { x: previous.to.x - previous.c2.x, y: previous.to.y - previous.c2.y }
+            const outgoing = { x: next.c1.x - next.from.x, y: next.c1.y - next.from.y }
+            const inLength = Math.hypot(incoming.x, incoming.y)
+            const outLength = Math.hypot(outgoing.x, outgoing.y)
+            assert.ok(inLength > 0.01 && outLength > 0.01, `${available}px: ${route.key} keeps nonzero handles at joins`)
+            const cross = incoming.x * outgoing.y - incoming.y * outgoing.x
+            const dot = incoming.x * outgoing.x + incoming.y * outgoing.y
+            assert.ok(Math.abs(cross) <= 0.02 * inLength * outLength && dot > 0,
+              `${available}px: ${route.key} keeps a smooth tangent at join ${index}`)
+          }
+          // The head arrives diagonally, with the 11x9 marker kept above the landing.
+          const tangent = { x: last.to.x - last.c2.x, y: last.to.y - last.c2.y }
+          assert.ok(Math.abs(tangent.x) > 0.5 && Math.abs(tangent.y) > 0.5,
+            `${available}px: ${route.key} arrowhead follows a diagonal tangent`)
+          const length = Math.hypot(tangent.x, tangent.y)
+          const unit = { x: tangent.x / length, y: tangent.y / length }
+          const base = { x: last.to.x - 11 * unit.x, y: last.to.y - 11 * unit.y }
+          for (const side of [-4.5, 4.5]) {
+            const corner = { x: base.x - unit.y * side, y: base.y + unit.x * side }
+            assert.ok(corner.y <= route.tip.y + 0.01,
+              `${available}px: ${route.key} keeps its arrowhead above the card top`)
+          }
+          if (route.gutter) {
+            assert.ok(segments.length >= 4, `${available}px: ${route.key} bends through the gutter instead of a polyline`)
+            for (const segment of segments) {
+              const dx = segment.to.x - segment.from.x
+              const dy = segment.to.y - segment.from.y
+              const chord = Math.hypot(dx, dy)
+              const deviation = Math.abs(dx * (segment.c1.y - segment.from.y) - dy * (segment.c1.x - segment.from.x)) / chord
+              assert.ok(deviation > 0.1, `${available}px: ${route.key} keeps its gutter segment curved`)
+            }
+          }
+          for (const segment of segments) {
+            for (let step = 1; step < 24; step++) {
+              const point = pointOnSegment(segment, step / 24)
+              assert.ok(point.x >= 0 && point.x <= plan.layout.width && point.y >= 0 && point.y <= plan.layout.height,
+                `${available}px: ${route.key} stays on the canvas`)
+              for (const card of cards) {
+                const inside = point.x > card.left + 0.01 && point.x < card.right - 0.01
+                  && point.y > card.top + 0.01 && point.y < card.bottom - 0.01
+                assert.ok(!inside, `${available}px: ${route.key} stays clear of block ${card.id}`)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+})
+
+test("editor-sized cards keep every caption clear at narrow and wide widths", () => {
+  for (const available of [1200, 1024, 900, 768, 640, 520, 420, 360, 320, 296, 248]) {
+    for (const touch of [0, captionTouchTarget]) {
+      const plan = planGraphTopology({
+        ...reviewFlow, entry: "sort", available, endLabel: "End", touchTarget: touch, overrides: editorMetrics,
+      })
+      assertCaptionsClear(plan, available, touch)
+    }
+  }
 })

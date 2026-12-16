@@ -7,6 +7,7 @@ import {
 import type { GraphParameterOutput, GraphPinnedRevision } from "./generated/api"
 import { visibleGraphReference } from "./agent-graph-selection-state"
 import { localizedError, setLocale } from "./i18n"
+import { goalPolicyDraft, goalPolicyTerms } from "./goal-policy"
 
 const declarations: GraphParameterOutput[] = [
   { key: "count", label: "Count", type: "integer", required: true, default: null, choices: [1, 2] },
@@ -80,6 +81,18 @@ test("first admission carries launch fields; pinned messages and replies never r
   assert.equal(home.visibility, "private")
   assert.deepEqual(messageLaunchFields(graph, { count: 0 }, issue, true, false), {})
   assert.deepEqual(messageLaunchFields(graph, { count: 0 }, issue, false, true), {})
+})
+
+test("first-goal terms participate in Home admission and retry identity", () => {
+  const draft = { ...goalPolicyDraft(null), enabled: true, targets: "grant:git", effects: ["read"] as const }
+  const terms = goalPolicyTerms({ ...draft, effects: [...draft.effects] }, Date.now())
+  const first = homeSubmission("/goal work", {}, true, [], terms)
+  assert.deepEqual(first.body.engineering_contract, terms)
+  assert.equal(first.signature, homeSubmission("/goal work", {}, true, [], terms).signature)
+  assert.notEqual(first.signature, homeSubmission("/goal work", {}, true, [], null).signature)
+  const changed = goalPolicyTerms({ ...draft, effects: ["read", "write"] }, Date.now())
+  assert.notEqual(first.signature, homeSubmission("/goal work", {}, true, [], changed).signature)
+  assert.equal("engineering_contract" in homeSubmission("hello", {}, true, []).body, false)
 })
 
 test("launch blocker prioritizes missing parameters over connections and accepts 0 and false as valid", () => {

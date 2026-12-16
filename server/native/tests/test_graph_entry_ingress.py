@@ -37,7 +37,7 @@ from taskonaut.api import COOKIE, create_app
 from taskonaut.goal_models import Goal
 from taskonaut.inference_routes import InferenceRoute
 from taskonaut.model_catalog import ModelSelection
-from taskonaut.models import Base, Session, Turn, User
+from taskonaut.models import Base, Session, SessionPreference, Turn, User
 from taskonaut.product_runs import ProductRunCreate
 from taskonaut.runtime import Runtime
 from taskonaut.settings import Settings
@@ -159,6 +159,48 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
             return await self.runtime.database.graphs.publish(
                 definition.id, draft.version, actor, transaction=db,
             )
+
+    async def test_member_participation_after_sharing_preserves_authorship(self):
+        graph_ref = (await self.publish(graph(entries()))).graph.model_dump(mode="json")
+        path = "/api/sessions/session"
+        selected = await self.client.put(path + "/agent-graph", json={"graph": graph_ref})
+        self.assertEqual(selected.status_code, 200, selected.text)
+        changed = await self.client.put(path + "/visibility", json={
+            "expected_visibility": "private", "expected_pending_visibility": None, "visibility": "shared",
+        })
+        self.assertEqual(changed.status_code, 200, changed.text)
+        async with self.runtime.database.sessions.begin() as db:
+            db.add(User(id="member", username="member", display_name="Team member", password="unused"))
+        member, csrf = self.runtime.security.issue_session("member", 1)
+        self.client.cookies[COOKIE] = member
+        self.client.headers["x-taskonaut-csrf"] = csrf
+        detail = await self.client.get(path)
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertFalse(detail.json()["session"]["can_change_visibility"])
+        submitted = await self.client.post(path + "/messages", json={
+            "request_key": "member-entry", "prompt": "Please check this", "expected_visibility": "shared",
+        })
+        self.assertEqual(submitted.status_code, 202, submitted.text)
+        self.assertEqual(submitted.json()["actor_id"], "member")
+        owner, owner_csrf = self.runtime.security.issue_session("actor", 1)
+        self.client.cookies[COOKIE] = owner
+        self.client.headers["x-taskonaut-csrf"] = owner_csrf
+        messages = await self.client.get(path + "/messages")
+        self.assertEqual(messages.status_code, 200, messages.text)
+        message, = messages.json()
+        self.assertEqual(message["author_name"], "Team member")
+        self.assertFalse(message["is_self"])
+        revoke = await self.client.put(path + "/visibility", json={
+            "expected_visibility": "shared", "expected_pending_visibility": None, "visibility": "private",
+        })
+        self.assertEqual(revoke.status_code, 200, revoke.text)
+        self.client.cookies[COOKIE] = member
+        self.client.headers["x-taskonaut-csrf"] = csrf
+        refused = await self.client.post(path + "/messages", json={
+            "request_key": "extend-access", "prompt": "More work", "expected_visibility": "shared",
+        })
+        self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertEqual(len((await self.client.get(path + "/messages")).json()), 1)
 
     def hide_model(self, alias):
         settings = self.runtime.settings
@@ -562,6 +604,7 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json(), {
             "graph": ref, "latest": False, "selection": None, "instance": True, "parameters": expected, "youtrack_issue": None,
+            "process_withdrawn": False,
             "pinned_graph": {
                 "graph": ref, "name": "Same node", "allow_entry_override": True,
                 "entry": {"id": "first", "label": "01", "kind": "agent",
@@ -593,6 +636,73 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await admitted_parameters(database, db, api_turn))["project"], "automation")
             self.assertFalse(await database.graphs.compatible_steering(db, first, api_turn))
         self.assertEqual((await self.client.get(config)).json()["parameters"], expected)
+
+    async def test_folder_default_resolves_from_persisted_folder_at_first_private_admission(self):
+        from taskonaut.agent_graph_contracts import GraphParameter, InputBinding
+        from taskonaut.agent_graph_instance import admitted_parameters
+
+        base = same_node_graph()
+        process = base.model_copy(update={"nodes": (
+            base.nodes[0].model_copy(update={"inputs": {"project": InputBinding(key="project")}}), base.nodes[1],
+        ), "parameters": (
+            GraphParameter(key="project", label="Project", type="string", required=True,
+                           choices=("0-15", "0-16"), folder_defaults={"Reports": "0-15", "Finance": "0-16"}),
+        )})
+        ref = (await self.publish(process)).graph.model_dump(mode="json")
+        database = self.runtime.database
+
+        async def add_session(session_id: str, visibility: str = "private") -> None:
+            async with database.sessions.begin() as db:
+                db.add(Session(id=session_id, owner_id="actor", model=CHAT_MODEL,
+                               visibility=visibility, surface="web", status="running"))
+
+        async def set_folder(session_id: str, folder: str) -> None:
+            async with database.sessions.begin() as db:
+                pref = await db.get(SessionPreference, ("actor", session_id))
+                if pref is None:
+                    pref = SessionPreference(user_id="actor", session_id=session_id, folder=folder)
+                    db.add(pref)
+                else:
+                    pref.folder = folder
+
+        async def launch(session_id: str, request_key: str, parameters=None):
+            return await self.client.post(
+                f"/api/sessions/{session_id}/messages",
+                json={"graph": ref, "prompt": "Describe the change", "request_key": request_key,
+                      **({"parameters": parameters} if parameters is not None else {})},
+            )
+
+        await set_folder("session", "Reports")
+        accepted = await launch("session", "folder-launch")
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        first = accepted.json()["id"]
+        async with database.sessions() as db:
+            self.assertEqual(await admitted_parameters(database, db, first), {"project": "0-15"})
+
+        await add_session("explicit")
+        await set_folder("explicit", "Reports")
+        explicit = await launch("explicit", "folder-explicit", {"project": "0-16"})
+        self.assertEqual(explicit.status_code, 202, explicit.text)
+        explicit_turn = explicit.json()["id"]
+        async with database.sessions() as db:
+            self.assertEqual(await admitted_parameters(database, db, explicit_turn), {"project": "0-16"})
+
+        await set_folder("session", "Finance")
+        moved = await launch("session", "folder-moved")
+        self.assertEqual(moved.status_code, 202, moved.text)
+        moved_turn = moved.json()["id"]
+        async with database.sessions() as db:
+            self.assertEqual(await admitted_parameters(database, db, moved_turn), {"project": "0-15"})
+
+        await add_session("miss")
+        await set_folder("miss", "reports")
+        missed = await launch("miss", "folder-miss")
+        self.assertEqual(missed.status_code, 422, missed.text)
+
+        await add_session("shared-chat", "shared")
+        await set_folder("shared-chat", "Reports")
+        shared = await launch("shared-chat", "folder-shared")
+        self.assertEqual(shared.status_code, 422, shared.text)
 
     async def test_hidden_graph_cannot_be_chosen_for_a_new_chat_but_the_saved_pin_still_runs(self):
         publication = await self.publish(same_node_graph())
@@ -650,6 +760,26 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(accepted.status_code, 202, accepted.text)
         configuration = await self.client.get(f"{saved}/agent-graph")
         self.assertEqual(configuration.json()["pinned_graph"]["graph"], chosen)
+
+    async def test_withdrawn_chat_preserves_history_without_replacing_process(self):
+        publication = await self.publish(same_node_graph())
+        chosen = publication.graph.model_dump(mode="json")
+        path = f"/api/settings/agent-graphs/{publication.graph.id}"
+        chat = "/api/sessions/session"
+        request = {"graph": chosen, "prompt": "Describe the change", "request_key": "launch"}
+        first = await self.client.post(f"{chat}/messages", json=request)
+        self.assertEqual(first.status_code, 202, first.text)
+        self.assertFalse((await self.client.get(f"{chat}/agent-graph")).json()["process_withdrawn"])
+        draft = (await self.client.get(path)).json()
+        result = await self.client.post(f"{path}/unpublish", json={"expected_version": draft["version"]})
+        self.assertEqual(result.status_code, 200, result.text)
+        config = (await self.client.get(f"{chat}/agent-graph")).json()
+        self.assertTrue(config["instance"] and config["process_withdrawn"])
+        self.assertEqual(config["graph"], chosen)
+        self.assertIsNone(config["pinned_graph"])
+        refused = await self.client.post(f"{chat}/messages", json={**request, "request_key": "again"})
+        self.assertEqual(refused.status_code, 422, refused.text)
+        self.assertEqual(len((await self.client.get(f"{chat}/messages")).json()), 1)
 
     async def test_unpinned_history_is_readable_but_not_a_new_api_or_swarm_choice(self):
         publication = await self.publish(same_node_graph())
@@ -973,6 +1103,7 @@ class EntryIngressTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.status_code, 200, state.text)
             self.assertEqual(state.json(), {
                 "graph": ref.model_dump(mode="json"), "latest": False, "selection": None, "instance": True, "parameters": values, "youtrack_issue": None,
+                "process_withdrawn": False,
                 "pinned_graph": {
                     "graph": ref.model_dump(mode="json"), "name": "Same node", "allow_entry_override": True,
                     "entry": {"id": "first", "label": "01", "kind": "agent",

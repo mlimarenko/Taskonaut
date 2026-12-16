@@ -36,7 +36,9 @@ async def turn_progress(runtime: Runtime, turn: Turn) -> list[dict[str, str]]:
 
 def progress_secrets(runtime: Runtime, turn: Turn) -> list[str]:
     """Use the same admitted credential scope for every public progress projection."""
-    secrets = [runtime.settings.gateway_key.get_secret_value()]
+    from .settings import gateway_secret_values
+
+    secrets = list(gateway_secret_values(runtime.settings))
     if turn.preparation:
         prepared = json.loads(runtime.security.unseal(turn.preparation))
         for grant in prepared["scope"]["grants"]:

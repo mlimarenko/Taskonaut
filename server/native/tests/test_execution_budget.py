@@ -155,6 +155,33 @@ class RetryBudgetTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(5)
 
         caller = ToolCaller(RetryPolicy(attempts=1, backoff=timedelta(seconds=0)))
-        with patch("taskonaut.tools.tool_caller.TOOL_CALL_TIMEOUT_SECONDS", 0.05):
+        with patch("taskonaut.tools.tool_caller.TOOL_CALL_TIMEOUT_SECONDS", 0.05), self.assertRaises(ToolFailed):
+            await caller.call(ToolCallPart(self.READ.name, {}), self.READ, {}, handler)
+
+    async def test_once_only_read_outlives_generic_timeout_and_is_not_retried(self):
+        calls = 0
+
+        async def handler(_args):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.04)
+            raise ConnectionError("dispatched")
+
+        caller = ToolCaller(RetryPolicy(attempts=3, backoff=timedelta(0)))
+        with (
+            patch("taskonaut.tools.tool_caller.TOOL_CALL_TIMEOUT_SECONDS", 0.01),
+            self.assertRaisesRegex(ToolFailed, "ConnectionError"),
+        ):
+            await caller.call(ToolCallPart(self.READ.name, {}), self.READ, {}, handler, once_only=True)
+        self.assertEqual(calls, 1)
+
+    async def test_once_only_read_respects_absolute_deadline(self):
+        caller = ToolCaller(RetryPolicy(attempts=3, backoff=timedelta(0)))
+        async def wait(_):
+            await asyncio.sleep(1)
+
+        handler = AsyncMock(side_effect=wait)
+        async with execution_budget.attempt(asyncio.get_running_loop().time() + 0.02):
             with self.assertRaises(ToolFailed):
-                await caller.call(ToolCallPart(self.READ.name, {}), self.READ, {}, handler)
+                await caller.call(ToolCallPart(self.READ.name, {}), self.READ, {}, handler, once_only=True)
+        self.assertEqual(handler.await_count, 1)

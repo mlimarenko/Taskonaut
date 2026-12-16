@@ -53,9 +53,9 @@ from .api_views import (
     SessionFile,
     SessionListItem,
     SessionMessage,
+    SessionRestoreResult,
     SessionSearchItem,
     SessionSearchPage,
-    SessionRestoreResult,
     SessionStopResult,
     SessionSummary,
     SessionUpdateResult,
@@ -76,7 +76,15 @@ from .branding import (
 from .computer import routes as computer_routes
 from .connection_policy import ConnectionPolicy
 from .connector_effects import EffectReconcileResult, reconcile_effect, retired_piping_launch_unknown
-from .contracts import ApprovalReply, EffectResolution, NewMessage, NewSession, QueuedEdit, SessionEdit
+from .contracts import (
+    ApprovalReply,
+    EffectResolution,
+    NewMessage,
+    NewSession,
+    QueuedEdit,
+    SessionEdit,
+    SessionVisibilityChange,
+)
 from .debug_trace import debug_trace
 from .error_reporting import ApiErrorReporter
 from .failed_action_attempts import failed_action_attempt
@@ -94,6 +102,7 @@ from .models import (
     Event,
     Message,
     Session,
+    SessionFolder,
     SessionPreference,
     SessionRead,
     Turn,
@@ -111,7 +120,7 @@ from .release_monitor import ReleaseMonitor
 from .runner_probe import RUNNER_PROBE_PATH, runner_probe_routes
 from .runtime import Runtime
 from .security import check_password
-from .settings import Settings
+from .settings import Settings, gateway_secret_values
 from .settings_api import routes as settings_routes
 from .sidebar import folders_for, lock_sidebar
 from .sidebar import routes as sidebar_routes
@@ -128,7 +137,7 @@ logger = logging.getLogger(__name__)
 
 
 class Login(BaseModel):
-    username: str = Field(default="", max_length=200)
+    username: str = Field(min_length=1, max_length=200)
     password: SecretStr = Field(max_length=4096)
 
 
@@ -156,7 +165,7 @@ class EventStream(StreamingResponse):
     media_type = "text/event-stream"
 
 
-def session_view(session: Session) -> dict[str, Any]:
+def session_view(session: Session, folder: str = "") -> dict[str, Any]:
     from .slack_messages import plain_slack_title
 
     return {
@@ -166,6 +175,7 @@ def session_view(session: Session) -> dict[str, Any]:
         "active_turn": session.active_turn, "archived": session.archived, "deleted": session.deleted,
         "workspace": json.loads(session.workspace) if session.workspace else None,
         "save_warning": session.save_warning, "updated_at": session.updated_at,
+        "folder": folder,
     }
 
 
@@ -331,6 +341,9 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     if runtime.product_connections is not None:
         from .product_connections import routes as product_connection_routes
         app.include_router(product_connection_routes(runtime.product_connections))
+    else:
+        from .toolbox_api import standalone_routes
+        app.include_router(standalone_routes(runtime, actor))
     if runtime.product_secrets is not None:
         app.include_router(runtime.product_secrets.routes())
     if runtime.product_notifications is not None:
@@ -430,6 +443,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             runtime.product_identity is not None
             and getattr(request.state, "product_identity_grant", None) is not None
             and response.status_code < 400
+            and not getattr(request.state, "settings_self_auth_change", False)
             and not (response.status_code == 200 and authentication_policy_committed(request))
         ):
             try:
@@ -477,7 +491,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
         if runtime.product is not None:
             from .product_auth import password_login
             return LoginResult.model_validate(
-                await password_login(runtime, body.password.get_secret_value(), request, response)
+                await password_login(runtime, body.username, body.password.get_secret_value(), request, response)
             )
         await runtime.database.limit_login(
             request.client.host if request.client else "unknown", body.username
@@ -519,7 +533,6 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             revision=policy.revision if policy else None,
             password_enabled=bool(
                 policy is not None and policy.permits('password')
-                and (product.settings.workspace_password or product.settings.workspace_member_password)
                 and not product.settings.cloudflare_access_login
             ) if product is not None else True,
             oidc_enabled=bool(product and product.settings.oidc_enabled() and policy is not None and policy.permits('oidc')),
@@ -597,7 +610,17 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
 
     @app.post("/api/sessions", operation_id="createSession")
     async def create_session(body: NewSession, user: User = Depends(actor)) -> SessionSummary:
-        return SessionSummary.model_validate(session_view(await runtime.database.create_session(user, body)))
+        folder_name = ""
+        async with runtime.database.sessions.begin() as db:
+            session = await runtime.database.create_session(user, body, db=db)
+            if body.folder_id is not None:
+                await lock_sidebar(db, user.id)
+                folder = await db.get(SessionFolder, body.folder_id)
+                if folder is None or folder.user_id != user.id:
+                    raise HTTPException(404, "Folder not found.")
+                folder_name = folder.name
+                db.add(SessionPreference(user_id=user.id, session_id=session.id, folder=folder_name))
+        return SessionSummary.model_validate(session_view(session, folder_name))
 
     @app.get("/api/sessions/{session_id}", operation_id="getSession")
     async def session(
@@ -643,8 +666,13 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             # and identity reads per turn adds hundreds of database round trips.
             owners = {owner: await runtime.database.same_person(db, user, owner)
                       for owner in {row.owner_id, *(turn.actor_id for turn in turns)}}
+            from .session_visibility import can_change, pending_visibility
             result: dict[str, Any] = {
-                "session": {**session_view(row), "can_manage": owners[row.owner_id]}, "turns": [
+                "session": {
+                    **session_view(row), "can_manage": owners[row.owner_id],
+                    "can_change_visibility": await can_change(db, row, user),
+                    "pending_visibility": await pending_visibility(db, row.id),
+                }, "turns": [
                     {**turn_view(turn), "guidance_at": guidance.get(turn.id),
                      "is_self": owners[turn.actor_id]} for turn in turns
                 ],
@@ -759,6 +787,8 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             ).hexdigest()
         if include_activity:
             result["activity"] = await read_session_activity(session_id, request, response, user)
+        if row.visibility == "shared" and row.owner_id != user.id:
+            await runtime.database.session(user, session_id, metadata_only=True)
         return SessionDetail.model_validate(result)
 
     @app.get("/api/sessions/{session_id}/progress/{turn_id}", operation_id="getTurnProgress")
@@ -894,6 +924,14 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
     async def retry_slack_delivery(session_id: str, user: User = Depends(actor)) -> SlackDeliveryRetry:
         from .slack_delivery_status import retry
         return SlackDeliveryRetry.model_validate(await retry(runtime, user, session_id))
+
+    @app.put("/api/sessions/{session_id}/visibility", operation_id="changeSessionVisibility")
+    async def change_visibility(
+        session_id: str, body: SessionVisibilityChange, user: User = Depends(actor),
+    ) -> SessionUpdateResult:
+        from .session_visibility import change
+        await change(runtime.database, user, session_id, body)
+        return SessionUpdateResult(updated=True)
 
     @app.patch("/api/sessions/{session_id}", operation_id="updateSession")
     async def edit_session(session_id: str, body: SessionEdit, user: User = Depends(actor)) -> SessionUpdateResult:
@@ -1146,7 +1184,7 @@ def create_app(runtime: Runtime | None = None, *, run_dispatcher: bool = True) -
             cursor = max(offset, int(request.headers.get("last-event-id", "-1")) + 1, 0)
         except ValueError:
             raise HTTPException(422, "Invalid event cursor.") from None
-        secret_values = [runtime.settings.gateway_key.get_secret_value()]
+        secret_values = list(gateway_secret_values(runtime.settings))
         if turn.preparation:
             preparation = json.loads(runtime.security.unseal(turn.preparation))
             for grant in preparation["scope"]["grants"]:

@@ -1,10 +1,14 @@
+import asyncio
 import hashlib
+import io
 import json
 import os
+import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from app.automation_webhook_auth import verify_webhook
 from app.config import Settings as ProductSettings
@@ -19,6 +23,8 @@ from taskonaut.deployment_config import (
     _scope_digest,
     configuration,
     new_state,
+    read_state,
+    write_state,
 )
 from taskonaut.install_config import prepare
 from taskonaut.product_config import ProductConfigurationError, load_product_config
@@ -47,6 +53,70 @@ class TaskonautInstallationTests(unittest.TestCase):
             topology="standalone", temporal="external", secrets_from_env=False,
         )[0]
 
+    def test_legacy_state_drops_shared_password_without_changing_other_state(self):
+        with TemporaryDirectory() as directory:
+            environment = {**self.environment(), "DATA_DIR": directory, "TASKONAUT_INSTALL_TOPOLOGY": "split"}
+            values = configuration(environment, None)
+            state = new_state(environment, values)
+            state["phase"] = "initialized"
+            state["secrets"]["WORKSPACE_PASSWORD"] = "legacy-shared-secret"
+            state["policy_marker"] = {"login_policy": "sso"}
+            path = Path(directory) / "installation.json"
+            path.write_text(json.dumps(state))
+            path.chmod(0o600)
+            loaded = read_state(environment)
+            configured = configuration({**environment, "WORKSPACE_PASSWORD": "legacy-shared-secret"}, loaded)
+            self.assertNotIn("WORKSPACE_PASSWORD", configured)
+            loaded["upgrade"] = {"phase": "drained"}
+            write_state(environment, loaded)
+            loaded = read_state(environment)
+            self.assertIn("WORKSPACE_PASSWORD", loaded["secrets"])
+            loaded["upgrade"]["phase"] = "awaiting_resume"
+            write_state(environment, loaded)
+            result = read_state(environment)
+            self.assertNotIn("WORKSPACE_PASSWORD", result["secrets"])
+            self.assertEqual(result["policy_marker"], {"login_policy": "sso"})
+            self.assertEqual(result["scope"], state["scope"])
+            self.assertEqual(result["secrets"], {k: v for k, v in state["secrets"].items() if k != "WORKSPACE_PASSWORD"})
+
+    def test_initial_administrator_is_never_saved_by_configure(self):
+        password = "sensitive-bootstrap-password"
+        values = self.prepare(TASKONAUT_ADMIN_LOGIN="owner", TASKONAUT_ADMIN_PASSWORD=password)
+        self.assertNotIn("TASKONAUT_ADMIN_PASSWORD", values)
+        self.assertNotIn("WORKSPACE_PASSWORD", values)
+        configured = configuration({**self.environment(), "TASKONAUT_ADMIN_LOGIN": "owner",
+                                    "TASKONAUT_ADMIN_PASSWORD": password}, None)
+        self.assertNotIn(password, json.dumps(new_state(configured, configured)))
+    def test_split_provision_forwards_bootstrap_credentials(self):
+        from taskonaut import deployment_bootstrap
+
+        values = {"TASKONAUT_PRODUCT_MODE": "existing", "TASKONAUT_DATABASE_SCHEMA": "product",
+                  "TASKONAUT_ADMIN_LOGIN": "owner", "TASKONAUT_ADMIN_PASSWORD": "initial-secret-value"}
+        provision = AsyncMock(return_value={"product": "ready"})
+        with (patch("taskonaut.product_config.load_product_config", return_value=object()),
+              patch("taskonaut.product_start.provision_product_schemas", provision)):
+            result = asyncio.run(deployment_bootstrap.provision(values, fresh=False, recovery=True))
+        self.assertEqual(result, {"product": "ready"})
+        provision.assert_awaited_once_with(
+            unittest.mock.ANY, fresh=False, recovery=True,
+            admin_login="owner", admin_password="initial-secret-value",
+        )
+
+    def test_initialize_reads_bootstrap_password_from_stdin(self):
+        from taskonaut import deployment
+
+        password = "initial-secret-value"
+        with TemporaryDirectory() as directory:
+            dispatched = AsyncMock(return_value={"installation": "initialized"})
+            output = io.StringIO()
+            with (patch.dict(os.environ, {"DATA_DIR": directory}, clear=True),
+                  patch.object(sys, "argv", ["deployment", "initialize", "--admin-password-stdin"]),
+                  patch.object(sys, "stdin", io.StringIO(password + "\n")),
+                  patch.object(deployment, "dispatch", dispatched), redirect_stdout(output)):
+                deployment.main()
+            self.assertEqual(dispatched.await_args.args[1]["TASKONAUT_ADMIN_PASSWORD"], password)
+            self.assertNotIn(password, output.getvalue())
+
     def test_state_volume_fresh_and_explicit_existing(self):
         fresh = self.prepare()
         self.assertEqual(fresh["TASKONAUT_INSTALLATION_ID"], "taskonaut")
@@ -65,6 +135,9 @@ class TaskonautInstallationTests(unittest.TestCase):
         self.assertEqual(values["LITELLM_SPEND_RECOVERY_BASE"], origin)
         self.assertEqual(values["LITELLM_SPEND_RECOVERY_ENABLED"], "false")
         self.assertEqual(values["LITELLM_API_BASE"], self.environment()["LITELLM_API_BASE"])
+        included = self.prepare(LITELLM_INCLUDED_API_KEY="included-credential")
+        self.assertEqual(included["LITELLM_INCLUDED_API_KEY"], "included-credential")
+        self.assertEqual(included["LITELLM_API_KEY"], "synthetic")
 
     def test_bundled_services_own_database_and_object_storage(self):
         environment = dict(
@@ -201,6 +274,17 @@ class DeploymentConfigurationTests(unittest.TestCase):
             "TEMPORAL_ADDRESS": "localhost:7233", "TEMPORAL_NAMESPACE": "taskonaut-taskonaut",
             "TASKONAUT_PUBLIC_URL": "https://example.invalid",
         }
+
+    def test_existing_product_exposes_the_included_credential_to_native_settings(self):
+        environment = {
+            **self.existing_environment(), "TASKONAUT_NATIVE_TASK_QUEUE": "taskonaut-native-v1",
+            "LITELLM_API_BASE": "https://example.invalid/v1",
+            "LITELLM_API_KEY": "paid-credential",
+            "LITELLM_INCLUDED_API_KEY": "included-credential",
+        }
+        overrides = load_product_config(environment).native_overrides()
+        self.assertEqual(overrides["gateway_key"].get_secret_value(), "paid-credential")
+        self.assertEqual(overrides["gateway_included_key"].get_secret_value(), "included-credential")
 
     def test_native_api_requires_explicit_reporting_origin_and_dsn_file(self):
         with TemporaryDirectory() as directory:

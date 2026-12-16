@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -29,6 +29,12 @@ from sqlalchemy.orm import defer
 from sqlalchemy.schema import CreateColumn
 from sqlalchemy.sql import ColumnElement
 
+from .acceptance_review import (
+    ACCEPTANCE_REVIEW_SELECTION_KIND,
+    AcceptanceReviewSelection,
+    authorize_acceptance_review_selection,
+    selection_event_identity,
+)
 from .answer_settlement import AnswerSettlement
 from .contracts import (
     ExecutionContext,
@@ -72,7 +78,7 @@ from .postgres import create_engine
 from .product_automation_models import ProductAutomationTurn
 from .product_identity import ProductGrant, ProductIdentityAdapter
 from .product_machine import MachineOutputDenied, live_sessions
-from .security import Security, password_hash
+from .security import Security, password_hash, valid_initial_administrator
 from .settings import Settings
 from .swarm_models import SwarmMember
 from .swarm_service import SwarmService, dispatchable
@@ -81,6 +87,7 @@ from .target_claims import TargetClaims
 if TYPE_CHECKING:
     from .agent_graph_contracts import LaunchParameters
     from .artifact_materialization import ArtifactMaterialization
+    from .connections import GraphConnectorCall
     from .product_connections import ProductConnections
     from .product_drain import ProductDrainService
     from .product_inference import ProductInferenceService
@@ -95,6 +102,31 @@ def grant_fingerprint(grants: list[Grant]) -> str:
 # Read projections and authorization do not need the agent's private checkpoint.
 # Fail explicitly if a caller accidentally tries to use an omitted field.
 SESSION_METADATA = (defer(Session.conversation, raiseload=True), defer(Session.snapshot, raiseload=True))
+
+
+async def actor_fence(
+    db: AsyncSession, user_id: str, *, auth_version: int, role: str | None = None,
+) -> bool:
+    """Fence admission or mutation against a concurrent authority write.
+
+    PostgreSQL FOR SHARE conflicts with the UPDATE lock taken by role, enabled
+    and auth_version changes, so a revocation cannot commit before the caller's
+    transaction. Peers that only fence the same account share the lock. SQLite
+    ignores row locks, so BEGIN IMMEDIATE holds its single writer lock until
+    commit. Callers must not update the user row after taking this shared fence.
+    """
+    query = select(User.id).where(
+        User.id == user_id, User.enabled.is_(True), User.auth_version == auth_version,
+    )
+    if role is not None:
+        query = query.where(User.role == role)
+    if db.get_bind().dialect.name == "sqlite":
+        connection = await db.connection()
+        raw = await connection.get_raw_connection()
+        if not raw.driver_connection.in_transaction:
+            await connection.exec_driver_sql("BEGIN IMMEDIATE")
+        return await db.scalar(query) is not None
+    return await db.scalar(query.with_for_update(read=True)) is not None
 
 
 def conversation_entry(*, direct_read: bool = False) -> ColumnElement[bool]:
@@ -232,6 +264,9 @@ class Database:
             await conn.run_sync(lambda connection: reject_unmigrated_product_relations(
                 connection, self.execution_schema or inspect(connection).default_schema_name or "main",
             ))
+            bootstrap = self.native_schema_mode == "bootstrap" or not await conn.run_sync(
+                lambda connection: inspect(connection).has_table("taskonaut_users", schema=self.execution_schema)
+            )
             await conn.run_sync(Base.metadata.create_all)
             await conn.run_sync(self._upgrade_native_columns)
             # Adopt folder names saved by the original native API. This is
@@ -245,19 +280,15 @@ class Database:
             ).where(SessionPreference.folder != "", ~existing).distinct())).all()
             for user_id, name in legacy:
                 await conn.execute(sql_insert(SessionFolder).values(id=new_id(), user_id=user_id, name=name))
-        password = self.settings.workspace_password.get_secret_value()
-        if password:
-            async with self.sessions.begin() as db:
-                existing = await db.scalar(select(User).where(User.username == self.settings.administrator))
-                if existing is None:
-                    encoded = await asyncio.to_thread(password_hash, password)
-                    insert = postgres_insert if self.settings.postgres_url else sqlite_insert
-                    await db.execute(insert(User).values(
-                        username=self.settings.administrator,
-                        display_name="Administrator",
-                        password=encoded,
-                        role="admin",
-                    ).on_conflict_do_nothing(index_elements=["username"]))
+            login = self.settings.admin_login
+            password = self.settings.admin_password.get_secret_value()
+            if bootstrap and (login or password) and await conn.scalar(select(User.id).limit(1)) is None:
+                if not valid_initial_administrator(login, password):
+                    raise ValueError("Provide a valid administrator login and a password of 16–4096 characters.")
+                await conn.execute(sql_insert(User).values(
+                    username=login, display_name="Administrator", role="admin",
+                    password=await asyncio.to_thread(password_hash, password),
+                ))
 
     def _upgrade_native_columns(self, connection: SQLConnection) -> None:
         # create_all does not alter tables. Standalone uses the same nullable
@@ -625,7 +656,7 @@ class Database:
 
         await self.prefetch_session_audiences(actor, [session_id])
         async with self.sessions() as db:
-            await self.allowed_session(db, session_id, actor, metadata_only=True)
+            session = await self.allowed_session(db, session_id, actor, metadata_only=True)
             if session_id not in await self.machine_readable(db, actor, [session_id]):
                 raise MachineOutputDenied()
             rows = list((await db.scalars(select(Message).where(
@@ -671,9 +702,10 @@ class Database:
                 })
         # Release the transcript connection before consulting the product
         # cache/provider, then recheck access after the asynchronous lookup.
-        if self.slack_mentions is not None and await self.slack_mentions(
+        refreshed = self.slack_mentions is not None and await self.slack_mentions(
             result, {key: value[1] for key, value in projected.items()},
-        ):
+        )
+        if refreshed or (session.visibility == "shared" and session.owner_id != actor.id):
             await self.session(actor, session_id, metadata_only=True)
         return result
 
@@ -713,6 +745,10 @@ class Database:
         selection_is_retained: bool = False,
         require_entry_connection: bool = False,
     ) -> Turn:
+        if entry_source == "settlement" and (
+            db is None or not require_entry_connection or not selection_is_retained
+        ):
+            raise PermissionError("Settlement admission requires a host transaction.")
         admitted_at = now()
         body.validate_event(actor.id)
         if body.engineering_contract is not None:
@@ -785,10 +821,7 @@ class Database:
             # Account changes and admission must serialize across API/worker
             # processes. An authorization check before this transaction can
             # become stale while a scheduled or interactive request waits.
-            authorized = await transaction.scalar(update(User).where(
-                User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
-            ).values(auth_version=User.auth_version).returning(User.id))
-            if authorized is None:
+            if not await actor_fence(transaction, actor.id, auth_version=actor.auth_version):
                 raise HTTPException(401, "Your access changed. Sign in again.")
             web_input = (chat_launch and entry_source == "chat" and not swarm_generated and not automation_generated
                          and delegated_authority is None and acceptance_submission_id is None and body._event is None)
@@ -801,6 +834,10 @@ class Database:
             if locked is None:
                 raise HTTPException(404, "Conversation not found.")
             await transaction.refresh(session)
+            if session.visibility == "private" and session.owner_id != actor.id:
+                await self.execution_session(transaction, session_id, actor)
+            if body.expected_visibility is not None and body.expected_visibility != session.visibility:
+                raise HTTPException(409, "Conversation access changed. Review the audience before sending.")
             if await self.acceptance.reviewer(transaction, session_id) is not None:
                 raise HTTPException(403, "An assigned acceptance review cannot admit follow-ups or new authority.")
             from .agent_graph_evidence_session import EVENT_KIND as EVIDENCE_SESSION_EVENT
@@ -851,6 +888,8 @@ class Database:
                     actor, session_id, previous.id, body.request_key, text_results(pending, body.prompt), fingerprint,
                     received_at=received_at, admitted_at=admitted_at, transaction=transaction, reply=body,
                 )
+            from .session_visibility import require_new_turn_access
+            await require_new_turn_access(transaction, session)
             instance = await chat_instance(self, transaction, session_id) if web_input else None
             requested_graph, requested_model = body.graph, body.selection
             issue = body.youtrack_issue
@@ -970,7 +1009,13 @@ class Database:
                 elif manifest is not None:
                     external = entry_source != "chat" or automation_generated
                     declarations = parameters_for_entry(manifest, entry_node_id) if external else manifest
-                    parameters = resolve_launch_parameters(declarations, body.parameters)
+                    folder = None
+                    if (dialog and session.visibility == "private" and session.owner_id == actor.id
+                            and any(p.folder_defaults for p in declarations.parameters)):
+                        folder = await transaction.scalar(select(SessionPreference.folder).where(
+                            SessionPreference.user_id == actor.id, SessionPreference.session_id == session_id,
+                        ))
+                    parameters = resolve_launch_parameters(declarations, body.parameters, folder=folder)
                 else:
                     parameters = {}
             except GraphParameterRefusal as error:
@@ -1054,6 +1099,7 @@ class Database:
                     entry_node_id=entry_node_id,
                     trusted=trusted_graph,
                     require_entry_connection=require_entry_connection,
+                    _settlement_entry=entry_source == "settlement",
                     web_launch=(dialog and body.reply_to is None and (
                         getattr(actor, "product_principal", None) is None
                         or actor.product_principal.individual
@@ -1167,20 +1213,21 @@ class Database:
                 if image is None:
                     raise HTTPException(404, "A file is unavailable in this conversation.")
                 transaction.add(TurnImage(turn_id=turn.id, upload_id=image_id, position=position))
-            transaction.add(Message(
-                session_id=session_id, turn_id=turn_id, author_id=None if swarm_generated or automation_generated else actor.id,
-                role="system" if swarm_generated or automation_generated else "user", content=self.security.seal(body.authored_text),
-                identity=f"{'automation' if automation_generated else 'swarm' if swarm_generated else 'user'}:{turn_id}",
-            ))
-            from .message_sources import record_source
-            if not automation_generated:
-                await record_source(self, transaction, f"{'swarm' if swarm_generated else 'user'}:{turn_id}", body)
+            if entry_source != "settlement":
+                transaction.add(Message(
+                    session_id=session_id, turn_id=turn_id, author_id=None if swarm_generated or automation_generated else actor.id,
+                    role="system" if swarm_generated or automation_generated else "user", content=self.security.seal(body.authored_text),
+                    identity=f"{'automation' if automation_generated else 'swarm' if swarm_generated else 'user'}:{turn_id}",
+                ))
+                from .message_sources import record_source
+                if not automation_generated:
+                    await record_source(self, transaction, f"{'swarm' if swarm_generated else 'user'}:{turn_id}", body)
+                if session.title == "New conversation":
+                    from .skill_mentions import display_text
+                    authored = display_text(body.authored_text).strip()
+                    session.title = authored.splitlines()[0][:100] if authored else "Attachment conversation"
+                session.model = model
             session.updated_at = now()
-            if session.title == "New conversation":
-                from .skill_mentions import display_text
-                authored = display_text(body.authored_text).strip()
-                session.title = authored.splitlines()[0][:100] if authored else "Attachment conversation"
-            session.model = model
         return turn
 
     async def admit_automation(
@@ -1489,10 +1536,7 @@ class Database:
                     if error.status_code in {401, 403}:
                         raise PermissionError("The task's admitted product authority was revoked.") from error
                     raise
-                locked_actor = await db.scalar(update(User).where(
-                    User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
-                ).values(auth_version=User.auth_version).returning(User.id))
-                if locked_actor is None:
+                if not await actor_fence(db, actor.id, auth_version=actor.auth_version):
                     raise PermissionError("The requester changed before preparation.")
                 cast(Any, actor).product_grant = product_grant
             session = await self.execution_session(db, turn.session_id, actor)
@@ -1543,6 +1587,26 @@ class Database:
                     raise PermissionError("An acceptance review has no root graph visit.")
                 scope.acceptance_review_id = review.submission_id
                 await self.acceptance.authorize_reviewer(db, scope)
+                selection_row = await db.scalar(select(Event).where(
+                    Event.identity == selection_event_identity(review.submission_id),
+                    Event.kind == ACCEPTANCE_REVIEW_SELECTION_KIND,
+                    Event.session_id == scope.session_id,
+                ))
+                review_selection = None
+                if selection_row is not None:
+                    if selection_row.turn_id != scope.turn_id:
+                        raise PermissionError("The acceptance reviewer selection belongs to another turn.")
+                    try:
+                        review_selection = AcceptanceReviewSelection.model_validate_json(
+                            self.security.unseal(selection_row.content),
+                        )
+                    except (InvalidToken, ValueError):
+                        raise PermissionError("The acceptance reviewer selection receipt is invalid.") from None
+                if review_selection is not None:
+                    if scope.model != review_selection.primary.model:
+                        raise PermissionError("The acceptance reviewer model changed after assignment.")
+                    authorize_acceptance_review_selection(self.settings, review_selection, actor.role)
+                    scope.acceptance_review = review_selection
             else:
                 from .agent_graph_models import AgentGraphAuthority
 
@@ -1772,13 +1836,14 @@ class Database:
 
     async def authorize_scope(
         self, scope: RunScope, *, input_id: str | None = None, db: AsyncSession | None = None,
-        settled_receipt: bool = False,
+        settled_receipt: bool = False, connector_read: GraphConnectorCall | None = None,
     ) -> list[Grant]:
         """Recheck live authority and return the grants read by this check."""
         if db is None:
             async with self.sessions() as transaction:
                 return await self.authorize_scope(
                     scope, input_id=input_id, db=transaction, settled_receipt=settled_receipt,
+                    connector_read=connector_read,
                 )
         else:
             actor = await db.get(User, scope.actor_id)
@@ -1809,6 +1874,11 @@ class Database:
                 )
             ):
                 raise PermissionError("This execution has been stopped or superseded.")
+            if connector_read is not None:
+                if settled_receipt or scope.authority_id is None:
+                    raise PermissionError("Connector reads require an active graph authority.")
+                # Read live grants after the graph and reservation checks, including their awaits.
+                await connector_read.authorize(self.graphs, db, scope)
             current = await self.scope_grants(db, scope, session)
             if [(g.id, g.revision) for g in current] != [(g.id, g.revision) for g in scope.grants]:
                 raise PermissionError("Connection access changed. Start a fresh authorized turn.")
@@ -1825,24 +1895,7 @@ class Database:
                         and (scope.graph is None or scope.authority_id is None
                              or scope.graph.run_id != graph_admission.root_turn_id)):
                     raise PermissionError("The admitted graph authority reference is missing.")
-            if scope.authority_id is not None:
-                from .agent_graph_contracts import (
-                    AgentNode,
-                    ConditionNode,
-                    DecisionNode,
-                    DeterministicNode,
-                    EvidenceGateNode,
-                    SubworkflowNode,
-                    WaitNode,
-                    WorkspaceNode,
-                )
-
-                node = await self.graphs.authorize(db, scope, settled_receipt=settled_receipt)
-                if not isinstance(node, (
-                    AgentNode, ConditionNode, DecisionNode, DeterministicNode, EvidenceGateNode,
-                    SubworkflowNode, WaitNode, WorkspaceNode,
-                )):
-                    raise PermissionError("Retained authority is not enabled for this execution boundary.")
+            if scope.authority_id is not None and connector_read is None:
                 await self.graphs.authorize_authority(db, scope, settled_receipt=settled_receipt)
             return current
 
@@ -1850,6 +1903,8 @@ class Database:
         self, scope: RunScope, name: str, args: dict[str, Any], *,
         input_id: str | None = None, grant_id: str | None = None, claim: bool = True,
         continuation: bool = False,
+        validate_grants: Callable[[list[Grant]], None] | None = None,
+        connector_read: GraphConnectorCall | None = None,
     ) -> list[Grant]:
         """Authorize a concrete tool before dispatch; adapters supply resolved grant IDs.
 
@@ -1858,7 +1913,9 @@ class Database:
         ``continuation=True`` marks the server-verified reviewed-delivery
         continuation, never a model call or a generic deterministic node.
         """
-        grants = await self.authorize_scope(scope, input_id=input_id)
+        grants = await self.authorize_scope(scope, input_id=input_id, connector_read=connector_read)
+        if validate_grants is not None:
+            validate_grants(grants)
         if await self.acceptance.authorize_tool(scope, name, args):
             return grants
         admission = (
@@ -2287,10 +2344,7 @@ class Database:
             await self.prefetch_session_audiences(actor, [session_id])
         async with self._admission_session(transaction) as db:
             product_grant = await self._actor_product_grant(db, actor)
-            locked_actor = await db.scalar(update(User).where(
-                User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
-            ).values(auth_version=User.auth_version).returning(User.id))
-            if locked_actor is None:
+            if not await actor_fence(db, actor.id, auth_version=actor.auth_version):
                 raise HTTPException(401, "Your access changed. Sign in again.")
             session = await self.allowed_session(db, session_id, actor)
             existing = await db.scalar(select(Turn).where(

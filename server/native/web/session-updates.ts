@@ -33,6 +33,10 @@ export class SessionUpdates {
 
   checkpoint() { return this.version }
 
+  moving(id: string) {
+    return this.entries.get(id)?.pending.some(item => item.patch.folder !== undefined) ?? false
+  }
+
   apply<T extends SidebarSession>(row: T): T {
     if (row.source === "legacy" || row.read_only) return row
     const entry = this.entries.get(row.id)

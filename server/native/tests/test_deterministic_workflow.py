@@ -5,10 +5,10 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from app.ironrag import READ_TEXT_REVISION
 from pydantic_ai import ConversationTypeAdapter
 from temporalio.exceptions import ActivityError, ApplicationError
 
-from app.ironrag import READ_TEXT_REVISION
 from taskonaut.agent_graph_contracts import (
     ConditionNode,
     DeterministicNode,
@@ -175,22 +175,18 @@ class DeterministicWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(value["status"], "stopped")
         self.assertEqual(calls[-1][0], "taskonaut_stopped_turn_v1")
 
-    async def test_deterministic_activity_never_blindly_retries_or_enters_agent(self):
-        for operation in ("gitlab_api_read", "gitlab_api_write"):
+    async def test_connectors_use_the_visit_budget_and_recover_only_the_receipt(self):
+        for operation, deadline in (
+            ("gitlab_merge_request", 140), ("gitlab_api_write", 45),
+            ("youtrack_issue_claim", 300), (READ_TEXT_REVISION, 85),
+        ):
             with self.subTest(operation=operation):
-                value, calls, _ = await self.dispatch(operation=operation)
+                value, calls, _ = await self.dispatch(operation=operation, deadline_seconds=deadline, lost_ack=True)
                 self.assertEqual(value["status"], "completed")
-                options = next(options for name, _, options in calls if name == "taskonaut_execute_deterministic_node_v1")
-                self.assertEqual(options["start_to_close_timeout"].total_seconds(), 60)
-
-    async def test_long_read_uses_adapter_budget_bounded_by_the_authored_deadline(self):
-        for authored, expected in ((85, 85), (180, 150)):
-            with self.subTest(authored=authored):
-                value, calls, _ = await self.dispatch(operation=READ_TEXT_REVISION, deadline_seconds=authored)
-                self.assertEqual(value["status"], "completed")
-                options = next(options for name, _, options in calls if name == "taskonaut_execute_deterministic_node_v1")
-                self.assertEqual(options["start_to_close_timeout"].total_seconds(), expected)
-                self.assertEqual(options["schedule_to_close_timeout"].total_seconds(), 180)
+                execution, = [opts for name, _, opts in calls if name == "taskonaut_execute_deterministic_node_v1"]
+                self.assertEqual(execution["start_to_close_timeout"].total_seconds(), deadline)
+                self.assertEqual(execution["schedule_to_close_timeout"].total_seconds(), deadline)
+                self.assertEqual(sum(name == "taskonaut_recover_deterministic_node_v1" for name, _, _ in calls), 1)
 
     async def test_workspace_activity_uses_native_lifecycle_without_agent_or_short_connector_timeout(self):
         value, _, _ = await self.dispatch(workspace=True)

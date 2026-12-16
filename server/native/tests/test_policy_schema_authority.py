@@ -1,6 +1,7 @@
 """The Settings policy route must address the explicit product schema, not search_path."""
 
 import os
+import secrets
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,15 +17,14 @@ from app.security import Security
 from app.user_roles import UserRoles
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, Request, Response
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from taskonaut.models import User
-from taskonaut.product_auth import password_login
+from taskonaut.product_auth import password_login, seed_local_admin
 from taskonaut.product_identity import ProductIdentityAdapter
 from taskonaut.settings_api import routes
 
 POSTGRES = os.environ.get("TASKONAUT_TEST_POSTGRES")
-PASSWORD = "a-long-workspace-password"
 
 
 def request(cookie=""):
@@ -47,8 +47,6 @@ class PolicySchemaAuthorityTests(unittest.IsolatedAsyncioTestCase):
         with psycopg.connect(POSTGRES, autocommit=True) as admin:
             for schema in (self.product, self.native, self.sentinel):
                 admin.execute(f'CREATE SCHEMA "{schema}"')
-            admin.execute(f'CREATE TABLE "{self.native}".taskonaut_users '
-                          "(id text PRIMARY KEY, enabled boolean NOT NULL, auth_version integer NOT NULL)")
             admin.execute(f'CREATE TABLE "{self.sentinel}".authentication_policy '
                           "(id integer PRIMARY KEY, login_policy text NOT NULL, revision integer NOT NULL, "
                           "updated_by text NOT NULL, updated_at text NOT NULL)")
@@ -61,7 +59,6 @@ class PolicySchemaAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.directory.cleanup)
         self.settings = Settings(
             _env_file=None, public_url="http://localhost",
-            workspace_password=PASSWORD, workspace_member_password="a-different-member-password",
             taskonaut_database_url=POSTGRES, taskonaut_database_schema=self.product,
             taskonaut_native_schema=self.native,
             session_secret="s" * 32, encryption_key=Fernet.generate_key().decode(),
@@ -78,11 +75,12 @@ class PolicySchemaAuthorityTests(unittest.IsolatedAsyncioTestCase):
                            "VALUES ('pending','browser','nonce','verifier','/',1.0)")
         self.engine = create_async_engine(
             "postgresql+asyncpg://" + POSTGRES.split("://", 1)[1], pool_pre_ping=True,
+            connect_args={"server_settings": {"search_path": f'"{self.native}",public'}},
         )
         self.addAsyncCleanup(self.engine.dispose)
         self.adapter = ProductIdentityAdapter(
             self.settings, self.engine, schema=self.product,
-            native_engine=self.engine, allow_shared_identities=True,
+            native_engine=self.engine,
         )
         self.runtime = SimpleNamespace(
             product=SimpleNamespace(
@@ -92,6 +90,7 @@ class PolicySchemaAuthorityTests(unittest.IsolatedAsyncioTestCase):
             ),
             product_identity=self.adapter,
             database=SimpleNamespace(
+                sessions=async_sessionmaker(self.engine, expire_on_commit=False),
                 limit_login=AsyncMock(),
                 user=AsyncMock(return_value=SimpleNamespace(auth_version=1)),
             ),
@@ -125,7 +124,12 @@ class PolicySchemaAuthorityTests(unittest.IsolatedAsyncioTestCase):
     async def login(self):
         """Normal product password sign-in, then the real authority transaction."""
         response = Response()
-        await password_login(self.runtime, PASSWORD, request(), response)
+        password = secrets.token_urlsafe(24)
+        async with self.engine.begin() as conn:
+            await conn.run_sync(User.__table__.create)
+        async with self.runtime.database.sessions.begin() as db:
+            await seed_local_admin(db, self.product, "admin", password)
+        await password_login(self.runtime, "admin", password, request(), response)
         cookie = response.headers["set-cookie"].split(";", 1)[0]
         principal = await self.adapter.authenticate(request(cookie))
         return {"origin": "http://localhost", "cookie": cookie,
@@ -133,9 +137,9 @@ class PolicySchemaAuthorityTests(unittest.IsolatedAsyncioTestCase):
 
     def client(self):
         async def actor(request: Request):
-            await self.adapter.authenticate(request, mutation=True)
-            return User(id="shared:password:admin", username="admin", display_name="Admin",
-                        password="", role="admin", enabled=True, auth_version=1)
+            principal = await self.adapter.authenticate(request, mutation=True)
+            async with self.runtime.database.sessions.begin() as db:
+                return await self.adapter.project_native_user(db, principal)
 
         app = FastAPI()
         app.include_router(routes(self.runtime, actor))

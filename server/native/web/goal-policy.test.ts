@@ -49,6 +49,43 @@ test("saved delivery terms keep the delivery kind and every owner field", () => 
   assert.deepEqual(goalPolicyTerms(draft, now), delivery)
 })
 
+test("advisory CI needs explicit delivery consent and cannot transfer to another policy", () => {
+  const terms = { ...delivery, acceptance_policy: { ...deliveryPolicy, advisory_ci: { kind: "all_advisory" as const } } }
+  const draft = goalPolicyDraft(terms)
+  assert.equal(draft.advisoryCI, true)
+  assert.deepEqual(goalPolicyTerms(draft, now), terms)
+  assert.deepEqual(goalPolicyTerms({ ...draft, advisoryCI: false }, now), delivery)
+  assert.throws(() => goalPolicyTerms({ ...draft, pipeline: "push" }, now))
+  assert.equal(applyPolicy(draft, "git").advisoryCI, false)
+})
+
+test("editing delivery terms never promotes tracker Review to automatic completion", () => {
+  const policy: DeliveryPolicy = { ...deliveryPolicy, tracker_completion_stage: "review" }
+  const terms = { ...delivery, acceptance_policy: policy }
+  const draft = goalPolicyDraft(terms)
+  assert.deepEqual(goalPolicyTerms({ ...draft, targets: "grant:git" }, now, terms)?.acceptance_policy, policy)
+  assert.throws(() => goalPolicyTerms({ ...draft, pipeline: "push" }, now, terms))
+  assert.throws(() => goalPolicyTerms({
+    ...draft, verifyStand: true, standGrant: "git", standResultSha: "a".repeat(64),
+  }, now, terms))
+})
+
+test("editing delivery terms preserves sealed push CI without moving checks across merge", () => {
+  const policy: DeliveryPolicy = {
+    ...deliveryPolicy, extra_required_checks: [],
+    default_branch_push: {
+      kind: "default_branch_push", target_branch: "main", base_sha: "b".repeat(40),
+      ci_config_path: ".gitlab-ci.yml", ci_config_digest: "a".repeat(64),
+    },
+  }
+  const terms = { ...delivery, acceptance_policy: policy }
+  const draft = goalPolicyDraft(terms)
+  assert.deepEqual(goalPolicyTerms({ ...draft, targets: "grant:git" }, now, terms)?.acceptance_policy, policy)
+  for (const edit of [{ ref: "other" }, { advisoryCI: true }, { checks: "lint" }, { expectedTargetProtected: false }]) {
+    assert.throws(() => goalPolicyTerms({ ...draft, ...edit }, now, terms))
+  }
+})
+
 test("an explicitly unprotected delivery target survives the round trip", () => {
   const unprotected = {
     ...delivery,

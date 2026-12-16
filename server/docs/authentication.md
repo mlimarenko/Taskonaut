@@ -1,12 +1,17 @@
 # Sign-in and user roles
 
-Local trials use native accounts. Set `WORKSPACE_PASSWORD` before first start,
-sign in as `admin`, and manage users in Settings. Passwords are hashed; role and
+Set `TASKONAUT_ADMIN_LOGIN` and `TASKONAUT_ADMIN_PASSWORD` for the first local
+administrator before initialization. Remove both after setup. Restarting with
+different values does not change the account. Sign in with the chosen login,
+change your password in Settings → General and manage local users in
+Settings → Users. Passwords are hashed; role and
 enabled-state changes invalidate prior authorization. The final enabled
 administrator cannot be removed or demoted.
 
 Existing-product mode uses the canonical Taskonaut identity directory, signing
-secret, cookie and role records. It cannot bootstrap a replacement native admin.
+secret, cookie and role records. SSO-only installations need no local bootstrap.
+Local accounts have distinct IDs. A matching login never takes over an external
+identity or the history of a former shared account.
 Private ownership, personal credentials and Slack identity links bind to
 canonical account IDs. Native projections are created only after canonical
 authentication succeeds.
@@ -31,7 +36,7 @@ kubectl -n "$NAMESPACE" exec -i "deploy/$API_DEPLOYMENT" -- python -m taskonaut.
 ```
 
 `status` reports the stored policy and revision, local/SSO readiness, supported
-modes, administrators and whether a password is configured. It does not print the password.
+modes and organization administrators.
 
 For an authorized change, use a separate `policy.json`. Take `expected_revision`
 and `expected_policy` from the status response; replace the example administrator
@@ -49,7 +54,7 @@ kubectl -n "$NAMESPACE" exec -i "deploy/$API_DEPLOYMENT" -- python -m taskonaut.
 
 The write holds the same exclusive schema advisory lock as the Settings route,
 re-reads the policy row inside that lock, refuses a stale revision, a mode whose
-credential is not configured (`local` needs `WORKSPACE_PASSWORD`, `sso` needs
+credential is not configured (`local` needs an enabled local administrator, `sso` needs
 OIDC, and `both` needs both) and any change that would leave no usable administrator, then
 increments the revision, records `operator:<email>` in `updated_by` and the time
 in `updated_at`, and clears pending login states. The policy row durably records
@@ -62,7 +67,7 @@ acknowledgement fails closed. The command never sets the password, a policy valu
 in the environment, a session or a cookie.
 
 After the change, sign-in is an ordinary request to `POST /api/login` with the
-workspace password; the resulting session is method `password` and is distinct
+local username and password; the resulting session is method `password` and is distinct
 from an Organization (OIDC) session. SSO remains separately unverified until a
 real provider round trip happens.
 
@@ -92,9 +97,7 @@ SSO readiness requires an eligible administrator who can enroll as a new account
 or has a usable reviewed binding; existing unbound historical accounts do not
 qualify. It does not establish provider reachability or verify provider subjects.
 `local` requires a usable local administrator; `sso` requires configured OIDC and
-a usable SSO administrator; `both` requires both methods configured and at least
-one usable administrator across them. Existing-product password login uses the shared administrator
-or member workspace password, not an individual username/password. Standalone
+a usable SSO administrator; `both` requires both paths to be ready. Standalone
 mode uses individual native accounts and does not support OIDC. Disabling a browser
 method rejects its existing sessions and execution authority; machine OIDC remains
 separately configured. Changes do not migrate identities or grant new roles.
@@ -242,7 +245,6 @@ forwarded header or automatic email match adopts its ownership.
 
 Preserve `SESSION_SECRET`,
 `ENCRYPTION_KEY` and existing data; do not rotate them as part of consolidation.
-Shared passwords do not identify an individual for personal data access.
 
 Authorization is checked at admission and again at model/tool boundaries.
 Approval does not override revoked permissions. Personal credentials

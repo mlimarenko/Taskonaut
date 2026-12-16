@@ -20,7 +20,7 @@ from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import ToolDefinition
 
-from taskonaut.acceptance_contracts import GitAcceptancePolicy
+from taskonaut.acceptance_contracts import DeliveryAcceptancePolicy, GitAcceptancePolicy
 from taskonaut.acceptance_service import AcceptanceService
 from taskonaut.api_views import ConnectionView
 from taskonaut.connector_effects import load_evidence, reconcile_effect
@@ -45,7 +45,7 @@ NAMES = {
 }
 
 
-class AccountAuthorityTests(unittest.IsolatedAsyncioTestCase):
+class AccountAuthorityFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from app.capabilities import CapabilityDescriptor
         from app.connectors import TOOLS
@@ -185,6 +185,166 @@ class AccountAuthorityTests(unittest.IsolatedAsyncioTestCase):
         await EffectReceipts(self.database).before_tool_execute(ctx, call=call, tool_def=definition, args=args)
         return await self.service.execution.tool(self.scope, self.grant, "gitlab_api_write", args, ctx=ctx)
 
+
+class DeliveryProjectContractTests(AccountAuthorityFixture):
+    def delivery(
+        self, *, grants=None, project_id="9876", effects=("read", "write", "publish", "deploy", "delete"),
+    ):
+        grants = grants if grants is not None else [self.grant]
+        policy = DeliveryAcceptancePolicy(
+            grant_id=self.grant.id, project_id=project_id, target_branch="main",
+        )
+        terms = EngineeringGoalTerms(
+            version=1, allowed_targets=tuple(f"grant:{grant.id}" for grant in grants),
+            allowed_effects=effects, deadline=None, acceptance_phase="source", acceptance_policy=policy,
+        )
+        Goals.bind_targets(terms, "session", grants)
+        scope = replace(
+            self.scope, grants=grants,
+            goal_contract=GoalContractSnapshot(
+                generation=1, session_id="session", objective="Deliver the change", terms=terms,
+            ),
+        )
+        return scope, terms, grants
+
+    def commit(self, project_id="9876"):
+        return {
+            "project_id": project_id, "start_sha": "a" * 40,
+            "commit_message": "Implement the change", "actions": [],
+        }
+
+    async def test_delivery_mutation_matches_policy_grant_and_project(self):
+        scope, _terms, grants = self.delivery()
+        commit = self.commit()
+        admitted = Goals.authorize_tool(
+            scope, "gitlab_create_commit", commit, grants, grant_id=self.grant.id,
+        )
+        self.assertEqual((admitted.target, admitted.effect), (f"grant:{self.grant.id}", "write"))
+        numeric = Goals.authorize_tool(
+            scope, "gitlab_create_commit", self.commit(9876), grants, grant_id=self.grant.id,
+        )
+        self.assertEqual(numeric.target, f"grant:{self.grant.id}")
+        merge_request = {
+            "project_id": "9876", "source_branch": "taskonaut/change",
+            "target_branch": "main", "title": "Deliver change",
+        }
+        self.assertEqual(
+            Goals.authorize_tool(
+                scope, "gitlab_create_merge_request", merge_request, grants,
+                grant_id=self.grant.id,
+            ).effect,
+            "publish",
+        )
+
+    async def test_delivery_rejects_opaque_api_write_for_sealed_project(self):
+        scope, _terms, grants = self.delivery()
+        for args in (
+            {"method": "POST", "path": "/projects/9876/repository/commits"},
+            {
+                "method": "POST", "path": "/projects/9876/issues/1/move",
+                "body": {"to_project_id": "9877"},
+            },
+        ):
+            with self.subTest(args=args), self.assertRaisesRegex(
+                PermissionError, "opaque gitlab_api_write",
+            ):
+                Goals.authorize_tool(
+                    scope, "gitlab_api_write", args, grants, grant_id=self.grant.id,
+                )
+
+    async def test_delivery_mutation_rejects_another_project_or_grant(self):
+        other = replace(self.grant, id="other-gitlab", revision=2)
+        scope, _terms, grants = self.delivery(grants=[self.grant, other])
+        for project_id in ("9877", "group/project", "09876"):
+            with self.subTest(project_id=project_id), self.assertRaisesRegex(
+                PermissionError, "selected grant and exact numeric project",
+            ):
+                Goals.authorize_tool(
+                    scope, "gitlab_create_commit", self.commit(project_id), grants,
+                    grant_id=self.grant.id,
+                )
+        with self.assertRaisesRegex(PermissionError, "selected grant and exact numeric project"):
+            Goals.authorize_tool(
+                scope, "gitlab_create_merge_request", {
+                    "project_id": "9877", "source_branch": "taskonaut/change",
+                    "target_branch": "main", "title": "Deliver change",
+                }, grants, grant_id=self.grant.id,
+            )
+        with self.assertRaisesRegex(PermissionError, "selected grant and exact numeric project"):
+            Goals.authorize_tool(
+                scope, "gitlab_create_commit", self.commit(), grants, grant_id=other.id,
+            )
+
+    async def test_delivery_mutation_requires_an_explicit_numeric_project(self):
+        scope, _terms, grants = self.delivery()
+        missing = {"start_sha": "a" * 40, "commit_message": "Implement", "actions": []}
+        for args in (missing, {**missing, "project_id": None}, {**missing, "project_id": ""}):
+            with self.subTest(args=args), self.assertRaisesRegex(
+                PermissionError, "selected grant and exact numeric project",
+            ):
+                Goals.authorize_tool(
+                    scope, "gitlab_create_commit", args, grants, grant_id=self.grant.id,
+                )
+
+    async def test_delivery_preserves_reads_other_policies_and_continuation(self):
+        scope, _terms, grants = self.delivery()
+        self.assertEqual(
+            Goals.authorize_tool(
+                scope, "gitlab_project", {"project_id": "9999"}, grants, grant_id=self.grant.id,
+            ).effect,
+            "read",
+        )
+        self.assertEqual(
+            Goals.authorize_tool(
+                scope, "gitlab_api_read", {"path": "/projects/9999"}, grants, grant_id=self.grant.id,
+            ).effect,
+            "read",
+        )
+        args = {
+            "project_id": "9876", "iid": 7, "sha": "a" * 40, "ref": "taskonaut/change",
+            "source": "merge_request_event", "pipeline_id": 11, "target_branch": "main",
+        }
+        self.assertEqual(
+            Goals.authorize_tool(
+                scope, "gitlab_merge_merge_request", args, grants,
+                grant_id=self.grant.id, continuation=True,
+            ).effect,
+            "publish",
+        )
+        with self.assertRaisesRegex(PermissionError, "verified host continuation"):
+            Goals.authorize_tool(
+                scope, "gitlab_merge_merge_request", args, grants, grant_id=self.grant.id,
+            )
+        policy = GitAcceptancePolicy(
+            grant_id=self.grant.id, project_id="9876", ref="main", pipeline_source="push",
+        )
+        terms = EngineeringGoalTerms(
+            version=1, allowed_targets=(f"grant:{self.grant.id}",),
+            allowed_effects=("read", "write", "publish", "deploy", "delete"),
+            deadline=None, acceptance_phase="source", acceptance_policy=policy,
+        )
+        Goals.bind_targets(terms, "session", grants)
+        other = replace(
+            scope, goal_contract=GoalContractSnapshot(
+                generation=1, session_id="session", objective="Create a project", terms=terms,
+            ),
+        )
+        Goals.authorize_tool(
+            other, "gitlab_api_write", {"method": "POST", "path": "/projects"}, grants,
+            grant_id=self.grant.id,
+        )
+        plain = replace(
+            scope, goal_contract=scope.goal_contract.model_copy(update={"terms": terms.model_copy(
+                update={"acceptance_policy": None},
+            )}),
+        )
+        Goals.authorize_tool(
+            plain, "gitlab_api_write", {"method": "POST", "path": "/projects"}, grants,
+            grant_id=self.grant.id,
+        )
+
+
+class AccountAuthorityTests(AccountAuthorityFixture):
     async def test_http_consent_is_required_and_old_project_scope_is_refused(self):
         app = FastAPI()
         app.include_router(routes(self.service))

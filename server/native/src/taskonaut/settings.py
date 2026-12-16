@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from pydantic import AliasChoices, Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from .acceptance_review import AcceptanceReviewSelection, validate_acceptance_review_selection
 from .branding import Branding
 from .identity_config_guard import guarded_configuration_sources
 from .inference_acceptance import InferenceAcceptance
@@ -39,6 +40,18 @@ RETIRED_STATIC_CATALOG = (
 RETIRED_SUBSCRIPTION_ROUTE = (
     "Direct subscription routes are retired; configure the provider as a model at the LiteLLM gateway."
 )
+
+
+def gateway_secret_values(settings: object) -> tuple[str, ...]:
+    """Values of the installation's gateway credentials, never their names in output."""
+    values: list[str] = []
+    for name in ("gateway_key", "gateway_included_key"):
+        field = getattr(settings, name, None)
+        if field is not None:
+            value = field.get_secret_value()
+            if value:
+                values.append(value)
+    return tuple(values)
 
 
 def validate_runner_configuration(bindings: list[RunnerBinding], capacity: list[PreparedRunnerSlot] | None = None) -> None:
@@ -115,10 +128,13 @@ class Settings(BaseSettings):
         default="auto", validation_alias="TASKONAUT_NATIVE_SCHEMA_MODE",
     )
     encryption_key: SecretStr = Field(default=SecretStr(""), validation_alias="ENCRYPTION_KEY")
-    workspace_password: SecretStr = Field(default=SecretStr(""), validation_alias="WORKSPACE_PASSWORD")
-    administrator: str = Field(default="admin", validation_alias="TASKONAUT_ADMIN_USER")
+    admin_login: str = Field(default="", validation_alias="TASKONAUT_ADMIN_LOGIN")
+    admin_password: SecretStr = Field(default=SecretStr(""), validation_alias="TASKONAUT_ADMIN_PASSWORD")
     gateway_url: str = Field(default="", validation_alias="LITELLM_API_BASE")
     gateway_key: SecretStr = Field(default=SecretStr(""), validation_alias="LITELLM_API_KEY")
+    gateway_included_key: SecretStr = Field(
+        default=SecretStr(""), validation_alias="LITELLM_INCLUDED_API_KEY",
+    )
     litellm_trace_endpoint: str = Field(default="", repr=False, validation_alias="LITELLM_TRACE_ENDPOINT")
     litellm_trace_api_key: SecretStr = Field(
         default=SecretStr(""), repr=False, validation_alias="LITELLM_TRACE_API_KEY",
@@ -147,6 +163,11 @@ class Settings(BaseSettings):
     model_catalog: str = Field(default="", exclude=True, validation_alias="TASKONAUT_MODELS")
     model_routes: list[InferenceRoute] = Field(
         default_factory=list, max_length=256, validation_alias="TASKONAUT_MODEL_ROUTES",
+    )
+    # Optional installation selection for the independent acceptance reviewer.
+    # Omission keeps the existing source-model behavior and no fallback.
+    acceptance_review: AcceptanceReviewSelection | None = Field(
+        default=None, validation_alias="TASKONAUT_ACCEPTANCE_REVIEW",
     )
     # Host-selected Decisions route for structured acceptance verdicts. It is
     # never supplied by an agent prompt and must resolve to a Decisions route.
@@ -277,6 +298,10 @@ class Settings(BaseSettings):
             raise ValueError("The inference budget lacks its matching protected operating grant.") from None
         if self.inference_acceptance and (self.product_mode != "existing" or not self.postgres_url):
             raise ValueError("Inference acceptance requires canonical PostgreSQL product admission.")
+        metered_key = self.gateway_key.get_secret_value()
+        included_key = self.gateway_included_key.get_secret_value()
+        if metered_key and included_key and metered_key == included_key:
+            raise ValueError("The included-only gateway credential must differ from the metered gateway credential.")
         if budget := self.inference_budget:
             if self.product_mode != "existing" or not self.postgres_url:
                 raise ValueError("A standing inference budget requires canonical PostgreSQL product admission.")
@@ -285,6 +310,12 @@ class Settings(BaseSettings):
                     route = self.policy_route(tariff.alias)
                 except ValueError:
                     raise ValueError("Each budget tariff needs a configured model route.") from None
+                if route.included_only:
+                    raise ValueError("Included-only routes cannot carry a paid tariff.")
+                if tariff.native is not None and tariff.native.model != route.model:
+                    raise ValueError("The configured model differs from its protected tariff.")
+                if route.protocol == "responses" and budget.reservation(route.alias) is None:
+                    raise ValueError("A metered Responses route requires finite provider bounds.")
                 if tariff.output_usd_per_million == 0 and (
                     route.decision_bound is None or route.decision_bound.max_input_tokens is None
                 ):
@@ -294,6 +325,8 @@ class Settings(BaseSettings):
             raise ValueError("Model route aliases must be unique.")
         if aliases and self.default_model not in aliases:
             raise ValueError("The default model must have an explicit route.")
+        if review := self.acceptance_review:
+            validate_acceptance_review_selection(self, review)
         for route in self.model_routes:
             bound = route.decision_bound
             if bound is None:
@@ -307,7 +340,9 @@ class Settings(BaseSettings):
                 tariff = budget.tariff(route.alias)
                 if tariff is None or tariff.output_usd_per_million != 0:
                     raise ValueError("An input-only Decisions route requires a free output tariff.")
-                if bound.max_input_tokens is None or bound.max_input_tokens > budget.max_input_tokens:
+                if bound.max_input_tokens is None or (
+                    budget.max_input_tokens is not None and bound.max_input_tokens > budget.max_input_tokens
+                ):
                     raise ValueError("A Decisions input bound may not exceed the admitted input ceiling.")
         if aliases and self.default_model:
             default_route = self.policy_route(self.default_model)
@@ -334,7 +369,7 @@ class Settings(BaseSettings):
         """The smallest admitted output ceiling; no route may exceed it."""
         limits = [
             policy.output_limit for policy in (self.inference_budget, self.inference_acceptance)
-            if policy is not None
+            if policy is not None and policy.output_limit is not None
         ]
         return min(limits) if limits else None
 
@@ -343,18 +378,27 @@ class Settings(BaseSettings):
         """The aliases provisioned for this process; never an invented fallback."""
         return [route.alias for route in self._route_table()]
 
-    def provision_models(self, ids: tuple[str, ...]) -> None:
+    @property
+    def included_routes(self) -> tuple[InferenceRoute, ...]:
+        return tuple(route for route in self.model_routes if route.included_only)
+
+    def provision_models(self, ids: tuple[str, ...], *, included_ids: tuple[str, ...] = ()) -> None:
         """Bind the gateway's actual model IDs to the declared route policy.
 
         An empty route policy exposes each public gateway ID under its own name
         with the closed initial role. A nonempty policy is a strict allowlist:
-        only declared routes whose model the gateway still lists are visible.
-        Replacing the table keeps one ordered view for the process lifetime.
+        only declared routes whose credential catalog lists their model are visible.
+        Included-only routes bind to the included credential's catalog, never the
+        metered one. Replacing the table keeps one ordered view for the process.
         """
         listed = list(dict.fromkeys(ids))
         if self.model_routes:
             available = set(listed)
-            routes = [route for route in self.model_routes if route.model in available]
+            included_available = set(included_ids)
+            routes = [
+                route for route in self.model_routes
+                if route.model in (included_available if route.included_only else available)
+            ]
         else:
             routes = [
                 InferenceRoute(
@@ -436,6 +480,10 @@ class Settings(BaseSettings):
             raise ValueError("Invalid local master key.")
         return value
 
+    def gateway_key_for(self, route: InferenceRoute) -> SecretStr:
+        """Select the one credential bound to this route's configured scope."""
+        return self.gateway_included_key if route.included_only else self.gateway_key
+
     def validate_worker(self, *, brokered: bool = False) -> None:
         # Every admitted transport is the LiteLLM gateway, so its endpoint is
         # required before provisioning and does not depend on the model list.
@@ -445,6 +493,11 @@ class Settings(BaseSettings):
             self.product_mode == "existing" and brokered
         ):
             raise ValueError("Set LITELLM_API_KEY before starting an execution worker.")
+        if any(route.included_only for route in self.model_routes) and (
+            not self.gateway_included_key.get_secret_value()
+            and not (self.product_mode == "existing" and brokered)
+        ):
+            raise ValueError("Set LITELLM_INCLUDED_API_KEY before starting an execution worker.")
         message = "The model gateway must be a complete HTTPS or explicit loopback test endpoint without credentials, query or fragment."
         try:
             origin = urlsplit(self.gateway_url)

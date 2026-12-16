@@ -147,6 +147,251 @@ class RepositoryFileTextTests(unittest.TestCase):
                 repository_service_manifest(body, SERVICE_ARGS, 'provider-credential')
 
 
+class GitLabJobLogsTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        async def credentials(_):
+            return {'base_url': 'https://git.example', 'token': 'fixture-token', 'account_scope': 'full'}
+
+        self.token = 'fixture-token'
+        self.trace = ''
+        self.calls = []
+
+        def respond(request):
+            self.calls.append((request.method, request.url.path, dict(request.url.params)))
+            return httpx.Response(200, text=self.trace)
+
+        original = httpx.AsyncClient
+        patcher = patch('app.gitlab.httpx.AsyncClient',
+                        side_effect=lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = GitLab(SimpleNamespace(credentials=credentials))
+
+    def arguments(self, **overrides):
+        return {'project_id': '999', 'job_id': 42, 'max_lines': 2, **overrides}
+
+    async def test_tail_returns_last_lines_with_partial_location_and_no_continuation(self):
+        import json
+
+        self.trace = 'one\ntwo\nthree\nfour\nfive\n'
+        revision = hashlib.sha256(self.trace.encode()).hexdigest()
+        result = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(tail=True, max_lines=2))
+        self.assertEqual(result, {
+            'lines': ['four', 'five'], 'revision': revision,
+            'start_line': 4, 'end_line': 5, 'total_lines': 5,
+            'next_arguments': None,
+            'coverage': {'has_more': False, 'complete': False, 'scope': 'bounded job trace', 'tail': True},
+        })
+        self.assertEqual(self.calls, [('GET', '/api/v4/projects/999/jobs/42/trace', {})])
+        captured, metadata = source_capture('gitlab_job_logs', result)
+        self.assertEqual(captured, result)
+        self.assertEqual(metadata['source_revision'], revision)
+        self.assertEqual(metadata['readability'], 'readable')
+        self.assertEqual(metadata['source_completeness'], 'partial')
+        self.assertEqual(metadata['source_coordinates'], {
+            'unit': 'unknown', 'start': 4, 'end': 5, 'total': 5, 'has_more': False,
+        })
+        self.assertEqual(json.loads(json.dumps(result)), result)
+
+    async def test_tail_reports_empty_and_short_logs_complete_without_fake_continuation(self):
+        empty = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(tail=True))
+        self.assertEqual(empty, {
+            'lines': [], 'revision': hashlib.sha256(b'').hexdigest(),
+            'start_line': 1, 'end_line': 0, 'total_lines': 0, 'next_arguments': None,
+            'coverage': {'has_more': False, 'complete': True, 'scope': 'bounded job trace', 'tail': True},
+        })
+        _, empty_metadata = source_capture('gitlab_job_logs', empty)
+        self.assertEqual(empty_metadata['source_completeness'], 'complete')
+        self.assertEqual(empty_metadata['source_coordinates'], {
+            'unit': 'unknown', 'start': 1, 'end': 0, 'total': 0, 'has_more': False,
+        })
+
+        self.trace = 'alpha\nbeta\n'
+        short = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(tail=True, max_lines=5))
+        self.assertEqual(short, {
+            'lines': ['alpha', 'beta'], 'revision': hashlib.sha256(self.trace.encode()).hexdigest(),
+            'start_line': 1, 'end_line': 2, 'total_lines': 2, 'next_arguments': None,
+            'coverage': {'has_more': False, 'complete': True, 'scope': 'bounded job trace', 'tail': True},
+        })
+        _, short_metadata = source_capture('gitlab_job_logs', short)
+        self.assertEqual(short_metadata['source_completeness'], 'complete')
+        self.assertEqual(short_metadata['source_coordinates'], {
+            'unit': 'unknown', 'start': 1, 'end': 2, 'total': 2, 'has_more': False,
+        })
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_changed_revision_is_refused_for_tail_and_ordinary_paging(self):
+        self.trace = 'old one\nold two\n'
+        first = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(tail=True, max_lines=1))
+        self.trace = 'new one\nnew two\nextra\n'
+        with self.assertRaisesRegex(ConnectorError, 'changed'):
+            await adapter_call(self.client, 'gitlab_job_logs',
+                               self.arguments(tail=True, max_lines=1, revision=first['revision']))
+        with self.assertRaisesRegex(ConnectorError, 'changed'):
+            await adapter_call(self.client, 'gitlab_job_logs',
+                               self.arguments(start_line=1, max_lines=1, revision=first['revision']))
+        self.trace = 'old one\nold two\n'
+        again = await adapter_call(self.client, 'gitlab_job_logs',
+                                   self.arguments(tail=True, max_lines=1, revision=first['revision']))
+        self.assertEqual(again, first)
+        self.assertEqual(len(self.calls), 4)
+
+    async def test_tail_refuses_explicit_start_line_and_non_boolean_values_before_dispatch(self):
+        for arguments in (
+            self.arguments(tail=True, start_line=1),
+            self.arguments(tail=True, start_line=50),
+            self.arguments(tail=1),
+            self.arguments(tail='true'),
+            self.arguments(tail=True, max_lines=0),
+            self.arguments(tail=True, max_lines=1001),
+        ):
+            with self.subTest(arguments=arguments), self.assertRaises(ValidationError):
+                await adapter_call(self.client, 'gitlab_job_logs', arguments)
+        self.assertEqual(self.calls, [])
+
+    async def test_tail_and_ordinary_paging_redact_the_worker_token_in_one_request(self):
+        import json
+
+        self.trace = 'header fixture-token\nlast fixture-token suffix\n'
+        expected_revision = hashlib.sha256(
+            self.trace.replace(self.token, '[redacted]').encode()
+        ).hexdigest()
+        tail = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(tail=True, max_lines=1))
+        self.assertEqual(tail['lines'], ['last [redacted] suffix'])
+        self.assertEqual(tail['revision'], expected_revision)
+        self.assertNotIn(self.token, json.dumps(tail))
+        captured, metadata = source_capture('gitlab_job_logs', tail)
+        self.assertNotIn(self.token, json.dumps(captured))
+        self.assertNotIn(self.token, json.dumps(metadata))
+        ordinary = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(start_line=1, max_lines=1))
+        self.assertEqual(ordinary['lines'], ['header [redacted]'])
+        self.assertNotIn(self.token, json.dumps(ordinary))
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_ordinary_paging_still_follows_start_line_and_revision(self):
+        self.trace = 'line-1\nline-2\nline-3\nline-4\nline-5\n'
+        revision = hashlib.sha256(self.trace.encode()).hexdigest()
+        first = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(start_line=1, max_lines=2))
+        self.assertEqual(first, {
+            'lines': ['line-1', 'line-2'], 'revision': revision,
+            'start_line': 1, 'end_line': 2, 'total_lines': 5,
+            'next_arguments': {'project_id': '999', 'job_id': 42, 'start_line': 3,
+                               'max_lines': 2, 'revision': revision},
+            'coverage': {'has_more': True, 'complete': False, 'scope': 'bounded job trace'},
+        })
+        second = await adapter_call(self.client, 'gitlab_job_logs', first['next_arguments'])
+        self.assertEqual(second['lines'], ['line-3', 'line-4'])
+        self.assertEqual(second['next_arguments']['start_line'], 5)
+        third = await adapter_call(self.client, 'gitlab_job_logs', second['next_arguments'])
+        self.assertEqual(third['lines'], ['line-5'])
+        self.assertIsNone(third['next_arguments'])
+        self.assertEqual(third['coverage']['has_more'], False)
+        self.assertEqual(len(self.calls), 3)
+
+    async def test_find_returns_bounded_exact_line_numbers_and_continuation(self):
+        self.trace = 'alpha\nneedle-1\nbeta\nneedle-2\ngamma\nneedle-3\ndelta\n'
+        revision = hashlib.sha256(self.trace.encode()).hexdigest()
+        first = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(find='needle', max_lines=2))
+        self.assertEqual(first['matches'], [
+            {'line': 2, 'text': 'needle-1'},
+            {'line': 4, 'text': 'needle-2'},
+        ])
+        self.assertEqual(first['revision'], revision)
+        self.assertEqual(first['total_lines'], 7)
+        self.assertEqual(first['next_arguments'], {
+            'project_id': '999', 'job_id': 42, 'start_line': 5,
+            'max_lines': 2, 'revision': revision, 'find': 'needle',
+        })
+        self.assertEqual(first['coverage'], {'has_more': True, 'complete': False, 'scope': 'literal job trace matches'})
+        self.assertNotIn('lines', first)
+        self.assertEqual(self.calls, [('GET', '/api/v4/projects/999/jobs/42/trace', {})])
+        _, metadata = source_capture('gitlab_job_logs', first)
+        self.assertEqual(metadata['source_revision'], revision)
+        self.assertEqual(metadata['source_completeness'], 'partial')
+        self.assertEqual(metadata['source_coordinates'], {
+            'unit': 'unknown', 'start': 2, 'end': 4, 'total': 7, 'has_more': True,
+        })
+        second = await adapter_call(self.client, 'gitlab_job_logs', first['next_arguments'])
+        self.assertEqual(second['matches'], [{'line': 6, 'text': 'needle-3'}])
+        self.assertIsNone(second['next_arguments'])
+        self.assertEqual(second['coverage'], {'has_more': False, 'complete': False, 'scope': 'literal job trace matches'})
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_find_without_matches_reports_full_and_partial_coverage(self):
+        self.trace = 'alpha\nbeta\ngamma\n'
+        revision = hashlib.sha256(self.trace.encode()).hexdigest()
+        result = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(find='missing'))
+        self.assertEqual(result, {
+            'matches': [], 'revision': revision, 'total_lines': 3,
+            'next_arguments': None,
+            'coverage': {'has_more': False, 'complete': True, 'scope': 'literal job trace matches'},
+        })
+        _, metadata = source_capture('gitlab_job_logs', result)
+        self.assertEqual(metadata['source_completeness'], 'partial')
+        self.assertEqual(metadata['source_coordinates'], {
+            'unit': 'unknown', 'start': None, 'end': None, 'total': 3, 'has_more': False,
+        })
+        partial = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(find='missing', start_line=2))
+        self.assertEqual(partial['matches'], [])
+        self.assertEqual(partial['coverage'], {'has_more': False, 'complete': False, 'scope': 'literal job trace matches'})
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_find_is_a_literal_substring_not_a_pattern(self):
+        self.trace = 'a.b\naaa\nneedle\n'
+        result = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(find='a.b'))
+        self.assertEqual(result['matches'], [{'line': 1, 'text': 'a.b'}])
+        self.assertEqual(result['coverage']['complete'], True)
+        self.assertEqual(source_capture('gitlab_job_logs', result)[1]['source_completeness'], 'partial')
+
+    async def test_find_refuses_a_changed_revision_on_one_trace_request(self):
+        self.trace = 'needle one\nother\nneedle two\n'
+        first = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(find='needle', max_lines=1))
+        self.assertEqual(first['matches'], [{'line': 1, 'text': 'needle one'}])
+        self.assertEqual(len(self.calls), 1)
+        self.trace = 'needle one\nchanged\nneedle two\n'
+        with self.assertRaisesRegex(ConnectorError, 'changed'):
+            await adapter_call(self.client, 'gitlab_job_logs', first['next_arguments'])
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.calls, [
+            ('GET', '/api/v4/projects/999/jobs/42/trace', {}),
+            ('GET', '/api/v4/projects/999/jobs/42/trace', {}),
+        ])
+
+    async def test_find_redacts_the_worker_token_and_uses_the_redacted_revision(self):
+        import json
+
+        self.trace = f'needle {self.token}\nplain needle\n'
+        redacted = self.trace.replace(self.token, '[redacted]')
+        result = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(find='needle'))
+        self.assertEqual(result['matches'], [
+            {'line': 1, 'text': 'needle [redacted]'},
+            {'line': 2, 'text': 'plain needle'},
+        ])
+        self.assertEqual(result['revision'], hashlib.sha256(redacted.encode()).hexdigest())
+        self.assertNotIn(self.token, json.dumps(result))
+        captured, metadata = source_capture('gitlab_job_logs', result)
+        self.assertNotIn(self.token, json.dumps(captured))
+        self.assertNotIn(self.token, json.dumps(metadata))
+        searched = await adapter_call(self.client, 'gitlab_job_logs', self.arguments(find=self.token))
+        self.assertEqual(searched['matches'], [])
+        self.assertNotIn(self.token, json.dumps(searched))
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_find_rejects_incompatible_options_and_invalid_terms_before_dispatch(self):
+        for arguments in (
+            self.arguments(tail=True, find='needle'),
+            self.arguments(tail=True, start_line=1, find='needle'),
+            self.arguments(find=''),
+            self.arguments(find='x' * 201),
+            self.arguments(find=12),
+            self.arguments(find='needle', max_lines=0),
+            self.arguments(find='needle', max_lines=1001),
+        ):
+            with self.subTest(arguments=arguments), self.assertRaises(ValidationError):
+                await adapter_call(self.client, 'gitlab_job_logs', arguments)
+        self.assertEqual(self.calls, [])
+
+
 class AccountClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_service_manifest_reads_one_pinned_file_and_retains_only_routing(self):
         async def credentials(_):

@@ -455,3 +455,35 @@ class HistoricalLaunchParameterTests(unittest.TestCase):
         self.assertEqual(resolve_launch_parameters(parsed, {}), {})
         self.assertEqual(persisted_content_digest(json.dumps(original)), digest)
         self.assertEqual(GraphPortable.model_validate({"definition": original, "digest": digest}).digest, digest)
+
+    def test_a_document_without_folder_defaults_keeps_its_exact_digest(self):
+        original = copy.deepcopy(BASE_GRAPH)
+        original["parameters"] = [parameter("project", "string")]
+        digest = persisted_content_digest(json.dumps(original))
+
+        parsed = AgentGraphDefinition.model_validate(original)
+        self.assertNotIn("folder_defaults", parsed.parameters[0].model_dump(mode="json"))
+        self.assertEqual(GraphPortable.model_validate({"definition": original, "digest": digest}).digest, digest)
+
+
+class FolderDefaultContractTests(unittest.TestCase):
+    def test_authoring_checks_folder_names_values_and_choices(self):
+        for defaults in ({"": 1}, {"   ": 1}, {"\0x": 1}, {"x" * 201: 1}, {"Docs": "1"},
+                         {"Docs": True}, {"Docs": 2}, {str(i): 1 for i in range(33)}):
+            with self.subTest(defaults=defaults), self.assertRaises(ValidationError):
+                graph([parameter("project", "integer", choices=[1], folder_defaults=defaults)])
+
+    def test_folder_values_keep_types_and_only_fill_absent_parameters(self):
+        definition = graph([
+            parameter("project", "string", required=True, folder_defaults={"Docs": "0-15", "Help": "0-15"}),
+            parameter("page", "integer", default=1, folder_defaults={"Docs": 0}),
+            parameter("summary", "boolean", default=True, folder_defaults={"Docs": False}),
+        ])
+        with self.assertRaises(GraphParameterRefusal):
+            resolve_launch_parameters(definition, {})
+        resolved = resolve_launch_parameters(definition, folder="Docs")
+        self.assertEqual(resolved, {"project": "0-15", "page": 0, "summary": False})
+        self.assertIs(type(resolved["page"]), int)
+        self.assertIs(resolved["summary"], False)
+        self.assertEqual(resolve_launch_parameters(definition, {"page": 3}, folder="Help"),
+                         {"project": "0-15", "page": 3, "summary": True})

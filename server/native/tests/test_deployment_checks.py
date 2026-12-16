@@ -188,3 +188,62 @@ class RunnerCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("not available", str(raised.exception))
         self.assertEqual(len(calls), 1)
         self.assertNotIn("sk-virtual", str(raised.exception))
+
+    def included_values(self):
+        return {
+            **self.values(),
+            "TASKONAUT_MODEL": "primary",
+            "LITELLM_API_KEY": "paid-key",
+            "LITELLM_INCLUDED_API_KEY": "included-key",
+            "TASKONAUT_MODEL_ROUTES": json.dumps([
+                {"alias": "primary", "model": "metered-model", "transport": "litellm"},
+                {
+                    "alias": "bonus", "model": "vendor/model", "transport": "litellm",
+                    "included_only": True, "supported_efforts": ["high"],
+                    "native_window": {
+                        "model": "vendor/model", "input_tokens": 200000, "output_tokens": 16000,
+                    },
+                },
+            ]),
+        }
+
+    async def test_included_catalog_uses_its_own_credential_and_strict_binding(self):
+        calls = []
+
+        def respond(request):
+            calls.append(request.headers["authorization"])
+            model = "vendor/model" if request.headers["authorization"] == "Bearer included-key" else "metered-model"
+            return httpx.Response(200, json={"data": [{"id": model}]})
+
+        client = httpx.AsyncClient
+        values = self.included_values()
+        with (
+            boundaries(AsyncMock()),
+            patch("taskonaut.gateway_catalog.httpx.AsyncClient",
+                  side_effect=lambda **kw: client(transport=httpx.MockTransport(respond), **kw)),
+        ):
+            report = await deployment_checks.check(values)
+        self.assertEqual(report["gateway"], "model_listed")
+        self.assertEqual(calls, ["Bearer paid-key", "Bearer included-key"])
+        configured = deployment_checks.settings(values)
+        configured.provision_models(("metered-model",), included_ids=("vendor/model",))
+        self.assertEqual(configured.models, ["primary", "bonus"])
+
+    async def test_missing_included_model_fails_its_catalog_binding(self):
+        calls = []
+
+        def respond(request):
+            calls.append(request.headers["authorization"])
+            model = "other-model" if request.headers["authorization"] == "Bearer included-key" else "metered-model"
+            return httpx.Response(200, json={"data": [{"id": model}]})
+
+        client = httpx.AsyncClient
+        with (
+            boundaries(AsyncMock()),
+            patch("taskonaut.gateway_catalog.httpx.AsyncClient",
+                  side_effect=lambda **kw: client(transport=httpx.MockTransport(respond), **kw)),
+            self.assertRaisesRegex(InstallationError, "not listed by its gateway credential") as raised,
+        ):
+            await deployment_checks.check(self.included_values())
+        self.assertEqual(calls, ["Bearer paid-key", "Bearer included-key"])
+        self.assertNotIn("included-key", str(raised.exception))

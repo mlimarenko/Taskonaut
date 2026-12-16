@@ -9,7 +9,7 @@ from dataclasses import asdict, replace
 from typing import Any
 
 from app.infrastructure_connections import INFRASTRUCTURE_WRITE_OPERATIONS
-from app.mcp_tools import MCP_OPERATIONS, MCPToolArgs
+from app.mcp_tools import MCP_NAMES, MCPToolArgs
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.capabilities.abstract import WrapToolExecuteHandler
@@ -153,7 +153,7 @@ class EffectReceipts(AbstractCapability[RunScope]):
         connector: ConnectorBinding | None = None,
     ) -> None:
         await self.database.authorize_scope(scope)
-        if connector is not None and connector.operation in MCP_OPERATIONS.values():
+        if connector is not None and connector.operation in MCP_NAMES:
             args = MCPToolArgs.model_validate(args).model_dump(exclude_unset=True, mode="json")
         serialized = json.dumps(args, sort_keys=True, default=str)
         fingerprint = hashlib.sha256(f"{name}:{serialized}".encode()).hexdigest()

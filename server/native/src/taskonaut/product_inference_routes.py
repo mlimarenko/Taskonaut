@@ -24,6 +24,7 @@ from .contracts import RunScope
 from .inference_usage import INFERENCE_ACTIVITY, InferenceActivity
 from .models import now
 from .product_inference import InferenceAdmissionError, drain, transported_denial_basis
+from .structured_logging import log_event
 from .telemetry import PROPAGATOR, attached
 
 if TYPE_CHECKING:
@@ -39,6 +40,10 @@ BASIS_HEADER = "x-taskonaut-inference-basis"
 
 def _denied(error: Exception | None = None, status_code: int = 409) -> Response:
     basis = transported_denial_basis(getattr(error, "basis", "other"))
+    log_event(
+        "inference.denied", "Model request declined before dispatch", deduplicate=False,
+        status=status_code, outcome=basis,
+    )
     return Response(
         status_code=status_code,
         headers={DENIED_HEADER: "1", BASIS_HEADER: basis},
@@ -190,34 +195,98 @@ def product_inference_routes(service: ProductInferenceService) -> APIRouter:
         finally:
             INFERENCE_ACTIVITY.reset(token)
 
+        started = False
+
         async def stream():
+            nonlocal started
+            deadline = asyncio.get_running_loop().time() + service.database.settings.model_timeout_seconds
+            pending = None
+            iterator = upstream.aiter_raw()
+            exhausted = False
+            capture = activity.latest
+            included = capture is not None and capture.included and capture.streaming
+            started = True
             try:
                 # The client read timeout is per socket read. A provider that
                 # sends keep-alive chunks can hold a response open forever, so
                 # the whole forwarded body also has one hard wall-clock bound.
-                async with asyncio.timeout(service.database.settings.model_timeout_seconds):
-                    iterator = upstream.aiter_raw()
+                async with asyncio.timeout_at(deadline):
                     while True:
                         with attached(correlation):
                             try:
-                                chunk = await anext(iterator)
+                                if included:
+                                    pending = asyncio.create_task(anext(iterator))
+                                    chunk = await asyncio.shield(pending)
+                                    pending = None
+                                else:
+                                    chunk = await anext(iterator)
                             except StopAsyncIteration:
+                                pending = None
+                                exhausted = True
                                 break
                         yield chunk
             finally:
                 async def close():
                     try:
-                        await upstream.aclose()
+                        capture = activity.latest
+                        can_complete = (
+                            not exhausted and included and capture is not None
+                            and capture.included_completed and capture.responses_completed
+                            and not capture.responses_invalid and not capture.disabled
+                            and capture.values.get("coverage_error") is None
+                            and asyncio.get_running_loop().time() < deadline
+                        )
+                        if can_complete:
+                            try:
+                                async with asyncio.timeout_at(deadline):
+                                    if pending is not None:
+                                        await pending
+                                    async for _ in iterator:
+                                        pass
+                            except (PermissionError, HTTPException):
+                                raise
+                            except (Exception, asyncio.CancelledError):  # noqa: BLE001
+                                # Interrupted, invalid or timed-out tails cannot prove inclusion.
+                                log_event(
+                                    "inference.tail_interrupted", "Included inference tail interrupted",
+                                    status="error",
+                                )
+                        elif pending is not None:
+                            pending.cancel()
+                            (result,) = await asyncio.gather(pending, return_exceptions=True)
+                            if isinstance(result, (PermissionError, HTTPException)):
+                                raise result
                     finally:
-                        await client.aclose()
+                        try:
+                            await upstream.aclose()
+                        finally:
+                            await client.aclose()
                 with attached(correlation):
                     await drain(asyncio.create_task(close()))
+
+        body = stream()
+
+        class BrokerStreamingResponse(StreamingResponse):
+            async def __call__(self, scope, receive, send):
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    async def finalize():
+                        try:
+                            await body.aclose()
+                        finally:
+                            if not started:
+                                try:
+                                    await upstream.aclose()
+                                finally:
+                                    await client.aclose()
+                    await drain(asyncio.create_task(finalize()))
 
         # Preserve provider bytes and encoding, but forward no keys or unneeded
         # provider headers. The broker already owns the authoritative receipt.
         headers = {name: upstream.headers[name] for name in (
             "content-type", "content-encoding", "x-litellm-call-id", "x-request-id",
         ) if name in upstream.headers}
-        return StreamingResponse(stream(), status_code=upstream.status_code, headers=headers)
+        return BrokerStreamingResponse(body, status_code=upstream.status_code, headers=headers)
 
     return router

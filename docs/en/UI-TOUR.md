@@ -53,6 +53,20 @@ Read the README in demo/hello and list how the tests run.
 Do not change anything.
 ```
 
+## Share a chat
+
+The browser remembers your choice for new chats on this account. To change
+an existing web chat, select its access label in the header. Only the owner
+can confirm **Share conversation** or **Make private**.
+
+Everyone signed in to the workspace can read the entire shared history and
+its files. Participants send messages under their own names and use their
+own permissions. Sharing does not grant access to personal connections.
+Making the chat private cannot recall copies already saved by participants.
+
+If work is in progress, the change waits for all accepted turns, including
+questions awaiting an answer. You can cancel it from the same menu.
+
 ## Follow the run
 
 - Expand the run in chat. **Steps** shows a separate row for each visit to a
@@ -93,6 +107,17 @@ from the goal chip; the full command reference is in
 In **Processes**, filter by **All**, **Published** or **Drafts**. Choose **Create
 process**, **Import** or **Copy process**. Open a published process by name to
 inspect its revision. To make changes, choose **Edit draft**.
+
+Each block shows its type in color with an icon, the name the author gave
+the step and its action. For example, the condition “Is delivery needed?”
+has the action “Choose a route”. **Emphasize action** changes the display
+without changing the process. **Legend** explains the icons and arrows.
+
+Select a **Subprocess** to see its inputs and where the parent continues.
+**Open subprocess** shows the pinned revision in read-only mode. Select a
+terminal step to follow its mapped exit to the parent. Press **Esc** or
+use the arrow next to the parent name to return to the calling block.
+The editor keeps your unsaved changes.
 
 Select **+ Block** (**Add block**) to choose a step:
 

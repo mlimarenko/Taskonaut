@@ -117,6 +117,7 @@ export function ConditionFields({ node, definition, rule, pending, onChange, onO
     const parameter = binding.kind === "input" && definition.parameters.find(item => item.key === binding.key)
     const label = binding.kind === "literal" ? t("graphFields.literal")
       : binding.kind === "reference" ? `${definition.nodes.find(item => item.id === binding.node_id)?.label ?? binding.node_id} · ${binding.field}`
+      : binding.kind === "exclusive_reference" ? `${t("graphFields.exclusiveReference")} · ${binding.sources.map(ref => `${definition.nodes.find(item => item.id === ref.node_id)?.label ?? ref.node_id} · ${ref.field}`).join(", ")}`
       : parameter ? t("graphs.stepInputParameter", { label: parameter.label })
       : binding.key === "prompt" ? t("graphs.stepRunPrompt") : `${t("graphFields.context")} · ${binding.key}`
     return { ...source, label: `${value} · ${label}` }

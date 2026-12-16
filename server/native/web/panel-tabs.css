@@ -25,6 +25,11 @@
 .session-title-trigger > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .session-title-input { height: 32px; padding: 0 4px; font: inherit; }
 .conversation .topbar .privacy-icon { display: inline-flex; align-items: center; color: var(--ui-muted); flex: none; }
+.conversation-access-trigger { flex: none; min-height: 36px; }
+@media (max-width: 640px), (pointer: coarse) {
+  .conversation-access-trigger { min-width: 44px; min-height: 44px; padding: 0; }
+  .conversation-access-trigger span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
 .conversation .header-controls { gap: 2px; max-width: 70%; }
 .parent-chat-link { min-height: var(--ui-utility-size); max-width: 18rem; }
 .parent-chat-link > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

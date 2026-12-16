@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import json
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 
@@ -76,7 +78,11 @@ async def provision(
             await asyncio.to_thread(create_schema)
         config = load_product_config(values)
         assert config is not None
-        return await provision_product_schemas(config, fresh=fresh, recovery=recovery)
+        return await provision_product_schemas(
+            config, fresh=fresh, recovery=recovery,
+            admin_login=values.get("TASKONAUT_ADMIN_LOGIN", ""),
+            admin_password=values.get("TASKONAUT_ADMIN_PASSWORD", ""),
+        )
 
     from .database import Database
     from .product_schema import provision_product_schema, verify_product_schema
@@ -101,6 +107,63 @@ async def provision(
     finally:
         await stores.close()
         await engine.dispose()
+
+
+async def transfer_external_grants(db, settings, previous: Mapping[str, str]) -> None:
+    """Re-sign only current external grants during the drained password cutover."""
+    from fastapi import HTTPException
+    from sqlalchemy import select
+
+    from .models import Turn
+    from .notification_models import NotificationDestination
+    from .product_automation_context_models import ProductAutomationExecutionContext
+    from .product_automation_models import ProductAutomationBinding
+    from .product_automations import ProductAutomationService
+    from .product_drain import TERMINAL_TURNS
+    from .product_identity import ProductIdentityAdapter
+
+    # A maintenance drain can park a turn with immutable external wait routes.
+    if await db.scalar(select(Turn.id).where(Turn.status.not_in(TERMINAL_TURNS)).limit(1)) is not None:
+        raise InstallationError(
+            "Finish or cancel all unfinished turns, including parked graph waits, before changing sign-in."
+        )
+
+    class CutoverIdentity(ProductIdentityAdapter):
+        def _authority_version(self, authority):
+            key = "WORKSPACE_PASSWORD" if authority["role"] == "admin" else "WORKSPACE_MEMBER_PASSWORD"
+            policy = {**authority["policy"], "password": previous.get(key, "")}
+            self.before = super()._authority_version({**authority, "policy": policy})
+            return super()._authority_version(authority)
+
+    identity = CutoverIdentity(settings, (await db.connection()).engine)
+    for model in (ProductAutomationBinding, NotificationDestination):
+        query = select(model).with_for_update()
+        if model is ProductAutomationBinding:
+            query = query.where(model.state != "deleted")
+        for row in (await db.scalars(query)).all():
+            try:
+                controls = await identity._native_controls(row.owner_id, db)
+                actor = await identity._current(db, row.owner_id, controls)
+            except HTTPException as error:
+                if error.status_code != 401:
+                    raise
+                continue
+            if actor.kind not in {"google", "cloudflare", "oidc", "machine"}:
+                continue
+            if not hmac.compare_digest(row.authority_version, identity.before):
+                continue
+            if isinstance(row, ProductAutomationBinding):
+                saved = await db.get(ProductAutomationExecutionContext, (row.id, row.generation), with_for_update=True)
+                if saved is not None:
+                    fingerprint = ProductAutomationService._context_fingerprint
+                    scope = row.id, row.generation, row.owner_id
+                    selection = json.loads(saved.connection_ids), json.loads(saved.workspace_context)
+                    if (saved.owner_id != row.owner_id or saved.authority_version != identity.before
+                            or saved.fingerprint != fingerprint(*scope, identity.before, *selection)):
+                        raise InstallationError("The saved automation authority is inconsistent.")
+                    saved.fingerprint = fingerprint(*scope, actor.authority_version, *selection)
+                    saved.authority_version = actor.authority_version
+            row.authority_version = actor.authority_version
 
 
 async def verify(values: Mapping[str, str]) -> dict:

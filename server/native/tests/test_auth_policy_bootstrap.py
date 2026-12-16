@@ -16,9 +16,9 @@ from app.runtime_compatibility import (
 )
 from app.schema_initializers import initialize_authentication_policy
 from app.schema_migrations import (
+    SCHEMA_REVISION,
     PreparedSourceDescriptor,
     PreparedSourceMigration,
-    SCHEMA_REVISION,
     finalize_migration,
 )
 
@@ -92,7 +92,7 @@ class AuthenticationBootstrapTests(unittest.TestCase):
 
     def test_static_authentication_fingerprint(self):
         with patch.dict(os.environ, {}, clear=True):
-            settings = Settings(_env_file=None, session_secret="test-session-secret", workspace_password="test-password")
+            settings = Settings(_env_file=None, session_secret="test-session-secret")
         original = static_authentication_fingerprint(settings)
         self.assertNotIn("test-password", original)
         self.assertEqual(original, static_authentication_fingerprint(settings.model_copy(update={
@@ -101,7 +101,7 @@ class AuthenticationBootstrapTests(unittest.TestCase):
         self.assertEqual(api_fingerprint(settings), api_fingerprint(settings.model_copy(update={
             "auth_login_policy_bootstrap": "sso",
         })))
-        for field, value in (("workspace_password", "another-password"), ("session_secret", "another-secret"),
+        for field, value in (("session_secret", "another-secret"),
                              ("oidc_issuer", "https://issuer.invalid"),
                              ("organization_admin_emails", "admin@example.invalid")):
             changed = settings.model_copy(update={field: value})

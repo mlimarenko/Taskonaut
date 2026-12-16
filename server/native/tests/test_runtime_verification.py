@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from cryptography.fernet import Fernet
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from pydantic_ai import RunContext
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
@@ -19,6 +19,11 @@ from sqlalchemy import func, select
 
 from taskonaut.acceptance import Candidate, ReviewerIdentity, ReviewReceipt, RuntimeReceipt
 from taskonaut.acceptance_models import AcceptanceDispatch, AcceptanceRecord, AcceptanceSubmission
+from taskonaut.acceptance_review import (
+    ACCEPTANCE_REVIEW_SELECTION_KIND,
+    AcceptanceReviewSelection,
+    selection_event_identity,
+)
 from taskonaut.acceptance_service import (
     AcceptanceService,
     AcceptanceSummary,
@@ -36,7 +41,7 @@ from taskonaut.delegation_models import DelegatedSession, DelegatedTurn
 from taskonaut.deployment_config import InstallationError
 from taskonaut.goal_models import Goal, GoalTurn
 from taskonaut.inference_routes import InferenceRoute
-from taskonaut.models import Artifact, Base, Session, Turn, User
+from taskonaut.models import Artifact, Base, Event, Session, Turn, User
 from taskonaut.runtime_verification import context, receipt
 from taskonaut.runtime_verification_contracts import OperatorRuntimeObservation, SelfRuntimeBinding
 from taskonaut.security import Security
@@ -389,6 +394,105 @@ class RuntimeVerificationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await db.get(Session, reviewer)).status, "queued")
             self.assertEqual((await db.get(Turn, "assigned-turn")).status, "queued")
             self.assertEqual(await db.scalar(select(func.count()).select_from(DelegatedSession)), 1)
+
+    def configure_review_selection(self):
+        included = InferenceRoute(
+            alias="bonus", model="vendor/included-model", transport="litellm", included_only=True,
+            supported_efforts=("low",), native_window={
+                "model": "vendor/included-model", "input_tokens": 200000, "output_tokens": 16000,
+            },
+        )
+        reserve = InferenceRoute(
+            alias="reserve", model="reserve-model", transport="litellm", supported_efforts=("medium",),
+        )
+        self.database.settings.model_routes = [*self.database.settings.model_routes, included, reserve]
+        self.database.settings.gateway_key = SecretStr("paid-key")
+        self.database.settings.gateway_included_key = SecretStr("included-key")
+        self.database.settings.acceptance_review = AcceptanceReviewSelection.model_validate({
+            "primary": {"model": "bonus", "effort": "low"},
+            "fallback": {"model": "reserve", "effort": "medium"},
+        })
+        self.database.settings.provision_models(
+            ("test", "reserve-model"), included_ids=("vendor/included-model",),
+        )
+        return self.database.settings.acceptance_review
+
+    async def test_assignment_pins_reviewer_model_and_selection_receipt(self):
+        self.database.acceptance = self.service
+        selection = self.configure_review_selection()
+        summary = AcceptanceSummary(submission_id=self.submission_id, candidate=self.candidate, pending=True,
+                                    advisories=(), receipt_references=())
+        async with self.database.sessions.begin() as db:
+            dispatch = await db.get(AcceptanceDispatch, self.submission_id)
+            dispatch.reviewer_session_id = dispatch.reviewer_turn_id = None
+            (await db.get(Goal, "session")).acceptance_summary = self.database.security.seal(summary.model_dump_json())
+
+        async def submit(actor, session_id, message, *, db, **kwargs):
+            session = await db.get(Session, session_id)
+            turn = Turn(id="assigned-turn", session_id=session_id, actor_id=actor.id, model=session.model,
+                        request_key=message.request_key, request_fingerprint="assigned", prompt=message.prompt,
+                        workflow_id="assigned-turn", status="queued")
+            db.add(turn)
+            await db.flush()
+            return turn
+
+        with (patch.object(self.service, "owner_direction", new=AsyncMock(return_value="owner direction")),
+              patch.object(self.database, "submit", new=submit)):
+            reviewer = await DelegationService(self.database).start_acceptance_review(self.submission_id)
+        async with self.database.sessions() as db:
+            session = await db.get(Session, reviewer)
+            turn = await db.get(Turn, "assigned-turn")
+            receipt = await db.scalar(select(Event).where(
+                Event.identity == selection_event_identity(self.submission_id),
+            ))
+            self.assertEqual((session.model, turn.model), ("bonus", "bonus"))
+            self.assertEqual((receipt.kind, receipt.session_id, receipt.turn_id),
+                             (ACCEPTANCE_REVIEW_SELECTION_KIND, reviewer, "assigned-turn"))
+            self.assertEqual(
+                AcceptanceReviewSelection.model_validate_json(self.database.security.unseal(receipt.content)),
+                selection,
+            )
+
+    async def test_preparation_preserves_persisted_selection_and_rejects_changed_pin(self):
+        self.database.acceptance = self.service
+        selection = self.configure_review_selection()
+        async with self.database.sessions.begin() as db:
+            session = await db.get(Session, "reviewer")
+            turn = await db.get(Turn, "review-turn")
+            session.model = turn.model = "bonus"
+            session.active_turn, session.status = "review-turn", "running"
+            turn.status = "running"
+            turn.prompt = self.database.security.seal("review")
+            db.add(Event(
+                session_id="reviewer", turn_id="review-turn", kind=ACCEPTANCE_REVIEW_SELECTION_KIND,
+                identity=selection_event_identity(self.submission_id),
+                content=self.database.security.seal(selection.model_dump_json()),
+            ))
+        self.database.settings.acceptance_review = AcceptanceReviewSelection.model_validate({
+            "primary": {"model": "bonus", "effort": "low"},
+        })
+        prepared = await self.database.prepare("review-turn")
+        self.assertEqual(prepared.scope.model, "bonus")
+        self.assertEqual(prepared.scope.acceptance_review, selection)
+        self.assertEqual(prepared.scope.acceptance_review_id, self.submission_id)
+        async with self.database.sessions.begin() as db:
+            turn = await db.get(Turn, "review-turn")
+            turn.model = "test"
+        with self.assertRaisesRegex(PermissionError, "changed after assignment"):
+            await self.database.prepare("review-turn")
+
+    async def test_unpinned_reviewer_turn_does_not_inherit_current_selection(self):
+        self.database.acceptance = self.service
+        self.configure_review_selection()
+        async with self.database.sessions.begin() as db:
+            session = await db.get(Session, "reviewer")
+            turn = await db.get(Turn, "review-turn")
+            session.active_turn, session.status = "review-turn", "running"
+            turn.status = "running"
+            turn.prompt = self.database.security.seal("review")
+        prepared = await self.database.prepare("review-turn")
+        self.assertEqual(prepared.scope.model, "test")
+        self.assertIsNone(prepared.scope.acceptance_review)
 
     async def test_forged_receipt_cannot_replace_operator_observation(self):
         fake = RuntimeReceipt(receipt_id="forged", candidate=self.candidate, issuer="operator",

@@ -54,6 +54,7 @@ from pydantic_ai_harness.planning import PlanItem
 from temporalio import workflow
 from temporalio.common import RetryPolicy
 
+from .acceptance_review import selected_review
 from .acceptance_tools import AcceptanceCapability
 from .agent_graph_evidence_tools import EvidenceGateCapability
 from .agent_graph_runtime import GraphCompaction, NodePolicy, startup_graph_binding
@@ -446,21 +447,32 @@ class Authority(AbstractCapability[RunScope]):
         def for_request(ctx: RunContext[RunScope]) -> OpenAIResponsesModelSettings:
             limit = self.database.settings.inference_output_limit
             policy = self.database.settings.inference_acceptance
-            extra: dict[str, Any] = {
-                "num_retries": 0, "disable_fallbacks": True,
-                "metadata": {
-                    "taskonaut_session_id": ctx.deps.session_id,
-                    "taskonaut_turn_id": ctx.deps.turn_id,
-                    "taskonaut_run_id": ctx.run_id,
-                },
-            }
+            included_only = False
+            try:
+                included_only = getattr(self.database.settings.route_for(ctx.deps.model), "included_only", False)
+            except (ValueError, AttributeError):
+                pass
+            extra: dict[str, Any] = {}
+            if not included_only:
+                extra = {
+                    "num_retries": 0, "disable_fallbacks": True,
+                    "metadata": {
+                        "taskonaut_session_id": ctx.deps.session_id,
+                        "taskonaut_turn_id": ctx.deps.turn_id,
+                        "taskonaut_run_id": ctx.run_id,
+                    },
+                }
             # The provider field is capped at 64 ASCII characters; the native
             # actor ID and its admission/correlation rows remain unchanged.
-            result = OpenAIResponsesModelSettings(openai_user=wire_user_id(ctx.deps.actor_id), extra_body=extra)
-            if limit is not None:
+            result = OpenAIResponsesModelSettings(
+                openai_user=wire_user_id(ctx.deps.actor_id), extra_body=extra or None,
+            )
+            if limit is not None and not included_only:
                 result["max_tokens"] = limit
-            if policy is not None:
+            if policy is not None and not included_only:
                 extra["metadata"]["taskonaut_acceptance_id"] = str(policy.id)
+            if (review := selected_review(ctx.deps)) is not None and review.primary.effort is not None:
+                result["openai_reasoning_effort"] = review.primary.effort.value
             return result
         return for_request
 
@@ -486,7 +498,7 @@ class Authority(AbstractCapability[RunScope]):
         run_id: str, call_id: str, input_id: str,
     ) -> NativeToolInvocation:
         from app.capabilities import descriptor_for
-        from app.mcp_tools import MCP_OPERATIONS
+        from app.mcp_tools import MCP_NAMES
         from sqlalchemy import select
 
         from .agent_graph_models import AgentGraphReservation
@@ -523,7 +535,7 @@ class Authority(AbstractCapability[RunScope]):
             await self.database.graphs.authorize_authority(
                 db, scope, operation=operation, grant_id=grant_id, tool_definition=definition,
             )
-            if grant_id is not None and operation in MCP_OPERATIONS.values():
+            if grant_id is not None and operation in MCP_NAMES:
                 node = await self.database.graphs.authorize(db, scope)
                 explicit_connector_selection(node, grant_id, operation, normalized)
             identity = receipt.reservation_identity
@@ -704,6 +716,7 @@ class Authority(AbstractCapability[RunScope]):
         self, ctx: RunContext[RunScope], *, call: ToolCallPart, tool_def: ToolDefinition,
         args: dict[str, Any], handler: WrapToolExecuteHandler,
     ) -> Any:
+        NodePolicy.enforce_request_tools(ctx)
         from pydantic_ai._run_context import set_current_run_context
 
         # Native self-delegation runs workflow-side and inherits this task-local
@@ -712,7 +725,13 @@ class Authority(AbstractCapability[RunScope]):
         try:
             with tool_attempt(ctx.deps, call.tool_call_id, tool=call.tool_name, owned_tracer=self.database.tracer), set_current_run_context(ctx):
                 try:
-                    result = await self.tool_caller.call(call, tool_def, args, handler)
+                    once_only = (
+                        ctx.deps.authority_id is not None
+                        and ctx.deps.graph is not None
+                        and (tool_def.metadata or {}).get("taskonaut_connection") is not None
+                        and (not workflow.in_workflow() or workflow.patched("native-connector-read-once-v1"))
+                    )
+                    result = await self.tool_caller.call(call, tool_def, args, handler, once_only=once_only)
                 except ToolFailed:
                     receipt = self.native_tool_receipt(ctx, call)
                     if receipt is not None:
@@ -790,10 +809,11 @@ class GatewayJsonSchemaTransformer(OpenAIJsonSchemaTransformer):
 
 def gateway_client(settings: Settings, route: InferenceRoute) -> AsyncOpenAI:
     """The one admitted HTTP client for a gateway route; the transport owns admission."""
-    # Temporal is the request-retry owner. Do not multiply attempts inside the SDK client.
+    # Do not repeat an unknown paid request inside the SDK client.
+    credential = settings.gateway_included_key if getattr(route, "included_only", False) else settings.gateway_key
     return AsyncOpenAI(
         base_url=settings.gateway_url,
-        api_key=settings.gateway_key.get_secret_value() or "not-configured",
+        api_key=credential.get_secret_value() or "not-configured",
         max_retries=0, timeout=float(settings.model_timeout_seconds),
         http_client=DefaultAsyncHttpxClient(
             transport=InferenceUsageTransport(
@@ -848,7 +868,7 @@ def make_durability(settings: Settings, models: dict[str, Model], *, computer: b
             "start_to_close_timeout": timedelta(seconds=settings.model_timeout_seconds),
             "schedule_to_close_timeout": timedelta(seconds=settings.model_timeout_seconds * 3),
             "heartbeat_timeout": timedelta(seconds=30),
-            "retry_policy": RetryPolicy(maximum_attempts=3, initial_interval=timedelta(seconds=1)),
+            "retry_policy": RetryPolicy(maximum_attempts=1),
         },
         # A gateway rejection is a known rejected attempt, but the HTTP status
         # alone never authorizes repeating it. Stop Temporal's automatic retry
@@ -873,9 +893,30 @@ class PinnedModelAgent(Agent[RunScope, str | DeferredToolRequests]):
         return super().iter(*args, **kwargs)
 
 
+def _compaction(settings: Settings, authority: Authority) -> GraphCompaction:
+    budget = getattr(settings, "inference_budget", None)
+    routes = {route.alias: route for route in getattr(settings, "model_routes", ())}
+
+    def window_for_alias(alias: str) -> int | None:
+        route = routes.get(alias)
+        if route is not None and getattr(route, "included_only", False) and route.native_window is not None:
+            return route.native_window.input_tokens
+        return budget.context_window(alias) if budget is not None else None
+
+    return GraphCompaction(
+        max_fraction=0.75, keep_messages=20, receipts=True,
+        request_settings=authority.get_model_settings(),
+        window_for_alias=window_for_alias,
+    )
+
+
 def make_acceptance_reviewer(settings: Settings, database: Database, stores: NativeStores, models: dict[str, Model]):
     """The assigned reviewer has no computer, account controls or implementation capabilities."""
-    default_model = models.get(settings.default_model, settings.default_model)
+    default_alias = (
+        settings.acceptance_review.primary.model if settings.acceptance_review else settings.default_model
+    )
+    default_model = models.get(default_alias, default_alias)
+    authority = Authority(database)
     agent = PinnedModelAgent(
         default_model, admitted_models=models, defer_model_check=True,
         name="taskonaut_acceptance_review", deps_type=RunScope,
@@ -884,8 +925,8 @@ def make_acceptance_reviewer(settings: Settings, database: Database, stores: Nat
         "Use only pinned evidence reads and your own structured opinion, then return your answer. "
         "Missing evidence for the assigned review phase requires changes_requested.",
         capabilities=[make_durability(settings, models, computer=False),
-                      UnlimitedModelRequests(settings), Authority(database), AcceptanceCapability(database.acceptance),
-                      StepPersistence(store=stores.steps, capture_frontier=True)],
+                      UnlimitedModelRequests(settings), authority, AcceptanceCapability(database.acceptance),
+                      StepPersistence(store=stores.steps, capture_frontier=True), _compaction(settings, authority)],
     )
     agent.instrument = False
     return agent
@@ -907,7 +948,6 @@ def make_agent(
     else:
         workspace_capability = workspace
     durability = make_durability(settings, models, computer=True)
-    budget = getattr(settings, "inference_budget", None)
     default_model = models.get(settings.default_model, settings.default_model)
     authority = Authority(database)
     node_policy = NodePolicy(database)
@@ -966,13 +1006,7 @@ def make_agent(
             settings_capability(database),
             StepPersistence(store=stores.steps, capture_frontier=True),
             DurableConversationSearch(SnapshotHistorySource(stores.steps), scope="conversation"),
-            # The standing budget's input bound is the worst-case reservation;
-            # compaction must keep every request inside it. A graph node may
-            # lower this window but never raise it above the reserved bound.
-            GraphCompaction(
-                max_fraction=0.75, keep_messages=20, receipts=True,
-                context_window=budget.max_input_tokens if budget is not None else None,
-            ),
+            _compaction(settings, authority),
             DurableQuestions(answerer=None, id="ask_user"),
             SetToolMetadata(tools=READ_TOOLS, temporal=READ_TOOL_TEMPORAL),
             node_policy,

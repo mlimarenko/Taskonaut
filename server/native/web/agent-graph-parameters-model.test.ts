@@ -57,7 +57,7 @@ test("false, zero and empty string stay real defaults", () => {
 })
 
 test("a type change clears values instead of coercing them", () => {
-  const parameter = { key: "value", label: "Value", type: "string" as const, required: false, default: "x", choices: ["x"] }
+  const parameter = { key: "value", label: "Value", type: "string" as const, required: false, default: "x", choices: ["x"], folder_defaults: { Docs: "x" } }
   assert.deepEqual(changeGraphParameterType(parameter, "integer"), {
     key: "value", label: "Value", type: "integer", required: false, default: null, choices: [],
   })

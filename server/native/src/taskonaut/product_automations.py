@@ -1200,7 +1200,7 @@ class ProductAutomationService:
         principal = await self.identity.authorize_admission(db, scope.product_grant)
         if (principal.kind == "slack") != (scope.surface == "slack"):
             raise HTTPException(403, "The requester and persisted chat surface do not match.")
-        allowed_local = principal.id == "shared:local:admin" and principal.method == "local"
+        allowed_local = principal.kind == "local" and principal.individual and principal.role == "admin"
         if not allowed_local:
             principal = await self.identity.individual_for_admission(db, scope.product_grant)
         if not allowed_local and (

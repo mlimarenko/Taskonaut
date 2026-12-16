@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from pydantic_ai import Agent, DeferredToolRequests
@@ -19,6 +20,7 @@ from .security import Security
 from .settings import Settings
 from .storage import ObjectStore, encrypted_converter
 from .stores import NativeStores
+from .structured_logging import exception_evidence, log_event
 from .telemetry import CorrelationTracing
 
 if TYPE_CHECKING:
@@ -150,29 +152,55 @@ class Runtime:
             return ()
         return await fetch_gateway_models(self.settings.gateway_url, self.settings.gateway_key)
 
+    async def _included_gateway_model_ids(self) -> tuple[str, ...]:
+        if not getattr(self.settings, "included_routes", ()):
+            return ()
+        if (
+            self.product_config is not None and self.product_config.role == "worker"
+            and self.product_inference is not None and self.product_inference.remote
+            and not self.settings.gateway_included_key
+        ):
+            from .catalog_provisioning import read_provisioned_included_models
+            return read_provisioned_included_models(self.settings)
+        if not self.settings.gateway_url:
+            return ()
+        return await fetch_gateway_models(self.settings.gateway_url, self.settings.gateway_included_key)
+
     async def provision_gateway_catalog(self) -> None:
         """Bind this role's public model IDs without starting services or admitting inference."""
-        self.settings.provision_models(await self._gateway_model_ids())
+        metered = await self._gateway_model_ids()
+        included = await self._included_gateway_model_ids()
+        self.settings.provision_models(metered, included_ids=included)
 
     async def visible_model_routes(self, role: str) -> list[InferenceRoute]:
-        """Only offer models registered by this runtime and still visible to its gateway key."""
+        """Only offer models registered by this runtime and still visible to their gateway key."""
         listed = None
+        included_listed = None
         if self._catalog_unavailable:
             # Only split roles without a local Temporal worker can finish registration late.
             if self.product_config is None or self.product_config.role not in {"api", "coordinator"}:
                 raise GatewayCatalogError("This runtime could not provision its model catalog.")
             listed = await self._gateway_model_ids()
+            included_listed = await self._included_gateway_model_ids()
             # Another request may have finished registration during the gateway read.
             if self._catalog_unavailable:
-                self.settings.provision_models(listed)
+                self.settings.provision_models(listed, included_ids=included_listed)
                 self.models.update(inference_models(self.settings))
                 self._catalog_unavailable = False
         routes = [self.settings.route_for(alias) for alias in self.settings.models]
         authorized = [route for route in routes if role in route.roles]
         if self._catalog_injected or not authorized:
             return authorized
-        current = set(listed if listed is not None else await self._gateway_model_ids())
-        return [route for route in authorized if route.model in current]
+        if listed is None:
+            listed = await self._gateway_model_ids()
+        if included_listed is None and any(route.included_only for route in authorized):
+            included_listed = await self._included_gateway_model_ids()
+        current = set(listed)
+        included_current = set(included_listed or ())
+        return [
+            route for route in authorized
+            if route.model in (included_current if route.included_only else current)
+        ]
 
     async def start(
         self, *, models: dict[str, Model] | None = None,
@@ -213,9 +241,18 @@ class Runtime:
                     self.settings.provision_models(())
                     self._catalog_unavailable = True
             else:
-                ids = (tuple(route.model for route in self.settings.model_routes if route.alias in models)
-                       if self.settings.model_routes else tuple(models))
-                self.settings.provision_models(ids)
+                if self.settings.model_routes:
+                    ids = tuple(
+                        route.model for route in self.settings.model_routes
+                        if route.alias in models and not route.included_only
+                    )
+                    included_ids = tuple(
+                        route.model for route in self.settings.model_routes
+                        if route.alias in models and route.included_only
+                    )
+                else:
+                    ids, included_ids = tuple(models), ()
+                self.settings.provision_models(ids, included_ids=included_ids)
             self.models = inference_models(self.settings) if models is None else models
             self._models_owned = models is None
             product_capabilities: list[AbstractCapability[RunScope]] = []
@@ -243,7 +280,11 @@ class Runtime:
                 self.settings, self.database, self.stores, self.objects, models=self.models, workspace=workspace,
                 skills_directory=skills_directory, product_capabilities=product_capabilities,
             )
-        except BaseException:
+        except BaseException as error:
+            if isinstance(error, Exception):
+                with suppress(Exception):  # Trace extraction must not prevent cleanup.
+                    log_event("exception", "Runtime startup failed", level="error", handled=False,
+                              **exception_evidence(error))
             await self.close()
             raise
 

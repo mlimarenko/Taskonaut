@@ -101,38 +101,47 @@ test("an SSH enrollment rejects a missing key, a non-PEM file and a bad port", (
   assert.throws(() => sshConnectionBody({ ...base, privateKey: `${key}${"x".repeat(33_000)}` }), InterfaceError)
 })
 
-test("a Kubernetes enrollment names one namespace and only the selected kinds", () => {
+test("a Kubernetes enrollment names all selected namespaces and only the selected kinds", () => {
   const body = kubernetesConnectionBody({
     apiServer: "https://cluster.example.com:6443", token: " TOKEN ", caPem: "",
-    namespace: "payments", kinds: ["pod", "service"],
+    namespaces: "payments, staging\nproduction", kinds: ["pod", "service"],
   })
   assert.equal(body.api_server, "https://cluster.example.com:6443")
   assert.equal(body.token, "TOKEN")
-  assert.deepEqual(body.namespaces, ["payments"])
+  assert.deepEqual(body.namespaces, ["payments", "staging", "production"])
   assert.deepEqual(body.kinds, ["pod", "service"])
   assert.equal("namespace" in body, false)
 })
 
 test("a Kubernetes enrollment never widens to every kind or every namespace", () => {
   const body = kubernetesConnectionBody({
-    apiServer: "https://cluster.example.com", token: "token", caPem: "", namespace: "payments", kinds: ["pod"],
+    apiServer: "https://cluster.example.com", token: "token", caPem: "", namespaces: "payments", kinds: ["pod"],
   })
   assert.notDeepEqual(body.kinds, [...kubernetesKinds])
   assert.throws(() => kubernetesConnectionBody({
-    apiServer: "https://cluster.example.com", token: "token", caPem: "", namespace: "payments", kinds: [],
+    apiServer: "https://cluster.example.com", token: "token", caPem: "", namespaces: "payments", kinds: [],
   }), InterfaceError)
   assert.throws(() => kubernetesConnectionBody({
-    apiServer: "https://cluster.example.com", token: "token", caPem: "", namespace: " ", kinds: ["pod"],
+    apiServer: "https://cluster.example.com", token: "token", caPem: "", namespaces: " ", kinds: ["pod"],
   }), InterfaceError)
 })
 
 test("a Kubernetes enrollment requires one HTTPS API server without a path", () => {
-  const base: KubernetesEnrollment = { apiServer: "https://cluster.example.com", token: "token", caPem: "", namespace: "payments", kinds: ["pod"] }
+  const base: KubernetesEnrollment = { apiServer: "https://cluster.example.com", token: "token", caPem: "", namespaces: "payments", kinds: ["pod"] }
   assert.throws(() => kubernetesConnectionBody({ ...base, apiServer: "http://cluster.example.com" }), InterfaceError)
   assert.throws(() => kubernetesConnectionBody({ ...base, apiServer: "https://cluster.example.com/api" }), InterfaceError)
   assert.throws(() => kubernetesConnectionBody({ ...base, apiServer: "https://user:pass@cluster.example.com" }), InterfaceError)
   assert.throws(() => kubernetesConnectionBody({ ...base, token: " " }), InterfaceError)
   assert.throws(() => kubernetesConnectionBody({ ...base, caPem: "not a certificate" }), InterfaceError)
+})
+
+test("Kubernetes namespaces validate every entry and the 64 distinct-name limit", () => {
+  const base: KubernetesEnrollment = { apiServer: "https://cluster.example.com", token: "token", caPem: "", namespaces: "", kinds: ["pod"] }
+  const names = Array.from({ length: 64 }, (_, index) => `ns-${index}`)
+  assert.deepEqual(kubernetesConnectionBody({ ...base, namespaces: names.join("\n") }).namespaces, names)
+  for (const namespaces of [names.concat("extra").join(","), "valid,Invalid", "valid,-invalid", "a".repeat(64), "qa,qa", "qa\nqa"]) {
+    assert.throws(() => kubernetesConnectionBody({ ...base, namespaces }), InterfaceError)
+  }
 })
 
 test("an API enrollment carries one absolute path prefix under one HTTPS origin", () => {

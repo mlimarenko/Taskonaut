@@ -16,6 +16,18 @@ INFERENCE_GRAPH_MODEL_STEPS_MESSAGE = (
     "This task reached the process model-step limit. The next model request was not sent. "
     "Check Activity to see what already ran before another request."
 )
+INFERENCE_GRAPH_REQUESTS_MESSAGE = (
+    "This process reached its physical model-request limit. The next model request was not sent. "
+    "Check Activity to see what already ran."
+)
+INFERENCE_NODE_REQUESTS_MESSAGE = (
+    "This process step reached its physical model-request limit. The next model request was not sent. "
+    "Check Activity to see what already ran."
+)
+INFERENCE_AUTHORITY_REQUESTS_MESSAGE = (
+    "This task reached its retained authority's physical model-request limit. The next model request was not sent. "
+    "Check Activity to see what already ran."
+)
 INFERENCE_ADMISSION_DENIED_MESSAGE = (
     "The installation refused the next model request before dispatch, so it was not sent. "
     "Check the inference budget and the model route, then try again."
@@ -28,6 +40,10 @@ INFERENCE_BUDGET_EXHAUSTED_MESSAGE = (
     "The installation's standing inference budget is exhausted. The next model request was not sent. "
     "Increase the budget before retrying."
 )
+INFERENCE_BUDGET_HOLDS_MESSAGE = (
+    "Other active requests are holding the inference budget. The next model request was not sent "
+    "after waiting for capacity. Check Activity before continuing."
+)
 INFERENCE_PRIOR_DISPATCH_MESSAGE = (
     "An earlier model request for this step was already dispatched. No repeat request was sent, "
     "and the earlier result or charge may remain unknown. Check the current Activity and its receipt "
@@ -36,11 +52,19 @@ INFERENCE_PRIOR_DISPATCH_MESSAGE = (
 INFERENCE_ADMISSION_DENIED_TYPE = "TaskonautInferenceAdmissionDenied"
 INFERENCE_NON_TEXT_INPUT_TYPE = "TaskonautInferenceNonTextInput"
 INFERENCE_BUDGET_EXHAUSTED_TYPE = "TaskonautInferenceBudgetExhausted"
+INFERENCE_BUDGET_HOLDS_TYPE = "TaskonautInferenceBudgetHolds"
 INFERENCE_PRIOR_DISPATCH_TYPE = "TaskonautInferencePriorDispatch"
 GRAPH_MODEL_STEPS_EXHAUSTED_TYPE = "TaskonautGraphModelStepsExhausted"
+GRAPH_REQUESTS_EXHAUSTED_TYPE = "TaskonautGraphInferenceRequestsExhausted"
+NODE_REQUESTS_EXHAUSTED_TYPE = "TaskonautNodeInferenceRequestsExhausted"
+AUTHORITY_REQUESTS_EXHAUSTED_TYPE = "TaskonautAuthorityInferenceRequestsExhausted"
 ADMISSION_ERROR_TYPES = {
     "standing_budget": INFERENCE_BUDGET_EXHAUSTED_TYPE,
+    "budget_holds": INFERENCE_BUDGET_HOLDS_TYPE,
     "graph_model_steps": GRAPH_MODEL_STEPS_EXHAUSTED_TYPE,
+    "graph_inference_requests": GRAPH_REQUESTS_EXHAUSTED_TYPE,
+    "node_inference_requests": NODE_REQUESTS_EXHAUSTED_TYPE,
+    "authority_inference_requests": AUTHORITY_REQUESTS_EXHAUSTED_TYPE,
     "prior_dispatch": INFERENCE_PRIOR_DISPATCH_TYPE,
     "non_text_input": INFERENCE_NON_TEXT_INPUT_TYPE,
 }
@@ -152,8 +176,16 @@ def public_inference_message(error: BaseException) -> str | None:
                 return INFERENCE_RATE_LIMIT_MESSAGE
             if current.type == GRAPH_MODEL_STEPS_EXHAUSTED_TYPE:
                 return INFERENCE_GRAPH_MODEL_STEPS_MESSAGE
+            if current.type == GRAPH_REQUESTS_EXHAUSTED_TYPE:
+                return INFERENCE_GRAPH_REQUESTS_MESSAGE
+            if current.type == NODE_REQUESTS_EXHAUSTED_TYPE:
+                return INFERENCE_NODE_REQUESTS_MESSAGE
+            if current.type == AUTHORITY_REQUESTS_EXHAUSTED_TYPE:
+                return INFERENCE_AUTHORITY_REQUESTS_MESSAGE
             if current.type == INFERENCE_BUDGET_EXHAUSTED_TYPE:
                 return INFERENCE_BUDGET_EXHAUSTED_MESSAGE
+            if current.type == INFERENCE_BUDGET_HOLDS_TYPE:
+                return INFERENCE_BUDGET_HOLDS_MESSAGE
             if current.type == INFERENCE_PRIOR_DISPATCH_TYPE:
                 return INFERENCE_PRIOR_DISPATCH_MESSAGE
             if current.type == INFERENCE_ADMISSION_DENIED_TYPE:

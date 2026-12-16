@@ -233,6 +233,38 @@ export type AccountWriteConnection = {
 };
 
 /**
+ * AdvisoryCIPolicy
+ *
+ * Owner opt-in to accept an exact merge request whose checks are all advisory.
+ *
+ * The pipeline must be a terminal successful ``merge_request_event`` with at
+ * least one observed job or bridge. The pipeline state itself remains a
+ * required observed check; real advisory statuses stay advisory and retained.
+ */
+export type AdvisoryCiPolicyInput = {
+    /**
+     * Kind
+     */
+    kind?: 'all_advisory';
+};
+
+/**
+ * AdvisoryCIPolicy
+ *
+ * Owner opt-in to accept an exact merge request whose checks are all advisory.
+ *
+ * The pipeline must be a terminal successful ``merge_request_event`` with at
+ * least one observed job or bridge. The pipeline state itself remains a
+ * required observed check; real advisory statuses stay advisory and retained.
+ */
+export type AdvisoryCiPolicyOutput = {
+    /**
+     * Kind
+     */
+    kind: 'all_advisory';
+};
+
+/**
  * AgentEdge
  */
 export type AgentEdge = {
@@ -419,10 +451,15 @@ export type AgentNodeInput = {
      */
     connector_tools_default?: boolean;
     context?: ContextRequirements | null;
+    fallback_effort?: ReasoningEffort | null;
     /**
      * Fallback Model
      */
     fallback_model?: string | null;
+    /**
+     * Handoff Sources
+     */
+    handoff_sources?: Array<string>;
     /**
      * Id
      */
@@ -437,7 +474,9 @@ export type AgentNodeInput = {
             kind: 'reference';
         } & ReferenceBindingInput) | ({
             kind: 'input';
-        } & InputBindingInput);
+        } & InputBindingInput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingInput);
     };
     /**
      * Instructions
@@ -480,10 +519,15 @@ export type AgentNodeOutput = {
      */
     connector_tools_default: boolean;
     context: ContextRequirements | null;
+    fallback_effort?: ReasoningEffort | null;
     /**
      * Fallback Model
      */
     fallback_model?: string | null;
+    /**
+     * Handoff Sources
+     */
+    handoff_sources?: Array<string>;
     /**
      * Id
      */
@@ -498,7 +542,9 @@ export type AgentNodeOutput = {
             kind: 'reference';
         } & ReferenceBindingOutput) | ({
             kind: 'input';
-        } & InputBindingOutput);
+        } & InputBindingOutput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingOutput);
     };
     /**
      * Instructions
@@ -2042,10 +2088,6 @@ export type AuthenticationPolicyApplied = {
      * Local Admin Ready
      */
     local_admin_ready: boolean;
-    /**
-     * Local Credential Kind
-     */
-    local_credential_kind: 'accounts' | 'workspace';
     /**
      * Login Policy
      */
@@ -3945,7 +3987,9 @@ export type ConditionNodeInput = {
             kind: 'reference';
         } & ReferenceBindingInput) | ({
             kind: 'input';
-        } & InputBindingInput);
+        } & InputBindingInput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingInput);
     };
     /**
      * Kind
@@ -4004,7 +4048,9 @@ export type ConditionNodeOutput = {
             kind: 'reference';
         } & ReferenceBindingOutput) | ({
             kind: 'input';
-        } & InputBindingOutput);
+        } & InputBindingOutput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingOutput);
     };
     /**
      * Kind
@@ -4167,9 +4213,9 @@ export type ConnectionSettings = {
      */
     library_refs: Array<string> | null;
     /**
-     * Namespace
+     * Namespaces
      */
-    namespace: string | null;
+    namespaces: Array<string> | null;
     /**
      * Path Prefix
      */
@@ -4247,9 +4293,9 @@ export type ConnectionSettingsChange = {
      */
     library_refs?: Array<string> | null;
     /**
-     * Namespace
+     * Namespaces
      */
-    namespace?: string | null;
+    namespaces?: Array<string> | null;
     /**
      * Path Prefix
      */
@@ -4313,7 +4359,7 @@ export type ConnectionType = {
     /**
      * Provider
      */
-    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
+    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'toolbox' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
     /**
      * Token
      */
@@ -4677,6 +4723,10 @@ export type ContinuationRequest = {
      */
     expected_source_fingerprint?: string | null;
     /**
+     * Expected Visibility
+     */
+    expected_visibility?: 'private' | 'shared' | null;
+    /**
      * Goal Generation
      */
     goal_generation?: number | null;
@@ -4727,7 +4777,7 @@ export type CreateConnectionInstance = {
     /**
      * Provider
      */
-    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
+    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'toolbox' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
 };
 
 /**
@@ -5137,7 +5187,9 @@ export type DecisionNodeInput = {
             kind: 'reference';
         } & ReferenceBindingInput) | ({
             kind: 'input';
-        } & InputBindingInput);
+        } & InputBindingInput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingInput);
     };
     /**
      * Instructions
@@ -5187,7 +5239,9 @@ export type DecisionNodeOutput = {
             kind: 'reference';
         } & ReferenceBindingOutput) | ({
             kind: 'input';
-        } & InputBindingOutput);
+        } & InputBindingOutput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingOutput);
     };
     /**
      * Instructions
@@ -5211,6 +5265,100 @@ export type DecisionNodeOutput = {
      */
     outputs: Array<string>;
     selection: ModelSelectionOutput;
+};
+
+/**
+ * DefaultBranchPushPolicy
+ *
+ * Opt-in delivery acceptance where CI runs only on protected default-branch pushes.
+ *
+ * The owner seals the protected default target branch, base SHA and CI config
+ * digest before review. The source SHA comes from the submitted candidate.
+ * Acceptance requires the post-merge push pipeline and its complete jobs and
+ * bridges inventory. The optional disjoint exact job-name sets are sealed
+ * before review and every selected name must appear as a job. Only a selected
+ * allow-failure diagnostic's failed result is advisory. Only a selected
+ * allow-failure publication in manual state with both timestamps present and
+ * null can be deferred at source. Successful jobs remain required and green;
+ * all other states, started publications, and bridges remain strict. Actual
+ * advisory results are retained. Omitted sets preserve existing identities.
+ */
+export type DefaultBranchPushPolicyInput = {
+    /**
+     * Base Sha
+     */
+    base_sha: string;
+    /**
+     * Ci Config Digest
+     */
+    ci_config_digest: string;
+    /**
+     * Ci Config Path
+     */
+    ci_config_path: string;
+    /**
+     * Deferred Publication Jobs
+     */
+    deferred_publication_jobs?: Array<string>;
+    /**
+     * Diagnostic Jobs
+     */
+    diagnostic_jobs?: Array<string>;
+    /**
+     * Kind
+     */
+    kind?: 'default_branch_push';
+    /**
+     * Target Branch
+     */
+    target_branch: string;
+};
+
+/**
+ * DefaultBranchPushPolicy
+ *
+ * Opt-in delivery acceptance where CI runs only on protected default-branch pushes.
+ *
+ * The owner seals the protected default target branch, base SHA and CI config
+ * digest before review. The source SHA comes from the submitted candidate.
+ * Acceptance requires the post-merge push pipeline and its complete jobs and
+ * bridges inventory. The optional disjoint exact job-name sets are sealed
+ * before review and every selected name must appear as a job. Only a selected
+ * allow-failure diagnostic's failed result is advisory. Only a selected
+ * allow-failure publication in manual state with both timestamps present and
+ * null can be deferred at source. Successful jobs remain required and green;
+ * all other states, started publications, and bridges remain strict. Actual
+ * advisory results are retained. Omitted sets preserve existing identities.
+ */
+export type DefaultBranchPushPolicyOutput = {
+    /**
+     * Base Sha
+     */
+    base_sha: string;
+    /**
+     * Ci Config Digest
+     */
+    ci_config_digest: string;
+    /**
+     * Ci Config Path
+     */
+    ci_config_path: string;
+    /**
+     * Deferred Publication Jobs
+     */
+    deferred_publication_jobs?: Array<string>;
+    /**
+     * Diagnostic Jobs
+     */
+    diagnostic_jobs?: Array<string>;
+    /**
+     * Kind
+     */
+    kind: 'default_branch_push';
+    /**
+     * Target Branch
+     */
+    target_branch: string;
 };
 
 /**
@@ -5352,9 +5500,13 @@ export type Deliverable = {
  * Owner terms for one reviewed merge request delivery.
  *
  * A new source branch is observed at submission. For an existing merge
- * request, the owner can bind the candidate before submission.
+ * request, the owner can bind the candidate before submission. The optional
+ * tracker Review stage leaves live target verification outstanding after
+ * independent source acceptance and a confirmed host merge.
  */
 export type DeliveryAcceptancePolicyInput = {
+    advisory_ci?: AdvisoryCiPolicyInput | null;
+    default_branch_push?: DefaultBranchPushPolicyInput | null;
     /**
      * Expected Target Protected
      */
@@ -5391,6 +5543,10 @@ export type DeliveryAcceptancePolicyInput = {
      * Target Branch
      */
     target_branch: string;
+    /**
+     * Tracker Completion Stage
+     */
+    tracker_completion_stage?: 'review' | null;
 };
 
 /**
@@ -5399,9 +5555,13 @@ export type DeliveryAcceptancePolicyInput = {
  * Owner terms for one reviewed merge request delivery.
  *
  * A new source branch is observed at submission. For an existing merge
- * request, the owner can bind the candidate before submission.
+ * request, the owner can bind the candidate before submission. The optional
+ * tracker Review stage leaves live target verification outstanding after
+ * independent source acceptance and a confirmed host merge.
  */
 export type DeliveryAcceptancePolicyOutput = {
+    advisory_ci?: AdvisoryCiPolicyOutput | null;
+    default_branch_push?: DefaultBranchPushPolicyOutput | null;
     /**
      * Expected Target Protected
      */
@@ -5438,6 +5598,10 @@ export type DeliveryAcceptancePolicyOutput = {
      * Target Branch
      */
     target_branch: string;
+    /**
+     * Tracker Completion Stage
+     */
+    tracker_completion_stage?: 'review' | null;
 };
 
 /**
@@ -5457,7 +5621,7 @@ export type DeliveryCandidatePin = {
     /**
      * Pipeline Id
      */
-    pipeline_id: number;
+    pipeline_id: number | null;
     /**
      * Sha
      */
@@ -5698,7 +5862,7 @@ export type DeliverySubject = {
     /**
      * Pipeline Id
      */
-    pipeline_id: number;
+    pipeline_id: number | null;
     /**
      * Pipeline Source
      */
@@ -5873,7 +6037,9 @@ export type DeterministicNodeInput = {
             kind: 'reference';
         } & ReferenceBindingInput) | ({
             kind: 'input';
-        } & InputBindingInput);
+        } & InputBindingInput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingInput);
     };
     /**
      * Kind
@@ -5928,7 +6094,9 @@ export type DeterministicNodeOutput = {
             kind: 'reference';
         } & ReferenceBindingOutput) | ({
             kind: 'input';
-        } & InputBindingOutput);
+        } & InputBindingOutput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingOutput);
     };
     /**
      * Kind
@@ -6378,7 +6546,9 @@ export type EvidenceGateNodeInput = {
             kind: 'reference';
         } & ReferenceBindingInput) | ({
             kind: 'input';
-        } & InputBindingInput);
+        } & InputBindingInput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingInput);
     };
     /**
      * Kind
@@ -6460,7 +6630,9 @@ export type EvidenceGateNodeOutput = {
             kind: 'reference';
         } & ReferenceBindingOutput) | ({
             kind: 'input';
-        } & InputBindingOutput);
+        } & InputBindingOutput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingOutput);
     };
     /**
      * Kind
@@ -6542,6 +6714,38 @@ export type EvidenceVerdict = {
      * Step
      */
     step?: string | null;
+};
+
+/**
+ * ExclusiveReferenceBinding
+ *
+ * Exactly one source must execute, regardless of the value it produces.
+ */
+export type ExclusiveReferenceBindingInput = {
+    /**
+     * Kind
+     */
+    kind: 'exclusive_reference';
+    /**
+     * Sources
+     */
+    sources: Array<ReferenceBindingInput>;
+};
+
+/**
+ * ExclusiveReferenceBinding
+ *
+ * Exactly one source must execute, regardless of the value it produces.
+ */
+export type ExclusiveReferenceBindingOutput = {
+    /**
+     * Kind
+     */
+    kind: 'exclusive_reference';
+    /**
+     * Sources
+     */
+    sources: Array<ReferenceBindingOutput>;
 };
 
 /**
@@ -6772,9 +6976,35 @@ export type FailureUsageView = {
      */
     output_tokens?: number | number;
     /**
+     * Partial Tokens
+     */
+    partial_tokens?: boolean;
+    /**
      * Requests
      */
     requests?: number | number;
+};
+
+/**
+ * Field
+ */
+export type Field = {
+    /**
+     * Choices
+     */
+    choices?: Array<string>;
+    /**
+     * Default
+     */
+    default?: string;
+    /**
+     * Key
+     */
+    key: string;
+    /**
+     * Required
+     */
+    required?: boolean;
 };
 
 /**
@@ -8316,6 +8546,14 @@ export type GraphParameterInput = {
      */
     default?: string | number | boolean | null;
     /**
+     * Folder Defaults
+     *
+     * Exact personal folder names and their defaults for a new private web chat.
+     */
+    folder_defaults?: {
+        [key: string]: string | number | boolean;
+    };
+    /**
      * Key
      */
     key: string;
@@ -8352,6 +8590,14 @@ export type GraphParameterOutput = {
      * Default
      */
     default: string | number | boolean | null;
+    /**
+     * Folder Defaults
+     *
+     * Exact personal folder names and their defaults for a new private web chat.
+     */
+    folder_defaults?: {
+        [key: string]: string | number | boolean;
+    };
     /**
      * Key
      */
@@ -8876,6 +9122,10 @@ export type GraphSessionConfiguration = {
         [key: string]: unknown | string | number | boolean;
     };
     pinned_graph: GraphPinnedRevision | null;
+    /**
+     * Process Withdrawn
+     */
+    process_withdrawn: boolean;
     selection: ModelSelectionOutput | null;
     youtrack_issue: YouTrackIssueScope | null;
 };
@@ -10560,7 +10810,7 @@ export type Login = {
     /**
      * Username
      */
-    username?: string;
+    username: string;
 };
 
 /**
@@ -10593,6 +10843,50 @@ export type LogoutResult = {
      * Signed Out
      */
     signed_out: boolean;
+};
+
+/**
+ * ManagedInput
+ */
+export type ManagedInput = {
+    /**
+     * Credential
+     */
+    credential?: null;
+    /**
+     * Engine
+     */
+    engine: string;
+    /**
+     * Kind
+     */
+    kind?: 'managed';
+    /**
+     * Options
+     */
+    options: {
+        [key: string]: string;
+    };
+};
+
+/**
+ * ManagedSettings
+ */
+export type ManagedSettings = {
+    /**
+     * Engine
+     */
+    engine: string;
+    /**
+     * Kind
+     */
+    kind?: 'managed';
+    /**
+     * Options
+     */
+    options: {
+        [key: string]: string;
+    };
 };
 
 /**
@@ -10909,6 +11203,10 @@ export type NewMessage = {
     connections?: Array<string>;
     engineering_contract?: EngineeringGoalTermsInput | null;
     /**
+     * Expected Visibility
+     */
+    expected_visibility?: 'private' | 'shared' | null;
+    /**
      * Goal Generation
      */
     goal_generation?: number | null;
@@ -10964,6 +11262,10 @@ export type NewNotificationDestination = {
  */
 export type NewSession = {
     /**
+     * Folder Id
+     */
+    folder_id?: string | null;
+    /**
      * Model
      */
     model?: string | null;
@@ -10994,6 +11296,10 @@ export type NewSwarm = {
      */
     connections?: Array<string>;
     engineering_contract?: EngineeringGoalTermsInput | null;
+    /**
+     * Expected Visibility
+     */
+    expected_visibility?: 'private' | 'shared' | null;
     /**
      * Goal Generation
      */
@@ -11367,7 +11673,7 @@ export type OrganizationConnection = {
     /**
      * Provider
      */
-    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
+    provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'toolbox' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
     /**
      * Read Only
      */
@@ -11533,6 +11839,20 @@ export type Page = {
      * Repository Id
      */
     repository_id?: number | null;
+};
+
+/**
+ * PasswordChange
+ */
+export type PasswordChange = {
+    /**
+     * Current Password
+     */
+    current_password: string;
+    /**
+     * New Password
+     */
+    new_password: string;
 };
 
 /**
@@ -12146,6 +12466,70 @@ export type PolicyChange = {
      * Read Only
      */
     read_only: boolean;
+};
+
+/**
+ * PostgresInput
+ */
+export type PostgresInput = {
+    /**
+     * Database
+     */
+    database: string;
+    /**
+     * Host
+     */
+    host: string;
+    /**
+     * Kind
+     */
+    kind?: 'postgres';
+    /**
+     * Password
+     */
+    password?: null;
+    /**
+     * Port
+     */
+    port?: number;
+    /**
+     * Sslmode
+     */
+    sslmode?: 'require' | 'verify-full' | 'disable';
+    /**
+     * Username
+     */
+    username: string;
+};
+
+/**
+ * PostgresSettings
+ */
+export type PostgresSettings = {
+    /**
+     * Database
+     */
+    database: string;
+    /**
+     * Host
+     */
+    host: string;
+    /**
+     * Kind
+     */
+    kind?: 'postgres';
+    /**
+     * Port
+     */
+    port?: number;
+    /**
+     * Sslmode
+     */
+    sslmode?: 'require' | 'verify-full' | 'disable';
+    /**
+     * Username
+     */
+    username: string;
 };
 
 /**
@@ -14253,6 +14637,10 @@ export type ProductUserDirectory = {
      */
     domains: Array<string>;
     /**
+     * Local Users
+     */
+    local_users: Array<SettingsAccount>;
+    /**
      * Note
      */
     note: string;
@@ -15082,6 +15470,98 @@ export type PullRequests = {
 };
 
 /**
+ * PushReobservationReceipt
+ */
+export type PushReobservationReceipt = {
+    /**
+     * Pipeline Id
+     */
+    pipeline_id: number;
+    /**
+     * Receipt Id
+     */
+    receipt_id: string;
+    /**
+     * Submission Id
+     */
+    submission_id: string;
+};
+
+/**
+ * PushReobservationRequest
+ */
+export type PushReobservationRequest = {
+    /**
+     * Consent
+     */
+    consent: true;
+    /**
+     * Deferred Publication Jobs
+     */
+    deferred_publication_jobs: Array<string>;
+    /**
+     * Diagnostic Jobs
+     */
+    diagnostic_jobs: Array<string>;
+    /**
+     * Pipeline Id
+     */
+    pipeline_id: number;
+    /**
+     * Submission Id
+     */
+    submission_id: string;
+};
+
+/**
+ * Query
+ */
+export type Query = {
+    /**
+     * Columns
+     */
+    columns: Array<string>;
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Parameters
+     */
+    parameters?: Array<QueryParameter>;
+    /**
+     * Schema Name
+     */
+    schema_name: string;
+    /**
+     * Table
+     */
+    table: string;
+};
+
+/**
+ * QueryParameter
+ */
+export type QueryParameter = {
+    /**
+     * Column
+     */
+    column: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Type
+     */
+    type: 'string' | 'integer' | 'boolean' | 'float';
+};
+
+/**
  * Question
  *
  * One multiple-choice question.
@@ -15367,6 +15847,24 @@ export type ReferenceBindingOutput = {
 };
 
 /**
+ * Relation
+ */
+export type Relation = {
+    /**
+     * Columns
+     */
+    columns: Array<string>;
+    /**
+     * Schema Name
+     */
+    schema_name: string;
+    /**
+     * Table
+     */
+    table: string;
+};
+
+/**
  * ReleaseUpdate
  */
 export type ReleaseUpdate = {
@@ -15386,6 +15884,94 @@ export type ReleaseUpdate = {
      * Status
      */
     status: 'up_to_date' | 'update_available' | 'unknown';
+};
+
+/**
+ * RemoteInput
+ */
+export type RemoteInput = {
+    /**
+     * Base Url
+     */
+    base_url: string;
+    /**
+     * Kind
+     */
+    kind?: 'remote';
+    /**
+     * Token
+     */
+    token?: null;
+    /**
+     * Toolset
+     */
+    toolset: string;
+};
+
+/**
+ * RemoteSettings
+ */
+export type RemoteSettings = {
+    /**
+     * Base Url
+     */
+    base_url: string;
+    /**
+     * Kind
+     */
+    kind?: 'remote';
+    /**
+     * Toolset
+     */
+    toolset: string;
+};
+
+/**
+ * RemoteTool
+ */
+export type RemoteToolInput = {
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Input Schema
+     */
+    input_schema: {
+        [key: string]: unknown;
+    };
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Read Only
+     */
+    read_only?: boolean;
+};
+
+/**
+ * RemoteTool
+ */
+export type RemoteToolOutput = {
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Input Schema
+     */
+    input_schema: {
+        [key: string]: unknown;
+    };
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Read Only
+     */
+    read_only: boolean;
 };
 
 /**
@@ -16096,6 +16682,10 @@ export type Search = {
      */
     page_size?: number;
     /**
+     * Project
+     */
+    project?: string | null;
+    /**
      * Project Index
      */
     project_index?: number;
@@ -16315,6 +16905,10 @@ export type SessionDetailSession = {
      */
     archived: boolean;
     /**
+     * Can Change Visibility
+     */
+    can_change_visibility: boolean;
+    /**
      * Can Manage
      */
     can_manage: boolean;
@@ -16358,6 +16952,10 @@ export type SessionDetailSession = {
      * Parent Turn Id
      */
     parent_turn_id: string | null;
+    /**
+     * Pending Visibility
+     */
+    pending_visibility: 'private' | 'shared' | null;
     /**
      * Pinned
      */
@@ -16942,6 +17540,10 @@ export type SessionSummary = {
      */
     deleted: boolean;
     /**
+     * Folder
+     */
+    folder: string;
+    /**
      * Id
      */
     id: string;
@@ -17068,6 +17670,24 @@ export type SessionUpdateResult = {
 };
 
 /**
+ * SessionVisibilityChange
+ */
+export type SessionVisibilityChange = {
+    /**
+     * Expected Pending Visibility
+     */
+    expected_pending_visibility: 'private' | 'shared' | null;
+    /**
+     * Expected Visibility
+     */
+    expected_visibility: 'private' | 'shared';
+    /**
+     * Visibility
+     */
+    visibility: 'private' | 'shared';
+};
+
+/**
  * SessionWorkspace
  */
 export type SessionWorkspace = {
@@ -17150,10 +17770,6 @@ export type SettingsAuthentication = {
      * Local Admin Ready
      */
     local_admin_ready: boolean;
-    /**
-     * Local Credential Kind
-     */
-    local_credential_kind: 'accounts' | 'workspace';
     /**
      * Login Policy
      */
@@ -18127,7 +18743,9 @@ export type SubworkflowNodeInput = {
             kind: 'reference';
         } & ReferenceBindingInput) | ({
             kind: 'input';
-        } & InputBindingInput);
+        } & InputBindingInput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingInput);
     };
     /**
      * Kind
@@ -18201,7 +18819,9 @@ export type SubworkflowNodeOutput = {
             kind: 'reference';
         } & ReferenceBindingOutput) | ({
             kind: 'input';
-        } & InputBindingOutput);
+        } & InputBindingOutput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingOutput);
     };
     /**
      * Kind
@@ -18464,6 +19084,10 @@ export type SwarmSession = {
      * Deleted
      */
     deleted: boolean;
+    /**
+     * Folder
+     */
+    folder: string;
     /**
      * Id
      */
@@ -18820,6 +19444,154 @@ export type ToolResultActivity = {
 };
 
 /**
+ * ToolboxCatalog
+ */
+export type ToolboxCatalog = {
+    /**
+     * Relations
+     */
+    relations: Array<Relation>;
+    /**
+     * Tools
+     */
+    tools: Array<RemoteToolOutput>;
+};
+
+/**
+ * ToolboxDiscover
+ */
+export type ToolboxDiscover = {
+    /**
+     * Source
+     */
+    source: ({
+        kind: 'remote';
+    } & RemoteInput) | ({
+        kind: 'postgres';
+    } & PostgresInput) | ({
+        kind: 'managed';
+    } & ManagedInput);
+};
+
+/**
+ * ToolboxPreview
+ */
+export type ToolboxPreview = {
+    /**
+     * Rows
+     */
+    rows: Array<{
+        [key: string]: unknown;
+    }>;
+};
+
+/**
+ * ToolboxProfile
+ */
+export type ToolboxProfile = {
+    /**
+     * Engine
+     */
+    engine: string;
+    /**
+     * Fields
+     */
+    fields: Array<Field>;
+    /**
+     * Google
+     */
+    google: boolean;
+    /**
+     * Group
+     */
+    group: 'sql' | 'analytics' | 'distributed' | 'documents' | 'graph' | 'cache' | 'search' | 'cloud';
+    /**
+     * Label
+     */
+    label: string;
+    /**
+     * Sql
+     */
+    sql: boolean;
+};
+
+/**
+ * ToolboxPublish
+ */
+export type ToolboxPublish = {
+    /**
+     * Generation
+     */
+    generation: number;
+    /**
+     * Queries
+     */
+    queries?: Array<Query>;
+    /**
+     * Source
+     */
+    source: ({
+        kind: 'remote';
+    } & RemoteInput) | ({
+        kind: 'postgres';
+    } & PostgresInput) | ({
+        kind: 'managed';
+    } & ManagedInput);
+    /**
+     * Tools
+     */
+    tools?: Array<RemoteToolInput>;
+};
+
+/**
+ * ToolboxSettings
+ */
+export type ToolboxSettings = {
+    /**
+     * Queries
+     */
+    queries: Array<Query>;
+    /**
+     * Source
+     */
+    source: ({
+        kind: 'remote';
+    } & RemoteSettings) | ({
+        kind: 'postgres';
+    } & PostgresSettings) | ({
+        kind: 'managed';
+    } & ManagedSettings) | null;
+    /**
+     * Tools
+     */
+    tools: Array<RemoteToolOutput>;
+};
+
+/**
+ * ToolboxTest
+ */
+export type ToolboxTest = {
+    /**
+     * Arguments
+     */
+    arguments: {
+        [key: string]: unknown;
+    };
+    /**
+     * Query
+     */
+    query: Query | string;
+    /**
+     * Source
+     */
+    source: ({
+        kind: 'postgres';
+    } & PostgresInput) | ({
+        kind: 'managed';
+    } & ManagedInput);
+};
+
+/**
  * Tree
  */
 export type Tree = {
@@ -18934,6 +19706,10 @@ export type TurnExecution = {
  */
 export type TurnFailureDetails = {
     /**
+     * Confirmed Actions
+     */
+    confirmed_actions: number;
+    /**
      * Created At
      */
     created_at: string;
@@ -18947,13 +19723,17 @@ export type TurnFailureDetails = {
     finished_at: string | null;
     last_action: FailureActionView | null;
     /**
-     * Model
+     * Models
      */
-    model: string;
+    models: Array<string>;
     /**
      * Notes
      */
     notes: Array<string>;
+    /**
+     * Reasoning Only
+     */
+    reasoning_only: boolean;
     /**
      * Recent Failures
      */
@@ -18975,6 +19755,10 @@ export type TurnFailureDetails = {
      * Turn Id
      */
     turn_id: string;
+    /**
+     * Unverified Actions
+     */
+    unverified_actions: number;
     usage: FailureUsageView;
     /**
      * Workflow Id
@@ -19184,7 +19968,9 @@ export type WaitNodeInput = {
             kind: 'reference';
         } & ReferenceBindingInput) | ({
             kind: 'input';
-        } & InputBindingInput);
+        } & InputBindingInput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingInput);
     };
     /**
      * Kind
@@ -19257,7 +20043,9 @@ export type WaitNodeOutput = {
             kind: 'reference';
         } & ReferenceBindingOutput) | ({
             kind: 'input';
-        } & InputBindingOutput);
+        } & InputBindingOutput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingOutput);
     };
     /**
      * Kind
@@ -20050,7 +20838,9 @@ export type WorkspaceNodeInput = {
             kind: 'reference';
         } & ReferenceBindingInput) | ({
             kind: 'input';
-        } & InputBindingInput);
+        } & InputBindingInput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingInput);
     };
     /**
      * Kind
@@ -20115,7 +20905,9 @@ export type WorkspaceNodeOutput = {
             kind: 'reference';
         } & ReferenceBindingOutput) | ({
             kind: 'input';
-        } & InputBindingOutput);
+        } & InputBindingOutput) | ({
+            kind: 'exclusive_reference';
+        } & ExclusiveReferenceBindingOutput);
     };
     /**
      * Kind
@@ -20553,9 +21345,9 @@ export type ConnectionSettingsChangeWritable = {
      */
     library_refs?: Array<string> | null;
     /**
-     * Namespace
+     * Namespaces
      */
-    namespace?: string | null;
+    namespaces?: Array<string> | null;
     /**
      * Path Prefix
      */
@@ -20674,7 +21466,31 @@ export type LoginWritable = {
     /**
      * Username
      */
-    username?: string;
+    username: string;
+};
+
+/**
+ * ManagedInput
+ */
+export type ManagedInputWritable = {
+    /**
+     * Credential
+     */
+    credential?: string | null;
+    /**
+     * Engine
+     */
+    engine: string;
+    /**
+     * Kind
+     */
+    kind?: 'managed';
+    /**
+     * Options
+     */
+    options: {
+        [key: string]: string;
+    };
 };
 
 /**
@@ -20773,6 +21589,40 @@ export type PlanfixTokenConnectionWritable = {
 };
 
 /**
+ * PostgresInput
+ */
+export type PostgresInputWritable = {
+    /**
+     * Database
+     */
+    database: string;
+    /**
+     * Host
+     */
+    host: string;
+    /**
+     * Kind
+     */
+    kind?: 'postgres';
+    /**
+     * Password
+     */
+    password?: string | null;
+    /**
+     * Port
+     */
+    port?: number;
+    /**
+     * Sslmode
+     */
+    sslmode?: 'require' | 'verify-full' | 'disable';
+    /**
+     * Username
+     */
+    username: string;
+};
+
+/**
  * ProductSaveSecret
  */
 export type ProductSaveSecretWritable = {
@@ -20854,6 +21704,28 @@ export type ProductUpdateSecretWritable = {
      * Value
      */
     value?: string | null;
+};
+
+/**
+ * RemoteInput
+ */
+export type RemoteInputWritable = {
+    /**
+     * Base Url
+     */
+    base_url: string;
+    /**
+     * Kind
+     */
+    kind?: 'remote';
+    /**
+     * Token
+     */
+    token?: string | null;
+    /**
+     * Toolset
+     */
+    toolset: string;
 };
 
 /**
@@ -20988,6 +21860,74 @@ export type SessionDetailWritable = {
      * Turns
      */
     turns: Array<SessionTurn>;
+};
+
+/**
+ * ToolboxDiscover
+ */
+export type ToolboxDiscoverWritable = {
+    /**
+     * Source
+     */
+    source: ({
+        kind: 'remote';
+    } & RemoteInputWritable) | ({
+        kind: 'postgres';
+    } & PostgresInputWritable) | ({
+        kind: 'managed';
+    } & ManagedInputWritable);
+};
+
+/**
+ * ToolboxPublish
+ */
+export type ToolboxPublishWritable = {
+    /**
+     * Generation
+     */
+    generation: number;
+    /**
+     * Queries
+     */
+    queries?: Array<Query>;
+    /**
+     * Source
+     */
+    source: ({
+        kind: 'remote';
+    } & RemoteInputWritable) | ({
+        kind: 'postgres';
+    } & PostgresInputWritable) | ({
+        kind: 'managed';
+    } & ManagedInputWritable);
+    /**
+     * Tools
+     */
+    tools?: Array<RemoteToolInput>;
+};
+
+/**
+ * ToolboxTest
+ */
+export type ToolboxTestWritable = {
+    /**
+     * Arguments
+     */
+    arguments: {
+        [key: string]: unknown;
+    };
+    /**
+     * Query
+     */
+    query: Query | string;
+    /**
+     * Source
+     */
+    source: ({
+        kind: 'postgres';
+    } & PostgresInputWritable) | ({
+        kind: 'managed';
+    } & ManagedInputWritable);
 };
 
 /**
@@ -23114,6 +24054,126 @@ export type UpdateOrganizationConnectionSettingsResponses = {
 
 export type UpdateOrganizationConnectionSettingsResponse = UpdateOrganizationConnectionSettingsResponses[keyof UpdateOrganizationConnectionSettingsResponses];
 
+export type GetToolboxSettingsData = {
+    body?: never;
+    path: {
+        /**
+         * Instance Id
+         */
+        instance_id: string;
+    };
+    query?: never;
+    url: '/api/product/connections/{instance_id}/toolbox';
+};
+
+export type GetToolboxSettingsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetToolboxSettingsError = GetToolboxSettingsErrors[keyof GetToolboxSettingsErrors];
+
+export type GetToolboxSettingsResponses = {
+    /**
+     * Successful Response
+     */
+    200: ToolboxSettings;
+};
+
+export type GetToolboxSettingsResponse = GetToolboxSettingsResponses[keyof GetToolboxSettingsResponses];
+
+export type DiscoverToolboxData = {
+    body: ToolboxDiscoverWritable;
+    path: {
+        /**
+         * Instance Id
+         */
+        instance_id: string;
+    };
+    query?: never;
+    url: '/api/product/connections/{instance_id}/toolbox/discover';
+};
+
+export type DiscoverToolboxErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DiscoverToolboxError = DiscoverToolboxErrors[keyof DiscoverToolboxErrors];
+
+export type DiscoverToolboxResponses = {
+    /**
+     * Successful Response
+     */
+    200: ToolboxCatalog;
+};
+
+export type DiscoverToolboxResponse = DiscoverToolboxResponses[keyof DiscoverToolboxResponses];
+
+export type PreviewToolboxData = {
+    body: ToolboxTestWritable;
+    path: {
+        /**
+         * Instance Id
+         */
+        instance_id: string;
+    };
+    query?: never;
+    url: '/api/product/connections/{instance_id}/toolbox/preview';
+};
+
+export type PreviewToolboxErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PreviewToolboxError = PreviewToolboxErrors[keyof PreviewToolboxErrors];
+
+export type PreviewToolboxResponses = {
+    /**
+     * Successful Response
+     */
+    200: ToolboxPreview;
+};
+
+export type PreviewToolboxResponse = PreviewToolboxResponses[keyof PreviewToolboxResponses];
+
+export type PublishToolboxData = {
+    body: ToolboxPublishWritable;
+    path: {
+        /**
+         * Instance Id
+         */
+        instance_id: string;
+    };
+    query?: never;
+    url: '/api/product/connections/{instance_id}/toolbox/publish';
+};
+
+export type PublishToolboxErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PublishToolboxError = PublishToolboxErrors[keyof PublishToolboxErrors];
+
+export type PublishToolboxResponses = {
+    /**
+     * Successful Response
+     */
+    200: OrganizationConnectionConnected;
+};
+
+export type PublishToolboxResponse = PublishToolboxResponses[keyof PublishToolboxResponses];
+
 export type ListProductEnvironmentsData = {
     body?: never;
     path?: never;
@@ -24170,6 +25230,24 @@ export type FileApiProductSkillsSkillIdFilesPathGetResponses = {
      */
     200: unknown;
 };
+
+export type ListToolboxProfilesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/product/toolbox/profiles';
+};
+
+export type ListToolboxProfilesResponses = {
+    /**
+     * Response Listtoolboxprofiles
+     *
+     * Successful Response
+     */
+    200: Array<ToolboxProfile>;
+};
+
+export type ListToolboxProfilesResponse = ListToolboxProfilesResponses[keyof ListToolboxProfilesResponses];
 
 export type ListPullRequestStatusesData = {
     body: PullRequestStatusRequest;
@@ -25252,6 +26330,36 @@ export type StartDeliveryReturnResponses = {
 
 export type StartDeliveryReturnResponse = StartDeliveryReturnResponses[keyof StartDeliveryReturnResponses];
 
+export type ReobserveGoalPushPipelineData = {
+    body: PushReobservationRequest;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/goal/push-reobservation';
+};
+
+export type ReobserveGoalPushPipelineErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ReobserveGoalPushPipelineError = ReobserveGoalPushPipelineErrors[keyof ReobserveGoalPushPipelineErrors];
+
+export type ReobserveGoalPushPipelineResponses = {
+    /**
+     * Successful Response
+     */
+    200: PushReobservationReceipt;
+};
+
+export type ReobserveGoalPushPipelineResponse = ReobserveGoalPushPipelineResponses[keyof ReobserveGoalPushPipelineResponses];
+
 export type AttachSessionLinkData = {
     body: LinkInput;
     path: {
@@ -25878,6 +26986,36 @@ export type UploadSessionFileResponses = {
 };
 
 export type UploadSessionFileResponse = UploadSessionFileResponses[keyof UploadSessionFileResponses];
+
+export type ChangeSessionVisibilityData = {
+    body: SessionVisibilityChange;
+    path: {
+        /**
+         * Session Id
+         */
+        session_id: string;
+    };
+    query?: never;
+    url: '/api/sessions/{session_id}/visibility';
+};
+
+export type ChangeSessionVisibilityErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ChangeSessionVisibilityError = ChangeSessionVisibilityErrors[keyof ChangeSessionVisibilityErrors];
+
+export type ChangeSessionVisibilityResponses = {
+    /**
+     * Successful Response
+     */
+    200: SessionUpdateResult;
+};
+
+export type ChangeSessionVisibilityResponse = ChangeSessionVisibilityResponses[keyof ChangeSessionVisibilityResponses];
 
 export type GetWorkspaceData = {
     body?: never;
@@ -26828,6 +27966,31 @@ export type GetSettingsOverviewResponses = {
 };
 
 export type GetSettingsOverviewResponse = GetSettingsOverviewResponses[keyof GetSettingsOverviewResponses];
+
+export type ChangeMyPasswordData = {
+    body: PasswordChange;
+    path?: never;
+    query?: never;
+    url: '/api/settings/password';
+};
+
+export type ChangeMyPasswordErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ChangeMyPasswordError = ChangeMyPasswordErrors[keyof ChangeMyPasswordErrors];
+
+export type ChangeMyPasswordResponses = {
+    /**
+     * Successful Response
+     */
+    200: LogoutResult;
+};
+
+export type ChangeMyPasswordResponse = ChangeMyPasswordResponses[keyof ChangeMyPasswordResponses];
 
 export type GetSettingsPerformanceData = {
     body?: never;
@@ -28087,7 +29250,7 @@ export type CallbackOauthProviderCallbackGetData = {
         /**
          * Provider
          */
-        provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
+        provider: 'github' | 'linear' | 'notion' | 'slack' | 'gitlab' | 'youtrack' | 'ironrag' | 'glitchtip' | 'ssh' | 'kubernetes' | 'api' | 'piping' | 'toolbox' | 'sonarqube' | 'planfix' | 'sentry' | 'grafana' | 'victoriametrics' | 'prometheus' | 'zabbix' | 'bookstack' | 'confluence';
     };
     query?: {
         /**

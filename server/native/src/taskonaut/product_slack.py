@@ -32,7 +32,6 @@ from sqlalchemy.exc import IntegrityError
 from .acceptance_evidence import delivery_artifact_bytes
 from .artifacts import SOURCE_CAPTURE_PREFIX
 from .background_stop import finish, pause
-from .failure_report import FailureReport
 from .links import session_url
 from .models import (
     Artifact,
@@ -70,7 +69,7 @@ from .product_slack_installation import (
 from .product_slack_models import ProductSlackBinding
 from .slack_control import control_turn
 from .slack_file_delivery import SlackFileDelivery
-from .slack_messages import navigation_action, pr_cards, thread_message
+from .slack_messages import FAILURE_NOTICE, navigation_action, pr_cards, thread_message
 from .slack_questions import CHOICE_ACTION, SUBMIT_ACTION, SlackQuestions
 
 if TYPE_CHECKING:
@@ -559,12 +558,9 @@ class ProductSlack:
                 ).exists(),
             ).order_by(Turn.created_at).limit(100))).all()
         for turn, thread, binding in pairs:
-            failure_report = (
-                await FailureReport.for_turn(self.runtime, turn) if turn.status == "failed" else None
-            )
             text_value = {
                 "waiting": "Taskonaut needs your response.",
-                "failed": failure_report.text if failure_report is not None else "",
+                "failed": FAILURE_NOTICE,
                 "stopped": "The task stopped.",
             }.get(turn.status, "")
             artifacts = []
@@ -622,11 +618,6 @@ class ProductSlack:
                 )
                 for artifact in artifacts
             )
-            if failure_report is not None:
-                parts.append(("failed:debug", SlackFileDelivery.content(
-                    failure_report.debug_log,
-                    after=f"product-slack:{turn.id}:failed:0",
-                )))
             await self.queue_batch(turn, thread, parts)
 
     async def stage_web_inputs(self):
@@ -894,7 +885,11 @@ class ProductSlack:
             return
 
         destination = json.loads(delivery.destination)
-        content = json.loads(self.runtime.security.unseal(delivery.content))
+        if delivery.identity == f"product-slack:{delivery.turn_id}:failed:0":
+            # Already queued replies may contain the requester's raw exception.
+            content = thread_message(FAILURE_NOTICE, session_url(self.settings.public_url, delivery.session_id))
+        else:
+            content = json.loads(self.runtime.security.unseal(delivery.content))
         if SlackFileDelivery.is_content(content):
             if not await SlackFileDelivery.ready(self.runtime, content):
                 return

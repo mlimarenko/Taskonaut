@@ -80,6 +80,8 @@ class ToolCaller:
         tool: ToolDefinition,
         args: dict[str, Any],
         handler: WrapToolExecuteHandler,
+        *,
+        once_only: bool = False,
     ) -> Any:
         for attempt in range(1, self.policy.attempts + 1):
             try:
@@ -87,6 +89,11 @@ class ToolCaller:
                 bound = TOOL_CALL_TIMEOUT_SECONDS
                 if remaining is not None:
                     bound = min(bound, max(MIN_ATTEMPT_SECONDS, remaining))
+                # Durable connector activities have their own bounded lifetime.
+                # Do not cancel one midway through its dispatch on the shorter
+                # generic tool timeout; an absolute attempt deadline still wins.
+                if once_only:
+                    bound = None if remaining is None else max(0, remaining)
                 async with asyncio.timeout(bound):
                     return await handler(args)
             except asyncio.CancelledError:
@@ -118,7 +125,7 @@ class ToolCaller:
                     "".join(traceback.format_tb(cause.__traceback__)[-16:]),
                     extra={"tool": call.tool_name, "error_type": type(cause).__name__, "attempt": attempt},
                 )
-                outcome = self.outcome(cause, tool, attempt)
+                outcome = self.outcome(cause, tool, attempt, once_only=once_only)
                 if outcome is Outcome.RETRY:
                     await asyncio.sleep(self.policy.backoff.total_seconds() * attempt)
                     continue
@@ -145,7 +152,9 @@ class ToolCaller:
 
         raise AssertionError("Tool call exited its retry loop without returning or raising.")
 
-    def outcome(self, cause: BaseException, tool: ToolDefinition, attempt: int) -> Outcome:
+    def outcome(
+        self, cause: BaseException, tool: ToolDefinition, attempt: int, *, once_only: bool = False,
+    ) -> Outcome:
         root = self._root_cause(cause)
         # These are SDK termination decisions, including exhausted tool retries
         # and limits from a delegated run. Returning ToolFailed would let the
@@ -162,6 +171,7 @@ class ToolCaller:
 
         if (
             isinstance(root, (TemporalTimeoutError, BuiltinTimeoutError, ConnectionError))
+            and not once_only
             and read_only_tool(tool)
             and attempt < self.policy.attempts
             and self._fits_attempt_budget(attempt)

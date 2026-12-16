@@ -65,6 +65,29 @@ graphs, saved entry choices or admitted runs. The catalog retains its descriptor
 so saved selections remain readable. Replace the model before publishing a new
 graph revision. The installation default must remain selectable.
 
+## Acceptance reviewer selection
+
+`TASKONAUT_ACCEPTANCE_REVIEW` optionally sets the independent host acceptance
+reviewer's primary selection and an independent fallback selection. Both use the
+same `ModelSelection` contract as graph nodes. Omit the setting to keep the
+existing source-model behavior without a fallback. Replace the placeholder aliases
+with declared routes:
+
+```json
+{
+  "primary": {"model": "YOUR_GATEWAY_ALIAS", "effort": "low"},
+  "fallback": {"model": "YOUR_FALLBACK_ALIAS", "effort": "medium"}
+}
+```
+
+`fallback` is optional; without it no fallback attempt is dispatched. Each
+selection must name a declared `responses` route, its effort must be admitted by
+that route (`supported_efforts`), included-only routes require an explicit effort,
+and the fallback model must differ from the primary. The host pins the selection
+when it assigns the reviewer and carries the exact primary and fallback efforts
+through the reviewer turn, provider request and context compaction. Fallback uses
+the existing broker route, actor role and budget/credential admission.
+
 ## Decisions routes
 
 The Decisions protocol has no output-token field on the wire, so a route that
@@ -196,11 +219,10 @@ Administrators open **Processes** in the sidebar to configure agent graphs
 effort, write its instructions and choose its callable tools. The editor also
 offers connector, workspace-command, condition and wait steps. Each step has
 literal, prior-output or run-context input bindings, declared output fields and
-bounded visits, inference requests and execution time. An agent step may also
-set `context_tokens`; compaction then triggers at 75% of that window, and the
-window may not exceed the standing budget's input reservation. Without it,
-compaction follows that same `max_input_tokens` reservation. Only an
-installation without a standing budget uses the model's own context window.
+bounded visits, inference requests and execution time. The SDK compacts history
+at 75% of the selected model's input window. An optional global
+`max_input_tokens` or a step's `context_tokens` can lower that trigger.
+Neither can shrink the native financial reserve.
 No global request-byte cap interferes. Connect every declared
 outcome to another node or an explicit end, then validate, save and publish.
 Choose a published revision as the workspace default, or select a revision in
@@ -330,17 +352,17 @@ publications affect subsequent admissions, not running tasks. The composer can
 override the entry model/effort only when the publication explicitly permits it.
 Questions, steering and history rollover retain the admitted pins and budgets.
 
-The model catalog lists configured, authorized routes that the gateway still
-offers. The LiteLLM Responses routes `deepseek-flash` and
-`deepseek/deepseek-flash` accept `none`, `high`, and `max`. When thinking is on,
-the request keeps the reasoning item separate from assistant text so LiteLLM
-can return it to DeepSeek with the tool result. DeepSeek thinking mode does
-not allow forced tool choice; the graph still validates the structured node
-result. An evidence decider must record its decision first, so a Flash decider
-must explicitly select `none`. The exact `openai/gpt-6.2-sol` LiteLLM Responses
-route exposes only `max`. Leaving effort unset still uses
-the provider default. Capability metadata does not prove account entitlement
-or upstream availability.
+The model catalog lists authorized routes that the gateway still offers. For
+LiteLLM Responses, each route's `supported_efforts` determines which SDK efforts
+the user can select. Verify each effort through the gateway before enabling it.
+Included-only routes require an explicit effort, even as a fallback. Metered
+routes can use the provider default unless the node requires a specific effort.
+
+DeepSeek Flash thinking mode does not support forced tool choice. A Flash
+evidence decider must explicitly select `none` because it must record a decision
+first. With thinking enabled, Taskonaut keeps reasoning separate from assistant
+text so LiteLLM can return it with the tool result. The graph still validates
+the structured node result.
 
 An empty node tool list means no callable task tools. Tool lists narrow existing
 actor/connection grants; they do not create grants or place credentials in agent

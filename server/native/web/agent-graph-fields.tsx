@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from "react"
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { ChevronDown } from "lucide-react"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -10,10 +10,10 @@ import { useI18n } from "./i18n"
 import { ProductListSearch, useListSearch } from "./product-list"
 import type { Resource } from "./settings-state"
 import { connectionProviderLabel } from "./connection-instances"
-import { compoundLiteralError, connectorInstances, declaredTerminalMap, deliveryDraftValue, eligibleDeliveryRevision, embeddedDeliveryDraftValue, graphToolLabel, graphToolRows, parseGraphNumber, renameGraphInput, setAgentPrimarySelection, setConnectorSelection, setNodeToolGrant, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleConnectorRow, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model"
+import { compoundLiteralError, connectorInstances, declaredTerminalMap, deliveryDraftValue, eligibleDeliveryRevision, embeddedDeliveryDraftValue, exclusiveReferenceOptions, graphToolLabel, graphToolRows, newExclusiveSources, parseGraphNumber, renameGraphInput, setAgentPrimarySelection, setConnectorSelection, setNodeToolGrant, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleConnectorRow, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model"
 import { authoredParameters, type GraphParameter } from "./agent-graph-parameters-model"
 import { setGateDeciders, setGateSubject } from "./agent-graph-node-wiring-model"
-import { externalEventWaitDraft, externalEventWaitIssues, waitReasonFieldId } from "./agent-graph-editor-state"
+import { exclusiveBindingFieldId, externalEventWaitDraft, externalEventWaitIssues, waitReasonFieldId } from "./agent-graph-editor-state"
 import { usePendingField, usePendingFieldReport, type PendingChange } from "./agent-graph-pending-fields"
 import { GraphNumberField } from "./graph-number-field"
 import { Choice } from "./agent-graph-choice"
@@ -185,8 +185,15 @@ function CompoundValue({ value, onChange, report }: { value: unknown; onChange: 
   }} />{error && <p role="alert">{t(error === "precision" ? "graphFields.preciseNumber" : "graphFields.invalidJson")}</p>}</div>
 }
 
-function BindingFields({ binding, nodes, parameters, onChange, report, pending, stringOnly = false }: { binding: Binding; nodes: Node[]; parameters: readonly GraphParameter[]; onChange: (value: Binding) => void; report: PendingChange; pending: boolean; stringOnly?: boolean }) {
+export function BindingFields({ binding, nodes, exclusiveNodes, parameters, onChange, report, pending, stringOnly = false, exclusiveAllowed, fieldId }: { binding: Binding; nodes: Node[]; exclusiveNodes: Node[]; parameters: readonly GraphParameter[]; onChange: (value: Binding) => void; report: PendingChange; pending: boolean; stringOnly?: boolean; exclusiveAllowed: boolean; fieldId?: string }) {
   const { t } = useI18n()
+  const rows = useRef<HTMLDivElement>(null)
+  const focusRow = useRef<number | null>(null)
+  useLayoutEffect(() => {
+    if (focusRow.current === null) return
+    rows.current?.querySelectorAll<HTMLDivElement>("[data-exclusive-source]")[focusRow.current]?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus()
+    focusRow.current = null
+  }, [binding])
   const literalType = binding.kind === "literal" ? binding.value === null ? "null" : typeof binding.value === "object" ? "compound" : typeof binding.value : "string"
   const source = binding.kind === "reference" ? nodes.find(item => item.id === binding.node_id) : undefined
   const parameter = binding.kind === "input" ? parameters.find(item => item.key === binding.key) : undefined
@@ -194,9 +201,10 @@ function BindingFields({ binding, nodes, parameters, onChange, report, pending, 
   const parameterOptions = (stringOnly ? parameters.filter(item => item.type === "string") : parameters)
     .map(item => ({ value: item.key, label: `${item.label} · ${item.key}` }))
   return <div className="agent-graph-binding">
-    <Choice label={t("graphFields.binding")} value={parameterUsable ? "parameter" : binding.kind} disabled={pending} options={[
+    <Choice id={fieldId} label={t("graphFields.binding")} value={parameterUsable ? "parameter" : binding.kind} disabled={pending} options={[
       { value: "literal", label: t("graphFields.literal") },
       { value: "reference", label: t("graphFields.reference") },
+      ...((exclusiveAllowed && (binding.kind === "reference" ? exclusiveNodes.some(item => item.id !== binding.node_id) : exclusiveNodes.length >= 2)) || binding.kind === "exclusive_reference" ? [{ value: "exclusive_reference", label: t("graphFields.exclusiveReference") }] : []),
       ...(parameterOptions.length ? [{ value: "parameter", label: t("parameters.binding") }] : []),
       { value: "input", label: t("graphFields.context") },
     ]} onChange={kind => {
@@ -204,6 +212,9 @@ function BindingFields({ binding, nodes, parameters, onChange, report, pending, 
       else if (kind === "parameter") onChange({ kind: "input", key: parameterOptions[0]?.value ?? "" })
       else if (kind === "input") onChange({ kind, key: "" })
       else if (kind === "reference") onChange({ kind, node_id: nodes[0]?.id ?? "", field: nodes[0]?.outputs[0] ?? "" })
+      else if (kind === "exclusive_reference") {
+        onChange({ kind, sources: newExclusiveSources(binding, exclusiveNodes) })
+      }
     }} />
     {binding.kind === "input" && parameterUsable && <>
       <Choice label={t("parameters.binding")} value={binding.key} options={parameterOptions} onChange={key => onChange({ ...binding, key })} />
@@ -220,6 +231,32 @@ function BindingFields({ binding, nodes, parameters, onChange, report, pending, 
       <Choice label={t("graphFields.refOutput")} value={binding.field} options={(source?.outputs ?? []).filter(Boolean).map(value => ({ value, label: value }))} onChange={field => onChange({ ...binding, field })} />
       {(!source || !source.outputs.includes(binding.field)) && <p role="alert">{t("graphFields.missingReference", { name: `${binding.node_id}.${binding.field}` })}</p>}
     </>}
+    {binding.kind === "exclusive_reference" && <div ref={rows}>
+      <p className="ns-muted">{t("graphFields.exclusiveHelp")}</p>
+      {!exclusiveAllowed && <p role="alert">{t("graphFields.exclusiveUnsupported")}</p>}
+      {(binding.sources.length < 2 || binding.sources.length > 8 || new Set(binding.sources.map(item => item.node_id)).size !== binding.sources.length) && <p role="alert">{t("graphFields.exclusiveCount")}</p>}
+      {binding.sources.map((ref, index) => {
+        const source = nodes.find(item => item.id === ref.node_id)
+        const update = (patch: Partial<typeof ref>) => onChange({ ...binding, sources: binding.sources.map((item, i) => i === index ? { ...item, ...patch } : item) })
+        return <div className="agent-graph-binding" data-exclusive-source key={index}>
+          <Choice label={t("graphFields.refNode")} value={ref.node_id} disabled={pending || !exclusiveAllowed} options={exclusiveNodes.filter(item => item.id === ref.node_id || !binding.sources.some(other => other.node_id === item.id)).map(item => ({ value: item.id, label: `${item.label} · ${item.id}` }))} onChange={node_id => update({ node_id, field: exclusiveNodes.find(item => item.id === node_id)?.outputs.find(Boolean) ?? "" })} />
+          <Choice label={t("graphFields.refOutput")} value={ref.field} disabled={pending || !exclusiveAllowed} options={(source?.outputs ?? []).filter(Boolean).map(value => ({ value, label: value }))} onChange={field => update({ field })} />
+          {(!source || !source.outputs.includes(ref.field)) && <p role="alert">{t("graphFields.missingReference", { name: `${ref.node_id}.${ref.field}` })}</p>}
+          {source?.kind === "subworkflow" && source.fan_out !== null && <p role="alert">{t("graphFields.exclusiveFanOut")}</p>}
+          <Button type="button" variant="outline" disabled={pending || !exclusiveAllowed || binding.sources.length <= 2} aria-label={`${t("graphFields.remove")} ${source?.label ?? ref.node_id}`} onClick={() => {
+            focusRow.current = Math.min(index, binding.sources.length - 2)
+            onChange({ ...binding, sources: binding.sources.filter((_, i) => i !== index) })
+          }}>{t("graphFields.remove")}</Button>
+        </div>
+      })}
+      <Button type="button" variant="outline" disabled={pending || !exclusiveAllowed || binding.sources.length >= 8 || exclusiveNodes.every(item => binding.sources.some(ref => ref.node_id === item.id))} onClick={() => {
+        const next = exclusiveNodes.find(item => !binding.sources.some(ref => ref.node_id === item.id))
+        if (next) {
+          focusRow.current = binding.sources.length
+          onChange({ ...binding, sources: [...binding.sources, { kind: "reference", node_id: next.id, field: next.outputs.find(Boolean) ?? "" }] })
+        }
+      }}>{t("graphFields.exclusiveAdd")}</Button>
+    </div>}
     {binding.kind === "literal" && <><Choice label={t("graphFields.valueType")} value={literalType} disabled={pending} options={[{ value: "string", label: t("graphFields.text") }, ...(!stringOnly ? [{ value: "number", label: t("graphFields.number") }, { value: "boolean", label: t("graphFields.boolean") }, { value: "null", label: t("graphFields.null") }, { value: "compound", label: t("graphFields.compound") }] : [])]} onChange={type => onChange({ ...binding, value: type === "string" ? "" : type === "number" ? 0 : type === "boolean" ? false : type === "null" ? null : {} })} />
       {literalType === "string" && <TextField label={t("graphFields.value")} value={typeof binding.value === "string" ? binding.value : ""} maxLength={65536} onChange={value => onChange({ ...binding, value })} />}
       {literalType === "number" && typeof binding.value === "number" && <LiteralNumber value={binding.value} report={report} onChange={value => onChange({ ...binding, value })} />}
@@ -245,6 +282,19 @@ function LiteralNumber({ value, onChange, report }: { value: number; onChange: (
   }} />{error && <p role="alert">{t(error === "precision" ? "graphFields.preciseNumber" : "graphFields.numberInvalid")}</p>}</div>
 }
 
+function ExclusiveInputs({ node, definition, nodes, pending, report, onChange }: {
+  node: Node; definition: AgentGraphDefinitionOutput; nodes: Node[]; pending: boolean; report: PendingChange; onChange: (node: Node) => void
+}) {
+  const exclusive = exclusiveReferenceOptions(definition, node)
+  return <>{Object.entries(node.inputs).filter(([, binding]) => binding.kind === "exclusive_reference").map(([name, binding]) =>
+    <section className="agent-graph-node-fields" key={name}>
+      <h3>{name}</h3>
+      <BindingFields binding={binding} nodes={nodes.filter(item => item.id !== node.id)} exclusiveNodes={exclusive.nodes}
+        parameters={authoredParameters(definition)} report={report} pending={pending} exclusiveAllowed={exclusive.allowed}
+        fieldId={exclusiveBindingFieldId(node.id, name)} onChange={value => onChange({ ...node, inputs: { ...node.inputs, [name]: value } })} />
+    </section>)}</>
+}
+
 function Mapping({ label, value, outcomes, onChange, optional = false, hint }: { label: string; value: string | null; outcomes: string[]; onChange: (value: string | null) => void; optional?: boolean; hint?: string }) {
   const { t } = useI18n()
   return <Choice label={label} value={value ?? "__none__"} hint={hint} options={[
@@ -268,7 +318,8 @@ function AgentModelFields({ node, models, onChange }: { node: Agent; models: rea
       onChange(next.node)
     }} />
     <FallbackModelControl models={models} primary={node.selection.model} value={node.fallback_model ?? null}
-      onChange={fallback_model => { setClearedFallback(null); onChange({ ...node, fallback_model }) }} />
+      effort={node.fallback_effort}
+      onChange={(fallback_model, fallback_effort) => { setClearedFallback(null); onChange({ ...node, fallback_model, fallback_effort }) }} />
     {clearedFallback !== null && <p className="ns-muted" role="status">{t("graphFields.fallbackCleared", { alias: clearedFallback })}</p>}
   </>
 }
@@ -337,6 +388,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
       <TextField label={t("graphFields.name")} value={node.label} readOnly />
       <TextField label={t("graphFields.childGraph")} value={node.graph_id} readOnly />
       <TextField label={t("graphFields.childRevision")} value={node.revision === null ? t("graphFields.none") : String(node.revision)} readOnly />
+      <ExclusiveInputs node={node} definition={definition} nodes={nodes} pending={pending} report={reportPending} onChange={onChange} />
       <GraphNumberField report={reportPending} label={t("graphFields.attempts")} value={node.max_attempts} min={1} max={8}
         onChange={value => onChange(setSubworkflowMaxAttempts(node, value))}
         hint={t("graphFields.maxAttemptsHelp")} />
@@ -359,6 +411,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
     <TextField label={t("graphFields.id")} value={node.id} readOnly />
     <TextField label={t("graphFields.name")} value={node.label} readOnly />
     <TextField label={t("graphFields.decisionAlias")} value={node.selection.model} readOnly />
+    <ExclusiveInputs node={node} definition={definition} nodes={nodes} pending={pending} report={reportPending} onChange={onChange} />
     <div className="ns-field"><Label htmlFor={`${id}-decision-instructions`}>{t("graphs.nodeInstructions")}</Label><Textarea id={`${id}-decision-instructions`} value={node.instructions} readOnly rows={4} /></div>
     <section><h3>{t("graphFields.decisionChoices")}</h3>{Object.entries(node.choices).map(([outcome, description]) => <TextField key={outcome} label={outcome} value={typeof description === "string" ? description : JSON.stringify(description)} readOnly />)}</section>
   </div>
@@ -388,6 +441,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
     )
     return <div className="agent-graph-node-fields">
       <TextField label={t("graphFields.name")} value={gate.label} maxLength={200} onChange={label => update({ ...gate, label })} />
+      <ExclusiveInputs node={gate} definition={definition} nodes={nodes} pending={pending} report={reportPending} onChange={next => { if (next.kind === "evidence_gate") update(next) }} />
       <p className="ns-muted">{t("graphFields.gateHelp")}</p>
       <section className="agent-graph-node-fields">
         <h3>{t("graphFields.gateSubject")}</h3>
@@ -477,6 +531,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
   const parameters = authoredParameters(definition)
   const changeInputs = (inputs: Node["inputs"]) => onChange({ ...node, inputs })
   const availableNodes = nodes.filter(item => item.id !== node.id)
+  const exclusive = exclusiveReferenceOptions(definition, node)
   const rule = node.kind === "condition" ? readRule(node.predicate) : null
   const inputs = <section className="agent-graph-node-fields">
     {node.kind !== "condition" && <><h3>{t("graphFields.inputs")}</h3><p className="ns-muted">{t("graphFields.unsupported")}</p></>}
@@ -493,7 +548,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
           if (node.kind === "condition" && predicate !== undefined) onChange({ ...node, inputs, predicate })
           else changeInputs(inputs)
         }} />
-        <BindingFields binding={binding} nodes={availableNodes} parameters={parameters} report={reportPending} pending={pending} stringOnly={node.kind === "workspace"} onChange={value => changeInputs({ ...node.inputs, [name]: value })} />
+        <BindingFields binding={binding} nodes={availableNodes} exclusiveNodes={exclusive.nodes} parameters={parameters} report={reportPending} pending={pending} stringOnly={node.kind === "workspace"} exclusiveAllowed={exclusive.allowed} fieldId={exclusiveBindingFieldId(node.id, name)} onChange={value => changeInputs({ ...node.inputs, [name]: value })} />
         {inUse ? <p className="ns-muted">{t("condition.used")}</p> :
           <Button type="button" variant="outline" onClick={() => { const inputs = { ...node.inputs }; delete inputs[name]; rowIds.current.delete(rowKey); changeInputs(inputs) }}>{t("graphFields.remove")}</Button>}
       </Card>
@@ -511,7 +566,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
     {node.kind === "agent" && <>
       {models ? <AgentModelFields node={node} models={models} onChange={onChange} /> : <>
         <p className="ns-muted">{t("graphs.model")} · {node.selection.model}{node.selection.effort && ` · ${node.selection.effort}`}</p>
-        {node.fallback_model && <p className="ns-muted">{t("graphFields.fallback")} · {node.fallback_model}</p>}
+        {node.fallback_model && <p className="ns-muted">{t("graphFields.fallback")} · {node.fallback_model}{node.fallback_effort && ` · ${node.fallback_effort}`}</p>}
       </>}
       <div className="ns-field"><Label htmlFor={`${id}-instructions`}>{t("editor.agentTask")}</Label>
         <Textarea id={`${id}-instructions`} aria-describedby={`${id}-instructions-help`} value={node.instructions} maxLength={32768} rows={4} onChange={event => onChange({ ...node, instructions: event.target.value })} />

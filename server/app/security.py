@@ -80,18 +80,8 @@ class Security:
         self.signer = URLSafeTimedSerializer(self.secret, salt="workspace-session-v1")
         self.origin = settings.public_url.rstrip("/")
         self.local = urlparse(self.origin).hostname in {"localhost", "127.0.0.1", "::1"}
-        if not self.local and not settings.oidc_enabled() and not settings.cloudflare_access_login and not settings.workspace_password:
-            raise ValueError("Configure organization sign-in or WORKSPACE_PASSWORD before exposing the workspace.")
-        if settings.workspace_password and len(settings.workspace_password) < 16:
-            raise ValueError("Set WORKSPACE_PASSWORD to at least 16 characters before exposing the workspace.")
         if not self.local and not self.origin.startswith("https://"):
             raise ValueError("PUBLIC_URL must use HTTPS for a remote workspace.")
-        if settings.workspace_member_password and (
-            len(settings.workspace_member_password) < 16
-            or not settings.workspace_password
-            or hmac.compare_digest(settings.workspace_member_password, settings.workspace_password)
-        ):
-            raise ValueError("WORKSPACE_MEMBER_PASSWORD must be at least 16 characters and different from the administrator password.")
 
     def cookie_info(self, request: Request) -> dict | None:
         if self.settings.cloudflare_access_login:
@@ -102,12 +92,10 @@ class Security:
             return info if info else None
         try:
             info = self.signer.loads(request.cookies.get("workspace_session", ""), max_age=43200)
-            # Sessions from the original single-password deployment belong to
-            # its administrator. New member sessions always carry a role/tag.
-            role = info.get("role", "admin")
+            role = info.get("role")
             if role not in {"admin", "member"} or not isinstance(info.get("sid"), str):
                 return None
-            method = info.get("method", "password")
+            method = info.get("method")
             if method == "oidc":
                 identity = info.get("identity", {})
                 email, domain = identity.get("email", ""), identity.get("domain", "")
@@ -120,15 +108,11 @@ class Security:
                 # check in its own read transaction. Synchronous routes must
                 # also reject a removed/rebound subject before granting roles.
                 role = info.get('role', 'member')
-            elif method == "local":
-                if not self.local or self.settings.workspace_password or self.settings.oidc_enabled():
+            elif method == "password":
+                if (not info.get("user_id", "").startswith("local:")
+                        or type(info.get("auth_version")) is not int or info["auth_version"] < 1):
                     return None
-            elif method != "password":
-                return None
-            elif role == "member" and (
-                not self.settings.workspace_member_password or not hmac.compare_digest(
-                    info.get("password_tag", ""), digest(self.settings.workspace_member_password))
-            ):
+            else:
                 return None
             return {**info, "role": role}
         except (BadSignature, SignatureExpired, KeyError, TypeError, AttributeError, ValueError):
@@ -144,8 +128,8 @@ class Security:
         with self.user_roles.store.connect() as conn:
             conn.begin_authority()
             policy = policy_in(conn)
-            method = info.get('method', 'password')
-            if not policy.permits('oidc' if method == 'cloudflare' else 'password' if method == 'local' else method):
+            method = info['method']
+            if not policy.permits('oidc' if method == 'cloudflare' else method):
                 return None
             if method in {'oidc', 'cloudflare'}:
                 identity = info['identity']
@@ -154,9 +138,15 @@ class Security:
                     return None
                 info = {**info, 'role': self.organization_role(identity['email'], connection=conn)}
             else:
-                actor = f"shared:{method}:{info['role']}"
+                from .database import identifier
+                actor = info['user_id']
+                table = identifier(self.settings.taskonaut_native_schema) + '."taskonaut_users"'
+                account = conn.execute(f'SELECT role,enabled,auth_version FROM {table} WHERE id=?', (actor,)).fetchone()
+                if (not account or not account['enabled'] or account['role'] != info['role']
+                        or account['auth_version'] != info['auth_version']):
+                    return None
             row = conn.execute('SELECT * FROM users WHERE id=?', (actor,)).fetchone()
-            if (not row or (method in {'password', 'local'} and row['kind'] != 'shared')
+            if (not row or (method == 'password' and row['kind'] != 'local')
                     or not source_user_enabled(row) or not _native_enabled(conn, self.settings.taskonaut_native_schema, actor)):
                 return None
             return info
@@ -204,10 +194,6 @@ class Security:
             'admins': sorted(self.settings.organization_admins()),
         }, sort_keys=True))
 
-    def local_preview(self, policy=None) -> bool:
-        return (policy is not None and policy.permits('password') and self.local
-                and not self.settings.workspace_password and not self.settings.oidc_enabled())
-
     def session(self, request: Request) -> str | None:
         info = self.session_info(request)
         return info["sid"] if info else None
@@ -248,13 +234,9 @@ class Security:
         if request.headers.get("origin") != self.origin:
             raise HTTPException(403, "This request must come from the workspace.")
 
-    def new_session(self, response, role: str = "admin", *, identity: dict | None = None, local: bool = False) -> str:
+    def new_session(self, response, role: str = "member", *, identity: dict) -> str:
         sid = secrets.token_urlsafe(32)
-        info = {"sid": sid, "role": role, "method": "oidc" if identity else "local" if local else "password"}
-        if identity:
-            info.update(identity=identity, policy=self.oidc_policy())
-        elif role == "member":
-            info["password_tag"] = digest(self.settings.workspace_member_password)
+        info = {"sid": sid, "role": role, "method": "oidc", "identity": identity, "policy": self.oidc_policy()}
         self.set_session_cookie(response, info)
         return sid
 

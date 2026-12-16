@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, datetime
 from importlib.metadata import version
@@ -9,6 +10,7 @@ from typing import Any
 
 from pydantic_ai.messages import (
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     RetryPromptPart,
@@ -23,7 +25,7 @@ from pydantic_ai.messages import (
 from sqlalchemy import select
 
 from .failure_diagnostics import FAILURE_KIND, safe_failure_metadata
-from .history_handoff import is_turn_run, latest_turn_snapshot
+from .history_handoff import TurnSnapshots, is_turn_run, turn_snapshots
 from .models import Event, Message, Turn, User
 from .presentation import private_tool
 from .runtime import Runtime
@@ -31,6 +33,10 @@ from .runtime import Runtime
 
 def _timestamp(value: datetime | str | None) -> str | None:
     return value.isoformat() if isinstance(value, datetime) else value
+
+
+def _message_digest(message: ModelMessage) -> bytes:
+    return hashlib.sha256(ModelMessagesTypeAdapter.dump_json([message])).digest()
 
 
 def _user_prompt_text(part: UserPromptPart) -> str:
@@ -100,6 +106,7 @@ async def debug_trace(runtime: Runtime, user: User, session_id: str) -> dict[str
     last_instructions: str | None = None
     total_cost_usd = 0.0
     has_cost = False
+    history_partial = False
 
     def add_system(
         message: str,
@@ -142,140 +149,155 @@ async def debug_trace(runtime: Runtime, user: User, session_id: str) -> dict[str
             steps.append(user_step)
 
         if own[turn.actor_id]:
-            snapshot = await latest_turn_snapshot(runtime, turn.id, include_interrupted=True)
-            if snapshot is not None:
-                tool_steps: dict[str, tuple[dict[str, Any], bool]] = {}
-                first_request = True
-                run_messages: list[ModelMessage] = [
-                    message for message in snapshot.messages if is_turn_run(message.run_id, turn.id)
-                ]
-                for message in run_messages:
-                    if isinstance(message, ModelRequest):
-                        if message.instructions is not None:
-                            add_instructions(message.instructions, message.timestamp)
-                        user_parts: list[str] = []
-                        for part in message.parts:
-                            if isinstance(part, SystemPromptPart):
-                                add_instructions(part.content, message.timestamp)
-                            elif isinstance(part, UserPromptPart):
-                                text = _user_prompt_text(part)
-                                metadata = next((item.metadata for item in part.content
-                                                 if isinstance(item, TextContent) and isinstance(item.metadata, dict)
-                                                 and item.metadata.get("taskonaut_parent_turn_id") == turn.id), None) if not isinstance(part.content, str) else None
-                                metadata = metadata or message.metadata or {}
-                                input_id = metadata.get("taskonaut_input_id") if metadata.get("taskonaut_parent_turn_id") == turn.id else None
-                                if first_request and not input_id:
-                                    user_parts.append(text)
-                                else:
-                                    steps.append({
-                                        "step_id": len(steps) + 1,
-                                        "timestamp": _timestamp(part.timestamp),
-                                        "source": "user",
-                                        "message": text,
-                                        "extra": {"kind": "steering", **({"input_turn_id": input_id} if input_id else {})},
-                                    })
-                            elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
-                                call_id = part.tool_call_id
-                                issued = tool_steps.get(call_id) if call_id else None
-                                if issued is None:
-                                    if isinstance(part, RetryPromptPart):
-                                        if private_tool(part.tool_name):
-                                            add_system(
-                                                f"[redacted: result of private tool {part.tool_name} "
-                                                "is hidden in debug traces]",
-                                                message.timestamp,
-                                                {"kind": "retry", "redacted": True},
-                                            )
-                                        else:
-                                            add_system(
-                                                str(part.content), message.timestamp, {"kind": "retry"}
-                                            )
-                                    continue
-                                agent_step, private = issued
-                                private_result = private or private_tool(part.tool_name)
-                                result_content = (
-                                    f"[redacted: result of private tool {part.tool_name} "
-                                    "is hidden in debug traces]"
-                                    if private_result
-                                    else str(part.content)[:30_000]
-                                )
-                                failed = part.part_kind == "retry-prompt" or getattr(part, "outcome", None) == "failed"
-                                observation = agent_step.setdefault("observation", {"results": []})
-                                result: dict[str, Any] = {
-                                    "source_call_id": call_id,
-                                    "content": result_content,
-                                    "extra": {"failed": failed},
-                                }
-                                if private_result:
-                                    result["extra"]["redacted"] = True
-                                observation["results"].append(result)
-                        if first_request:
-                            if user_step is not None and user_parts:
-                                user_step["extra"]["prompt_received"] = "\n".join(user_parts)
-                            first_request = False
-                    elif isinstance(message, ModelResponse):
-                        tool_calls = []
-                        for part in message.parts:
-                            if isinstance(part, ToolCallPart):
-                                private = private_tool(part.tool_name)
-                                invalid_arguments = False
-                                if private:
-                                    arguments: dict[str, Any] = {
-                                        "redacted": (
-                                            f"Arguments of private tool {part.tool_name} "
-                                            "are hidden in debug traces."
-                                        )
+            try:
+                history = await turn_snapshots(runtime, turn.id, include_interrupted=True)
+            except Exception:  # noqa: BLE001 - saved message fallback remains useful during history-store outages.
+                history = TurnSnapshots(())
+                history_partial = True
+            if history.missing_runs:
+                history_partial = True
+            if history.snapshots:
+                emitted_counts: dict[bytes, int] = {}
+                for snapshot in history.snapshots:
+                    tool_steps: dict[str, tuple[dict[str, Any], bool]] = {}
+                    first_request = True
+                    local_counts: dict[bytes, int] = {}
+                    run_messages: list[ModelMessage] = [
+                        message for message in snapshot.messages if is_turn_run(message.run_id, turn.id)
+                    ]
+                    for message in run_messages:
+                        digest = _message_digest(message)
+                        occurrence = local_counts.get(digest, 0) + 1
+                        local_counts[digest] = occurrence
+                        if occurrence <= emitted_counts.get(digest, 0):
+                            continue
+                        emitted_counts[digest] = occurrence
+                        if isinstance(message, ModelRequest):
+                            if message.instructions is not None:
+                                add_instructions(message.instructions, message.timestamp)
+                            user_parts: list[str] = []
+                            for part in message.parts:
+                                if isinstance(part, SystemPromptPart):
+                                    add_instructions(part.content, message.timestamp)
+                                elif isinstance(part, UserPromptPart):
+                                    text = _user_prompt_text(part)
+                                    metadata = next((item.metadata for item in part.content
+                                                     if isinstance(item, TextContent) and isinstance(item.metadata, dict)
+                                                     and item.metadata.get("taskonaut_parent_turn_id") == turn.id), None) if not isinstance(part.content, str) else None
+                                    metadata = metadata or message.metadata or {}
+                                    input_id = metadata.get("taskonaut_input_id") if metadata.get("taskonaut_parent_turn_id") == turn.id else None
+                                    if first_request and not input_id:
+                                        user_parts.append(text)
+                                    else:
+                                        steps.append({
+                                            "step_id": len(steps) + 1,
+                                            "timestamp": _timestamp(part.timestamp),
+                                            "source": "user",
+                                            "message": text,
+                                            "extra": {"kind": "steering", **({"input_turn_id": input_id} if input_id else {})},
+                                        })
+                                elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
+                                    call_id = part.tool_call_id
+                                    issued = tool_steps.get(call_id) if call_id else None
+                                    if issued is None:
+                                        if isinstance(part, RetryPromptPart):
+                                            if private_tool(part.tool_name):
+                                                add_system(
+                                                    f"[redacted: result of private tool {part.tool_name} "
+                                                    "is hidden in debug traces]",
+                                                    message.timestamp,
+                                                    {"kind": "retry", "redacted": True},
+                                                )
+                                            else:
+                                                add_system(
+                                                    str(part.content), message.timestamp, {"kind": "retry"}
+                                                )
+                                        continue
+                                    agent_step, private = issued
+                                    private_result = private or private_tool(part.tool_name)
+                                    result_content = (
+                                        f"[redacted: result of private tool {part.tool_name} "
+                                        "is hidden in debug traces]"
+                                        if private_result
+                                        else str(part.content)[:30_000]
+                                    )
+                                    failed = part.part_kind == "retry-prompt" or getattr(part, "outcome", None) == "failed"
+                                    observation = agent_step.setdefault("observation", {"results": []})
+                                    result: dict[str, Any] = {
+                                        "source_call_id": call_id,
+                                        "content": result_content,
+                                        "extra": {"failed": failed},
                                     }
-                                else:
-                                    try:
-                                        arguments = part.args_as_dict(raise_if_invalid=True)
-                                    except ValueError:
-                                        arguments = {
-                                            "raw_arguments": (
-                                                part.args if isinstance(part.args, str) else str(part.args)
+                                    if private_result:
+                                        result["extra"]["redacted"] = True
+                                    observation["results"].append(result)
+                            if first_request:
+                                if user_step is not None and user_parts and "prompt_received" not in user_step["extra"]:
+                                    user_step["extra"]["prompt_received"] = "\n".join(user_parts)
+                                first_request = False
+                        elif isinstance(message, ModelResponse):
+                            tool_calls = []
+                            for part in message.parts:
+                                if isinstance(part, ToolCallPart):
+                                    private = private_tool(part.tool_name)
+                                    invalid_arguments = False
+                                    if private:
+                                        arguments: dict[str, Any] = {
+                                            "redacted": (
+                                                f"Arguments of private tool {part.tool_name} "
+                                                "are hidden in debug traces."
                                             )
                                         }
-                                        invalid_arguments = True
-                                call: dict[str, Any] = {
-                                    "tool_call_id": part.tool_call_id,
-                                    "function_name": part.tool_name,
-                                    "arguments": arguments,
-                                }
-                                if private:
-                                    call["extra"] = {"redacted": True}
-                                elif invalid_arguments:
-                                    call["extra"] = {"invalid_arguments": True}
-                                tool_calls.append(call)
+                                    else:
+                                        try:
+                                            arguments = part.args_as_dict(raise_if_invalid=True)
+                                        except ValueError:
+                                            arguments = {
+                                                "raw_arguments": (
+                                                    part.args if isinstance(part.args, str) else str(part.args)
+                                                )
+                                            }
+                                            invalid_arguments = True
+                                    call: dict[str, Any] = {
+                                        "tool_call_id": part.tool_call_id,
+                                        "function_name": part.tool_name,
+                                        "arguments": arguments,
+                                    }
+                                    if private:
+                                        call["extra"] = {"redacted": True}
+                                    elif invalid_arguments:
+                                        call["extra"] = {"invalid_arguments": True}
+                                    tool_calls.append(call)
 
-                        usage = message.usage
-                        metrics = {
-                            "prompt_tokens": usage.input_tokens,
-                            "completion_tokens": usage.output_tokens,
-                            "cached_tokens": usage.cache_read_tokens,
-                        }
-                        step: dict[str, Any] = {
-                            "step_id": len(steps) + 1,
-                            "timestamp": _timestamp(message.timestamp),
-                            "source": "agent",
-                            "message": "".join(
-                                part.content for part in message.parts if isinstance(part, TextPart)
-                            ),
-                            "metrics": metrics,
-                            "extra": {"run_id": message.run_id, "turn_id": turn.id},
-                        }
-                        if message.model_name is not None:
-                            step["model_name"] = message.model_name
-                        reasoning = "".join(
-                            part.content for part in message.parts if isinstance(part, ThinkingPart)
-                        )
-                        if reasoning:
-                            step["reasoning_content"] = reasoning
-                        if tool_calls:
-                            step["tool_calls"] = tool_calls
-                        steps.append(step)
-                        for part in message.parts:
-                            if isinstance(part, ToolCallPart):
-                                tool_steps[part.tool_call_id] = (step, private_tool(part.tool_name))
+                            usage = message.usage
+                            metrics = {
+                                "prompt_tokens": usage.input_tokens,
+                                "completion_tokens": usage.output_tokens,
+                                "cached_tokens": usage.cache_read_tokens,
+                            }
+                            step: dict[str, Any] = {
+                                "step_id": len(steps) + 1,
+                                "timestamp": _timestamp(message.timestamp),
+                                "source": "agent",
+                                "message": "".join(
+                                    part.content for part in message.parts if isinstance(part, TextPart)
+                                ),
+                                "metrics": metrics,
+                                "extra": {"run_id": message.run_id, "turn_id": turn.id},
+                            }
+                            if message.model_name is not None:
+                                step["model_name"] = message.model_name
+                            reasoning = "".join(
+                                part.content for part in message.parts if isinstance(part, ThinkingPart)
+                            )
+                            if reasoning:
+                                step["reasoning_content"] = reasoning
+                            if tool_calls:
+                                step["tool_calls"] = tool_calls
+                            steps.append(step)
+                            for part in message.parts:
+                                if isinstance(part, ToolCallPart):
+                                    tool_steps[part.tool_call_id] = (step, private_tool(part.tool_name))
             else:
                 assistant_message = next(
                     (row for row in reversed(turn_messages) if row.role == "assistant"), None
@@ -287,6 +309,7 @@ async def debug_trace(runtime: Runtime, user: User, session_id: str) -> dict[str
                         assistant_message.created_at,
                         turn,
                     )
+                    history_partial = True
         else:
             assistant_message = next(
                 (row for row in reversed(turn_messages) if row.role == "assistant"), None
@@ -357,6 +380,10 @@ async def debug_trace(runtime: Runtime, user: User, session_id: str) -> dict[str
         f" {hidden_turns} turn(s) belong to another requester; their private activity is omitted. "
         "Token totals cover only visible activity, not the whole session."
     ) if hidden_turns else ""
+    partial_note = (
+        " Partial history: saved execution history was unavailable or incomplete for some steps, "
+        "so this trace is incomplete."
+    ) if history_partial else ""
     return {
         "schema_version": "ATIF-v1.8",
         "session_id": session.id,
@@ -371,6 +398,7 @@ async def debug_trace(runtime: Runtime, user: User, session_id: str) -> dict[str
             "tool calls and tool results in order. Hand it to Taskonaut with what you expected to debug "
             "where it went wrong. Arguments and results marked redacted were hidden for privacy, not empty."
             + visibility_note
+            + partial_note
         ),
         "final_metrics": final_metrics,
         "extra": {
@@ -379,5 +407,6 @@ async def debug_trace(runtime: Runtime, user: User, session_id: str) -> dict[str
             "turn_count": len(turns),
             "private_activity_omitted_turns": hidden_turns,
             "token_metrics_scope": "visible_activity",
+            "history_partial": history_partial,
         },
     }

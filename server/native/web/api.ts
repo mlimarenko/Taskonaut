@@ -71,6 +71,8 @@ export class ApiError extends Error {
     if (this.status === 409 && this.details === "The computer changed. Cancel this request and ask Taskonaut to reopen the sign-in page.") return "chat.signInComputerChanged"
     if (this.isProcessInstanceConflict()) return "chat.processInstanceConflict"
     if (this.status === 409 && this.details === "Graph already exists.") return "graphs.idConflict"
+    if (this.status === 403 && this.details === "Current password is incorrect.") return "settings.passwordCurrentIncorrect"
+    if (this.status === 422 && this.details === "Choose a different password.") return "settings.passwordSame"
     return null
   }
   isProcessInstanceConflict(): boolean {

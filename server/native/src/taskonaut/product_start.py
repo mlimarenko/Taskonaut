@@ -224,7 +224,10 @@ async def prepare_native_schema(config: ProductConfig, *, apply: bool, preparati
             await engine.dispose()
 
 
-async def provision_product_schemas(config: ProductConfig, *, fresh: bool = False, recovery: bool = False) -> dict:
+async def provision_product_schemas(
+    config: ProductConfig, *, fresh: bool = False, recovery: bool = False,
+    admin_login: str = "", admin_password: str = "",
+) -> dict:
     """Provision one fresh source baseline and one fresh native baseline."""
     from .background_stop import finish
 
@@ -251,6 +254,23 @@ async def provision_product_schemas(config: ProductConfig, *, fresh: bool = Fals
         preparation = await asyncio.to_thread(prepare_migration, source)
         try:
             native = await prepare_native_schema(config, apply=True, preparation=preparation)
+            if fresh and (admin_login or admin_password):
+                from app.database import identifier
+                from sqlalchemy.ext.asyncio import AsyncSession
+
+                from .product_auth import seed_local_admin
+
+                assert config.product_schema
+                engine = create_engine(settings.sqlalchemy_url)
+                try:
+                    async with engine.begin() as connection:
+                        await connection.exec_driver_sql(
+                            f"SET LOCAL search_path TO {identifier(config.native_schema)},pg_catalog"
+                        )
+                        async with AsyncSession(bind=connection) as db, db.begin():
+                            await seed_local_admin(db, config.product_schema, admin_login, admin_password)
+                finally:
+                    await engine.dispose()
             product = await asyncio.to_thread(finalize_migration, preparation, source)
         finally:
             await asyncio.to_thread(preparation.close)

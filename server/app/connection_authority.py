@@ -12,6 +12,14 @@ from .database import INTEGRITY_ERRORS
 from .db import now
 
 AUTHORITY = "_taskonaut_authority"
+ADDITIVE_NAMESPACE_AUDIT_ACTION = "Expanded organization connection Kubernetes namespaces"
+# Grant identity tracks the latest policy audit; this additive namespace audit is
+# recorded for accountability without revoking prior scoped grants.
+POLICY_AUDIT_PREDICATE = f"action <> '{ADDITIVE_NAMESPACE_AUDIT_ACTION}'"
+POLICY_AUDIT_REVISIONS_QUERY = (
+    "SELECT instance_id,MAX(id) AS revision FROM connection_audit "
+    f"WHERE {POLICY_AUDIT_PREDICATE} GROUP BY instance_id"
+)
 
 
 def authority(credentials, encrypted):
@@ -134,20 +142,29 @@ def refresh_connection(store, security, instance_id, original, credentials, *, c
 
 def save_if_unchanged(store, security, instance_id, credentials, label, expected, *,
                       expected_generation, read_only=None, audit_action: str | None = None,
-                      connection=None):
+                      preserve_authority: bool = False, connection=None):
     """Enroll only the captured instance and generation, with its initial policy.
 
     ``audit_action`` records the verified health and the administrative audit in
     this same transaction; without it the historical credential-only behavior is
     unchanged. No-op or stale writes therefore append no authority revision.
+    ``preserve_authority`` keeps the prior credential epoch across a caller-verified
+    additive scope change; normal writes always rotate to a fresh authority.
     """
     with _writer(store, connection) as conn:
         row = connection_row(store, instance_id, connection=conn)
         _expect_generation(row, expected_generation)
+        if preserve_authority:
+            if row["encrypted"] is None or row["encrypted"] != expected:
+                raise _changed()
+            previous = json.loads(security.decrypt(row["encrypted"]))
+            saved = {**credentials, AUTHORITY: authority(previous, row["encrypted"])}
+        else:
+            saved = new_credentials(credentials)
         changed = conn.execute(
             """UPDATE connections SET encrypted=?,label=?,updated_at=?,generation=generation+1
                WHERE instance_id=? AND generation=? AND encrypted IS NOT DISTINCT FROM ?""",
-            (_seal(security, new_credentials(credentials)), label, now(), instance_id, expected_generation, expected),
+            (_seal(security, saved), label, now(), instance_id, expected_generation, expected),
         ).rowcount
         if changed != 1:
             raise _changed()

@@ -252,7 +252,9 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
                     inputs={
                         "q": InputBinding(key="prompt"),
                         "threshold": LiteralBinding(value=10),
+                        "revision": LiteralBinding(value="head"),
                     },
+                    outputs=("result", "threshold", "revision"),
                     outcomes=("true", "false", "missing", "error"),
                 ),
             ),
@@ -286,10 +288,26 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
         )
         result = await self.graphs.execute_condition(scope, "turn")
         self.assertEqual(result.outcome, "true")
-        self.assertEqual(result.data, {"result": True})
+        self.assertEqual(result.data, {"result": True, "threshold": 10, "revision": "head"})
+        for child in (True, False):
+            for field in ("q", "unbound"):
+                invalid = _node.model_copy(update={"outputs": (field,)})
+                with self.assertRaisesRegex(ValueError, "matching explicit input"):
+                    self.graphs._condition_exports(invalid, manifest, child=child)
+        mapped = _node.model_copy(update={
+            "inputs": {"project": InputBinding(key="project_id")}, "outputs": ("project",),
+        })
+        with self.assertRaisesRegex(ValueError, "matching explicit input"):
+            self.graphs._condition_exports(mapped, manifest, child=False)
+        self.assertEqual(self.graphs._condition_exports(mapped, manifest, child=True), ("project",))
         from unittest.mock import patch
 
         from taskonaut.agent_graph_predicates import PredicateError, PredicateMissing
+
+        with patch.object(self.graphs, "resolve_node_inputs", return_value={"q": "run", "threshold": 10, "revision": []}):
+            refused = await self.graphs.execute_condition(scope, "turn")
+            self.assertEqual(refused.outcome, "error")
+            self.assertNotIn("threshold", refused.data)
 
         for value, expected in ((False, "false"), (PredicateMissing("missing"), "missing"), (PredicateError("invalid"), "error")):
             with patch("taskonaut.agent_graph_predicates.evaluate_predicate") as evaluate:
@@ -297,7 +315,9 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
                     evaluate.side_effect = value
                 else:
                     evaluate.return_value = value
-                self.assertEqual((await self.graphs.execute_condition(scope, "turn")).outcome, expected)
+                refused = await self.graphs.execute_condition(scope, "turn")
+                self.assertEqual(refused.outcome, expected)
+                self.assertIsNone(refused.data.get("threshold"))
 
     async def test_deterministic_node_executes_tool_and_outputs_data(self):
         manifest = AgentGraphDefinition(
@@ -383,6 +403,84 @@ class DeterministicExecutionTests(unittest.IsolatedAsyncioTestCase):
         mock_tool.assert_awaited_once()
         invocation = mock_tool.await_args.kwargs["host_invocation"]
         self.assertEqual((invocation.input_id, invocation.tool_name), ("turn", "gitlab_grant1_projects"))
+
+    async def test_invalid_connector_query_is_safe_and_not_dispatched(self):
+        import traceback
+        from unittest.mock import patch
+
+        from app.connectors import TOOLS
+        from app.youtrack_tools import Search
+
+        from taskonaut.product_connector_execution import (
+            CanonicalConnectorExecution,
+            HostInvocation,
+            HostRefusal,
+        )
+
+        operation = next(name for name, (_, _, schema, _) in TOOLS.items() if schema is Search)
+        secret = "private-argument-marker"
+        arguments = {"query": {"private": secret}}
+        node = DeterministicNode(
+            id="fetch", label="Search", operation=operation, grant_id="grant1",
+            inputs={"query": LiteralBinding(value=arguments["query"])},
+            outcomes=("success", "failure"), error_outcome="failure",
+        )
+        manifest = AgentGraphDefinition(
+            id="invalid-query", name="Invalid query", entry_node_id=node.id, nodes=(node,),
+            edges=tuple(AgentEdge(id=outcome, source_node_id=node.id, on_outcome=outcome,
+                                  target_node_id=None) for outcome in node.outcomes),
+        )
+        routes = self.graphs.route_pins(manifest)
+        grant = Grant(id="grant1", kind="youtrack", revision=1, credential="c", read_only=True,
+                      policy={"product": {}})
+        async with self.sessions.begin() as db:
+            db.add(User(id="actor", username="actor", display_name="Actor", password="p",
+                        role="admin", enabled=True, auth_version="v1"))
+            db.add(Turn(id="turn", session_id="session", actor_id="actor", request_key="turn",
+                        request_fingerprint="f", prompt=self.security.seal("run"), model="test",
+                        status="running", workflow_id="taskonaut-turn-turn"))
+            db.add(AgentGraphAdmission(
+                turn_id="turn", root_turn_id="turn", graph_id=manifest.id, revision=1,
+                revision_digest="a" * 64, manifest=manifest.model_dump_json(), routes=routes,
+                manifest_digest=self.graphs.manifest_digest(manifest, routes),
+                deadline=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+            ))
+            db.add(AgentGraphRun(turn_id="turn", node_id=node.id, visit=1, transitions=0, state="active"))
+            db.add(AgentGraphVisit(turn_id="turn", ordinal=1, node_id=node.id,
+                                   started_at=datetime.now(UTC).isoformat()))
+        async with self.sessions() as db:
+            binding, _ = await self.graphs.binding(db, "turn")
+        scope = RunScope(session_id="session", turn_id="turn", actor_id="actor", model="test",
+                         grants=[grant], graph=binding)
+        execution = CanonicalConnectorExecution(SimpleNamespace(database=self.database))
+        runtime = SimpleNamespace(product_connections=SimpleNamespace(execution=execution))
+        host = HostInvocation(
+            run_id=scope.root_run_id, call_id=f"visit_{binding.visit}", input_id="turn",
+            tool_name=f"youtrack_grant1_{operation.removeprefix('youtrack_')}", arguments=arguments,
+        )
+        with (patch.object(execution, "_authorize", new_callable=AsyncMock) as authorize,
+              patch.object(execution, "call", new_callable=AsyncMock) as dispatch,
+              patch("taskonaut.runtime.current", return_value=runtime)):
+            with self.assertRaises(HostRefusal) as caught:
+                await execution.tool(scope, grant, operation, arguments, host_invocation=host)
+            self.assertEqual(caught.exception.reason, "invalid_arguments")
+            self.assertEqual(str(caught.exception), "Operation failed.")
+            formatted = "".join(traceback.format_exception(caught.exception))
+            self.assertNotIn(secret, formatted)
+            self.assertNotIn("ValidationError", formatted)
+            result = await self.graphs.execute_deterministic(scope, "turn")
+            self.assertEqual(result.outcome, "failure")
+            self.assertEqual(result.data, {"failure_reason": "invalid_arguments"})
+            self.assertEqual((result.summary, result.error), ("Operation failed.", "Operation failed."))
+            self.assertNotIn(secret, result.model_dump_json())
+            self.assertNotIn("ValidationError", result.model_dump_json())
+            authorize.assert_not_awaited()
+            dispatch.assert_not_awaited()
+
+        valid = {"query": "ordinary query"}
+        valid_host = replace(host, arguments=valid)
+        self.assertEqual(execution._host_request(scope, grant, operation, valid, valid_host),
+                         (host.tool_name, valid))
 
     async def test_deterministic_node_read_only_grant_mutation_refusal(self):
         manifest = AgentGraphDefinition(

@@ -43,7 +43,12 @@ from taskonaut.inference_budget import (
 )
 from taskonaut.inference_routes import SUBSCRIPTION_GATEWAY_SCOPE
 from taskonaut.postgres import create_engine
-from taskonaut.product_inference import read_standing_budget
+from taskonaut.product_inference import (
+    INCLUDED_COST_SOURCE,
+    INCLUDED_PROVIDER,
+    included_gateway_scope,
+    read_standing_budget,
+)
 from taskonaut.product_schema import provision_product_schema
 
 SINCE = "2026-11-06T09:30:12.701722+00:00"
@@ -114,6 +119,23 @@ def usage_row(index):
         "graph_effort": None,
     }
     return [values[name] for name in USAGE_COLUMNS]
+
+
+def included_rows(index="inc", *, cost=None, reserved=None):
+    key_hash = "a" * 64
+    scope = included_gateway_scope(key_hash)
+    request = dict(zip(REQUEST_COLUMNS, request_row(index, cost=cost, reserved=reserved)))
+    request.update(
+        gateway_scope=scope, key_hash=key_hash, cost_usd=cost, reserved_usd=reserved,
+        cost_source=INCLUDED_COST_SOURCE, status="completed",
+    )
+    usage = dict(zip(USAGE_COLUMNS, usage_row(index)))
+    usage.update(
+        id=request["request_key"], request_key=request["request_key"], provider=INCLUDED_PROVIDER,
+        provider_scope=scope, cost_usd=cost, cost_source=INCLUDED_COST_SOURCE, status="completed",
+        cost_status="missing" if cost is None else "actual",
+    )
+    return request, usage
 
 
 CARRIED_ROWS = [
@@ -333,6 +355,117 @@ class ManifestValidationTests(unittest.TestCase):
         unmatched = expected_reference(current, [request], [wrong])
         self.assertEqual(unmatched["excluded_subscription_requests"], 0)
         self.assertEqual(unmatched["settled_usd"], "1")
+
+    def test_included_attempt_proof_excludes_missing_or_zero_included_rows(self):
+        current, _history = grant_chain()
+        request, usage = included_rows()
+        reference = expected_reference(current, [request], [usage])
+        self.assertEqual(
+            (reference["excluded_subscription_requests"], reference["settled_usd"],
+             reference["open_reservations_usd"], reference["unknown_dispatched_count"],
+             reference["coverage"]),
+            (1, "0", "0", 0, "complete"),
+        )
+        self.assertIsNone(usage["cost_usd"])
+        self.assertEqual(usage["cost_status"], "missing")
+        zero_request, zero_usage = included_rows("zero", cost="0")
+        zero_reference = expected_reference(current, [zero_request], [zero_usage])
+        self.assertEqual(zero_reference["excluded_subscription_requests"], 1)
+        self.assertEqual(zero_reference["settled_usd"], "0")
+
+    def test_included_proof_fails_closed_on_mismatched_metered_or_inconsistent_rows(self):
+        current, _history = grant_chain()
+
+        def assert_not_excluded(label, mutate, *, settled="0", reserved="0", unknown=0):
+            with self.subTest(case=label):
+                request, usage = included_rows()
+                mutate(request, usage)
+                reference = expected_reference(current, [request], [usage])
+                self.assertEqual(reference["excluded_subscription_requests"], 0)
+                self.assertEqual(reference["settled_usd"], settled)
+                self.assertEqual(reference["open_reservations_usd"], reserved)
+                self.assertEqual(reference["unknown_dispatched_count"], unknown)
+                self.assertEqual(reference["coverage"], "incomplete" if unknown else "complete")
+
+        assert_not_excluded(
+            "metered provider with included source", lambda r, u: u.update(provider="litellm"), unknown=1,
+        )
+        assert_not_excluded(
+            "historical provider outside subscription scope",
+            lambda r, u: u.update(provider="openai_subscription"), unknown=1,
+        )
+        assert_not_excluded(
+            "ordinary gateway scope",
+            lambda r, u: (r.update(gateway_scope="gateway"), u.update(provider_scope="gateway")), unknown=1,
+        )
+        for side, field in ((0, "cost_source"), (1, "cost_source")):
+            def missing_source(request, usage, side=side, field=field):
+                (request if side == 0 else usage)[field] = None
+            assert_not_excluded(f"{'request' if side == 0 else 'usage'} missing cost source", missing_source, unknown=1)
+        assert_not_excluded(
+            "request not completed", lambda r, u: r.update(status="failed"), unknown=1,
+        )
+        assert_not_excluded(
+            "usage not completed", lambda r, u: u.update(status="failed"), unknown=1,
+        )
+        assert_not_excluded(
+            "usage coverage error", lambda r, u: u.update(coverage_error="duplicate_provider_receipt"), unknown=1,
+        )
+        assert_not_excluded(
+            "missing cost marked actual", lambda r, u: u.update(cost_status="actual"), unknown=1,
+        )
+        assert_not_excluded(
+            "inconsistent zero and missing price",
+            lambda r, u: r.update(cost_usd="0", cost_source=INCLUDED_COST_SOURCE), settled="0",
+        )
+        for field in ("id", "request_key", "session_id", "turn_id", "actor_id", "model", "provider_scope"):
+            def join_mismatch(request, usage, field=field):
+                usage[field] = "mismatch"
+            assert_not_excluded(f"usage join mismatch {field}", join_mismatch, unknown=1)
+        request, usage = included_rows(cost="0.5")
+        positive = expected_reference(current, [request], [usage])
+        self.assertEqual(positive["excluded_subscription_requests"], 0)
+        self.assertEqual(positive["settled_usd"], "0.5")
+        request, usage = included_rows()
+        request["cost_usd"], usage["cost_usd"], usage["cost_status"] = "0.5", "0.4", "actual"
+        inconsistent = expected_reference(current, [request], [usage])
+        self.assertEqual(inconsistent["excluded_subscription_requests"], 0)
+        self.assertEqual(inconsistent["settled_usd"], "0.5")
+        request, usage = included_rows(reserved="0.25")
+        held = expected_reference(current, [request], [usage])
+        self.assertEqual(held["excluded_subscription_requests"], 0)
+        self.assertEqual(held["open_reservations_usd"], "0.25")
+
+    def test_included_conflicting_request_zero_and_positive_usage_is_not_hidden(self):
+        current, _history = grant_chain()
+        request, usage = included_rows()
+        request["cost_usd"] = "0"
+        request["cost_source"] = INCLUDED_COST_SOURCE
+        usage["cost_usd"] = "0.25"
+        usage["cost_status"] = "actual"
+        usage["cost_source"] = INCLUDED_COST_SOURCE
+        reference = expected_reference(current, [request], [usage])
+        self.assertEqual(reference["excluded_subscription_requests"], 0)
+        self.assertEqual(reference["settled_usd"], "0.25")
+        self.assertEqual(reference["coverage"], "complete")
+
+    def test_included_manifest_validation_keeps_hashes_and_missing_cost(self):
+        request, usage = included_rows()
+        request_list = [request[name] for name in REQUEST_COLUMNS]
+        usage_list = [usage[name] for name in USAGE_COLUMNS]
+        payload = document(
+            native_rows=[request_list],
+            usage_rows=[usage_row(1), usage_row(2), usage_list],
+        )
+        manifest = validate_document(payload, sha256(payload), target=self.target())
+        self.assertEqual(manifest.reference["excluded_subscription_requests"], 1)
+        self.assertEqual(manifest.reference["settled_usd"], "0.02966675")
+        imported_request = next(row for row in manifest.requests if row["request_key"] == request["request_key"])
+        imported_usage = next(row for row in manifest.usage if row["request_key"] == usage["request_key"])
+        self.assertIsNone(imported_request["cost_usd"])
+        self.assertEqual(imported_request["cost_source"], INCLUDED_COST_SOURCE)
+        self.assertIsNone(imported_usage["cost_usd"])
+        self.assertEqual(imported_usage["cost_status"], "missing")
 
     def test_duplicate_dispatch_false_source_and_wrong_totals_are_refused(self):
         duplicate = document()
@@ -715,6 +848,75 @@ class PostgresCarryTests(unittest.IsolatedAsyncioTestCase):
                     self.engine, {**state, field: value}, manifest.grant.budget, schemas,
                 )
 
+    async def test_activation_verifies_later_owner_amendments_against_original_receipt(self):
+        _result, manifest, schemas = await self.install()
+        state = read_state(self.environment)
+        first_budget = manifest.grant.budget.model_copy(update={"max_cost_usd": Decimal(60)})
+        first = manifest.grant.model_copy(update={
+            "acceptance_reference": "accept-3", "budget": first_budget, "budget_digest": first_budget.digest,
+            "predecessor_budget": manifest.grant.budget, "predecessor_digest": manifest.grant.budget_digest,
+        })
+        second_budget = first_budget.model_copy(update={"max_cost_usd": Decimal(70)})
+        second = first.model_copy(update={
+            "acceptance_reference": "accept-4", "budget": second_budget, "budget_digest": second_budget.digest,
+            "predecessor_budget": first_budget, "predecessor_digest": first_budget.digest,
+        })
+        amended = {
+            **state,
+            "operating_inference_grant": second.model_dump(mode="json"),
+            "operating_inference_grant_history": [
+                *state["operating_inference_grant_history"], grant_history_entry(manifest.grant),
+                grant_history_entry(first),
+            ],
+        }
+        original_carry = copy.deepcopy(state["financial_carry_receipt"])
+        await verify_activation_carry(self.engine, amended, second_budget, schemas)
+        self.assertEqual(amended["financial_carry_receipt"], original_carry)
+        with self.assertRaises(InstallationError):
+            await verify_activation_carry(self.engine, amended, first_budget, schemas)
+        for invalid in (
+            second.model_copy(update={"acceptance_reference": first.acceptance_reference}),
+            second.model_copy(update={"predecessor_digest": "0" * 64}),
+            second.model_copy(update={"budget": second_budget.model_copy(update={"since": None})}),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(InstallationError):
+                await verify_activation_carry(
+                    self.engine, {**amended, "operating_inference_grant": invalid.model_dump(mode="json")},
+                    second_budget, schemas,
+                )
+        altered = copy.deepcopy(amended)
+        altered["financial_carry_receipt"]["reference"]["settled_usd"] = "0"
+        with self.assertRaises(InstallationError):
+            await verify_activation_carry(self.engine, altered, second_budget, schemas)
+
+    async def test_post_activation_spend_does_not_replay_initial_carry_gate(self):
+        from taskonaut import deployment
+
+        _result, manifest, schemas = await self.install()
+        state = read_state(self.environment)
+        original = copy.deepcopy(state["financial_carry_receipt"])
+        await verify_activation_carry(self.engine, state, manifest.grant.budget, schemas)
+        async with self.engine.begin() as connection:
+            await connection.execute(text(
+                'INSERT INTO taskonaut_native.taskonaut_product_inference_requests '
+                '(id, request_key, logical_key, session_id, turn_id, actor_id, authority_version, '
+                'model, gateway_scope, key_hash, status, created_at, cost_usd, cost_source, '
+                'reserved_usd, recovery_attempts, owner_pid, owner_started) '
+                "VALUES ('later','later','later','s','t','a','v','terra','g','k','completed',"
+                "'2026-11-07T00:00:00+00:00','0.001','gateway','0.002',0,1,'x')"
+            ))
+        with self.assertRaisesRegex(InstallationError, "financial rows no longer match"):
+            await verify_activation_carry(self.engine, state, manifest.grant.budget, schemas)
+        state["activation_pending"] = False
+        with patch.object(deployment, "require_default_graph", new=AsyncMock()), \
+             patch.object(deployment, "ingress"), patch.object(deployment, "health", new=AsyncMock()), \
+             patch.object(deployment, "control", new=AsyncMock(return_value={"paused": False})), \
+             patch("taskonaut.financial_carry.verify_activation_carry", new=AsyncMock()) as gate:
+            result = await deployment.activate(self.environment, state, {})
+        self.assertEqual(result["installation"], "active")
+        gate.assert_not_awaited()
+        self.assertEqual(state["financial_carry_receipt"], original)
+
     async def test_install_refuses_protected_receipt_when_database_receipt_is_missing(self):
         _result, manifest, schemas = await self.install()
         state_sha = read_state(self.environment)["financial_carry_receipt"]["state_sha256"]
@@ -842,6 +1044,23 @@ class PostgresCarryTests(unittest.IsolatedAsyncioTestCase):
             standing = await read_standing_budget(connection, manifest.grant.budget)
         self.assertEqual(standing.excluded_subscription_requests, 1)
         self.assertEqual(str(standing.settled_usd), "0")
+
+    async def test_included_reference_matches_standing_budget(self):
+        request, usage = included_rows("inc")
+        request_list = [request[name] for name in REQUEST_COLUMNS]
+        usage_list = [usage[name] for name in USAGE_COLUMNS]
+        result, manifest, schemas = await self.install(
+            carried_rows=[request_list], native_rows=[], usage_rows=[usage_list],
+        )
+        self.assertEqual(result["financial_carry"], "installed")
+        self.assertEqual(manifest.reference["excluded_subscription_requests"], 1)
+        self.assertEqual(manifest.reference["settled_usd"], "0")
+        async with self.engine.begin() as connection:
+            await connection.execute(text(f'SET LOCAL search_path TO "{schemas.native_schema}", pg_catalog'))
+            standing = await read_standing_budget(connection, manifest.grant.budget)
+        self.assertEqual(standing.excluded_subscription_requests, 1)
+        self.assertEqual(str(standing.settled_usd), "0")
+        self.assertEqual((standing.unknown_dispatched_count, standing.coverage), (0, "complete"))
 
     async def test_prerequisites_and_changed_manifest_refuse_before_mutation(self):
         from taskonaut import financial_carry as module

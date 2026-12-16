@@ -23,7 +23,10 @@ export function GoalPolicyFields({ draft, onChange, disabled, existing }: {
   draft: GoalPolicyDraft; existing: boolean
 } & ({ onChange: (draft: GoalPolicyDraft) => void; disabled: boolean } | { onChange?: never; disabled: true })) {
   const { t } = useI18n(), id = useId()
-  const change = (patch: Partial<GoalPolicyDraft>) => onChange?.({ ...draft, ...patch })
+  const change = (patch: Partial<GoalPolicyDraft>) => {
+    const resetCI = patch.externalDecision || ["grant", "project", "ref", "pipeline"].some(key => key in patch)
+    onChange?.({ ...draft, ...patch, ...(resetCI ? { advisoryCI: false } : {}) })
+  }
   const text = (name: "grant" | "project" | "ref" | "pipeline" | "runtimeTarget" | "artifact" | "sha" | "standGrant" | "standResultSha" | "externalMarker", label: string) =>
     <div className="ns-field"><label htmlFor={`${id}-${name}`}>{label}</label><Input id={`${id}-${name}`} value={draft[name]} disabled={disabled} onChange={event => change({ [name]: event.target.value })} /></div>
   const list = (name: "targets" | "checks" | "coverage" | "externalApprovers", label: string) =>
@@ -93,6 +96,11 @@ export function GoalPolicyFields({ draft, onChange, disabled, existing }: {
         {draft.policy === "delivery" && <>
           <label><Checkbox checked={draft.expectedTargetProtected} disabled={disabled} onChange={event => change({ expectedTargetProtected: event.target.checked })} /> {t("goalPolicy.targetProtected")}</label>
           <p className="muted">{t("goalPolicy.deliveryHelp")}</p>
+          <label><Checkbox checked={draft.deliveryIdentity.tracker_completion_stage === "review"} disabled={disabled} onChange={event => change({ deliveryIdentity: { ...draft.deliveryIdentity, tracker_completion_stage: event.target.checked ? "review" : null } })} /> {t("goalPolicy.reviewOnly")}</label>
+          {!draft.externalDecision && draft.pipeline === "merge_request_event" && <label>
+            <Checkbox checked={draft.advisoryCI} disabled={disabled} onChange={event => change({ advisoryCI: event.target.checked })} />
+            {t("goalPolicy.advisoryCI")}
+          </label>}
           <label><Checkbox checked={draft.externalDecision} disabled={disabled} onChange={event => change({ externalDecision: event.target.checked, verifyStand: event.target.checked ? false : draft.verifyStand, structuredReview: event.target.checked ? draft.structuredReview : false })} /> {t("goalPolicy.externalDecision")}</label>
           {draft.externalDecision && <>
             <p className="muted">{t("goalPolicy.externalHelp")}</p>

@@ -20,7 +20,12 @@ from taskonaut.inference_usage import InferenceUsage
 from taskonaut.models import ComputerOperation, Effect, Event, Turn
 from taskonaut.product_drain import ProductDrainError, ProductDrainService
 from taskonaut.product_drain_models import ProductDrainReceipt, ProductDrainState, ProductDrainWorker
-from taskonaut.product_inference import ProductInferenceRequest, ProductInferenceService
+from taskonaut.product_inference import (
+    ProductInferenceRequest,
+    ProductInferenceService,
+    included_attempt,
+    included_gateway_scope,
+)
 from taskonaut.product_inference_recovery import ProductInferenceRecovery, read_failure_evidence
 from taskonaut.security import Security
 
@@ -96,6 +101,88 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.engine.dispose()
+
+    async def included_evidence(self):
+        key_hash = "1" * 64
+        scope = included_gateway_scope(key_hash)
+        self.recovery.service.database.settings.policy_route = lambda alias: SimpleNamespace(included_only=True)
+        self.recovery.service.route_scope = lambda route: (scope, key_hash)
+        async with self.sessions.begin() as db:
+            row = await db.get(ProductInferenceRequest, "request")
+            usage = await db.get(InferenceUsage, "usage")
+            turn = await db.get(Turn, "turn")
+            turn.status, turn.finished_at = "failed", "2026-10-30T12:00:06+00:00"
+            row.status = usage.status = "completed"
+            row.gateway_scope = usage.provider_scope = scope
+            row.key_hash = key_hash
+            row.gateway_id = usage.provider_request_id = row.id
+            row.cost_source = usage.cost_source = row.cost_usd = usage.cost_usd = None
+            usage.provider, usage.operation, usage.response_model = "litellm_included", "inference", row.model
+            usage.cost_status = "missing"
+            usage.provider_timestamp = "2026-10-30T12:00:02+00:00"
+            usage.input_tokens, usage.output_tokens, usage.total_tokens = 13, 2, 15
+        evidence = copy.deepcopy(self.evidence)
+        evidence["gateway_scope"] = scope
+        evidence["included_route"] = {"billing": "included-only", "model_id": "sub", "single_dispatch": True}
+        evidence["record"].update(
+            request_id="provider-response", litellm_call_id="request", api_key=key_hash,
+            model_id="sub", model_group="test", prompt_tokens=13, completion_tokens=2, total_tokens=15,
+            startTime="2026-10-30T12:00:01+00:00", endTime="2026-10-30T12:00:03+00:00", spend="0",
+        )
+        return evidence
+
+    async def test_included_reconciliation_binds_receipt_once_without_claiming_a_price_or_delivery(self):
+        evidence = await self.included_evidence()
+        self.assertTrue(await self.recovery.reconcile_failed_response("request", evidence, "d" * 64))
+        self.assertFalse(await self.recovery.reconcile_failed_response("request", evidence, "d" * 64))
+        async with self.sessions() as db:
+            row = await db.get(ProductInferenceRequest, "request")
+            usage = await db.get(InferenceUsage, "usage")
+            self.assertTrue(included_attempt(vars(row), vars(usage)))
+            self.assertEqual(row.cost_receipt_id, "provider-response")
+            self.assertTrue(row.receipt_key and row.receipt_key == usage.receipt_key)
+            self.assertEqual((row.cost_usd, usage.cost_usd, usage.cost_status), (None, None, "missing"))
+            self.assertEqual((await db.get(Turn, "turn")).status, "failed")
+            event = (await db.scalars(select(Event))).one()
+            self.assertEqual(event.kind, "inference_included_route_reconciled")
+            self.assertEqual(json.loads(event.content)["evidence_sha256"], "d" * 64)
+
+    async def test_included_reconciliation_refuses_unproven_routes_and_conflicting_ledger(self):
+        evidence = await self.included_evidence()
+        for section, key, value in (
+            ("included_route", "billing", "paid"), ("included_route", "single_dispatch", 1),
+            ("record", "spend", "0.001"), ("record", "spend", False), ("record", "status", "failure"),
+            ("record", "prompt_tokens", 12), ("record", "model_group", "foreign"),
+            ("record", "model_id", "other"), ("record", "startTime", "2026-10-30T11:59:00+00:00"),
+            ("record", "endTime", "2026-10-30T12:00:05+00:00"),
+        ):
+            with self.subTest(key=key, value=value):
+                changed = copy.deepcopy(evidence)
+                changed[section][key] = value
+                self.assertFalse(await self.recovery.reconcile_failed_response("request", changed, "d" * 64))
+        no_proof = {key: value for key, value in evidence.items() if key != "included_route"}
+        self.assertFalse(await self.recovery.reconcile_failed_response("request", no_proof, "d" * 64))
+        for model, identity, field, changed_value in (
+            (ProductInferenceRequest, "request", "reserved_usd", "1"),
+            (ProductInferenceRequest, "request", "status", "unknown"),
+            (InferenceUsage, "usage", "cost_usd", "0.1"),
+            (InferenceUsage, "usage", "coverage_error", "conflict"),
+            (InferenceUsage, "usage", "authority_id", "foreign"),
+            (InferenceUsage, "usage", "provider", "litellm"),
+            (Turn, "turn", "status", "running"),
+        ):
+            with self.subTest(field=field):
+                async with self.sessions.begin() as db:
+                    obj = await db.get(model, identity)
+                    original = getattr(obj, field)
+                    setattr(obj, field, changed_value)
+                self.assertFalse(await self.recovery.reconcile_failed_response("request", evidence, "d" * 64))
+                async with self.sessions.begin() as db:
+                    setattr(await db.get(model, identity), field, original)
+        self.recovery.service.route_scope = lambda route: ("other", "other")
+        self.assertFalse(await self.recovery.reconcile_failed_response("request", evidence, "d" * 64))
+        async with self.sessions() as db:
+            self.assertEqual(await db.scalar(select(func.count()).select_from(Event)), 0)
 
     async def test_a_stale_dispatch_is_finalized_after_the_bounded_timeout(self):
         async with self.sessions.begin() as db:
@@ -179,7 +266,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             ([record, {**record, "request_id": "another-spend-row"}], "ambiguous_receipts"),
         ):
             with self.subTest(failure=failure):
-                def respond(_request: httpx.Request) -> httpx.Response:
+                def respond(_request: httpx.Request, records=records) -> httpx.Response:
                     return httpx.Response(200, json={
                         "data": records, "total": len(records), "page": 1, "page_size": 2,
                         "total_pages": 1, "total_is_capped": False,
@@ -249,8 +336,160 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             self.assertEqual(await ProductDrainService._unsettled(db), (0, 2))
 
+    async def test_candidate_upgrade_refuses_legacy_unfinished_pause_and_allows_deferred_wait(self):
+        from taskonaut.deployment_config import InstallationError
+        from taskonaut.deployment_guard import require_upgrade_work_settled
+
+        async with self.engine.begin() as conn:
+            for table in (ProductDrainState.__table__, ProductDrainReceipt.__table__, ProductDrainWorker.__table__):
+                await conn.run_sync(lambda sync, table=table: table.create(sync))
+            await conn.execute(text("CREATE TABLE pg_stat_activity (pid INTEGER, backend_start TEXT)"))
+        async with self.sessions.begin() as db:
+            turn = await db.get(Turn, "turn")
+            turn.workflow_id, turn.status = "taskonaut-turn-turn", "running"
+            db.add(ProductDrainState(id=1, generation=1, paused=True, request_key="legacy-upgrade"))
+            db.add(ProductDrainReceipt(
+                turn_id="turn", generation=1, workflow_id="taskonaut-turn-turn", workflow_run_id="run",
+                boundary="before_prepare", phase="parked",
+            ))
+        service = ProductDrainService(
+            sessions=lambda: self.sessions, authority=lambda: None, native_schema="native", task_queue="queue",
+        )
+        status = await service.status()
+        self.assertEqual((status["state"], status["counts"]["parked"], status["counts"]["unfinished"]),
+                         ("drained", 1, 1))
+        with self.assertRaisesRegex(InstallationError, "legacy maintenance pause"):
+            require_upgrade_work_settled(status, "legacy-upgrade")
+        async with self.sessions.begin() as db:
+            turn = await db.get(Turn, "turn")
+            turn.status, turn.result_accepted, turn.conversation = "waiting", True, "saved conversation"
+            receipt = await db.get(ProductDrainReceipt, ("turn", 1))
+            receipt.boundary = "deferred_waiting"
+        status = await service.status()
+        self.assertEqual((status["state"], status["counts"]["deferred"], status["counts"]["unfinished"]),
+                         ("drained", 1, 0))
+        require_upgrade_work_settled(status, "legacy-upgrade")
+
+    async def test_planned_drain_resumes_with_only_verified_deferred_wait(self):
+        from taskonaut.product_drain import PLANNED_PREFIX, planned_worker_id
+
+        async with self.engine.begin() as conn:
+            for table in (ProductDrainState.__table__, ProductDrainReceipt.__table__, ProductDrainWorker.__table__):
+                await conn.run_sync(lambda sync, table=table: table.create(sync))
+            await conn.execute(text("CREATE TABLE pg_stat_activity (pid INTEGER, backend_start TEXT)"))
+        started = datetime(2026, 10, 30, tzinfo=UTC)
+        owner = SimpleNamespace(role="worker", owner_pid=1, owner_started=started,
+                                cluster_policy="c" * 64, role_policy="w" * 64)
+        worker = SimpleNamespace(id=planned_worker_id(1, started.isoformat()), owner_pid=1,
+                                 owner_started=started.isoformat(), requested_drain=False,
+                                 source_policy=owner.cluster_policy, worker_policy=owner.role_policy)
+        service = ProductDrainService(
+            sessions=lambda: self.sessions, authority=lambda: owner, native_schema="native", task_queue="queue",
+        )
+        async with self.sessions.begin() as db:
+            turn = await db.get(Turn, "turn")
+            turn.workflow_id, turn.status = "taskonaut-turn-turn", "waiting"
+            turn.result_accepted, turn.conversation = True, "saved conversation"
+            db.add(ProductDrainState(
+                id=1, generation=2, paused=True, request_key=PLANNED_PREFIX + "intent",
+                request_fingerprint="a" * 64,
+            ))
+            db.add(ProductDrainReceipt(
+                turn_id="turn", generation=2, workflow_id="taskonaut-turn-turn", workflow_run_id="run",
+                boundary="deferred_waiting", phase="parked",
+            ))
+        receipt = None
+        with patch.object(service, "_live_workers", AsyncMock(return_value=[worker])), \
+             patch.object(service, "_require_adoption_retired", AsyncMock()):
+            receipt = await service.request(paused=False, expected_generation=2, request_key="resume")
+        self.assertFalse(receipt["paused"])
+        self.assertEqual(receipt["generation"], 3)
+
+    async def test_reviewed_continuation_is_idle_only_for_maintenance(self):
+        async with self.sessions.begin() as db:
+            root = await db.get(Turn, "turn")
+            root.finished_at = "2026-10-30T12:00:06+00:00"
+            child = Turn(id="child", parent_turn=root.id, session_id=root.session_id, actor_id=root.actor_id,
+                         request_key="continuation", request_fingerprint="child", prompt="fixture", model="test",
+                         status="included", workflow_id="delivery-merge:submission")
+            effect = Effect(id="effect", turn_id=child.id, session_id=root.session_id, actor_id=root.actor_id,
+                            tool_name="merge", arguments="{}", fingerprint="fingerprint", resolution="sealed")
+            db.add_all([child, effect])
+
+            async def count():
+                await db.flush()
+                return (await ProductDrainService._unsettled(db, for_maintenance=True))[0]
+
+            self.assertEqual(await count(), 1)
+            effect.state = "reviewed_completed"
+            self.assertEqual(await count(), 1)
+            effect.settled_at = root.finished_at
+            for state in ("reviewed_completed", "reviewed_not_executed"):
+                effect.state = state
+                self.assertEqual(await count(), 0)
+                self.assertEqual((await ProductDrainService._unsettled(db))[0], 1)
+            child.actor_id = "other"
+            self.assertEqual(await count(), 1)
+            child.actor_id = root.actor_id
+            root.status = "running"
+            self.assertEqual(await count(), 1)
+            root.status = "completed"
+            db.add(ComputerOperation(session_id=root.session_id, identity="active", expires_at=2**31 - 1))
+            self.assertEqual(await count(), 1)
+
+    async def test_target_drain_pins_source_health_schema_and_worker_before_closing_ingress(self):
+        from taskonaut import deployment
+        from taskonaut.product_schema import PRODUCT_SCHEMA_VERSION
+
+        source, target = "a" * 40, "b" * 40
+        args = SimpleNamespace(source_revision=source, revision=target, timeout=5)
+        values = {"TASKONAUT_BUILD_SHA": target, "TASKONAUT_PRODUCT_MODE": "existing"}
+        state = {"revision": source, "phase": "initialized", "activation_pending": False,
+                 "schemas": {"native": {"app_schema": PRODUCT_SCHEMA_VERSION}}}
+        intent = {"request_key": "planned-drain-v1:test"}
+        status = {"paused": False, "generation": 2, "workers": [{"pid": 1}]}
+        drained = {"paused": True, "generation": 3, "state": "drained"}
+        with (
+            patch.object(deployment, "health", AsyncMock()) as health,
+            patch.object(deployment.deployment_bootstrap, "verify", AsyncMock()) as verify,
+            patch.object(deployment, "control_intent", return_value=intent),
+            patch.object(deployment, "control", AsyncMock()) as control,
+            patch.object(deployment, "reconcile_control", AsyncMock()) as request,
+            patch.object(deployment, "confirms", return_value=True),
+            patch.object(deployment, "read_state", return_value=copy.deepcopy(state)),
+            patch.object(deployment, "ingress") as ingress,
+            patch.object(deployment, "write_state") as write,
+        ):
+            for invalid, config in (
+                ({**state, "revision": "c" * 40}, values),
+                ({**state, "schemas": {}}, values),
+                ({**state, "activation_pending": True}, values),
+                (state, {**values, "TASKONAUT_BUILD_SHA": source}),
+            ):
+                with self.assertRaises(deployment.InstallationError):
+                    await deployment.begin_upgrade(args, {}, invalid, config)
+            health.assert_not_awaited()
+            control.side_effect = [status, ProductDrainError("worker changed")]
+            with self.assertRaises(ProductDrainError):
+                await deployment.begin_upgrade(args, {}, state, values)
+            for change in ({"paused": True}, {"generation": 3}, {"workers": [{"pid": 2}]}):
+                control.side_effect = [status, {**status, **change}]
+                with self.assertRaisesRegex(deployment.InstallationError, "changed during drain preflight"):
+                    await deployment.begin_upgrade(args, {}, state, values)
+            ingress.assert_not_called()
+            write.assert_not_called()
+            request.assert_not_awaited()
+            control.side_effect = [status, status, drained]
+            result = await deployment.begin_upgrade(args, {}, state, values)
+            health.assert_awaited_with(values, expected_revision=source)
+            verify.assert_awaited_with(values)
+            control.assert_any_await(values, "status", intent=intent)
+            request.assert_awaited_once_with(values, "request", intent)
+            self.assertEqual(result, {"upgrade": "drained", "source": source, "target": target})
+
     async def test_begin_upgrade_waits_for_pending_but_not_terminal_history(self):
         from taskonaut import deployment
+        from taskonaut.product_drain import PLANNED_PREFIX, planned_worker_id
 
         async with self.engine.begin() as conn:
             for table in (ProductDrainState.__table__, ProductDrainReceipt.__table__, ProductDrainWorker.__table__):
@@ -261,7 +500,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                                 cluster_policy="c" * 64, role_policy="w" * 64)
         worker = SimpleNamespace(owner_pid=1, owner_started=started.isoformat(),
                                  source_policy=owner.cluster_policy, worker_policy=owner.role_policy,
-                                 requested_drain=False)
+                                 requested_drain=False, id=planned_worker_id(1, started.isoformat()))
         service = ProductDrainService(
             sessions=lambda: self.sessions, authority=lambda: owner, native_schema="native", task_queue="queue",
         )
@@ -277,7 +516,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         before = await self.state()
         intent = {
             "protocol": 1, "core": "pydantic-v1", "native_schema": "native", "task_queue": "queue",
-            "expected_generation": 0, "request_key": "upgrade",
+            "expected_generation": 0, "request_key": PLANNED_PREFIX + "upgrade",
             "expected_worker": {"pid": 1, "backend_start": started.isoformat(), "source_policy": owner.cluster_policy},
         }
         source, target = "a" * 40, "b" * 40
@@ -311,7 +550,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
              patch.object(deployment, "reconcile_control", side_effect=request), \
              patch.object(deployment, "ingress"), patch.object(deployment, "write_state"):
             result = await deployment.begin_upgrade(
-                SimpleNamespace(revision=target, timeout=5), {}, installation, {"TASKONAUT_BUILD_SHA": source},
+                SimpleNamespace(revision=target, source_revision=None, timeout=5), {}, installation,
+                {"TASKONAUT_BUILD_SHA": source},
             )
         self.assertEqual(result["upgrade"], "drained")
         self.assertEqual(observed, ["draining", "drained"])

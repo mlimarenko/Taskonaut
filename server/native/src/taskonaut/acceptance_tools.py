@@ -1,18 +1,47 @@
 """Finite acceptance tools; no caller-supplied authority or receipt contents."""
 
+from dataclasses import replace
 from typing import Annotated, Any, Literal
 
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ToolFailed
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 
-from .acceptance_contracts import ResearchReport
-from .acceptance_service import AcceptanceService, ReviewOpinion
+from .acceptance_contracts import CommitSHA, DeliveryAcceptancePolicy, ResearchReport
+from .acceptance_service import AcceptanceService, ReviewOpinion, ReviewReason
 from .contracts import RunScope
 from .goal_contracts import OPERATOR_VERIFICATION_PHASES
 from .input_identity import input_identity
+
+TextReport = Annotated[str, Field(min_length=1, max_length=200000)]
+
+
+def candidate_for_model(scope: RunScope, tool: ToolDefinition) -> ToolDefinition:
+    """Narrow the wire copy only. Graph authority pins the static SDK definition."""
+    if tool.name != "submit_acceptance_candidate" or scope.goal_contract is None:
+        return tool
+    terms = scope.goal_contract.terms
+    schema = dict(tool.parameters_json_schema)
+    fields = {"evidence": schema["properties"]["evidence"]}
+    if terms.acceptance_phase == "research":
+        fields["report"] = next(option for option in schema["properties"]["report"]["anyOf"] if "$ref" in option)
+        fields["evidence"] = {**fields["evidence"], "minItems": 1}
+        description = "Submit a structured research report. Each evidence_index refers to retained text in evidence."
+    else:
+        schema.pop("$defs", None)
+        fields["report"] = TypeAdapter(TextReport).json_schema()
+        description = "Submit a plain text report and a list of evidence strings."
+        if terms.acceptance_phase != "operation":
+            fields["sha"] = TypeAdapter(CommitSHA).json_schema()
+        if isinstance(terms.acceptance_policy, DeliveryAcceptancePolicy):
+            fields["merge_request_iid"] = {"type": "integer", "minimum": 1}
+    schema.update(properties=fields, required=list(fields))
+    return replace(tool, parameters_json_schema=schema, description=(
+        description + " The host verifies the candidate after your final answer settles. Submission is not acceptance."
+    ))
 
 
 class AcceptanceCapability(AbstractCapability[RunScope]):
@@ -30,21 +59,12 @@ class AcceptanceCapability(AbstractCapability[RunScope]):
 
         async def submit_acceptance_candidate(
             ctx: RunContext[RunScope],
-            report: Annotated[str, Field(min_length=1, max_length=200000)] | ResearchReport,
+            report: TextReport | ResearchReport,
             evidence: Annotated[list[str], Field(max_length=100)],
             sha: str | None = None,
             merge_request_iid: int | None = None,
         ) -> dict[str, str]:
-            """Retain a candidate and request host acceptance after your final answer settles.
-
-            For source/runtime, supply the exact commit SHA. For a reviewed
-            delivery, also supply the exact merge request IID so the host can
-            confirm its provider identity. Research has no SHA: supply a
-            structured ResearchReport and retained source bytes in evidence;
-            source evidence_index resolves to that list. Locators/provenance are
-            claims, not authenticated remote fetches. Owner policy selects
-            provider/ref/check requirements. This does not establish acceptance.
-            """
+            """Retain a candidate and request host acceptance."""
             root(ctx)
             try:
                 submission_id = await service.submit(
@@ -82,10 +102,7 @@ class AcceptanceCapability(AbstractCapability[RunScope]):
 
         async def submit_acceptance_opinion(
             ctx: RunContext[RunScope], outcome: Literal["accepted", "changes_requested"],
-            reason: Annotated[str, Field(
-                min_length=1, max_length=160,
-                description="One short sentence naming the decisive finding or missing evidence. Do not recap the report.",
-            )],
+            reason: ReviewReason,
             covered_items: Annotated[list[str], Field(
                 description="Exact owner coverage item IDs for research. Use an empty list for other phases.",
             )],

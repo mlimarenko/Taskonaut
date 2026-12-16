@@ -9,12 +9,13 @@ import { en as parametersEn, ru as parametersRu } from "./locales/graph-paramete
 import { en as graphRunEn, ru as graphRunRu } from "./locales/graph-run.ts"
 import { en as usageEn, ru as usageRu } from "./locales/usage.ts"
 import { en as shellEn, ru as shellRu } from "./locales/shell.ts"
+import { en as runOutcomeEn, ru as runOutcomeRu } from "./locales/run-outcome.ts"
 import { publicStorage } from "./browser-preferences.ts"
 import { isLocale, preferredLanguages, readPublicLocale, resolveLocale, type Locale } from "./locale-preference.ts"
 
 export const catalogs = {
-  en: { ...commonEn, ...chatEn, ...settingsEn, ...workspaceEn, ...parametersEn, ...graphRunEn, ...usageEn, ...shellEn },
-  ru: { ...commonRu, ...chatRu, ...settingsRu, ...workspaceRu, ...parametersRu, ...graphRunRu, ...usageRu, ...shellRu },
+  en: { ...commonEn, ...chatEn, ...settingsEn, ...workspaceEn, ...parametersEn, ...graphRunEn, ...usageEn, ...shellEn, ...runOutcomeEn },
+  ru: { ...commonRu, ...chatRu, ...settingsRu, ...workspaceRu, ...parametersRu, ...graphRunRu, ...usageRu, ...shellRu, ...runOutcomeRu },
 } as const
 
 declare module "i18next" {

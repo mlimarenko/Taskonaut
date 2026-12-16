@@ -37,7 +37,12 @@ from .inference_budget import (
 )
 from .models import now
 from .product_billing import exact_sum
-from .product_inference import ProductInferenceRequest, read_standing_budget
+from .product_inference import (
+    ProductInferenceRequest,
+    excluded_ledger_attempt,
+    ledger_settled_cost,
+    read_standing_budget,
+)
 
 REQUESTS = ProductInferenceRequest.__tablename__
 USAGE = "taskonaut_inference_usage"
@@ -527,13 +532,13 @@ def _verify_grant_pins(
 def expected_reference(
     grant: OperatingInferenceGrant, requests: list[dict[str, Any]], usage: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    from .inference_routes import SUBSCRIPTION_GATEWAY_SCOPE
-
     indexed = {}
     for row in usage:
-        if row["provider"] == "openai_subscription" and row["provider_scope"] == SUBSCRIPTION_GATEWAY_SCOPE:
-            indexed[(row["id"], row["request_key"], row["session_id"], row["turn_id"],
-                     row["actor_id"], row["model"], row["provider_scope"])] = True
+        indexed.setdefault(
+            (row["id"], row["request_key"], row["session_id"], row["turn_id"],
+             row["actor_id"], row["model"], row["provider_scope"]),
+            row,
+        )
     settled: list[Decimal] = []
     reservations: list[Decimal] = []
     unknown = 0
@@ -551,11 +556,14 @@ def expected_reference(
                 continue
         # read_standing_budget joins usage.id = request.request_key and
         # usage.request_key = request.request_key, never the request UUID.
-        if (row["request_key"], row["request_key"], row["session_id"], row["turn_id"],
-                row["actor_id"], row["model"], row["gateway_scope"]) in indexed:
+        joined = indexed.get(
+            (row["request_key"], row["request_key"], row["session_id"], row["turn_id"],
+             row["actor_id"], row["model"], row["gateway_scope"]),
+        )
+        if excluded_ledger_attempt(row, joined):
             excluded += 1
             continue
-        actual = actual_cost(row["cost_usd"], "actual", row["cost_source"])
+        actual = ledger_settled_cost(row, joined)
         hold = actual_cost(row["reserved_usd"], "actual", "reservation")
         if actual is not None:
             settled.append(actual)
@@ -1031,7 +1039,14 @@ async def verify_activation_carry(
         raise InstallationError("The protected financial carry receipt is incomplete.")
     if not isinstance(source := carry.get("source"), dict):
         raise InstallationError("The protected financial carry source is incomplete.")
-    _verify_grant_pins(current, history, source)
+    chain = [*history, current]
+    matches = [index for index, item in enumerate(chain)
+               if item.canonical_sha256 == source.get("grant_sha256")]
+    if len(matches) != 1:
+        raise InstallationError("The financial carry grant hash is not uniquely present in the protected chain.")
+    anchor_index = matches[0]
+    anchor = chain[anchor_index]
+    _verify_grant_pins(anchor, chain[:anchor_index], source)
     if (state.get("product_schema"), state.get("native_schema")) != (
             target.product_schema, target.native_schema):
         raise InstallationError("The protected financial carry target differs from the installation.")
@@ -1040,12 +1055,12 @@ async def verify_activation_carry(
     if (carry["target"]["database_schema"], carry["target"]["native_schema"]) != (
             target.product_schema, target.native_schema):
         raise InstallationError("The protected financial carry target differs from the installation.")
-    if budget is None:
+    if budget is None or budget != current.budget or budget.digest != current.budget_digest:
         raise InstallationError("Activation requires the protected grant's exact budget.")
     async with engine.connect() as connection:
         await _verify_db_receipt_from_state(connection, carry, target.native_schema)
         await connection.execute(text(f'SET LOCAL search_path TO "{target.native_schema}", pg_catalog'))
-        standing = await read_standing_budget(connection, budget)
+        standing = await read_standing_budget(connection, anchor.budget)
         compare_reference(standing, carry["reference"])
 
 

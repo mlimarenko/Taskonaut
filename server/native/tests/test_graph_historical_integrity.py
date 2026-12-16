@@ -65,6 +65,18 @@ def historical_digest(value):
 
 
 class HistoricalIntegrityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_published_fallback_without_effort_keeps_its_pinned_digests(self):
+        historical = {**BASE_GRAPH, "nodes": [{**BASE_NODE, "fallback_model": "reserve"}]}
+        raw = json.dumps(historical, sort_keys=True, separators=(",", ":"))
+        parsed = AgentGraphDefinition.model_validate_json(raw)
+        self.assertNotIn("fallback_effort", parsed.model_dump(mode="json")["nodes"][0])
+        self.assertEqual(historical_digest(json.loads(raw)), "58ef50c067606f0d8bdb1c296406ca95cbd5d1c420a14642658de34358b5eca9")
+        self.assertEqual(
+            AgentGraphs.manifest_digest(parsed, ROUTES, serialized=raw),
+            "8d58e859d1f3a87df1ce0a46d94bbc4a0e3aa2d09dd8cf66b03ec0397c72590b",
+        )
+        self.assertEqual(parsed.node("worker").model_selections()[1].effort, None)
+
     async def asyncSetUp(self):
         assert ProductAutomationOccurrence.__table__ is not None
         self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")

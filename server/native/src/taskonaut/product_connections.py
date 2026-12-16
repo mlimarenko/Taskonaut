@@ -32,10 +32,12 @@ from app.connectors import (
     Provider,
 )
 from app.db import database as source_database
-from app.mcp_tools import MCP_OPERATIONS, MCPToolArgs
+from app.infrastructure_connections import MAX_KUBERNETES_NAMESPACES
+from app.mcp_tools import MCP_NAMES, MCP_OPERATIONS, MCPToolArgs
 from app.piping_mcp import piping_mcp_connection
 from app.planfix import PlanfixConnection, planfix_connection
 from app.project_connections import ProjectConnection, SonarQubeConnection
+from app.toolbox import published
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -154,14 +156,12 @@ class ProductConnections:
         catalog entry and no enrollment. Only candidate instances whose policy
         could match are decrypted.
         """
-        from app.connection_authority import authority
+        from app.connection_authority import POLICY_AUDIT_REVISIONS_QUERY, authority
         from app.connector_errors import ConnectorError
 
         revisions = {
             row["instance_id"]: row["revision"]
-            for row in self.store.rows(
-                "SELECT instance_id,MAX(id) AS revision FROM connection_audit GROUP BY instance_id",
-            )
+            for row in self.store.rows(POLICY_AUDIT_REVISIONS_QUERY)
         }
         expected_excluded = (
             None if expected_policy is None else list(expected_policy.get("excluded_tools", []))
@@ -241,7 +241,7 @@ class ProductConnections:
         Two instances that would produce the same authority fail closed instead
         of silently sharing or picking one.
         """
-        from app.connection_authority import authority
+        from app.connection_authority import POLICY_AUDIT_REVISIONS_QUERY, authority
         from app.connector_errors import ConnectorError
         from app.glitchtip import glitchtip_connection
         from app.infrastructure_connections import CONNECTIONS, target_fingerprint
@@ -253,9 +253,7 @@ class ProductConnections:
         instances = sorted(store.rows("SELECT * FROM connections"), key=lambda row: row["instance_id"])
         revisions = {
             row["instance_id"]: row["revision"]
-            for row in store.rows(
-                "SELECT instance_id,MAX(id) AS revision FROM connection_audit GROUP BY instance_id",
-            )
+            for row in store.rows(POLICY_AUDIT_REVISIONS_QUERY)
         }
         personal = connectors.personal_slack
         # The snapshot path supplies the sign-in policy reader because the
@@ -339,8 +337,9 @@ class ProductConnections:
                          **({"project_id": scope_id, "base_url": project_config.base_url,
                               "write": project_config.write}
                            if project_config is not None else {}),
-                         **({"claim": True} if provider == "youtrack" and project_config is not None
-                            and identity == self.database.settings.youtrack_claim_grant else {}),
+                          **({"claim": True, "write": True} if provider == "youtrack"
+                            and identity == self.database.settings.youtrack_claim_grant
+                            and not reference["read_only"] and (project_config or account_config).write else {}),
                          **({"library_ref": scope_id, "base_url": library_config.base_url}
                            if library_config is not None else {}),
                          **({"project_ref": scope_id, "base_url": error_project_config.base_url}
@@ -389,6 +388,11 @@ class ProductConnections:
                     account_config = gitlab_connection(credentials)
                 except ConnectorError:
                     # Saved finite project consent must never become account consent.
+                    continue
+            elif provider == "toolbox":
+                try:
+                    published(credentials)
+                except ConnectorError:
                     continue
             elif provider == "piping":
                 try:
@@ -543,7 +547,7 @@ class ProductConnections:
 
         from .product_connection_store import ConnectionSnapshot
 
-        source = ConnectionSnapshot(session, self.product.identity.schema)
+        source = ConnectionSnapshot(session, self.product.identity.schema, reuse_connection_rows=True)
         connectors: Any = Connectors(cast(Any, source), self.security, self.settings)
         connectors.slack_identities = SimpleNamespace(
             same_requester=lambda owner, actor: same_requester(source, owner, actor),
@@ -631,7 +635,7 @@ class ProductConnections:
         from .product_connection_store import ConnectionSnapshot
 
         def snapshot(session):
-            source = ConnectionSnapshot(session, self.product.identity.schema)
+            source = ConnectionSnapshot(session, self.product.identity.schema, reuse_connection_rows=True)
             connectors = Connectors(cast(Any, source), self.security, self.settings)
             return self._grant_binding(grant, source_store=source, source_connectors=connectors,
                                        sign_in_policy=source.authentication_policy)
@@ -672,21 +676,25 @@ class ProductConnections:
             scope.actor_id, [g.id for g in scope.grants],
             shared_session=scope.authority.visibility == "shared", surface=scope.authority.surface,
         )
-        self._check_grants(scope, current)
+        self.check_grants(scope, current)
 
     @staticmethod
-    def _check_grants(scope: RunScope, current: list[Grant]) -> None:
+    def require_grant(scope: RunScope, grant: Grant) -> None:
+        if grant not in scope.grants or not grant.policy.get("product"):
+            raise PermissionError("This product account was not selected.")
+
+    @staticmethod
+    def check_grants(scope: RunScope, current: list[Grant]) -> None:
         if current != sorted(scope.grants, key=lambda item: item.id):
             raise PermissionError("The selected product account authority changed.")
 
     async def check(self, scope: RunScope, grant: Grant) -> None:
-        if grant not in scope.grants or not grant.policy.get("product"):
-            raise PermissionError("This product account was not selected.")
+        self.require_grant(scope, grant)
         # Native authorization already resolves live canonical grants under the
         # persisted execution context. Compare full policy against that same
         # snapshot instead of opening another source connection to read it again.
         current = await self.database.authorize_scope(scope)
-        self._check_grants(scope, current)
+        self.check_grants(scope, current)
 
     async def credentials(self, scope: RunScope, grant: Grant, *, write: bool = False) -> dict[str, Any]:
         return await self.credentials_for_grant(grant, authorize=lambda: self.check(scope, grant), write=write)
@@ -1106,7 +1114,7 @@ class ProductConnections:
         connection = SelectedConnection(grant, policy)
         tools = []
         for operation_name in TOOLS:
-            if operation_name in MCP_OPERATIONS.values() and (scope.graph is None or scope.authority_id is None):
+            if operation_name in MCP_NAMES and (scope.graph is None or scope.authority_id is None):
                 continue
             desc = admitted_catalog_operation(connection, operation_name)
             if desc is None:
@@ -1115,7 +1123,7 @@ class ProductConnections:
             if desc.provider == "slack" and operation_name not in {"slack_search", "slack_channel", "slack_thread", "slack_me", "slack_send"}:
                 continue
 
-            if operation_name in MCP_OPERATIONS.values():
+            if operation_name in MCP_NAMES:
                 def build_model(tool_name: str):
                     async def invoke(
                         ctx: RunContext[RunScope], method: Literal["tools/list", "tools/call"],
@@ -1377,7 +1385,7 @@ class KubernetesConnectionBody(BaseModel):
     api_server: str = Field(max_length=2048)
     token: str = Field(min_length=1, max_length=8192)
     ca_pem: str = Field(default="", max_length=65_536)
-    namespaces: list[str] = Field(min_length=1, max_length=20)
+    namespaces: list[str] = Field(min_length=1, max_length=MAX_KUBERNETES_NAMESPACES)
     kinds: list[str] = Field(min_length=1, max_length=8)
 
 
@@ -1419,7 +1427,7 @@ class ConnectionSettings(BaseModel):
     known_hosts: str | None = None
     read_units: list[str] | None = None
     api_server: str | None = None
-    namespace: str | None = None
+    namespaces: list[str] | None = None
     kinds: list[str] | None = None
     ca_pem: str | None = None
     path_prefix: str | None = None
@@ -1444,7 +1452,7 @@ class ConnectionSettingsChange(BaseModel):
     known_hosts: str | None = Field(default=None, max_length=32_768)
     read_units: list[str] | None = Field(default=None, max_length=50)
     api_server: str | None = Field(default=None, max_length=2048)
-    namespace: str | None = Field(default=None, max_length=63)
+    namespaces: list[str] | None = Field(default=None, max_length=MAX_KUBERNETES_NAMESPACES)
     kinds: list[str] | None = Field(default=None, max_length=8)
     ca_pem: str | None = Field(default=None, max_length=65_536)
     path_prefix: str | None = Field(default=None, max_length=1024)
@@ -1570,7 +1578,7 @@ def connection_type(connectors: Any, provider: str) -> dict[str, Any]:
     return {
         "provider": provider,
         "oauth_configured": connectors.configured_oauth(provider),
-        "token": provider not in {"github", "glitchtip"},
+        "token": provider not in {"github", "glitchtip", "toolbox"},
         "account_scope": "full" if provider in ({"gitlab", "youtrack"} | set(ACCOUNT_SCOPED_ADAPTERS)) else None,
         "write_consent": provider in {"youtrack", "sonarqube"} or provider in INFRASTRUCTURE_PROVIDERS,
         "infrastructure": provider in INFRASTRUCTURE_PROVIDERS,
@@ -1582,6 +1590,23 @@ def require_new_service_secret(provider: str, current: dict[str, Any], updated: 
         parse = READ_SERVICES[provider].configuration
         if parse(current).secret == parse(updated).secret:
             raise HTTPException(422, "Enter a new credential for the changed connection destination.")
+
+
+def preserves_kubernetes_namespace_grants(
+    current: dict[str, Any], updated: dict[str, Any], *,
+    token_supplied: bool, policy: dict[str, Any],
+) -> bool:
+    """Only strict additions on a read-only, otherwise unchanged Kubernetes connection keep grants."""
+    if token_supplied or not policy["enabled"] or not policy["read_only"]:
+        return False
+    if any(current.get(field) != updated.get(field) for field in ("api_server", "token", "kinds")):
+        return False
+    if current.get("ca_pem", "") != updated.get("ca_pem", ""):
+        return False
+    previous, proposed = current.get("namespaces"), updated.get("namespaces")
+    if not isinstance(previous, list) or not isinstance(proposed, list) or not previous:
+        return False
+    return set(previous) < set(proposed)
 
 
 class ConnectionRoute(APIRoute):
@@ -1604,7 +1629,12 @@ class ConnectionRoute(APIRoute):
 
 def routes(service: ProductConnections) -> APIRouter:
     """Mount before native CRUD/dynamic connection-ID routes in product mode."""
-    from app.connection_authority import revoke_connection, save_if_unchanged, set_policy
+    from app.connection_authority import (
+        ADDITIVE_NAMESPACE_AUDIT_ACTION,
+        revoke_connection,
+        save_if_unchanged,
+        set_policy,
+    )
     from app.connector_errors import ConnectorError
     from app.github_setup import routes as github_routes
     from app.project_connections import gitlab_connection, project_connection
@@ -1629,6 +1659,10 @@ def routes(service: ProductConnections) -> APIRouter:
                 raise HTTPException(409, "The connection changed. Start again from Connections.")
 
         return guard
+
+    from .toolbox_api import add_toolbox_routes
+
+    add_toolbox_routes(router, service, instance_guard)
     canonical_github = github_routes(connectors, security, store, service.settings)
 
     def offloaded_github(original: Any, path: str):
@@ -1710,6 +1744,8 @@ def routes(service: ProductConnections) -> APIRouter:
             raise HTTPException(400, "Install the organization GitHub App; raw tokens are not accepted.")
         if provider == "glitchtip":
             raise HTTPException(400, "Authorize GlitchTip through its read-only OAuth MCP flow.")
+        if provider == "toolbox":
+            raise HTTPException(422, "Publish the selected tools from Data sources.")
         account_write = isinstance(body, AccountWriteConnection)
         full_youtrack = provider == "youtrack" and isinstance(body, AccountTokenConnection)
         # A credential alone does not grant writes.
@@ -1874,7 +1910,7 @@ def routes(service: ProductConnections) -> APIRouter:
             "sonarqube": {"base_url", "write"},
             **dict.fromkeys(READ_SERVICES, frozenset({"base_url"})),
             "ssh": {"host", "port", "username", "known_hosts", "read_units"},
-            "kubernetes": {"api_server", "namespace", "kinds", "ca_pem"},
+            "kubernetes": {"api_server", "namespaces", "kinds", "ca_pem"},
             "api": {"base_url", "path_prefix"},
         }.get(provider)
         if allowed is None:
@@ -2048,14 +2084,11 @@ def routes(service: ProductConnections) -> APIRouter:
                         "write_paths": host.get("write_paths") or [],
                     }]}
                 elif provider == "kubernetes":
-                    namespaces = current.get("namespaces") or []
-                    if len(namespaces) != 1:
-                        raise HTTPException(422, "Settings editing supports one Kubernetes namespace; reconnect to change a multi-namespace connection.")
                     payload = {
                         "api_server": body.api_server if body.api_server is not None else current.get("api_server"),
                         "token": token if token is not None else current.get("token"),
                         "ca_pem": body.ca_pem if body.ca_pem is not None else current.get("ca_pem", ""),
-                        "namespaces": [body.namespace if body.namespace is not None else (namespaces[0] if namespaces else None)],
+                        "namespaces": body.namespaces if body.namespaces is not None else current.get("namespaces"),
                         "kinds": body.kinds if body.kinds is not None else current.get("kinds"),
                     }
                 else:
@@ -2103,6 +2136,13 @@ def routes(service: ProductConnections) -> APIRouter:
         elif destination_changed and (token is None or resulting_secret == previous_secret):
             raise HTTPException(422, "Enter a new credential for the changed connection destination.")
 
+        preserve_authority = False
+        if provider == "kubernetes":
+            policy = await source_database(connectors.policy, instance_id)
+            preserve_authority = preserves_kubernetes_namespace_grants(
+                current, value, token_supplied=token is not None, policy=policy,
+            )
+
         label = await service.execution.call(
             lambda bound: bound.verify(provider, value), authorize=guard,
         )
@@ -2111,7 +2151,9 @@ def routes(service: ProductConnections) -> APIRouter:
         await source_database(
             save_if_unchanged, store, security, instance_id, value, label, expected,
             expected_generation=generation, read_only=read_only,
-            audit_action="Updated organization connection settings",
+            preserve_authority=preserve_authority,
+            audit_action=(ADDITIVE_NAMESPACE_AUDIT_ACTION if preserve_authority
+                          else "Updated organization connection settings"),
         )
         return OrganizationConnectionConnected(connected=True, label=label)
 
@@ -2142,6 +2184,10 @@ def routes(service: ProductConnections) -> APIRouter:
         provider = instance["provider"]
         if provider == "piping" and (body.read_only or body.excluded_tools):
             raise HTTPException(422, "Set tool permissions on the token in Piping.")
+        if provider == "toolbox":
+            current = await source_database(connectors.policy, instance_id)
+            if body.read_only != current["read_only"] or set(body.excluded_tools) != set(current["excluded_tools"]):
+                raise HTTPException(422, "Toolbox permissions come from the published source.")
         if not body.read_only and await source_database(connectors.read_only_enforced, instance_id):
             raise HTTPException(422, "This connection only supports read access.")
         canonical = sorted(set(body.excluded_tools))

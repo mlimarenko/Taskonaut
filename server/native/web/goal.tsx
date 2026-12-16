@@ -11,6 +11,7 @@ import { catalogs, useI18n, t, formatDate, formatNumber } from "./i18n"
 import { WorkflowErrors } from "./workflow-errors"
 import { GoalPolicyFields } from "./goal-policy-fields"
 import { goalPolicyDraft, goalPolicyTerms, mergeGoalPolicy, mergeGoalText } from "./goal-policy"
+import type { GoalPolicyDraft } from "./goal-policy"
 import { equal } from "./draft-rebase"
 import { WorkStatusStrip, type StatusView } from "./work-status"
 import { goalReason, type PlanStepView } from "./work-status-model"
@@ -38,6 +39,17 @@ export function GoalChip({ onRemove, disabled = false, replacing = false }: { on
     aria-label={t("goals.removeMode")} title={replacing ? t("goals.replaceModeHint") : t("goals.modeHint")}>
     <Target size={14} aria-hidden="true" /><span>{t("goals.goal")}</span><X size={12} className="goal-chip-remove" aria-hidden="true" />
   </Button>
+}
+
+export function FirstGoalTerms({ draft, onChange, disabled }: { draft: GoalPolicyDraft; onChange: (draft: GoalPolicyDraft) => void; disabled: boolean }) {
+  const { t } = useI18n()
+  const [open, setOpen] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
+  return <><Button ref={trigger} type="button" variant="outline" size="sm" disabled={disabled} onClick={() => setOpen(true)}>{t(draft.enabled ? "goalPolicy.selected" : "goalPolicy.title")}</Button>
+    <Dialog open={open && !disabled} onOpenChange={setOpen}><DialogContent closeLabel={t("common.close")} onCloseAutoFocus={event => { event.preventDefault(); trigger.current?.focus() }}>
+      <DialogHeader><DialogTitle>{t("goalPolicy.title")}</DialogTitle><DialogDescription>{t("goalPolicy.authority")}</DialogDescription></DialogHeader>
+      <GoalPolicyFields draft={draft} onChange={onChange} disabled={disabled} existing={false} />
+    </DialogContent></Dialog></>
 }
 
 export function GoalMessageLabel() {

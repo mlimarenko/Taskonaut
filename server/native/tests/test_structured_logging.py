@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
 import os
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, use_span
 
 from taskonaut import structured_logging
+from taskonaut.runtime import Runtime
 from taskonaut.structured_logging import (
     JsonFormatter,
     configure_logging,
+    exception_evidence,
     fingerprint,
     log_event,
     redact_text,
@@ -137,6 +141,16 @@ class FormatterTest(unittest.TestCase):
         self.assertNotEqual(first, other)
         self.assertEqual(len(first), 16)
 
+    def test_exception_evidence_excludes_message_and_keeps_normalized_frames(self):
+        error = _capture(lambda: _raise_value_error("private detail"))
+        evidence = exception_evidence(error)
+        self.assertEqual(set(evidence), {"exception_type", "stack", "fingerprint"})
+        self.assertEqual(evidence["exception_type"], "ValueError")
+        self.assertEqual(evidence["fingerprint"], fingerprint(error))
+        self.assertTrue(evidence["stack"])
+        self.assertTrue(all("/" not in frame for frame in evidence["stack"]))
+        self.assertNotIn("private detail", json.dumps(evidence))
+
     def test_log_event_is_one_json_line_with_redaction(self):
         stream = io.StringIO()
         try:
@@ -177,6 +191,81 @@ class FormatterTest(unittest.TestCase):
         self.assertEqual(payload["level"], "warn")
         self.assertEqual(payload["message"], "scheduler says hello")
         self.assertEqual(payload["event"], "log")
+
+
+class StartupFailureEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.stream = io.StringIO()
+        environment = patch.dict(os.environ, {
+            "TASKONAUT_RUNTIME_ROLE": "broker", "TASKONAUT_BUILD_SHA": "a" * 40,
+        }, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        configure_logging(stream=self.stream, force=True)
+
+    def tearDown(self):
+        configure_logging(stream=io.StringIO(), force=True)
+        logging.getLogger().handlers.clear()
+        structured_logging._CONFIGURED = False
+
+    def runtime(self, start):
+        runtime = Runtime.__new__(Runtime)
+        runtime.product = None
+        runtime.database = SimpleNamespace(start=start)
+        runtime.close = AsyncMock()
+        return runtime
+
+    async def test_start_failure_logs_bounded_evidence_and_preserves_propagation(self):
+        def fail(depth: int) -> None:
+            if depth:
+                return fail(depth - 1)
+            local_secret = "raw-local-value"
+            raise RuntimeError(f"raw-exception-message raw-argument token=secret {local_secret}")
+
+        async def failing_start() -> None:
+            fail(10)
+
+        runtime = self.runtime(failing_start)
+        caught = None
+        try:
+            await runtime.start()
+        except RuntimeError as error:
+            caught = error
+        self.assertIsInstance(caught, RuntimeError)
+        self.assertIsNotNone(caught.__traceback__)
+        lines = [line for line in self.stream.getvalue().splitlines() if line]
+        self.assertEqual(len(lines), 1, lines)
+        payload = json.loads(lines[0])
+        self.assertEqual(payload["event"], "exception")
+        self.assertEqual(payload["level"], "error")
+        self.assertFalse(payload["handled"])
+        self.assertEqual(payload["exception_type"], "RuntimeError")
+        self.assertEqual(payload["fingerprint"], fingerprint(caught))
+        self.assertTrue(payload["stack"])
+        self.assertEqual(payload["stack"][-1].split(" in ")[-1], "fail")
+        self.assertTrue(all("/" not in frame for frame in payload["stack"]))
+        self.assertNotIn("exception_message", payload)
+        for secret in ("raw-exception-message", "raw-argument", "token=secret", "raw-local-value"):
+            self.assertNotIn(secret, lines[0])
+        runtime.close.assert_awaited_once_with()
+
+    async def test_unavailable_trace_does_not_mask_failure_or_skip_cleanup(self):
+        error = RuntimeError()
+        runtime = self.runtime(AsyncMock(side_effect=error))
+        with patch("taskonaut.runtime.exception_evidence", side_effect=ValueError), self.assertRaises(RuntimeError) as raised:
+            await runtime.start()
+        self.assertIs(raised.exception, error)
+        runtime.close.assert_awaited_once_with()
+
+    async def test_cancelled_start_still_closes_and_propagates(self):
+        cancelled = asyncio.CancelledError()
+
+        runtime = self.runtime(AsyncMock(side_effect=cancelled))
+        with self.assertRaises(asyncio.CancelledError) as raised:
+            await runtime.start()
+        self.assertIs(raised.exception, cancelled)
+        runtime.close.assert_awaited_once_with()
+        self.assertEqual(self.stream.getvalue(), "")
 
 
 if __name__ == "__main__":

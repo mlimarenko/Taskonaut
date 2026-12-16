@@ -248,8 +248,11 @@ class ProtocolTest(unittest.TestCase):
 
                 job = str(index + 1) * 32
                 request = {"id": job, "identity": identity().model_dump(), "mode": "shell"}
-                script = ("import subprocess,time; p=subprocess.Popen(['/bin/sleep','30']); "
-                          f"open({str(pidfile)!r},'w').write(str(p.pid)); p.wait()")
+                script = ("import subprocess,time; from pathlib import Path; "
+                          "p=subprocess.Popen(['/bin/sleep','30']); "
+                          f"pending=Path({str(pidfile.with_suffix('.tmp'))!r}); "
+                          "pending.write_text(str(p.pid)); "
+                          f"pending.replace({str(pidfile)!r}); p.wait()")
                 command = ["/usr/bin/python3", "-c", script]
                 with (patch("taskonaut.runner_service.subprocess.Popen", side_effect=spawn),
                       patch.object(threading.Thread, "start", start),
@@ -281,7 +284,10 @@ class ProtocolTest(unittest.TestCase):
             (directory / name).touch()
         self.runtime._save(directory / "receipt.json", {"state": "uncertain", "fingerprint": "test"})
         pidfile = Path(self.tmp.name) / "detached-pid"
-        child_script = f"import os,time; open({str(pidfile)!r},'w').write(str(os.getpid())); print('ready',flush=True); time.sleep(15)"
+        child_script = ("import os,time; from pathlib import Path; "
+                        f"pending=Path({str(pidfile.with_suffix('.tmp'))!r}); "
+                        f"pending.write_text(str(os.getpid())); pending.replace({str(pidfile)!r}); "
+                        "print('ready',flush=True); time.sleep(15)")
         script = ("import subprocess,time,os; "
                   f"subprocess.Popen(['/usr/bin/python3','-c',{child_script!r}],start_new_session=True); "
                   f"p={str(pidfile)!r}; "

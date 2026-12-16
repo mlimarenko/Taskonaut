@@ -2,21 +2,75 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from temporalio.exceptions import ApplicationError
 from test_graph_root_visit_preparation import (
     OVERRIDE_MODEL,
     PEER_MODEL,
-    RootVisitPreparationTests,
+    RootVisitFixture,
 )
 
 from taskonaut.maintenance_workspace import maintenance_boundary
 from taskonaut.models import Turn
-from taskonaut.product_drain import ProductDrainError, ProductDrainService, drain_checkpoint
+from taskonaut.product_drain import PLANNED_PREFIX, ProductDrainError, ProductDrainService, drain_checkpoint
 from taskonaut.product_drain_models import ProductDrainReceipt, ProductDrainState
 
 
-class RootVisitMaintenanceTests(RootVisitPreparationTests):
+class RootVisitMaintenanceTests(RootVisitFixture):
+    async def test_planned_drain_rejects_admission_without_parking_active_turn(self):
+        await self.admit()
+        async with self.database.sessions.begin() as db:
+            turn = await db.get(Turn, "root")
+            turn.workflow_id = "taskonaut-turn-root"
+            db.add(ProductDrainState(id=1, generation=4, paused=True, request_key=PLANNED_PREFIX + "intent"))
+        service = ProductDrainService(
+            sessions=lambda: self.database.sessions, authority=lambda: None,
+            native_schema="native", task_queue="queue", graphs=self.graphs,
+        )
+        async with self.database.sessions.begin() as db:
+            self.assertFalse(await service.admit(db))
+        decision = await service.checkpoint(
+            "root", workflow_id="taskonaut-turn-root", workflow_run_id="run", boundary="before_prepare",
+        )
+        self.assertFalse(decision.paused)
+        async with self.database.sessions() as db:
+            state = await db.get(ProductDrainState, 1)
+            counts = await service._counts(db, state)
+            self.assertEqual((counts["parked"], counts["unsafe_turns"]), (0, 1))
+            self.assertEqual(list(await db.scalars(select(ProductDrainReceipt))), [])
+
+    async def test_planned_drain_allows_only_verified_deferred_waiting_park(self):
+        await self.admit()
+        async with self.database.sessions.begin() as db:
+            turn = await db.get(Turn, "root")
+            turn.workflow_id = "taskonaut-turn-root"
+            turn.status = "waiting"
+            turn.result_accepted = True
+            turn.conversation = "saved conversation"
+            db.add(ProductDrainState(id=1, generation=5, paused=True, request_key=PLANNED_PREFIX + "intent"))
+        service = ProductDrainService(
+            sessions=lambda: self.database.sessions, authority=lambda: None,
+            native_schema="native", task_queue="queue", graphs=self.graphs,
+        )
+        async with self.database.engine.begin() as connection:
+            await connection.execute(text("CREATE TABLE pg_stat_activity (pid INTEGER, backend_start TEXT)"))
+        status = await service.status()
+        self.assertEqual((status["state"], status["counts"]["unsafe_turns"]), ("draining", 1))
+        await service.park_deferred(
+            "root", 5, workflow_id="taskonaut-turn-root", workflow_run_id="run",
+        )
+        status = await service.status()
+        self.assertEqual(
+            (status["state"], status["counts"]["parked"], status["counts"]["deferred"],
+             status["counts"]["unsafe_turns"]),
+            ("drained", 1, 1, 0),
+        )
+        async with self.database.sessions.begin() as db:
+            (await db.get(Turn, "root")).status = "running"
+        status = await service.status()
+        self.assertEqual((status["state"], status["counts"]["parked"], status["counts"]["deferred"]),
+                         ("draining", 1, 0))
+
     async def test_real_graph_next_visit_maintenance_boundaries(self):
         await self.admit()
         async with self.database.sessions.begin() as db:

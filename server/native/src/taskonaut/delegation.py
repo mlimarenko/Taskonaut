@@ -37,6 +37,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from temporalio import workflow
 
+from .acceptance_review import ACCEPTANCE_REVIEW_SELECTION_KIND, selection_event_identity
 from .agent_messages import AgentMessages, receipts, watch
 from .contracts import NewMessage, RunScope
 from .delegation_authority import DelegatedAuthority
@@ -176,9 +177,11 @@ class DelegationService:
                     raise PermissionError("The current acceptance summary is unavailable.")
                 runtime_summary = AcceptanceSummary.model_validate_json(database.security.unseal(sealed_summary))
             scope = value.scope
+            review_selection = getattr(database.settings, "acceptance_review", None)
             authority = DelegatedAuthority(scope.authority, scope.grants, parent_turn_id=scope.turn_id)
             child = Session(id=new_id(), owner_id=actor.id, title="Acceptance review",
-                            visibility="private", model=scope.model)
+                            visibility="private",
+                            model=review_selection.primary.model if review_selection is not None else scope.model)
             db.add(child)
             await db.flush()
             subject = value.candidate.subject
@@ -200,6 +203,18 @@ class DelegationService:
                     "Judge the pinned source materials against the source criteria. The host checks CI "
                     "and any required human decision separately; neither is a prerequisite for your opinion.\n"
                 )
+                if isinstance(subject, GitSubject | DeliverySubject):
+                    instructions += (
+                        "Read the report and cited evidence first. Verify claims against the pinned files, "
+                        "their relevant callers and tests. Group independent reads. Expand the search only "
+                        "to answer a specific open question about the owner's criteria. For a regression, "
+                        "compare the same scenario before and after the change. For a numerical finding, "
+                        "show the inputs and calculation, and check that the criterion applies to that state. "
+                        "Do not present estimates as observations. Once a defect is "
+                        "confirmed, explain how to reproduce it and request changes without surveying unrelated files. "
+                        "For acceptance, account for every source criterion. Distinguish source evidence "
+                        "from checks that still need a running application.\n"
+                    )
             contract = scope.goal_contract
             policy = contract.terms.acceptance_policy if contract is not None else None
             if isinstance(policy, DeliveryAcceptancePolicy) and policy.structured_review is not None:
@@ -238,6 +253,12 @@ class DelegationService:
             ))
             await db.flush()
             db.add(DelegatedTurn(turn_id=turn.id, session_id=child.id))
+            if review_selection is not None:
+                db.add(Event(
+                    session_id=child.id, turn_id=turn.id, kind=ACCEPTANCE_REVIEW_SELECTION_KIND,
+                    identity=selection_event_identity(submission_id),
+                    content=database.security.seal(review_selection.model_dump_json()),
+                ))
             dispatch.reviewer_session_id, dispatch.reviewer_turn_id = child.id, turn.id
             dispatch.state, child.status = "reviewing", "queued"
             if runtime_summary is not None:

@@ -4,19 +4,25 @@ import { Button, useFocusVisibility } from "@/components/ui"
 import { SkillComposer } from "./skill-composer"
 import { Composer, ComposerSubmit } from "./composer"
 import { useDocumentTitle } from "./brand"
-import { GoalChip, goalCommandAction } from "./goal"
+import { FirstGoalTerms, GoalChip, goalCommandAction } from "./goal"
+import { goalPolicyDraft, goalPolicyTerms } from "./goal-policy"
 import "./home.css"
 import { csrfToken, SendFailure } from "./api"
 import { AttachButton, AttachmentPreviews, useFileDrop, FileDropOverlay, type useAttachments } from "./attachments"
+import type { UploadedFile } from "./attachment-uploads"
 import type { GeneralPreferences } from "./general-preferences"
-import type { NewConversation, Session } from "./conversation-state"
-import { createSession, createSessionMessage, type NewSession } from "./generated/api"
+import type { NewConversation } from "./conversation-state"
+import { createSession, createSessionMessage, getSession, type NewMessage } from "./generated/api"
 import { AgentGraphSelectionNotice, useAgentGraphSelection } from "./agent-graph-selection"
 import { graphDraftStorageKey } from "./agent-graph-selection-state"
 import { clearHomeDraft, emptyHomeDraft, homeSessionStorage, readHomeDraft, writeHomeDraft, type HomeDraft, type ScopedIssueDraft, type ScopedParametersDraft } from "./home-draft"
+import { readChatVisibility, rememberChatVisibility } from "./chat-visibility-preference"
 import { LaunchBlockerNotice, ProcessLaunchControl, useLaunchBlocker, useLaunchParameters, type LaunchFocusTarget } from "./process-launch"
 import { useTaskConnections } from "./task-connections"
 import { homeSubmission, isLaunchBlockerError, launchBlockerError, processStarters } from "./process-launch-state"
+import { acceptUnconfirmedFirstGoal, acknowledgeGoalRead, submitConversationMessage, useConversationDraft } from "./conversation-draft"
+import { beginHomeSubmission, homeSubmissionKey, readHomeSubmission, setHomeAccepted, setHomeSession, takeHomeAccepted, useHomeSubmission } from "./home-submission"
+import { authoritativeFirstGoalOutcome, isDefinitiveSubmissionFailure } from "./first-goal-submission"
 import { useI18n, InterfaceError, localizedError } from "./i18n"
 
 export function Home({ userId, authScope, admin = false, initiallyPrivate = false, individual = true, connectionVersion = "", preferences, workspaceError, attachments: pictures, onRegisterAttachmentError, onRetryWorkspace, onCreated, onStarted }: {
@@ -26,6 +32,10 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
   onCreated: () => Promise<void>; onStarted: (conversation: NewConversation) => void
 }) {
   const { t } = useI18n()
+  const homeKey = homeSubmissionKey(userId)
+  const { unconfirmedGoal, awaitingGoalRead, sending: submissionSending } = useConversationDraft(homeKey)
+  const homeState = useHomeSubmission(userId)
+  const activeFirstGoal = Boolean(submissionSending || unconfirmedGoal)
   const heading = useRef<HTMLHeadingElement>(null)
   const viewport = useFocusVisibility()
   const initialDraft = useRef<HomeDraft | null>(null)
@@ -34,23 +44,31 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
   }
   const [draft, setDraft] = useState(() => initialDraft.current!.text)
   const [goalMode, setGoalMode] = useState(() => initialDraft.current!.goalMode)
-  const [privateOverride, setPrivateOverride] = useState<boolean | null>(() => initialDraft.current!.privateSession)
+  const [goalPolicy, setGoalPolicy] = useState(() => activeFirstGoal && homeState.policy ? homeState.policy : goalPolicyDraft(null))
+  const [privateOverride, setPrivateOverride] = useState<boolean | null>(() => {
+    const draft = initialDraft.current!.privateSession
+    if (draft !== null) return draft
+    return individual && readChatVisibility(userId) === "private" ? true : null
+  })
   const [savedParams, setSavedParams] = useState<ScopedParametersDraft | null>(() => initialDraft.current!.parameters)
   const [savedIssue, setSavedIssue] = useState<ScopedIssueDraft | null>(() => initialDraft.current!.youtrackIssue)
   const sentRef = useRef(false)
   const graph = useAgentGraphSelection(`${authScope}:${connectionVersion}`, undefined, true, null, graphDraftStorageKey(userId))
-  const parameters = useLaunchParameters(graph, authScope, { initial: initialDraft.current.parameters, onChange: setSavedParams })
+  const parameters = useLaunchParameters(graph, authScope, { persistence: { initial: initialDraft.current.parameters, onChange: setSavedParams } })
   const deliveryRequiresIndividual = graph.publication?.definition.nodes.some(
     node => node.kind === "evidence_gate" && node.delivery != null,
   ) ?? false
   const privateSession = privateOverride ?? initiallyPrivate
   const isPrivate = individual && privateSession
+  useEffect(() => { setGoalPolicy(activeFirstGoal && homeState.policy ? homeState.policy : goalPolicyDraft(null)) }, [userId, authScope])
+  useEffect(() => { if (!isPrivate) setGoalPolicy(goalPolicyDraft(null)) }, [isPrivate])
   const privacyIssue = deliveryRequiresIndividual && !individual ? "chat.deliveryIndividualSignIn" : null
   const connections = useTaskConnections(authScope, graph.connectionGraph, isPrivate ? "private" : "shared", undefined, {
     initial: initialDraft.current.youtrackIssue,
     onChange: setSavedIssue,
   })
-  const [busy, setBusy] = useState(false)
+  const [localBusy, setLocalBusy] = useState(false)
+  const busy = localBusy || submissionSending
   const [error, setError] = useState<unknown>(null)
   const [launchSettingsOpen, setLaunchSettingsOpen] = useState(false)
   const [launchFocus, setLaunchFocus] = useState<LaunchFocusTarget | null>(null)
@@ -88,7 +106,8 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
     onRetryWorkspace()
   }
   const [composerFocus, setComposerFocus] = useState(0)
-  const admission = useRef<{ signature: string; visibility: NewSession["visibility"]; session?: Session; request: string } | null>(null)
+  const validatedTerms = useRef<{ key: string; terms: ReturnType<typeof goalPolicyTerms> } | null>(null)
+  useEffect(() => { validatedTerms.current = null }, [userId, authScope])
   const submitting = useRef(false)
   const mounted = useRef(true)
   useEffect(() => {
@@ -118,7 +137,87 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
     const auth = csrfToken()
     try { await submit(goalMode ? `/goal --budget none ${prompt}` : prompt) }
     catch (reason) {
-      if (mounted.current && csrfToken() === auth) setError(reason instanceof InterfaceError ? reason : new SendFailure(reason))
+      if (!mounted.current || csrfToken() !== auth) return
+      if (unconfirmedGoal && isDefinitiveSubmissionFailure(reason)) {
+        const outcome = await reconcileFirstGoal(unconfirmedGoal)
+        if (!mounted.current || csrfToken() !== auth) return
+        if (outcome === "accepted") { setError(null); return }
+      }
+      setError(reason instanceof InterfaceError ? reason : new SendFailure(reason))
+    }
+  }
+
+  function deliver(auth: string, visibility: "private" | "shared", policy: ReturnType<typeof goalPolicyDraft>, attachments: UploadedFile[]) {
+    return async (message: NewMessage) => {
+      const admission = beginHomeSubmission(userId, message.request_key, visibility, policy, attachments)
+      if (csrfToken() !== auth) throw new InterfaceError('chat.signInChanged')
+      let session = admission.session
+      if (!session) {
+        session = (await createSession({ body: { visibility: admission.visibility ?? visibility } })).data
+        setHomeSession(userId, message.request_key, session)
+      }
+      if (csrfToken() !== auth) throw new InterfaceError('chat.signInChanged')
+      const { data: turn } = await createSessionMessage({ path: { session_id: session.id }, body: message })
+      if (csrfToken() !== auth) throw new InterfaceError('chat.signInChanged')
+      if (!("id" in turn)) throw new InterfaceError('chat.conversationNotStarted')
+      setHomeAccepted(userId, {
+        message, session, turn, prompt: message.prompt ?? "", attachments: admission.attachments ?? attachments,
+      })
+      return turn
+    }
+  }
+
+  async function reconcileFirstGoal(message: NewMessage): Promise<"accepted" | "unknown"> {
+    const record = readHomeSubmission(userId)
+    if (!record.session) return "unknown"
+    const auth = csrfToken()
+    try {
+      const { data } = await getSession({ path: { session_id: record.session.id }, query: { include_activity: false, include_messages: true } })
+      if (csrfToken() !== auth) return "unknown"
+      if (authoritativeFirstGoalOutcome(data.goal, message) !== "accepted") return "unknown"
+      const turn = data.turns.at(-1)
+      if (!turn) return "unknown"
+      acceptUnconfirmedFirstGoal(homeKey, message)
+      setHomeAccepted(userId, {
+        message, session: record.session, turn, prompt: message.prompt ?? "", attachments: record.attachments ?? [],
+      })
+      return "accepted"
+    } catch {
+      return "unknown"
+    }
+  }
+
+  async function recheckOriginalGoal() {
+    const original = unconfirmedGoal
+    if (!original || busy) return
+    const auth = csrfToken()
+    setLocalBusy(true)
+    try {
+      await reconcileFirstGoal(original)
+    } finally {
+      if (mounted.current) setLocalBusy(false)
+    }
+  }
+
+  async function retryOriginalGoal() {
+    const original = unconfirmedGoal
+    if (!original || busy) return
+    const { request_key: _requestKey, ...body } = original
+    const record = readHomeSubmission(userId)
+    const visibility = record.visibility ?? (isPrivate ? "private" : "shared")
+    const policy = record.policy ?? goalPolicy
+    const attachments = record.attachments ?? pictures.readyFiles
+    const auth = csrfToken()
+    setLocalBusy(true); setError(null)
+    try {
+      await submitConversationMessage(homeKey, "composer", body, deliver(auth, visibility, policy, attachments))
+    } catch (reason) {
+      if (csrfToken() !== auth) return
+      const outcome = isDefinitiveSubmissionFailure(reason) ? await reconcileFirstGoal(original) : "unknown"
+      if (csrfToken() !== auth) return
+      if (outcome !== "accepted") setError(reason instanceof InterfaceError ? reason : new SendFailure(reason))
+    } finally {
+      if (mounted.current) setLocalBusy(false)
     }
   }
 
@@ -131,40 +230,38 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
     if (blocker) throw launchBlockerError(blocker)
     if (!prompt.trim() && !pictures.files.length) throw new InterfaceError('chat.enterMessage')
     submitting.current = true
-    setBusy(true); setError(null)
+    setLocalBusy(true); setError(null)
     const auth = csrfToken(), attachments = pictures.readyFiles
-    const requireCurrent = () => {
-      if (!mounted.current || csrfToken() !== auth) throw new InterfaceError('chat.signInChanged')
-    }
     try {
-      const submission = homeSubmission(prompt, { ...graph.admission(), parameters: parameters.values, ...(connections.issue ? { youtrack_issue: connections.issue } : {}) }, isPrivate, attachments.map(file => file.id))
-      const signature = JSON.stringify([auth, submission.signature])
-      if (admission.current?.signature !== signature) admission.current = {
-        signature, visibility: submission.visibility, request: crypto.randomUUID(),
-        session: admission.current?.visibility === submission.visibility ? admission.current.session : undefined,
-      }
-      const attempt = admission.current
-      if (!attempt.session) {
-        attempt.session = (await createSession({ body: { visibility: submission.visibility } })).data
-      }
-      requireCurrent()
-      const { data: turn } = await createSessionMessage({ path: { session_id: attempt.session.id }, body: {
-        ...submission.body, request_key: attempt.request,
-      } })
-      requireCurrent()
-      if (!("id" in turn)) throw new InterfaceError('chat.conversationNotStarted')
-      // The turn has its own revision now; the next new chat should use the workspace default.
-      sentRef.current = true
-      clearHomeDraft(homeSessionStorage(), userId)
-      graph.consumeDraft()
-      pictures.clear()
-      onStarted({ session: attempt.session, turn, prompt, attachments })
-      // Admission succeeded. A list refresh failure must not invite a second start.
-      try { await onCreated() }
-      catch { if (mounted.current && csrfToken() === auth) setError(new InterfaceError('chat.refreshFailed')) }
+      const launch = { ...graph.admission(), parameters: parameters.values, ...(connections.issue ? { youtrack_issue: connections.issue } : {}) }
+      const files = attachments.map(file => file.id)
+      const termsKey = JSON.stringify([auth, prompt, isPrivate, launch, files, goalPolicy])
+      const terms = action === "set" && isPrivate
+        ? validatedTerms.current?.key === termsKey ? validatedTerms.current.terms : goalPolicyTerms(goalPolicy, Date.now())
+        : null
+      validatedTerms.current = terms ? { key: termsKey, terms } : null
+      const submission = homeSubmission(prompt, launch, isPrivate, files, terms)
+      await submitConversationMessage(homeKey, "composer", submission.body,
+        deliver(auth, submission.visibility, goalPolicy, attachments))
     }
-    finally { submitting.current = false; if (mounted.current) setBusy(false) }
+    finally { submitting.current = false; if (mounted.current) setLocalBusy(false) }
   }
+
+  useEffect(() => {
+    const accepted = homeState.accepted
+    if (!accepted) return
+    const taken = takeHomeAccepted(userId)
+    if (!taken) return
+    if (homeKey) acknowledgeGoalRead(homeKey, taken.message)
+    sentRef.current = true
+    clearHomeDraft(homeSessionStorage(), userId)
+    graph.consumeDraft()
+    pictures.clear()
+    onStarted({ session: taken.session, turn: taken.turn, prompt: taken.prompt, attachments: taken.attachments })
+    void onCreated().catch(() => { if (mounted.current) setError(new InterfaceError('chat.refreshFailed')) })
+  }, [homeState.accepted])
+
+  const showFirstGoalTerms = isPrivate && !unconfirmedGoal && (goalMode || goalCommandAction(draft) === "set")
 
   return <section className="home file-drop-zone" {...fileDrop.handlers}
     ref={viewport.setContainer} onFocus={viewport.handleFocus} onBlur={viewport.handleBlur} onScroll={viewport.handleScroll}>
@@ -174,7 +271,12 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
         <h1 ref={heading} tabIndex={-1}>{t('nav.newSession')}</h1>
         <Button type="button" variant="ghost" size="sm" className="home-privacy-toggle" data-private={isPrivate} disabled={!individual || busy}
           title={!individual ? t('chat.privateRequiresSignIn') : isPrivate ? t('chat.privateHint') : t('chat.publicHint')}
-          onClick={() => setPrivateOverride(!privateSession)}>
+          onClick={() => {
+            if (!individual) return
+            const nextPrivate = !privateSession
+            setPrivateOverride(nextPrivate)
+            rememberChatVisibility(userId, nextPrivate ? "private" : "shared")
+          }}>
           {isPrivate ? <LockKeyhole aria-hidden="true" /> : <Globe aria-hidden="true" />}{isPrivate ? t('chat.private') : t('chat.public')}
         </Button>
       </header>
@@ -194,7 +296,7 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
            attach={<AttachButton add={pictures.add} disabled={busy || workspaceUnavailable} compact focusRef={attachFocus} />}
            process={<ProcessLaunchControl graph={graph} parameters={parameters} connections={connections} disabled={busy} hiddenGraphIds={preferences?.hidden_graph_ids}
              open={launchSettingsOpen} onOpenChange={setLaunchSettingsOpen} focusTarget={launchFocus} />}
-           mode={goalMode ? <GoalChip disabled={busy} onRemove={() => { setGoalMode(false); setComposerFocus(value => value + 1) }} /> : undefined}
+           mode={goalMode || showFirstGoalTerms ? <>{goalMode && <GoalChip disabled={busy} onRemove={() => { setGoalMode(false); setGoalPolicy(goalPolicyDraft(null)); setComposerFocus(value => value + 1) }} />}{showFirstGoalTerms && <FirstGoalTerms draft={goalPolicy} onChange={setGoalPolicy} disabled={busy} />}</> : undefined}
             send={<ComposerSubmit disabled={busy || unavailable || privacyIssue !== null || !graph.ready || pictures.uploading || pictures.hasErrors || !accountsReady || (!draft.trim() && (goalMode || !pictures.files.length))} />}
            notice={<>
              {!workspaceUnavailable && <>
@@ -202,6 +304,14 @@ export function Home({ userId, authScope, admin = false, initiallyPrivate = fals
                 {privacyIssue ? <p className="notice" role="status">{t(privacyIssue)}</p>
                   : <LaunchBlockerNotice blocker={blocker} connections={connections} onOpenSettings={openLaunchSettings} />}
              </>}
+             {awaitingGoalRead && !unconfirmedGoal
+               ? <p role="status">{t('chat.goalRefreshPending')}</p>
+               : unconfirmedGoal ? <div role="alert">
+                 <p>{t('chat.unconfirmedGoalRetry')}</p>
+                 <details><summary>{t('chat.unconfirmedGoalTerms')}</summary><pre>{unconfirmedGoal.prompt}</pre><pre>{JSON.stringify(unconfirmedGoal.engineering_contract, null, 2)}</pre></details>
+                 <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void retryOriginalGoal()}>{t('chat.retryOriginalGoal')}</Button>
+                 <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void recheckOriginalGoal()}>{t('chat.recheckGoalStatus')}</Button>
+               </div> : null}
              {busy && <p role="status">{t('chat.sending')}</p>}
              {pictures.uploading && <p role="status">{t('chat.uploadingFiles')}</p>}
            </>}

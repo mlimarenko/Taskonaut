@@ -35,7 +35,7 @@ class SlackGrantSnapshotTests(unittest.IsolatedAsyncioTestCase):
                     "read_only INTEGER, checked_at TEXT, check_status TEXT, "
                     "excluded_tools TEXT NOT NULL DEFAULT '[]')"
                 ),
-                "CREATE TABLE connection_audit (id INTEGER PRIMARY KEY, instance_id TEXT)",
+                "CREATE TABLE connection_audit (id INTEGER PRIMARY KEY, instance_id TEXT, action TEXT)",
                 "CREATE TABLE personal_slack_grants (owner_id TEXT NOT NULL, instance_id TEXT NOT NULL, "
                 "name TEXT NOT NULL DEFAULT '', revision TEXT NOT NULL, encrypted TEXT, "
                 "label TEXT NOT NULL DEFAULT '', health TEXT NOT NULL DEFAULT 'absent', "

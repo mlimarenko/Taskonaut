@@ -12,11 +12,15 @@ from pydantic_ai.messages import ModelRequest
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.litellm import LiteLLMProvider
+from pydantic_ai.usage import RunUsage, UsageLimits
 
+from taskonaut.acceptance_review import AcceptanceReviewSelection
 from taskonaut.agent import Authority
+from taskonaut.agent_graph_runtime import GraphCompaction
 from taskonaut.inference_budget import InferenceBudget
 from taskonaut.inference_routes import InferenceRoute
 from taskonaut.inference_usage import InferenceActivity
+from taskonaut.model_catalog import ModelSelection
 from taskonaut.product_inference import InferenceAdmissionError, ProductInferenceService
 
 LONG_OIDC = "oidc:" + "a" * 64
@@ -110,6 +114,54 @@ class WireUserAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["user"], LONG_OIDC_USER)
         self.assertEqual(len(body["user"]), 64)
         self.assertTrue(body["user"].isascii())
+
+    async def test_graph_summary_uses_the_same_paid_request_fence_as_the_agent(self):
+        ctx = self.context(LONG_OIDC)
+        ctx.deps.graph = SimpleNamespace(selection=ModelSelection(model=self.route.alias, effort="high"))
+        ctx.model, ctx.conversation_id = self.model, "session"
+        ctx.usage, ctx.usage_limits = RunUsage(), UsageLimits()
+        compaction = GraphCompaction(max_fraction=0.75, request_settings=Authority(self.database).get_model_settings())
+        summary = await compaction._summarize([ModelRequest.user_text_prompt("hi")], ctx)
+        self.assertEqual(summary, "ok")
+        request, = self.transport.requests
+        body = json.loads(request.content)
+        self.budget.validate_wire(self.route.alias, body)
+        self.assertEqual(body["user"], LONG_OIDC_USER)
+        self.assertEqual(body["max_output_tokens"], self.budget.output_limit)
+        self.assertEqual(body["reasoning"]["effort"], "high")
+        self.assertEqual(body["metadata"]["taskonaut_turn_id"], ctx.deps.turn_id)
+
+    async def test_native_summary_inherits_settings_without_injecting_an_output_limit(self):
+        self.settings.inference_output_limit = None
+        ctx = self.context(LONG_OIDC)
+        ctx.deps.graph = None
+        ctx.model, ctx.conversation_id = self.model, "session"
+        ctx.usage, ctx.usage_limits = RunUsage(), UsageLimits()
+        compaction = GraphCompaction(
+            max_fraction=0.75, model_settings={"openai_reasoning_effort": "high"},
+            request_settings=Authority(self.database).get_model_settings(),
+        )
+        await compaction._summarize([ModelRequest.user_text_prompt("hi")], ctx)
+        body = json.loads(self.transport.requests[-1].content)
+        self.assertEqual(body["reasoning"]["effort"], "high")
+        self.assertNotIn("max_output_tokens", body)
+
+    async def test_reviewer_primary_effort_reaches_request_and_compaction(self):
+        selection = AcceptanceReviewSelection.model_validate({
+            "primary": {"model": self.route.alias, "effort": "low"},
+        })
+        ctx = self.context(LONG_OIDC)
+        ctx.deps.graph = None
+        ctx.deps.acceptance_review_id = "review"
+        ctx.deps.acceptance_review = selection
+        settings = Authority(self.database).get_model_settings()(ctx)
+        await self.model.request([ModelRequest.user_text_prompt("hi")], settings, ModelRequestParameters())
+        self.assertEqual(json.loads(self.transport.requests[-1].content)["reasoning"]["effort"], "low")
+        ctx.model, ctx.conversation_id = self.model, "session"
+        ctx.usage, ctx.usage_limits = RunUsage(), UsageLimits()
+        compaction = GraphCompaction(max_fraction=0.75, request_settings=Authority(self.database).get_model_settings())
+        await compaction._summarize([ModelRequest.user_text_prompt("hi")], ctx)
+        self.assertEqual(json.loads(self.transport.requests[-1].content)["reasoning"]["effort"], "low")
 
     async def test_short_actor_and_distinct_prefixes_use_the_same_canonical_mapping(self):
         self.assertEqual((await self.payload(SHORT_ACTOR))["user"], SHORT_ACTOR_USER)

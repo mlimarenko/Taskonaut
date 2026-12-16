@@ -7,6 +7,7 @@ import { Notice } from "@/components/ui/alert"
 import { RefreshButton } from "./product-list"
 import { ApiError } from "./api"
 import { definitiveReadDenial } from "./conversation-read-state"
+import { useBackgroundRead } from "./background-read-state"
 import { attachSessionLink, getSubagent, getWorkspace, removeSessionLink, type GetSubagentData, type PullRequestStatus, type SessionWorkspace, type SubagentDetail, type SubagentStep, type WorkspaceLink, type WorkspaceSubagent } from "./generated/api"
 import type { SidebarSession } from "./session-actions"
 import type { OutputResource } from "./workspace-types"
@@ -78,12 +79,22 @@ function attachmentUrl(value: string, kind: AttachmentKind) {
 /** One scoped read supplies both the closed key's attention dot and the open menu. */
 function useWorkspaceResources(id: string, enabled = true, expanded = true, onDenied?: (error: unknown) => void) {
   const [value, setValue] = useState<{ id: string; data: WorkspaceData | null; error: unknown }>({ id, data: null, error: "" })
+  const [retry, setRetry] = useState(0)
   const sequence = useRef(0), mounted = useRef(false)
   const read = useRef<AbortController | null>(null)
+  const loaded = useRef<{ id: string; data: WorkspaceData | null }>({ id, data: null })
   const [loading, setLoading] = useState(false)
+  const recovery = useBackgroundRead(`workspace:${id}`, () => setRetry(value => value + 1))
   const fail = useCallback((reason: unknown) => {
-    setValue(previous => ({ id, data: previous.id === id && !definitiveReadDenial(reason) ? previous.data : null, error: reason }))
-  }, [id])
+    const preserve = recovery.fail(reason, loaded.current.id === id && loaded.current.data !== null)
+    if (definitiveReadDenial(reason)) {
+      loaded.current = { id, data: null }
+      setValue({ id, data: null, error: reason })
+      return
+    }
+    if (preserve) setValue(previous => previous.id === id ? { ...previous, error: "" } : previous)
+    else setValue(previous => ({ id, data: previous.id === id && !definitiveReadDenial(reason) ? previous.data : null, error: reason }))
+  }, [id, recovery])
   const refresh = useCallback(async (signal?: AbortSignal) => {
     if (signal && (signal.aborted || (read.current && !read.current.signal.aborted))) return
     const version = ++sequence.current, controller = new AbortController()
@@ -93,7 +104,11 @@ function useWorkspaceResources(id: string, enabled = true, expanded = true, onDe
     read.current?.abort(); read.current = controller
     try {
       const { data: next } = await getWorkspace({ path: { session_id: id }, signal: controller.signal })
-      if (mounted.current && !controller.signal.aborted && version === sequence.current) setValue({ id, data: next, error: "" })
+      if (mounted.current && !controller.signal.aborted && version === sequence.current) {
+        loaded.current = { id, data: next }
+        recovery.success()
+        setValue({ id, data: next, error: "" })
+      }
     } catch (error) {
       if (mounted.current && !controller.signal.aborted && version === sequence.current) {
         fail(error)
@@ -106,15 +121,19 @@ function useWorkspaceResources(id: string, enabled = true, expanded = true, onDe
         if (mounted.current) setLoading(false)
       }
     }
-  }, [id, fail, onDenied])
+  }, [id, fail, onDenied, recovery])
   useEffect(() => {
     mounted.current = enabled
     setValue(previous => previous.id !== id || (!enabled && (previous.data || previous.error))
       ? { id, data: null, error: "" } : previous)
-    if (!enabled) return
-    const stop = pollVisible(refresh, () => expanded ? 4000 : 15000, fail)
+    if (!enabled) {
+      loaded.current = { id, data: null }
+      recovery.success()
+      return
+    }
+    const stop = pollVisible(refresh, () => recovery.delay(expanded ? 4000 : 15000), fail)
     return () => { mounted.current = false; ++sequence.current; stop(); read.current?.abort() }
-  }, [id, enabled, expanded, refresh, fail])
+  }, [id, enabled, expanded, refresh, fail, recovery, retry])
   function removed(linkId: string) {
     setValue(previous => previous.id === id && previous.data ? {
       ...previous, data: { ...previous.data, links: previous.data.links.filter(link => link.id !== linkId) },
@@ -399,13 +418,18 @@ function SubagentContent({ sessionId, agent, active, onOpenFile, onOpenStep }: {
   const [detail, setDetail] = useState<SubagentDetail | null>(null)
   const [error, setError] = useState<unknown>(null)
   const [loading, setLoading] = useState(false), [changed, setChanged] = useState(false)
+  const [retry, setRetry] = useState(0)
+  const detailNow = useRef<SubagentDetail | null>(null)
+  const recovery = useBackgroundRead(`subagent:${sessionId}:${agent.id}`, () => setRetry(value => value + 1))
   const refresh = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLElement>(null)
   const canInspect = agent.can_inspect !== false
   useLayoutEffect(() => {
     if (!active || !canInspect) {
+      detailNow.current = null
       setDetail(null)
       setError(null)
+      recovery.success()
       return
     }
     let working = false
@@ -416,11 +440,22 @@ function SubagentContent({ sessionId, agent, active, onOpenFile, onOpenStep }: {
       if (signal.aborted) return
       if (!matchesPage(data, sessionId, agent.id, query)) throw new ApiError("", 0, "response")
       working = data.status === "running" || data.status === "waiting"
+      detailNow.current = data
       setDetail(data)
       setLoading(false)
       setChanged(false)
-    }, () => working ? 4000 : 30_000, reason => {
+      recovery.success()
+    }, () => recovery.delay(working ? 4000 : 30_000), reason => {
+      const preserve = Boolean(detailNow.current) && recovery.fail(reason, true)
+      if (preserve) {
+        setLoading(false)
+        setChanged(false)
+        setError(null)
+        return
+      }
+      if (!detailNow.current) recovery.fail(reason, false)
       if (panel.current?.contains(document.activeElement)) refresh.current?.focus()
+      detailNow.current = null
       setDetail(null)
       if (reason instanceof ApiError && ((reason.status === 409 && query.revision) ||
           (reason.status === 422 && query.step_offset))) {
@@ -433,7 +468,7 @@ function SubagentContent({ sessionId, agent, active, onOpenFile, onOpenStep }: {
       }
       return false
     })
-  }, [active, canInspect, sessionId, agent.id, query])
+  }, [active, canInspect, sessionId, agent.id, query, retry, recovery])
   function reload() {
     setQuery(definitiveReadDenial(error) || (error instanceof ApiError && error.kind === "response") ? {} : { ...query })
   }

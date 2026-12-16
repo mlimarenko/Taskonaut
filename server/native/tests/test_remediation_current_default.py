@@ -24,6 +24,7 @@ from app.remediation import (
     remediation_branch,
 )
 from fastapi import HTTPException
+from native.tests.asyncio_debug import configure_loop_debug
 from native.tests.connection_instances import catalog_grants, connect, seed_instance
 from pydantic_ai import Conversation, ConversationTypeAdapter
 from pydantic_ai.exceptions import ToolFailed
@@ -87,6 +88,7 @@ def job() -> dict:
 
 class RemediationAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        configure_loop_debug()
         await test_gitlab_account_authority.AccountAuthorityTests.asyncSetUp(self)
         self.client_patch.stop()
         # The source account is the writable mock the canonical fixture enrolls:
@@ -439,6 +441,7 @@ class SonarRemediationGraphTests(unittest.IsolatedAsyncioTestCase):
     writes = RemediationAdmissionTests.writes
 
     async def asyncSetUp(self):
+        configure_loop_debug()
         await test_gitlab_account_authority.AccountAuthorityTests.asyncSetUp(self)
         self.client_patch.stop()
         sonar = seed_instance(self.store, "sonarqube", sonar_fixture.INSTANCE, "Sonar")

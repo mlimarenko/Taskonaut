@@ -25,6 +25,7 @@ from taskonaut.agent_graph_contracts import (
     AgentNode,
     BuiltinToolRef,
     ConditionNode,
+    GraphParameter,
     GraphReference,
     InputBinding,
     LiteralBinding,
@@ -280,6 +281,116 @@ class SubworkflowFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class SubworkflowCoreTests(SubworkflowFixture):
+    async def test_authoring_and_admission_share_cached_pinned_dependencies(self):
+        await self.publish(agent_graph("cached-child", require_item=False))
+        first = subworkflow_node("cached-child")
+        second = first.model_copy(update={"id": "second"})
+        definition = root_graph("cache-root", first, extra_nodes=(second,), extra_edges=(
+            AgentEdge(id="next", source_node_id=first.id, on_outcome="done", target_node_id=second.id),
+            AgentEdge(id="second-done", source_node_id=second.id, on_outcome="done", target_node_id=None),
+            AgentEdge(id="second-failed", source_node_id=second.id, on_outcome="failed", target_node_id=None),
+        ))
+        async with self.database.sessions() as db:
+            actor = await db.get(User, "actor")
+            with patch.object(self.graphs, "retained", wraps=self.graphs.retained) as retained:
+                await self.graphs.compile_admission(db, actor, definition, first.id, authoring=True)
+                self.assertEqual(retained.await_count, 1)
+
+            # The same dependency cache also applies when both nodes are reachable at launch.
+            with patch.object(self.graphs, "retained", wraps=self.graphs.retained) as retained:
+                await self.graphs.compile_admission(db, actor, definition, first.id)
+                self.assertEqual(retained.await_count, 1)
+            for mode in (False, True):
+                for limit in ("SUBWORKFLOW_MAX_DEPTH", "SUBWORKFLOW_MAX_DEPENDENCIES"):
+                    with patch(f"taskonaut.agent_graph_service.{limit}", 0):
+                        with self.assertRaises(HTTPException) as error:
+                            await self.graphs.compile_admission(db, actor, definition, first.id, authoring=mode)
+                        self.assertEqual(error.exception.status_code, 422)
+
+            editable = root_graph("editable", subworkflow_node("cached-child", revision=None))
+            with patch.object(self.graphs, "selected", new_callable=AsyncMock) as selected:
+                await self.graphs.compile_admission(db, actor, editable, "fan", authoring=True)
+                selected.assert_not_awaited()
+
+    async def test_cached_child_does_not_hide_a_deeper_path(self):
+        await self.publish(agent_graph("shared-leaf", require_item=False))
+        await self.publish(root_graph("middle", subworkflow_node("shared-leaf")))
+        first = subworkflow_node("shared-leaf")
+        second = subworkflow_node("middle", terminal_maps={
+            "finish": SubworkflowTerminalMap(outcome="success"),
+            "stop": SubworkflowTerminalMap(outcome="failure"),
+        }).model_copy(update={"id": "second"})
+        root = root_graph("depth-cache-root", first, extra_nodes=(second,), extra_edges=(
+            AgentEdge(id="next", source_node_id=first.id, on_outcome="done", target_node_id=second.id),
+            AgentEdge(id="second-done", source_node_id=second.id, on_outcome="done", target_node_id=None),
+            AgentEdge(id="second-failed", source_node_id=second.id, on_outcome="failed", target_node_id=None),
+        ))
+        async with self.database.sessions() as db:
+            actor = await db.get(User, "actor")
+            with patch("taskonaut.agent_graph_service.SUBWORKFLOW_MAX_DEPTH", 1):
+                for mode in (False, True):
+                    with self.assertRaises(HTTPException) as error:
+                        await self.graphs.compile_admission(db, actor, root, first.id, authoring=mode)
+                    self.assertIn("depth", error.exception.detail)
+
+    async def test_pinned_mapping_preflight_and_publication_preserve_head(self):
+        from fastapi import FastAPI
+        from httpx import ASGITransport, AsyncClient
+
+        from taskonaut.agent_graph_api import routes
+        from taskonaut.agent_graph_models import AgentGraphPublication
+
+        child = agent_graph("child-graph").model_copy(update={
+            "parameters": (GraphParameter(key="item", label="Item", type="string", required=False, default=""),),
+        })
+        await self.publish(child)
+        good = root_graph("parent", subworkflow_node("child-graph", inputs={"item": LiteralBinding(value="ok")}))
+        original = await self.publish(good)
+        bad = root_graph("parent", subworkflow_node("child-graph"))
+
+        async def actor():
+            async with self.database.sessions() as db:
+                return await db.get(User, "actor")
+
+        app = FastAPI()
+        app.include_router(routes(SimpleNamespace(database=self.database, settings=self.settings), actor))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post("/api/settings/agent-graphs/validate", json=bad.model_dump(mode="json"))
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertIn("must bind every required child input", response.text)
+            response = await client.post("/api/settings/agent-graphs/validate", json=good.model_dump(mode="json"))
+            self.assertEqual(response.status_code, 200, response.text)
+
+            async with self.database.sessions.begin() as db:
+                user = await db.get(User, "actor")
+                draft = await db.get(AgentGraphDraft, "parent")
+                saved = await self.graphs.save(bad, draft.version, user, transaction=db)
+            response = await client.post(
+                "/api/settings/agent-graphs/parent/publish", json={"expected_version": saved.version},
+            )
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertIn("must bind every required child input", response.text)
+            async with self.database.sessions() as db:
+                current = await db.get(AgentGraphPublication, "parent")
+                self.assertEqual((current.revision, current.digest), (original.graph.revision, original.digest))
+                self.assertEqual((await db.get(AgentGraphDraft, "parent")).version, saved.version)
+
+            # Simulate an already-published invalid nested graph from before this fix.
+            legacy = root_graph("legacy", subworkflow_node("child-graph"))
+            with patch.object(self.graphs, "compile_admission", new_callable=AsyncMock):
+                await self.publish(legacy)
+            outer = root_graph("outer", subworkflow_node(
+                "legacy", terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success"),
+                    "stop": SubworkflowTerminalMap(outcome="failure"),
+                },
+            ))
+            response = await client.post("/api/settings/agent-graphs/validate", json=outer.model_dump(mode="json"))
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertIn("must bind every required child input", response.text)
+            with self.assertRaises(HTTPException):
+                await self.publish(outer)
+
     async def test_child_dispatch_limits_are_local_and_root_authority_is_shared(self):
         child = agent_graph("child-graph")
         child = child.model_copy(update={"limits": child.limits.model_copy(
@@ -462,6 +573,51 @@ class SubworkflowCoreTests(SubworkflowFixture):
             visits = await db.scalar(select(func.count()).select_from(AgentGraphVisit))
         self.assertEqual(visits, 3)
 
+    async def test_unicode_child_inputs_roundtrip_and_tamper_refusal(self):
+        await self.publish(agent_graph("child-graph"))
+        text = "Проверь русский черновик"
+        second = "Второй черновик"
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=[text, second],
+                inputs={"rubric": LiteralBinding(value="Правила проверки")},
+            )),
+        )
+        await self.plan(scope)
+        first, tampered = await self.invocations()
+        expected = {"item": text, "rubric": "Правила проверки"}
+        canonical = json.dumps(expected, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        self.assertEqual(first.input_fingerprint, hashlib.sha256(canonical.encode()).hexdigest())
+        async with self.database.sessions() as db:
+            stored = await db.get(AgentGraphInvocation, first.id)
+            self.assertEqual(self.graphs.invocation_inputs(stored), expected)
+        prepared = await self.database.prepare("root", invocation_id=first.id)
+        begun = await self.graphs.begin(prepared, SimpleNamespace())
+        self.assertIn(text, begun.prompt)
+        async with self.database.sessions.begin() as db:
+            stored = await db.get(AgentGraphInvocation, tampered.id)
+            changed = json.loads(self.security.unseal(stored.inputs))
+            changed["item"] = "Подменённый черновик"
+            stored.inputs = self.security.seal(json.dumps(changed, ensure_ascii=False))
+        with self.assertRaisesRegex(PermissionError, "failed integrity verification"):
+            await self.database.prepare("root", invocation_id=tampered.id)
+
+    async def test_child_input_strict_decoding_is_preserved(self):
+        await self.publish(agent_graph("child-graph"))
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node("child-graph", items=["a"])),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        for payload in ('{"item":"a","item":"b"}', '["a"]'):
+            async with self.database.sessions.begin() as db:
+                stored = await db.get(AgentGraphInvocation, first.id)
+                stored.inputs = self.security.seal(payload)
+            async with self.database.sessions() as db:
+                stored = await db.get(AgentGraphInvocation, first.id)
+                with self.assertRaises(PermissionError, msg=payload):
+                    self.graphs.invocation_inputs(stored)
+
     async def test_empty_fan_out_completes_without_dispatch(self):
         await self.publish(agent_graph("child-graph"))
         scope, _ = await self.new_turn(
@@ -494,6 +650,32 @@ class SubworkflowCoreTests(SubworkflowFixture):
         self.assertEqual([item["mapped_data"]["draft"] for item in join.result.data["results"]],
                          ["A", "B"])
         self.assertTrue(all(item["state"] == "succeeded" for item in join.result.data["results"]))
+
+    async def test_child_condition_exports_only_the_matching_invocation_value(self):
+        check = ConditionNode(
+            id="check", label="Check revision", inputs={"head": InputBinding(key="item")},
+            outputs=("head",), predicate="head == 'accepted'", outcomes=("true", "false", "missing", "error"),
+        )
+        child = AgentGraphDefinition(
+            id="pinned", name="Pinned", entry_node_id=check.id, nodes=(check,),
+            edges=tuple(AgentEdge(id=f"check-{outcome}", source_node_id=check.id, on_outcome=outcome,
+                                  target_node_id=None) for outcome in check.outcomes),
+        )
+        await self.publish(child)
+        caller = subworkflow_node("pinned", items=["accepted", "other"], max_concurrency=2, terminal_maps={
+            edge.id: SubworkflowTerminalMap(outcome="success", outputs=("head",)) if edge.on_outcome == "true"
+            else SubworkflowTerminalMap(outcome="failure") for edge in child.edges
+        })
+        scope, _ = await self.new_turn("root", root_graph("root", caller), limits={"models": ()})
+        await self.plan(scope)
+        for item, expected in zip(await self.invocations(), ("accepted", None), strict=True):
+            async with self.database.sessions() as db:
+                binding, _ = await self.graphs.binding(db, "root", invocation_id=item.id)
+            result = await self.graphs.execute_condition(replace(scope, graph=binding), "root")
+            self.assertEqual(result.data["head"], expected)
+            await self.settle(item, result, f"check-{result.outcome}")
+        joined = await self.join(scope)
+        self.assertEqual([item["mapped_data"] for item in joined.result.data["results"]], [{"head": "accepted"}, {}])
 
     async def test_parent_continues_after_join_without_reusing_a_child_ordinal(self):
         await self.publish(agent_graph("child-graph"))
@@ -633,6 +815,54 @@ class SubworkflowCoreTests(SubworkflowFixture):
         self.assertEqual(join.result.data["results"][0]["attempt"], 1)
         self.assertEqual(join.result.data["results"][0]["mapped_data"]["draft"], "second")
 
+    async def test_unicode_rework_inputs_roundtrip_and_tamper_refusal(self):
+        await self.publish(agent_graph("child-graph"))
+        text = "Проверь русский черновик"
+        draft = "Черновик после проверки"
+        scope, _ = await self.new_turn(
+            "root", root_graph("root", subworkflow_node(
+                "child-graph", items=[text], max_attempts=2, terminal_maps={
+                    "finish": SubworkflowTerminalMap(outcome="success", outputs=("draft",)),
+                    "stop": SubworkflowTerminalMap(outcome="failure", outputs=("draft",), rework=True),
+                },
+            )),
+        )
+        await self.plan(scope)
+        first, = await self.invocations()
+        await self.settle(
+            first, NodeResult(outcome="failed", summary="нужна доработка", data={"draft": draft}), "stop",
+        )
+        await self.join(scope)
+        _, retry = await self.invocations()
+        expected = {
+            "item": text,
+            "taskonaut_rework": {
+                "attempt": 1,
+                "previous": {
+                    "attempt": 0,
+                    "state": "failed",
+                    "error_code": "child_failure",
+                    "mapped_data": {"draft": draft},
+                },
+            },
+        }
+        canonical = json.dumps(expected, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        self.assertEqual(retry.input_fingerprint, hashlib.sha256(canonical.encode()).hexdigest())
+        async with self.database.sessions() as db:
+            stored = await db.get(AgentGraphInvocation, retry.id)
+            self.assertEqual(self.graphs.invocation_inputs(stored), expected)
+        prepared = await self.database.prepare("root", invocation_id=retry.id)
+        begun = await self.graphs.begin(prepared, SimpleNamespace())
+        self.assertIn(text, begun.prompt)
+        self.assertIn(draft, begun.prompt)
+        async with self.database.sessions.begin() as db:
+            stored = await db.get(AgentGraphInvocation, retry.id)
+            changed = json.loads(self.security.unseal(stored.inputs))
+            changed["item"] = "Подменённый черновик"
+            stored.inputs = self.security.seal(json.dumps(changed, ensure_ascii=False))
+        with self.assertRaisesRegex(PermissionError, "failed integrity verification"):
+            self.graphs.invocation_inputs(stored)
+
     async def test_rework_stops_at_limit_with_the_last_retained_result(self):
         await self.publish(agent_graph("child-graph"))
         scope, _ = await self.new_turn(
@@ -769,6 +999,12 @@ class SubworkflowCoreTests(SubworkflowFixture):
         self.assertEqual(original.result.data["results"][0]["mapped_data"], {"draft": "first"})
 
     async def test_budget_stop_preserves_last_substantive_result(self):
+        await self.check_budget_stop("budget_exhausted")
+
+    async def test_temporary_hold_preserves_last_substantive_result_without_retry(self):
+        await self.check_budget_stop("budget_holds")
+
+    async def check_budget_stop(self, code):
         await self.publish(agent_graph("child-graph"))
         scope, _ = await self.new_turn(
             "root", root_graph("root", subworkflow_node(
@@ -785,7 +1021,7 @@ class SubworkflowCoreTests(SubworkflowFixture):
         )
         await self.join(scope)
         first, retry = await self.invocations()
-        await self.graphs.settle_invocation_state("root", retry.id, "failed", "budget_exhausted")
+        await self.graphs.settle_invocation_state("root", retry.id, "failed", code)
         join = await self.join(scope)
         self.assertTrue(join.complete)
         result = join.result.data["results"][0]
@@ -794,11 +1030,12 @@ class SubworkflowCoreTests(SubworkflowFixture):
         self.assertEqual(result["error_code"], "child_failure")
         self.assertEqual(
             [(reason.ordinal, reason.attempt, reason.code) for reason in join.stop_reasons],
-            [(0, 1, "budget_exhausted")],
+            [(0, 1, code)],
         )
         self.assertEqual(set(join.result.data), {"results"})
         rows = await self.invocations()
-        self.assertEqual([row.error_code for row in rows], ["child_failure", "budget_exhausted"])
+        self.assertEqual([row.error_code for row in rows], ["child_failure", code])
+        self.assertEqual(await self.join(scope), join)
 
     async def test_settled_join_replays_exact_receipt_and_rejects_plan_drift(self):
         await self.publish(agent_graph("child-graph"))
@@ -1444,11 +1681,16 @@ class SubworkflowCoreTests(SubworkflowFixture):
 
         await self.publish(agent_graph("depth-leaf", require_item=False))
         deeper = "depth-leaf"
-        for index in range(9, 0, -1):
-            definition = root_graph(f"depth-{index}", subworkflow_node(deeper))
-            await self.publish(definition)
-            deeper = f"depth-{index}"
+        # Retained legacy publications can predate the authoring checks.
+        with patch.object(self.graphs, "compile_admission", new_callable=AsyncMock):
+            for index in range(9, 0, -1):
+                definition = root_graph(f"depth-{index}", subworkflow_node(deeper))
+                await self.publish(definition)
+                deeper = f"depth-{index}"
         deep_root = root_graph("depth-root", subworkflow_node("depth-1"))
+        with self.assertRaises(HTTPException) as authoring_error:
+            await self.publish(deep_root)
+        self.assertIn("depth", authoring_error.exception.detail)
         async with self.database.sessions.begin() as db:
             turn = Turn(id="deep", session_id="session", actor_id="actor", model=MODEL,
                         status="queued", request_key="deep", request_fingerprint="deep",
@@ -1793,7 +2035,7 @@ class SubworkflowCoreTests(SubworkflowFixture):
         prepared = await self.database.prepare("root", invocation_id=invocation.id)
         second = await self.graphs.begin(prepared, objects)
         self.assertEqual(second.graph_node.id, "second")
-        self.assertIn('"draft":"A"', second.prompt)
+        self.assertEqual(second.prompt.count('"draft":"A"'), 1)
         self.assertIn("Previous node handoff", second.prompt)
         terminal = await self.graphs.complete(
             second.scope, NodeResult(outcome="done", summary="second", data={"draft": "B"}),
@@ -1979,7 +2221,7 @@ class FakeChild:
 
 
 class SubworkflowWorkflowTests(unittest.IsolatedAsyncioTestCase):
-    def test_invocation_error_code_maps_only_standing_budget(self):
+    def test_invocation_error_code_distinguishes_holds_from_permanent_refusal(self):
         from taskonaut.product_inference import InferenceAdmissionError
 
         budget = ApplicationError("admission refused", type="TaskonautInferenceBudgetExhausted")
@@ -1987,6 +2229,10 @@ class SubworkflowWorkflowTests(unittest.IsolatedAsyncioTestCase):
             "The standing inference budget is exhausted.", basis="standing_budget",
         )
         self.assertEqual(TurnWorkflow.invocation_error_code(budget), "budget_exhausted")
+        holds = ApplicationError("temporarily held", type="TaskonautInferenceBudgetHolds")
+        self.assertEqual(TurnWorkflow.invocation_error_code(holds), "budget_holds")
+        direct = InferenceAdmissionError("temporarily held", basis="budget_holds")
+        self.assertEqual(TurnWorkflow.invocation_error_code(direct), "budget_holds")
         other = ApplicationError("admission refused", type="TaskonautInferenceAdmissionDenied")
         other.__cause__ = InferenceAdmissionError("The native request is invalid.")
         self.assertEqual(TurnWorkflow.invocation_error_code(other), "inference_admission_denied")

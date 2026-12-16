@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import datetime
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -60,7 +60,7 @@ STATE_SUPPLIED = (
     "TASKONAUT_PRODUCT_MODE", "TASKONAUT_RUNTIME_ROLE", "TASKONAUT_SCHEMA_MODE",
     "TASKONAUT_NATIVE_SCHEMA_MODE", "TASKONAUT_DATABASE_INITIALIZE", "TEMPORAL_ENABLED",
     "TASKONAUT_SEPARATE_BROKER", "TASKONAUT_COORDINATOR_HANDOFF",
-    "WORKSPACE_PASSWORD", "SESSION_SECRET", "ENCRYPTION_KEY", "TASKONAUT_NATIVE_ENCRYPTION_KEY",
+    "SESSION_SECRET", "ENCRYPTION_KEY", "TASKONAUT_NATIVE_ENCRYPTION_KEY",
 )
 
 
@@ -384,7 +384,8 @@ class FreshInstallLifecycleTests(unittest.TestCase):
             "TASKONAUT_SEPARATE_BROKER": "true",
             "TASKONAUT_COORDINATOR_HANDOFF": "true",
             "TASKONAUT_BUILD_SHA": BUILD,
-            "WORKSPACE_PASSWORD": "w" * 16,
+            "TASKONAUT_ADMIN_LOGIN": "admin",
+            "TASKONAUT_ADMIN_PASSWORD": "w" * 16,
             "SESSION_SECRET": "s" * 32,
             "ENCRYPTION_KEY": Fernet.generate_key().decode(),
             "TASKONAUT_NATIVE_ENCRYPTION_KEY": "n" * 32,
@@ -421,6 +422,219 @@ class FreshInstallLifecycleTests(unittest.TestCase):
                 return None
             deployment.main()
         return json.loads(out.getvalue())
+
+    def prepare_upgrade_state(self, *, legacy_workspace_password: bool = False):
+        state = read_state(self.environment)
+        state["phase"] = "upgrading"
+        state["upgrade"] = {
+            "source": state["revision"], "target": state["revision"], "intent": "intent",
+            "phase": "drained", "generation": 1, "drain_command": {"placeholder": True},
+        }
+        if legacy_workspace_password:
+            state["secrets"]["WORKSPACE_PASSWORD"] = "legacy-shared-password"
+            path = Path(self.directory.name) / "installation.json"
+            path.write_text(json.dumps(state))
+            path.chmod(0o600)
+        else:
+            write_state(self.environment, state)
+        return state
+
+    def upgrade_harness(self, verify_check=None):
+        from contextlib import asynccontextmanager
+
+        from taskonaut import deployment_bootstrap, deployment_guard
+
+        events, seen = [], {}
+
+        @asynccontextmanager
+        async def unlocked(_values):
+            yield
+
+        @asynccontextmanager
+        async def guard(*_args, **_kwargs):
+            events.append("guard_enter")
+            try:
+                yield "taskonaut-baseline-v3"
+            finally:
+                events.append("guard_exit")
+
+        async def verify(_values):
+            seen["at_verify"] = list(events)
+            if verify_check is not None:
+                verify_check()
+            events.append("verify")
+            return {"app_schema": "verified"}
+
+        stack = ExitStack()
+        for target, name, value in (
+            (deployment_guard, "recorded_upgrade_pause",
+             lambda *_args, **_kwargs: SimpleNamespace(generation=1, fingerprint="a" * 64)),
+            (deployment_guard, "split_guard", guard),
+            (deployment_bootstrap, "installation_lock", unlocked),
+            (deployment_bootstrap, "source_upgrade_state", lambda _values: "current"),
+            (deployment_bootstrap, "verify", verify),
+            (deployment.catalog_provisioning, "materialize", AsyncMock(return_value=None)),
+        ):
+            stack.enter_context(patch.object(target, name, value))
+        return stack, events, seen
+
+    def without_admin_credentials(self, **overrides):
+        environment = {
+            key: value for key, value in self.environment.items()
+            if key not in {"TASKONAUT_ADMIN_LOGIN", "TASKONAUT_ADMIN_PASSWORD"}
+        }
+        environment.update(overrides)
+        return environment
+
+    def test_split_upgrade_seeds_the_first_local_administrator_before_verify(self):
+        from taskonaut.security import check_password
+
+        self.run_cli(["initialize"])
+        self.install_carry()
+        with psycopg.connect(self.url) as connection:
+            connection.execute('DELETE FROM "taskonaut_native".taskonaut_users')
+            connection.execute('DELETE FROM "taskonaut".users')
+            connection.execute(
+                'UPDATE "taskonaut".authentication_policy SET login_policy=\'both\' WHERE id=1',
+            )
+            connection.commit()
+        self.prepare_upgrade_state(legacy_workspace_password=True)
+        password = "n" * 20
+        seen_rows = {}
+
+        def verify_check():
+            with psycopg.connect(self.url) as connection:
+                seen_rows["rows"] = connection.execute(
+                    'SELECT u.id, u.kind, u.email, n.username, n.role, n.enabled, n.auth_version, n.password '
+                    'FROM "taskonaut".users u JOIN "taskonaut_native".taskonaut_users n ON n.id=u.id '
+                    "WHERE u.kind='local'",
+                ).fetchall()
+
+        stack, events, seen = self.upgrade_harness(verify_check=verify_check)
+        environment = self.without_admin_credentials(TASKONAUT_ADMIN_LOGIN="owner")
+        with stack, patch.object(sys, "stdin", io.StringIO(password + "\n")):
+            result = self.run_cli(["apply-upgrade", "--admin-password-stdin"], environment=environment)
+        self.assertEqual(result, {"upgrade": "prepared", "revision": BUILD, "execution": "paused"})
+        self.assertEqual(events, ["guard_enter", "verify", "guard_exit"])
+        self.assertEqual(seen["at_verify"], ["guard_enter"])
+        self.assertEqual(len(seen_rows["rows"]), 1)
+        row = seen_rows["rows"][0]
+        self.assertTrue(row[0].startswith("local:"))
+        self.assertEqual((row[1], row[2], row[3], row[4], row[5], row[6]), (
+            "local", "", "owner", "admin", True, 1,
+        ))
+        self.assertTrue(check_password(password, row[7]))
+        with psycopg.connect(self.url) as connection:
+            self.assertEqual(connection.execute(
+                'SELECT login_policy FROM "taskonaut".authentication_policy WHERE id=1',
+            ).fetchone()[0], "both")
+            self.assertEqual(connection.execute(
+                'SELECT count(*) FROM "taskonaut_native".taskonaut_users',
+            ).fetchone()[0], 1)
+
+    def test_split_upgrade_sso_only_transfers_legacy_grants_without_creating_an_account(self):
+        from taskonaut import deployment_bootstrap
+
+        self.run_cli(["initialize"])
+        self.install_carry()
+        with psycopg.connect(self.url) as connection:
+            connection.execute('DELETE FROM "taskonaut_native".taskonaut_users')
+            connection.execute('DELETE FROM "taskonaut".users')
+            connection.execute(
+                'UPDATE "taskonaut".authentication_policy SET login_policy=\'sso\' WHERE id=1',
+            )
+            connection.commit()
+        state = self.prepare_upgrade_state(legacy_workspace_password=True)
+        with self.assertRaisesRegex(deployment.InstallationError, "apply-upgrade without --verify-only"):
+            asyncio.run(deployment.apply_upgrade(
+                {}, copy.deepcopy(state),
+                {"TASKONAUT_PRODUCT_MODE": "existing", "TASKONAUT_BUILD_SHA": BUILD},
+                verify_only=True,
+            ))
+        stack, events, seen = self.upgrade_harness()
+        transfer_seen = {}
+
+        async def transfer(_db, _settings, previous):
+            transfer_seen["previous"] = dict(previous)
+
+        transfer = AsyncMock(side_effect=transfer)
+        with stack, patch.object(deployment_bootstrap, "transfer_external_grants", transfer):
+            result = self.run_cli(
+                ["apply-upgrade"], environment=self.without_admin_credentials(),
+            )
+        self.assertEqual(result, {"upgrade": "prepared", "revision": BUILD, "execution": "paused"})
+        self.assertEqual(events, ["guard_enter", "verify", "guard_exit"])
+        self.assertEqual(seen["at_verify"], ["guard_enter"])
+        transfer.assert_awaited_once()
+        self.assertIn("WORKSPACE_PASSWORD", transfer_seen["previous"])
+        with psycopg.connect(self.url) as connection:
+            self.assertEqual(connection.execute(
+                'SELECT count(*) FROM "taskonaut".users WHERE kind=\'local\'',
+            ).fetchone()[0], 0)
+            self.assertEqual(connection.execute(
+                'SELECT count(*) FROM "taskonaut_native".taskonaut_users',
+            ).fetchone()[0], 0)
+            self.assertEqual(connection.execute(
+                'SELECT login_policy FROM "taskonaut".authentication_policy WHERE id=1',
+            ).fetchone()[0], "sso")
+        self.assertNotIn("WORKSPACE_PASSWORD", read_state(self.environment)["secrets"])
+
+    def test_split_upgrade_keeps_existing_local_accounts_unchanged(self):
+        self.run_cli(["initialize"])
+        self.install_carry()
+        query = (
+            'SELECT u.id, u.kind, u.email, u.name, u.created_at, u.updated_at, '
+            'n.username, n.display_name, n.password, n.role, n.enabled, n.auth_version '
+            'FROM "taskonaut".users u JOIN "taskonaut_native".taskonaut_users n ON n.id=u.id '
+            "WHERE u.kind='local' ORDER BY u.id"
+        )
+        with psycopg.connect(self.url) as connection:
+            before = connection.execute(query).fetchall()
+        self.assertEqual(len(before), 1)
+        self.prepare_upgrade_state(legacy_workspace_password=True)
+        stack, events, _seen = self.upgrade_harness()
+        environment = self.without_admin_credentials(
+            TASKONAUT_ADMIN_LOGIN="replacement", TASKONAUT_ADMIN_PASSWORD="z" * 20,
+        )
+        with stack:
+            result = self.run_cli(["apply-upgrade"], environment=environment)
+        self.assertEqual(result, {"upgrade": "prepared", "revision": BUILD, "execution": "paused"})
+        self.assertEqual(events, ["guard_enter", "verify", "guard_exit"])
+        with psycopg.connect(self.url) as connection:
+            self.assertEqual(connection.execute(query).fetchall(), before)
+            self.assertEqual(connection.execute(
+                'SELECT login_policy FROM "taskonaut".authentication_policy WHERE id=1',
+            ).fetchone()[0], "local")
+
+    def test_split_upgrade_without_legacy_marker_does_not_seed_an_administrator(self):
+        from taskonaut import deployment_bootstrap
+
+        self.run_cli(["initialize"])
+        self.install_carry()
+        with psycopg.connect(self.url) as connection:
+            connection.execute('DELETE FROM "taskonaut_native".taskonaut_users')
+            connection.execute('DELETE FROM "taskonaut".users')
+            connection.execute(
+                'UPDATE "taskonaut".authentication_policy SET login_policy=\'local\' WHERE id=1',
+            )
+            connection.commit()
+        self.prepare_upgrade_state()
+        stack, events, _seen = self.upgrade_harness()
+        transfer = AsyncMock()
+        with stack, patch.object(deployment_bootstrap, "transfer_external_grants", transfer):
+            result = self.run_cli(
+                ["apply-upgrade"], environment=self.without_admin_credentials(),
+            )
+        self.assertEqual(result, {"upgrade": "prepared", "revision": BUILD, "execution": "paused"})
+        self.assertEqual(events, ["guard_enter", "verify", "guard_exit"])
+        transfer.assert_not_awaited()
+        with psycopg.connect(self.url) as connection:
+            self.assertEqual(connection.execute(
+                'SELECT count(*) FROM "taskonaut".users WHERE kind=\'local\'',
+            ).fetchone()[0], 0)
+            self.assertEqual(connection.execute(
+                'SELECT count(*) FROM "taskonaut_native".taskonaut_users',
+            ).fetchone()[0], 0)
 
     def install_arguments(self, manifest_path, manifest_digest, state_sha, **override):
         values = {
@@ -594,14 +808,14 @@ class FreshInstallLifecycleTests(unittest.TestCase):
     def test_first_graph_authenticates_before_any_role_starts(self):
         self.environment.pop("TASKONAUT_INFERENCE_BUDGET")
         self.run_cli(["initialize"])
-        command = ["install-first-graph", "--model", "terra", "--password-stdin"]
-        with patch.object(sys, "stdin", io.StringIO(self.environment["WORKSPACE_PASSWORD"] + "\n")):
+        command = ["install-first-graph", "--model", "terra", "--login", "admin", "--password-stdin"]
+        with patch.object(sys, "stdin", io.StringIO(self.environment["TASKONAUT_ADMIN_PASSWORD"] + "\n")):
             result = self.run_cli(command)
         self.assertEqual(result["graph"], {"id": "universal-default", "revision": 1})
         self.assertEqual(result["model_execution"], "not_requested")
         self.assertFalse(self.marker().exists())
         self.assertEqual(self.drain_rows(), [BOOTSTRAP_ROW])
-        with patch.object(sys, "stdin", io.StringIO(self.environment["WORKSPACE_PASSWORD"] + "\n")):
+        with patch.object(sys, "stdin", io.StringIO(self.environment["TASKONAUT_ADMIN_PASSWORD"] + "\n")):
             self.run_cli(command, expect_error=True)
 
     def test_financial_carry_reads_the_persisted_installation(self):

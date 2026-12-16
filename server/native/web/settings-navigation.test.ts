@@ -25,11 +25,15 @@ test("a page value keeps its section, alias and trailing graph id", () => {
 test("visibility follows role without hiding direct links", () => {
   const ids = (role: string) => visibleSettingsSections(role).map(section => section.id)
   assert.deepEqual(ids("admin"), SETTINGS_SECTIONS.map(section => section.id))
+  assert.equal(settingsSectionVisible(settingsSection("data-sources")!, "admin", "existing"), true)
+  assert.equal(settingsSectionVisible(settingsSection("data-sources")!, "member", "existing"), false)
+  assert.equal(settingsSectionVisible(settingsSection("data-sources")!, "admin", "standalone"), true)
+  assert.equal(settingsSectionVisible(settingsSection("data-sources")!, "member", "standalone"), false)
   assert.deepEqual(ids("member"), ["connections", "general", "appearance", "secrets", "skills", "automations", "agent-graphs"])
   assert.deepEqual(settingsNavigation("member").map(group => group.group.id), ["Workspace", "Agent"])
   assert.deepEqual(settingsNavigation("admin").map(group => group.group.id), SETTINGS_GROUPS.map(group => group.id))
   assert.deepEqual(settingsNavigation("admin").map(group => [group.group.id, group.sections.map(section => section.id)]), [
-    ["Workspace", ["connections", "general", "appearance", "secrets"]],
+    ["Workspace", ["connections", "data-sources", "general", "appearance", "secrets"]],
     ["Agent", ["skills", "automations"]],
     ["Access", ["users", "authentication"]],
     ["Reports", ["performance", "usage", "delivery-check-status"]],

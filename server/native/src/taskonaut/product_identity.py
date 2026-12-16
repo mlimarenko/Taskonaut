@@ -29,12 +29,8 @@ Integration contract (the caller owns activation and reviewed schema migrations)
   This is a live activity-side check, not a workflow-replayed authorization result.
 * Product IDs are not UUIDs: widen native User.id and all user-ID/FK columns to
   at least 512 characters before activation. Never truncate, hash or reassign IDs.
-* Product role changes remain with UserRoles; do not expose native role/account
-  onboarding as a second canonical user directory. Native disable/auth_version
-  overrides are enforced as an additional fence and are never reset by projection.
-  If shared-password identities are explicitly allowed, they remain nonindividual:
-  private sessions still require an individual Google/Access principal. Historical
-  sessions retain their original SessionPrivacy rules, including no admin bypass.
+* UserRoles owns organization roles. Named local accounts own their credentials,
+  role and revocation epoch in taskonaut_users. Never project over these rows.
 
 ``legacy_security.decrypt`` reads explicitly legacy-tagged ciphertext only.
 Native Security derives a different key and uses a different session salt.
@@ -112,7 +108,8 @@ class ProductPrincipal:
 
     @property
     def individual(self) -> bool:
-        return self.kind in {"google", "cloudflare", "oidc"} and self.method in {"oidc", "cloudflare"}
+        return ((self.kind == "local" and self.method == "password")
+                or (self.kind in {"google", "cloudflare", "oidc"} and self.method in {"oidc", "cloudflare"}))
 
     @property
     def machine(self) -> bool:
@@ -178,7 +175,6 @@ class ProductIdentityAdapter:
         *,
         schema: str | None = None,
         native_engine: AsyncEngine | None = None,
-        allow_shared_identities: bool = False,
         oidc: Any | None = None,
     ):
         # Lazy imports keep the standalone native package independent of app/.
@@ -211,7 +207,6 @@ class ProductIdentityAdapter:
             if (source.host, source.port or 5432, source.database) != (native.host, native.port or 5432, native.database):
                 raise ValueError('Product authority requires one PostgreSQL database.')
         self._controls_engine: AsyncEngine | None = None
-        self.allow_shared_identities = allow_shared_identities
         self.slack_authority: SlackAuthority | None = None
         # The existing configured OIDC discovery/JWKS/PyJWT owner validates
         # machine access tokens. No second token store or signing key exists.
@@ -273,6 +268,13 @@ class ProductIdentityAdapter:
 
         return enabled and source_user_enabled(row)
 
+    def _authority_version(self, authority: dict[str, Any]) -> str:
+        return hmac.new(
+            self.legacy_security.secret.encode(),
+            json.dumps(authority, sort_keys=True, separators=(",", ":")).encode(),
+            hashlib.sha256,
+        ).hexdigest()
+
     async def _current(self, db: AsyncSession, user_id: str, controls: tuple[bool, int]) -> ProductPrincipal:
         row = (await db.execute(
             text(f"SELECT * FROM {self._table('users')} WHERE id=:id"), {"id": user_id},
@@ -318,23 +320,16 @@ class ProductIdentityAdapter:
                     _RoleConnection(session, self._table("user_roles")), email,
                 )
             )
-        elif kind == "shared" and self.allow_shared_identities:
-            if policy is None:
-                raise HTTPException(503, 'Current authentication policy is unavailable.')
-            parts = user_id.split(":")
-            if len(parts) != 3 or parts[0] != "shared":
-                raise HTTPException(401, "Invalid shared product identity.")
-            _, method, role = parts
-            if method == "local":
-                allowed = self.legacy_security.local_preview(policy)
-            elif method == "password":
-                allowed = policy.permits('password') and bool(
-                    self.settings.workspace_member_password if role == "member" else self.settings.workspace_password
-                )
-            else:
-                allowed = False
-            if not allowed or self.settings.cloudflare_access_login:
-                raise HTTPException(401, "This shared sign-in method is no longer enabled.")
+        elif kind == "local" and user_id.startswith("local:") and not email and self.schema:
+            if not policy or not policy.permits("password") or self.settings.cloudflare_access_login:
+                raise HTTPException(401, "Local sign-in is disabled.")
+            account = (await db.execute(text(
+                f'SELECT role,display_name FROM "{self.native_schema}".taskonaut_users '
+                'WHERE id=:id AND enabled AND auth_version=:epoch'
+            ), {"id": user_id, "epoch": controls[1]})).one_or_none()
+            if account is None:
+                raise HTTPException(401, "This local account is unavailable.")
+            method, role = "password", account.role
         elif kind == "machine":
             # The canonical machine account is a non-admin service principal.
             # Its exact issuer/client/audience/subject binding is configuration,
@@ -367,18 +362,14 @@ class ProductIdentityAdapter:
                 'oidc_policy': self.legacy_security.oidc_policy(),
                 "domains": sorted(self.settings.organization_domains()),
                 "access_audience": self.settings.cloudflare_access_audience,
-                "password": self.settings.workspace_member_password if role == "member" else self.settings.workspace_password,
             },
         }
         if policy is not None:
             authority['policy_revision'] = policy.revision
-        version = hmac.new(
-            self.legacy_security.secret.encode(),
-            json.dumps(authority, sort_keys=True, separators=(",", ":")).encode(),
-            hashlib.sha256,
-        ).hexdigest()
+        version = self._authority_version(authority)
         return ProductPrincipal(
-            id=user_id, kind=kind, method=method, email=email, name=row["name"] or email or user_id,
+            id=user_id, kind=kind, method=method, email=email,
+            name=account.display_name if kind == "local" else row["name"] or email or user_id,
             role=role, enabled=True, authority_version=version, linked_user_id=row.get("linked_user_id"),
             account_created_at=row["created_at"], native_auth_version=controls[1],
             role_revision=revision,
@@ -565,15 +556,16 @@ class ProductIdentityAdapter:
             self.legacy_security.check_origin(request)
             if not hmac.compare_digest(request.headers.get('x-csrf-token', ''), self.legacy_security.csrf(sid)):
                 raise HTTPException(403, 'Refresh the page and try again.')
-        method = info.get("method", "password")
+        method = info["method"]
         if method in {'oidc', 'cloudflare'}:
             identity = info['identity']
             if method == 'cloudflare' and access_identity is None:
                 raise HTTPException(401, "A verified Access identity is required.")
             principal = await self.external_principal(identity)
         else:
-            user_id = f"shared:{method}:{info['role']}"
-            principal = await self.current(user_id)
+            principal = await self.current(info["user_id"])
+            if principal.native_auth_version != info["auth_version"] or principal.role != info["role"]:
+                raise HTTPException(401, "Your access changed. Sign in again.")
         if method in {"oidc", "cloudflare"} and principal.email != info["identity"]["email"].strip().lower():
             raise HTTPException(401, "The product identity mapping changed.")
         if principal.method != method:
@@ -635,7 +627,7 @@ class ProductIdentityAdapter:
             ), {'issuer': identity.get('issuer'), 'subject': identity.get('sub'), 'email': identity.get('email')})).scalar()
             if binding != principal.id:
                 raise HTTPException(401, 'The product identity mapping changed.')
-        elif principal.id != f"shared:{method}:{info.get('role', 'admin')}":
+        elif principal.id != info.get("user_id") or principal.native_auth_version != info.get("auth_version"):
             raise HTTPException(401, 'The product identity mapping changed.')
         return principal
 
@@ -740,7 +732,7 @@ class ProductIdentityAdapter:
         if user is None:
             return None
         username = "product:" + hashlib.sha256(principal.id.encode()).hexdigest()
-        if user.username != username:
+        if principal.kind != "local" and user.username != username:
             raise HTTPException(409, "Product identity conflicts with an existing native account.")
         if not user.enabled or user.auth_version != principal.native_auth_version:
             raise HTTPException(401, "Your access changed. Sign in again.")
@@ -765,6 +757,15 @@ class ProductIdentityAdapter:
             fresh = await self.authorize_admission(db, principal.grant)
         else:
             fresh = await self.require_current(principal.grant)
+        if fresh.kind == "local":
+            user = await db.scalar(select(User).where(User.id == fresh.id).with_for_update()
+                                   .execution_options(populate_existing=True))
+            if not user or not user.enabled or user.auth_version != fresh.native_auth_version:
+                raise HTTPException(401, "Your access changed. Sign in again.")
+            granted = cast(_GrantedUser, user)
+            granted.product_grant = fresh.grant
+            granted.product_principal = fresh
+            return user
         username = "product:" + hashlib.sha256(fresh.id.encode()).hexdigest()
         insert = postgres_insert if backend == "postgresql" else sqlite_insert
         # Both ID and derived username are unique. Concurrent first projections

@@ -143,7 +143,9 @@ class SourceCaptures:
                 raise PermissionError("The admitted source grants changed.")
 
         await check()
-        secrets = [self.database.settings.gateway_key.get_secret_value()]
+        from .settings import gateway_secret_values
+
+        secrets = list(gateway_secret_values(self.database.settings))
         for grant in scope.grants:
             if grant.kind in source_owners():
                 secrets.extend(await self._local_secrets(grant))
@@ -300,7 +302,9 @@ class SourceCaptures:
                 raise HTTPException(403, "The captured source account or scope changed.")
         if not credentials:
             return []
-        return [database.settings.gateway_key.get_secret_value(), *await self._local_secrets(grant)]
+        from .settings import gateway_secret_values
+
+        return [*gateway_secret_values(database.settings), *await self._local_secrets(grant)]
 
     async def _scope_grants(self, db, saved: RunScope, session) -> list[Grant]:
         """Check each retained grant under the authority rules for its stored format."""
@@ -491,5 +495,7 @@ async def capture_result(service: ProductConnections, ctx: RunContext[RunScope] 
     elif ctx.deps != binding.scope or str(ctx.run_id) != binding.run_id or ctx.tool_call_id != binding.call_id:
         # Setup/internal bridge calls are not the registered admitted tool result.
         return
+    from .settings import gateway_secret_values
+
     await captures.retain(binding, arguments, result,
-                          [service.database.settings.gateway_key.get_secret_value(), *credential_secrets(credentials)])
+                          [*gateway_secret_values(service.database.settings), *credential_secrets(credentials)])

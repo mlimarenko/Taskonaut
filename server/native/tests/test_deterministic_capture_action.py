@@ -48,7 +48,7 @@ def component():
     }}
 
 
-class DeterministicCaptureActionTests(fixtures.AccountAuthorityTests):
+class DeterministicCaptureActionTests(fixtures.AccountAuthorityFixture):
     def save_instance(self, instance_id, credentials, label):
         from connection_instances import connect
 
@@ -326,7 +326,7 @@ ROTATED_TOKEN = "rotated-inventory-token-0123456789abcdef"
 T0 = datetime(2026, 10, 30, 19, 22, tzinfo=UTC)
 
 
-class RetiredInventorySnapshotTests(fixtures.AccountAuthorityTests):
+class RetiredInventorySnapshotTests(fixtures.AccountAuthorityFixture):
     """Pre-cutover Piping inventory history keeps its original authority fence."""
 
     def historical_grant(self, instance_id):

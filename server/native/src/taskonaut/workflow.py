@@ -93,11 +93,9 @@ with workflow.unsafe.imports_passed_through():
     from .runtime import current
 
 
-CONTROL_START_TO_CLOSE = timedelta(seconds=60)
-CONTROL_SCHEDULE_TO_CLOSE = timedelta(minutes=3)
 CONTROL = {
-    "start_to_close_timeout": CONTROL_START_TO_CLOSE,
-    "schedule_to_close_timeout": CONTROL_SCHEDULE_TO_CLOSE,
+    "start_to_close_timeout": timedelta(seconds=60),
+    "schedule_to_close_timeout": timedelta(minutes=3),
     "retry_policy": RetryPolicy(maximum_attempts=3),
 }
 PREPARE = {
@@ -143,6 +141,7 @@ MAX_CONCURRENT_ROOT_VISITS = 16
 ROOT_VISIT_PATCH = "taskonaut-root-visits-v1"
 SUBWORKFLOW_CHILD_FAILURE_PATCH = "taskonaut-subworkflow-child-failure-v1"
 PUBLIC_STREAM_LIFETIME_PATCH = "taskonaut-turn-public-stream-lifetime-v1"
+PREDICATE_WAIT_BUDGET_PATCH = "taskonaut-predicate-wait-budget-v1"
 
 
 def _decode_history_handoff(value: HistoryHandoff | None) -> HistoryHandoff | None:
@@ -695,14 +694,19 @@ class TurnWorkflow(PydanticAIWorkflow):
                     model=runtime.models[prepared.scope.model],
                     output_type=output_spec,
                     instructions=((getattr(prepared.graph_node, "instructions", "")
-                                    + graph_result_instruction(prepared.graph_node, prepared.contract_outcomes))
+                                     + graph_result_instruction(
+                                         prepared.graph_node, prepared.contract_outcomes, prepared.chat_final_outcomes,
+                                     ))
                                   if prepared.graph_node else None),
                     deps=prepared.scope,
                     deferred_tool_results=deferred_results,
                     # Capability hooks write the native tool receipt here; the SDK
                     # drops an empty dict, and a run without a metadata dict would
                     # strand the receipt on a hook copy instead of the tool wire.
-                    metadata={"taskonaut_turn_id": self.turn_id},
+                    metadata={
+                        "taskonaut_turn_id": self.turn_id,
+                        **({"taskonaut_chat_started_at": prepared.chat_started_at} if prepared.chat_started_at else {}),
+                    },
                     workspace=workspace,
                     usage_limits=UsageLimits(
                         request_limit=None,
@@ -1256,9 +1260,29 @@ class TurnWorkflow(PydanticAIWorkflow):
         self, prepared: PreparedTurn, conversation: Conversation,
     ) -> tuple[NodeResult | DeferredToolRequests, Conversation]:
         """Temporal owns time; every wake rechecks persisted wait authority."""
+        node = prepared.graph_node
+        budgeted_wait = (
+            isinstance(node, WaitNode) and node.wait.kind == "read_predicate"
+            and (not workflow.in_workflow() or workflow.patched(PREDICATE_WAIT_BUDGET_PATCH))
+        )
+        wait_deadline: datetime | None = None
+        if budgeted_wait:
+            assert isinstance(node, WaitNode)
+            # One absolute deadline bounds both the persisted wait and the
+            # Temporal activity that performs its dispatch and provider read.
+            wait_deadline = workflow.now() + timedelta(
+                seconds=min(node.timeout_seconds, node.limits.deadline_seconds),
+            )
+            advance_activity = "taskonaut_advance_graph_wait_deadline_v1"
+            recover_activity = "taskonaut_recover_graph_wait_deadline_v1"
+        else:
+            advance_activity = "taskonaut_advance_graph_wait_v1"
+            recover_activity = "taskonaut_recover_graph_wait_v1"
         try:
             while True:
                 invocation = [prepared.scope, prepared.guidance_input_id or prepared.scope.turn_id]
+                if wait_deadline is not None:
+                    invocation = [*invocation, wait_deadline.isoformat()]
                 # The wait identity is derived from the pinned visit, so the
                 # signal handler must accept it before the check activity runs.
                 if prepared.scope.graph is not None:
@@ -1268,17 +1292,32 @@ class TurnWorkflow(PydanticAIWorkflow):
                 # Read the notice before the activity: a wake delivered while it
                 # runs must not become the new baseline and be lost.
                 notice = self.graph_wait_notice
+                options = DETERMINISTIC
+                if wait_deadline is not None:
+                    remaining = wait_deadline - workflow.now()
+                    if remaining > timedelta(0):
+                        options = {
+                            **DETERMINISTIC,
+                            "start_to_close_timeout": remaining,
+                            "schedule_to_close_timeout": remaining,
+                        }
+                    # Once the shared deadline is spent, only the short
+                    # authoritative expiry check remains.
                 try:
                     decision = await workflow.execute_activity(
-                        "taskonaut_advance_graph_wait_v1", args=invocation,
-                        result_type=WaitDecision, **DETERMINISTIC,
+                        advance_activity, args=invocation,
+                        result_type=WaitDecision, **options,
                     )
                 except ActivityError:
                     decision = await workflow.execute_activity(
-                        "taskonaut_recover_graph_wait_v1", args=invocation,
+                        recover_activity, args=invocation,
                         result_type=WaitDecision, **CONTROL,
                     )
                 self.graph_wait_id = decision.wait_id
+                if wait_deadline is not None:
+                    wait_deadline = min(
+                        wait_deadline, datetime.fromisoformat(decision.progress.deadline),
+                    )
                 if decision.kind == "complete":
                     if decision.result is None:
                         raise ValueError("The wait completed without its bound result.")
@@ -1453,25 +1492,15 @@ class TurnWorkflow(PydanticAIWorkflow):
         if isinstance(node, SubworkflowNode):
             output = await self.drive_subworkflow(prepared)
         elif isinstance(node, (DeterministicNode, WorkspaceNode)):
-            execution_policy = DETERMINISTIC
+            # The visit includes authorization and receipt storage, not just the adapter request.
+            timeout = timedelta(seconds=node.limits.deadline_seconds)
             if isinstance(node, WorkspaceNode):
-                timeout = timedelta(seconds=node.command.timeout_seconds) + DETERMINISTIC_SETTLEMENT_ALLOWANCE
-                execution_policy = {
-                    **DETERMINISTIC, "start_to_close_timeout": timeout, "schedule_to_close_timeout": timeout,
-                }
-            elif (
-                (capability := app.capabilities.descriptor_for(node.operation)) is not None
-                and capability.effect == "read" and not capability.remote_inference
-                and (adapter_timeout := timedelta(seconds=capability.timeout_seconds)) > CONTROL_START_TO_CLOSE
-            ):
-                # Leave room to retain the read receipt without extending the authored visit.
-                timeout = min(adapter_timeout + DETERMINISTIC_SETTLEMENT_ALLOWANCE,
-                              timedelta(seconds=node.limits.deadline_seconds), CONTROL_SCHEDULE_TO_CLOSE)
-                execution_policy = {**DETERMINISTIC, "start_to_close_timeout": timeout}
+                timeout = min(timeout, timedelta(seconds=node.command.timeout_seconds) + DETERMINISTIC_SETTLEMENT_ALLOWANCE)
             try:
                 output = await workflow.execute_activity(
                     "taskonaut_execute_deterministic_node_v1",
-                    args=arguments, result_type=NodeResult, **execution_policy,
+                    args=arguments, result_type=NodeResult, start_to_close_timeout=timeout,
+                    schedule_to_close_timeout=timeout, retry_policy=DETERMINISTIC["retry_policy"],
                 )
             except ActivityError:
                 output = await workflow.execute_activity(
@@ -1595,12 +1624,12 @@ class TurnWorkflow(PydanticAIWorkflow):
             seen.add(id(current))
             if getattr(current, "type", None) == "TaskonautInferenceBudgetExhausted":
                 return "budget_exhausted"
+            if getattr(current, "type", None) == "TaskonautInferenceBudgetHolds":
+                return "budget_holds"
             if type(current).__name__ == "InferenceAdmissionError":
-                return (
-                    "budget_exhausted"
-                    if getattr(current, "basis", None) == "standing_budget"
-                    else "inference_admission_denied"
-                )
+                return {
+                    "standing_budget": "budget_exhausted", "budget_holds": "budget_holds",
+                }.get(getattr(current, "basis", None), "inference_admission_denied")
             current = getattr(current, "cause", None) or current.__cause__
         return type(error).__name__
 

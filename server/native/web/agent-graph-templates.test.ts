@@ -36,3 +36,17 @@ test("duplicateGraphNode clones node with unique id and unlinked outgoing edges"
   assert.ok(second)
   assert.equal(second.duplicatedId, "intake-copy-2")
 })
+
+test("duplicating a consumer preserves an independent exclusive binding", () => {
+  const def = PROCESS_STARTER_TEMPLATES[0].build("model-a", "en", nextEdgeId)
+  const consumer = def.nodes[2]
+  consumer.inputs.selected = { kind: "exclusive_reference", sources: [
+    { kind: "reference", node_id: def.nodes[0].id, field: "result" },
+    { kind: "reference", node_id: def.nodes[1].id, field: "result" },
+  ] }
+  const result = duplicateGraphNode(def, consumer.id, nextEdgeId, "copy")
+  assert.ok(result)
+  const binding = result.next.nodes.find(node => node.id === result.duplicatedId)?.inputs.selected
+  assert.deepEqual(binding, consumer.inputs.selected)
+  assert.notEqual(binding, consumer.inputs.selected)
+})

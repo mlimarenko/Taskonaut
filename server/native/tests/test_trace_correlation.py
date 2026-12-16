@@ -36,7 +36,7 @@ from taskonaut.product_routes import ProductReadService, Reader
 from taskonaut.runtime import Runtime
 from taskonaut.settings import Settings
 from taskonaut.structured_logging import configure_logging
-from taskonaut.telemetry import HISTORY_DB_ATTRIBUTES, RequestTracing, SafeTracer, history_phase
+from taskonaut.telemetry import DB_ATTRIBUTES, RequestTracing, SafeTracer, database_phase, history_phase
 
 INBOUND = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 INBOUND_TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -825,7 +825,41 @@ class HistoryLegacyPhaseTests(unittest.IsolatedAsyncioTestCase):
 
 
 @unittest.skipUnless(os.environ.get("TASKONAUT_TEST_POSTGRES"), "Disposable PostgreSQL is not configured")
-class HistoryDatabaseTimingPostgresTests(unittest.IsolatedAsyncioTestCase):
+class DatabaseTimingPostgresTests(unittest.IsolatedAsyncioTestCase):
+    async def test_connector_request_separates_live_checks_and_omits_content(self):
+        from taskonaut.product_connector_execution import _Invocation
+
+        engine = create_engine(os.environ["TASKONAUT_TEST_POSTGRES"])
+        self.addAsyncCleanup(engine.dispose)
+        tracer, exporter = recording_tracer()
+
+        async def authorize():
+            with (
+                database_phase("connector", "authorize", owned_tracer=tracer),
+                history_phase(None, "recheck", owned_tracer=tracer),
+            ):
+                async with engine.connect() as conn:
+                    await conn.execute(text("SELECT 1 /* private check */"))
+
+        async def request(method, path):
+            return path
+
+        invocation = _Invocation(None, authorize, recheck=True, owned_tracer=tracer)
+        with tracer.start_as_current_span("taskonaut.tool.attempt"):
+            result = await invocation.guarded(request)("GET", "/private-path")
+        self.assertEqual(result, "/private-path")
+        before, provider, after, tool = exporter.get_finished_spans()
+        self.assertEqual(provider.name, "taskonaut.connector.request")
+        self.assertFalse(provider.attributes)
+        for check in (before, after):
+            self.assertEqual(check.name, "taskonaut.connector.authorize")
+            self.assertEqual(check.attributes.keys(), {k for k in DB_ATTRIBUTES if k.startswith("taskonaut.connector.")})
+            self.assertEqual(check.attributes["taskonaut.connector.db.statement_count"], 1)
+            self.assertEqual(check.attributes["taskonaut.connector.db.acquire_count"], 1)
+        for span in (before, provider, after):
+            self.assertEqual(span.parent.span_id, tool.context.span_id)
+            self.assertFalse(span.events)
+
     async def test_pool_wait_and_statements_are_separate_and_content_free(self):
         engine = create_engine(os.environ["TASKONAUT_TEST_POSTGRES"], pool_size=1, max_overflow=0)
         self.addAsyncCleanup(engine.dispose)
@@ -859,7 +893,7 @@ class HistoryDatabaseTimingPostgresTests(unittest.IsolatedAsyncioTestCase):
         authority = spans["taskonaut.history.authority"]
         self.assertEqual(authority.parent.span_id, native.context.span_id)
         for span in (native, authority):
-            self.assertEqual(span.attributes.keys(), HISTORY_DB_ATTRIBUTES)
+            self.assertEqual(span.attributes.keys(), {k for k in DB_ATTRIBUTES if k.startswith("taskonaut.history.")})
             self.assertTrue(all(type(value) is int and value >= 0 for value in span.attributes.values()))
             self.assertEqual(span.events, ())
         self.assertEqual(native.attributes["taskonaut.history.db.acquire_count"], 1)

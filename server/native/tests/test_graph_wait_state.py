@@ -3,6 +3,7 @@
 import asyncio
 import json
 import unittest
+import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 import test_gitlab_account_authority
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
+from graph_wait_probe import GraphWaitActivityProtocolWorkflow
 from pydantic import TypeAdapter, ValidationError
 from pydantic_ai import Conversation, ConversationTypeAdapter
 from sqlalchemy import select, update
@@ -78,16 +80,20 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
         self.graphs = AgentGraphs(database)
         database.graphs = self.graphs
         self.waits = GraphWaits(database)
+        long_wait = self._testMethodName.startswith("test_read_long_wait_")
+        timeout_seconds = 300 if long_wait else 30
+        limit_seconds = 600 if long_wait else 60
+        admission_seconds = 900 if long_wait else 120
         spec = (PredicateWait(operation="gitlab_projects", grant_id="grant", predicate='result["ready"] == True',
                                interval_seconds=5, max_attempts=2)
                  if self._testMethodName.startswith("test_read_") else TimerWait(duration_seconds=10))
         if self._testMethodName == "test_noninteractive_question_follows_unavailable_edge":
             spec = QuestionWait(question="Which project is in scope?")
         self.node = WaitNode(id="wait", label="Wait", outcomes=("satisfied", "timeout", "unavailable"),
-                              wait=spec, timeout_seconds=30, reason="Waiting",
+                              wait=spec, timeout_seconds=timeout_seconds, reason="Waiting",
                               inputs={"search": InputBinding(kind="input", key="ticket")}
                               if self._testMethodName == "test_read_uses_admitted_webhook_arguments" else {},
-                              limits=NodeLimits(deadline_seconds=60))
+                              limits=NodeLimits(deadline_seconds=limit_seconds))
         definition = AgentGraphDefinition(id="graph", name="Graph", entry_node_id="wait", nodes=(self.node,),
             edges=tuple(AgentEdge(id=outcome, source_node_id="wait", on_outcome=outcome, target_node_id=None)
                         for outcome in self.node.outcomes))
@@ -102,7 +108,7 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
             db.add(AgentGraphAdmission(turn_id="turn", root_turn_id="turn", graph_id="graph", revision=1,
                 revision_digest="a" * 64, manifest=definition.model_dump_json(), routes=routes,
                 manifest_digest=self.graphs.manifest_digest(definition, routes),
-                deadline=(datetime.now(UTC) + timedelta(seconds=120)).isoformat()))
+                deadline=(datetime.now(UTC) + timedelta(seconds=admission_seconds)).isoformat()))
             db.add(AgentGraphRun(turn_id="turn", node_id="wait", visit=1, state="active"))
             db.add(AgentGraphVisit(turn_id="turn", ordinal=1, node_id="wait"))
         async with self.sessions() as db:
@@ -348,6 +354,276 @@ class WaitStateTests(unittest.IsolatedAsyncioTestCase):
             repeated = await self.waits.advance(self.scope, "input", recover=True)
         self.assertEqual(recovered.result.outcome, "timeout")
         self.assertEqual(recovered, repeated)
+        self.assertEqual(tool.await_count, 1)
+
+    async def test_read_recovery_uses_the_supplied_exhausted_deadline_for_pending(self):
+        tool = AsyncMock(return_value={"ready": False})
+        runtime = SimpleNamespace(product_connections=SimpleNamespace(execution=SimpleNamespace(tool=tool)))
+        expired = datetime.now(UTC) - timedelta(seconds=1)
+        with patch("taskonaut.runtime.current", return_value=runtime):
+            first = await self.waits.advance(self.scope, "input")
+            async with self.sessions.begin() as db:
+                event = await db.scalar(select(Event).where(Event.identity == first.wait_id))
+                state = json.loads(self.security.unseal(event.content))
+                state["pending"] = {"call_id": "wait_1_1"}
+                event.content = self.security.seal(state)
+            recovered = await self.waits.advance(
+                self.scope, "input", recover=True, deadline=expired.isoformat(),
+            )
+        self.assertEqual(recovered.result.outcome, "timeout")
+        self.assertEqual(recovered.progress.deadline, expired.isoformat())
+        self.assertEqual(tool.await_count, 1)
+
+    async def test_read_uses_supplied_deadline_and_never_extends_it(self):
+        tool = AsyncMock(return_value={"ready": False})
+        runtime = SimpleNamespace(product_connections=SimpleNamespace(execution=SimpleNamespace(tool=tool)))
+        current = datetime.now(UTC)
+        first_deadline = current + timedelta(seconds=25)
+        with patch("taskonaut.runtime.current", return_value=runtime):
+            first = await self.waits.advance(self.scope, "input", deadline=first_deadline.isoformat())
+            self.assertEqual(first.progress.deadline, first_deadline.isoformat())
+            async with self.sessions.begin() as db:
+                event = await db.scalar(select(Event).where(Event.identity == first.wait_id))
+                state = json.loads(self.security.unseal(event.content))
+                state["progress"]["next_check_at"] = (current + timedelta(seconds=300)).isoformat()
+                event.content = self.security.seal(state)
+            later = await self.waits.advance(
+                self.scope, "input", deadline=(current + timedelta(seconds=50)).isoformat(),
+            )
+            self.assertEqual(later.progress.deadline, first_deadline.isoformat())
+            earlier = current + timedelta(seconds=10)
+            narrowed = await self.waits.advance(self.scope, "input", deadline=earlier.isoformat())
+            self.assertEqual(narrowed.progress.deadline, earlier.isoformat())
+            self.assertEqual(narrowed.wake_at, earlier.isoformat())
+            async with self.sessions() as db:
+                persisted = await self.waits.progress(db, self.scope.graph)
+            self.assertEqual(persisted.deadline, earlier.isoformat())
+        self.assertEqual(tool.await_count, 1)
+
+    async def test_read_rejects_absolute_deadline_after_hard_graph_deadline(self):
+        tool = AsyncMock(return_value={"ready": False})
+        runtime = SimpleNamespace(product_connections=SimpleNamespace(execution=SimpleNamespace(tool=tool)))
+        with (
+            patch("taskonaut.runtime.current", return_value=runtime),
+            self.assertRaisesRegex(PermissionError, "wait expiry"),
+        ):
+            await self.waits.advance(
+                self.scope, "input",
+                deadline=(datetime.now(UTC) + timedelta(seconds=500)).isoformat(),
+            )
+        self.assertEqual(tool.await_count, 0)
+        async with self.sessions() as db:
+            self.assertIsNone(await self.waits.progress(db, self.scope.graph))
+
+    async def test_read_recovery_without_receipt_settles_expired_deadline_as_timeout(self):
+        tool = AsyncMock(return_value={"ready": False})
+        runtime = SimpleNamespace(product_connections=SimpleNamespace(execution=SimpleNamespace(tool=tool)))
+        expired = datetime.now(UTC) - timedelta(seconds=1)
+        with patch("taskonaut.runtime.current", return_value=runtime):
+            self.allowed = False
+            with self.assertRaises(PermissionError):
+                await self.waits.advance(
+                    self.scope, "input", recover=True, deadline=expired.isoformat(),
+                )
+            async with self.sessions() as db:
+                self.assertIsNone(await self.waits.progress(db, self.scope.graph))
+            self.allowed = True
+            result = await self.waits.advance(
+                self.scope, "input", recover=True, deadline=expired.isoformat(),
+            )
+            repeated = await self.waits.advance(
+                self.scope, "input", recover=True, deadline=expired.isoformat(),
+            )
+            async with self.sessions() as db:
+                progress = await self.waits.progress(db, self.scope.graph)
+        self.assertEqual(result.kind, "complete")
+        self.assertEqual(result.result.outcome, "timeout")
+        self.assertEqual(repeated, result)
+        self.assertEqual(progress.state, "timeout")
+        self.assertEqual(progress.deadline, expired.isoformat())
+        self.assertEqual(tool.await_count, 0)
+        conversation = ConversationTypeAdapter.dump_json(Conversation(conversation_id="turn")).decode()
+        objects = SimpleNamespace(put=AsyncMock(return_value="object"))
+        self.assertTrue(await self.graphs.complete(self.scope, result.result, conversation, objects))
+
+    async def test_read_recovery_without_receipt_refuses_unexpired_deadline(self):
+        tool = AsyncMock(return_value={"ready": False})
+        runtime = SimpleNamespace(product_connections=SimpleNamespace(execution=SimpleNamespace(tool=tool)))
+        future = datetime.now(UTC) + timedelta(seconds=60)
+        with (
+            patch("taskonaut.runtime.current", return_value=runtime),
+            self.assertRaisesRegex(PermissionError, "no retained receipt"),
+        ):
+            await self.waits.advance(
+                self.scope, "input", recover=True, deadline=future.isoformat(),
+            )
+        self.assertEqual(tool.await_count, 0)
+        async with self.sessions() as db:
+            self.assertIsNone(await self.waits.progress(db, self.scope.graph))
+
+    async def test_read_long_wait_workflow_uses_one_deadline_and_pending_expiry_is_timeout(self):
+        from temporalio.exceptions import ActivityError
+
+        from taskonaut.workflow import CONTROL, TurnWorkflow
+
+        start = datetime.now(UTC)
+        offset = [0.0]
+
+        def clock_now():
+            return start + timedelta(seconds=offset[0])
+
+        async def interrupted_read(*args, **kwargs):
+            offset[0] = 300
+            raise asyncio.CancelledError()
+
+        tool = AsyncMock(side_effect=interrupted_read)
+        runtime = SimpleNamespace(product_connections=SimpleNamespace(execution=SimpleNamespace(tool=tool)))
+        failure = ActivityError(
+            "Activity timed out at the wait deadline", scheduled_event_id=1, started_event_id=2,
+            identity="worker-a", activity_type="taskonaut_advance_graph_wait_deadline_v1",
+            activity_id="wait", retry_state=None,
+        )
+        calls = []
+
+        async def execute(name, *, args, result_type, **options):
+            calls.append((name, args, options))
+            if name == "taskonaut_advance_graph_wait_deadline_v1":
+                try:
+                    return await self.waits.advance(args[0], args[1], deadline=args[2])
+                except asyncio.CancelledError:
+                    raise failure
+            if name == "taskonaut_recover_graph_wait_deadline_v1":
+                return await self.waits.advance(args[0], args[1], recover=True, deadline=args[2])
+            raise AssertionError(f"Unexpected activity: {name}")
+
+        self.guidance = "turn"
+        instance = object.__new__(TurnWorkflow)
+        instance.graph_wait_id, instance.graph_wait_notice = None, 0
+        prepared = PreparedTurn(scope=self.scope, prompt="", graph_node=self.node)
+        deadline = start + timedelta(seconds=300)
+        with (
+            patch("taskonaut.runtime.current", return_value=runtime),
+            patch("taskonaut.agent_graph_wait.datetime", wraps=datetime) as wait_clock,
+            patch("taskonaut.workflow.workflow.execute_activity", side_effect=execute),
+            patch("taskonaut.workflow.workflow.patched", return_value=True),
+            patch("taskonaut.workflow.workflow.now", side_effect=clock_now),
+        ):
+            wait_clock.now.side_effect = lambda tz=None: clock_now()
+            output, _ = await instance.drive_graph_wait(prepared, Conversation(conversation_id="turn"))
+
+        self.assertEqual(output.outcome, "timeout")
+        self.assertEqual([name for name, _, _ in calls], [
+            "taskonaut_advance_graph_wait_deadline_v1",
+            "taskonaut_recover_graph_wait_deadline_v1",
+        ])
+        _advance_name, advance_args, advance_options = calls[0]
+        self.assertEqual(advance_args, [self.scope, "turn", deadline.isoformat()])
+        self.assertEqual(advance_options["start_to_close_timeout"], timedelta(seconds=300))
+        self.assertEqual(advance_options["schedule_to_close_timeout"], timedelta(seconds=300))
+        self.assertEqual(advance_options["retry_policy"].maximum_attempts, 1)
+        _recover_name, recover_args, recover_options = calls[1]
+        self.assertEqual(recover_args, [self.scope, "turn", deadline.isoformat()])
+        self.assertEqual(recover_options["start_to_close_timeout"], CONTROL["start_to_close_timeout"])
+        self.assertEqual(recover_options["schedule_to_close_timeout"], CONTROL["schedule_to_close_timeout"])
+        self.assertEqual(tool.await_count, 1)
+        async with self.sessions() as db:
+            progress = await self.waits.progress(db, self.scope.graph)
+        self.assertEqual(progress.state, "timeout")
+
+    async def test_read_long_wait_workflow_first_activity_expiry_settles_timeout(self):
+        from temporalio.exceptions import ActivityError
+
+        from taskonaut.workflow import TurnWorkflow
+
+        start = datetime.now(UTC)
+        offset = [0.0]
+
+        def clock_now():
+            return start + timedelta(seconds=offset[0])
+
+        tool = AsyncMock(return_value={"ready": True})
+        runtime = SimpleNamespace(product_connections=SimpleNamespace(execution=SimpleNamespace(tool=tool)))
+        failure = ActivityError(
+            "First activity expired in queue", scheduled_event_id=1, started_event_id=2,
+            identity="worker-a", activity_type="taskonaut_advance_graph_wait_deadline_v1",
+            activity_id="wait", retry_state=None,
+        )
+        calls = []
+
+        async def execute(name, *, args, result_type, **options):
+            calls.append((name, args, options))
+            if name == "taskonaut_advance_graph_wait_deadline_v1":
+                offset[0] = 300
+                raise failure
+            if name == "taskonaut_recover_graph_wait_deadline_v1":
+                return await self.waits.advance(args[0], args[1], recover=True, deadline=args[2])
+            raise AssertionError(f"Unexpected activity: {name}")
+
+        self.guidance = "turn"
+        instance = object.__new__(TurnWorkflow)
+        instance.graph_wait_id, instance.graph_wait_notice = None, 0
+        prepared = PreparedTurn(scope=self.scope, prompt="", graph_node=self.node)
+        deadline = start + timedelta(seconds=300)
+        with (
+            patch("taskonaut.runtime.current", return_value=runtime),
+            patch("taskonaut.agent_graph_wait.datetime", wraps=datetime) as wait_clock,
+            patch("taskonaut.workflow.workflow.execute_activity", side_effect=execute),
+            patch("taskonaut.workflow.workflow.patched", return_value=True),
+            patch("taskonaut.workflow.workflow.now", side_effect=clock_now),
+        ):
+            wait_clock.now.side_effect = lambda tz=None: clock_now()
+            output, _ = await instance.drive_graph_wait(prepared, Conversation(conversation_id="turn"))
+
+        self.assertEqual(output.outcome, "timeout")
+        self.assertEqual([name for name, _, _ in calls], [
+            "taskonaut_advance_graph_wait_deadline_v1",
+            "taskonaut_recover_graph_wait_deadline_v1",
+        ])
+        self.assertEqual(calls[1][1], [self.scope, "turn", deadline.isoformat()])
+        self.assertEqual(tool.await_count, 0)
+        async with self.sessions() as db:
+            progress = await self.waits.progress(db, self.scope.graph)
+        self.assertEqual(progress.state, "timeout")
+
+    async def test_read_activity_protocol_roundtrips_through_temporal_worker(self):
+        from temporalio.contrib.pydantic import pydantic_data_converter
+        from temporalio.testing import WorkflowEnvironment
+        from temporalio.worker import Worker
+        from test_connector_sandbox import _test_server_download_dir
+
+        from taskonaut import runtime as runtime_module
+        from taskonaut.agent_graph_runtime import (
+            advance_graph_wait,
+            advance_graph_wait_deadline,
+            recover_graph_wait,
+            recover_graph_wait_deadline,
+        )
+
+        tool = AsyncMock(return_value={"ready": True})
+        probe = SimpleNamespace(
+            database=self.waits.database,
+            product_connections=SimpleNamespace(execution=SimpleNamespace(tool=tool)),
+        )
+        deadline = (datetime.now(UTC) + timedelta(seconds=25)).isoformat()
+        with patch.object(runtime_module, "_runtime", probe):
+            async with await WorkflowEnvironment.start_time_skipping(
+                data_converter=pydantic_data_converter,
+                download_dest_dir=_test_server_download_dir(),
+            ) as env:
+                queue = f"graph-wait-protocol-{uuid.uuid4()}"
+                async with Worker(
+                    env.client, task_queue=queue,
+                    workflows=[GraphWaitActivityProtocolWorkflow],
+                    activities=[
+                        advance_graph_wait, advance_graph_wait_deadline,
+                        recover_graph_wait, recover_graph_wait_deadline,
+                    ],
+                ):
+                    outcomes = await env.client.execute_workflow(
+                        GraphWaitActivityProtocolWorkflow.run, args=[self.scope, deadline],
+                        id=queue, task_queue=queue, execution_timeout=timedelta(seconds=10),
+                    )
+        self.assertEqual(outcomes, ["satisfied", "satisfied", "satisfied", "satisfied"])
         self.assertEqual(tool.await_count, 1)
 
     def test_timeout_and_outcome_validation(self):

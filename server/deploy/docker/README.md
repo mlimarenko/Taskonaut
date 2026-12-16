@@ -52,7 +52,8 @@ future starts and upgrades.
 For standalone, `TASKONAUT_BUNDLED_SERVICES=true` adds PostgreSQL and object
 storage. The helper generates their passwords, saves them in `.env` and adds
 `compose.bundled.yaml`. Set `TASKONAUT_TEMPORAL_MODE=bundled` as well to include
-Temporal. Export `LITELLM_API_KEY` from your secret manager before running:
+Temporal. Export `LITELLM_API_KEY`, `TASKONAUT_ADMIN_LOGIN` and
+`TASKONAUT_ADMIN_PASSWORD` from your secret manager before running:
 
 ```sh
 TASKONAUT_BUNDLED_SERVICES=true \
@@ -106,11 +107,12 @@ Each installation needs its own ID and Compose project.
 | `OBJECT_STORAGE_ACCESS_KEY_ID`, `OBJECT_STORAGE_SECRET_ACCESS_KEY` | Credentials, or leave empty to use the AWS workload credential chain. |
 | `TASKONAUT_PUBLIC_URL` | The HTTPS origin your browser and workers can reach. |
 | `TASKONAUT_MODEL` / `AGENT_MODEL`, `TASKONAUT_MODEL_ROUTES` | Default model alias using the runtime's canonical aliases, and an optional allowlist that narrows the gateway's `GET /models` catalog using its `InferenceRoute` schema. Without it, discovered IDs are offered to administrators only. |
+| `TASKONAUT_ACCEPTANCE_REVIEW` | Optional JSON selection for the independent host acceptance reviewer: primary model/effort and optional independent fallback model/effort. See [model routes](../../docs/model-routes.md#acceptance-reviewer-selection). |
 | `LITELLM_API_BASE`, `LITELLM_API_KEY` | Required: the gateway is the installation's only model and provider transport. |
 | `TASKONAUT_RUNNER_BINDINGS` | Explicit configured runner bindings, or empty to leave computers unassigned. |
 | `TASKONAUT_RUNNER_CAPACITY` | Bounded, explicitly prepared shell slots for new sessions; empty means no fresh capacity. |
 | `TASKONAUT_RUNNER_IDENTITY_TOKEN_FILE` | Worker-only renewable assertion file. The Compose shell installer sets this for the worker. |
-| `WORKSPACE_PASSWORD` | Initial administrator password (at least 16 characters). Leave empty to generate one. In standalone mode this only sets the first password. For [recovery](#lost-standalone-administrator-password), leave the original installation settings unchanged. |
+| `TASKONAUT_ADMIN_LOGIN`, `TASKONAUT_ADMIN_PASSWORD` | Export for initial setup or set in a private `.env` (mode `0600`). Use a 16–4096 character password. Remove both values after setup. Split SSO-only installations may omit both. |
 
 The LiteLLM URL must include a hostname and use HTTPS, except for explicit
 loopback HTTP test endpoints. Credentials belong in `LITELLM_API_KEY`, not the
@@ -199,32 +201,43 @@ template below, supply the approved ceilings and current tariffs for your
 installation. Do not copy example limits over an existing grant.
 
 ```json
-{"output_limit": 8192, "max_input_tokens": 2097152,
- "max_cost_usd": "YOUR_TOTAL_USD_CEILING", "since": null,
+{"max_cost_usd": "YOUR_TOTAL_USD_CEILING", "since": null,
  "tariffs": [{"alias": "YOUR_GATEWAY_ALIAS",
               "input_usd_per_million": "YOUR_INPUT_USD_PER_MILLION",
-              "output_usd_per_million": "YOUR_OUTPUT_USD_PER_MILLION"}]}
+              "output_usd_per_million": "YOUR_OUTPUT_USD_PER_MILLION",
+              "native": {"model": "YOUR_ROUTE_MODEL",
+                         "input_tokens": 2097152,
+                         "output_tokens": 4096}}]}
 ```
 
-`output_limit` is a hard wire ceiling between 1 and 8192 and also bounds reserved
-output. `max_input_tokens` is the reservation bound, not a response cutoff:
-Responses compact at 75% of that bound, and a graph step may narrow it with
-`context_tokens`. Only an installation without a standing budget uses the
-model's own window. An optional `request_bytes` may tighten only Decisions, whose protocol limit is
-131,072 bytes. A prospective operating grant that states `request_bytes` requires
-at least four input tokens reserved per permitted Decisions request byte.
+By default Taskonaut omits `max_output_tokens` from Responses requests.
+Set `output_limit` (1 through 16384) only to request an explicit cap, including
+reasoning. The SDK compacts history at 75% of the selected model's input
+window. An optional `max_input_tokens` can lower that trigger but cannot shrink
+the native financial reserve. `request_bytes` applies only to Decisions and
+cannot raise its protocol limit of 131,072 bytes.
+
+Use the provider's documented bounds for the exact route model. Set
+`native.shared_context` to `true` only if `native.input_tokens` is the total
+capacity shared by input and output. Otherwise the two maxima are independent.
+Taskonaut refuses metered requests without sufficient reservation bounds.
 `max_cost_usd` is the cumulative ceiling over metered API commitments in the
 approved period; `since: null` includes all recorded API history. Subscription
 requests are excluded only with matching immutable native usage evidence, and
 their missing costs remain visible in historical reports. A non-null `since`
 must be a past aware UTC instant covered by a protected operating grant. Earlier
-unknown costs are not settled or forgiven by a new allowance. Each admitted
-Responses request reserves
-`(max_input_tokens × input_usd_per_million + output_limit × output_usd_per_million) / 1000000`
-and keeps that reservation until a recorded receipt replaces it. A Decisions
+unknown costs are not settled or forgiven by a new allowance.
+
+Each Responses request reserves the highest possible cost within those
+bounds and any explicit output cap. For a shared window the calculation
+allocates capacity to the more expensive tokens first. For tiered prices,
+set `native.peak_input_usd_per_million` and `native.peak_output_usd_per_million`
+to the highest applicable rates. Otherwise the route's base prices apply.
+The reservation stands until a recorded receipt replaces it. A Decisions
 route reserves its own declared ceiling: the documented output bound for an
-output-priced model, or the documented `max_input_tokens` for a free-output
-model, which must fit the budget's input ceiling. A free-output Decisions route
+output-priced model, or the documented input ceiling for a free-output model.
+The latter must fit the native input window and any explicit input limit.
+A free-output Decisions route
 requires `output_usd_per_million` to be 0; its reported output tokens are still
 recorded. Failed and unknown attempts are never refunded; only a proven
 pre-dispatch `not_dispatched` attempt releases the reservation.
@@ -236,7 +249,7 @@ Set the two prices from the provider's current tariff for that alias; the budget
 does not discover vendor prices, so a wrong quote either blocks work or admits
 more spend than intended. A provider that bills input only, such as TypeSafe
 Jev, declares its current input price and a zero output price, for example
-`{"alias": "jev", "input_usd_per_million": "0.042", "output_usd_per_million": "0"}`
+`{"alias": "jev", "input_usd_per_million": "0.042", "output_usd_per_million": "0", "native": {"model": "typesafe/jev-1.14.0", "input_tokens": 65536, "output_tokens": 0}}`
 for `jev-1.14.0` at the documented `$0.042` per million input tokens. Its
 `decision_bound` then declares `max_input_tokens: 65536` and no
 `max_output_tokens`; see [Decisions routes](../../docs/model-routes.md#decisions-routes).
@@ -256,13 +269,14 @@ the exact operator input is:
 ```
 
 and the matching tariff
-`{"alias": "jev", "input_usd_per_million": "0.042", "output_usd_per_million": "0"}`.
+`{"alias": "jev", "input_usd_per_million": "0.042", "output_usd_per_million": "0", "native": {"model": "typesafe/jev-1.14.0", "input_tokens": 65536, "output_tokens": 0}}`.
 `65536` is the provider's documented per-request context without the long-context
-opt-in, which this product never sends. The current protected budget must already
-have `max_input_tokens >= 65536`; if it states `request_bytes`, that bound must be
-at least 131072. An amendment may only decrease those bounds, so a smaller
-existing grant cannot be widened in place. Adding the alias keeps every existing tariff at its exact price, then
-follows [Amend one operating API allowance](#amend-one-operating-api-allowance)
+opt-in, which this product never sends. If the protected budget sets
+`max_input_tokens`, it must be at least 65536 for this route. To admit the
+full protocol payload, `request_bytes` must be absent or at least 131072.
+An amendment cannot increase an existing byte limit. To add the alias, keep
+every existing tariff at its exact price and follow
+[Amend one operating API allowance](#amend-one-operating-api-allowance)
 with the complete amended `OperatingInferenceGrant`; do not edit the running
 environment or the protected state directly.
 The worker and broker sign and compare the complete budget digest, so a partial
@@ -475,6 +489,19 @@ variable or `COMPOSE_FILE` does not migrate an existing standalone installation
 into the split topology. Use a new installation or an explicitly verified
 migration.
 
+### Optional managed Google MCP Toolbox
+
+For the built-in [data source catalog](../../../docs/en/CONNECTORS.md#data-sources) on Linux amd64, set
+`TASKONAUT_TOOLBOX_ENABLED=true` in the installation's `.env` and run
+`sh taskonaut.sh up`. For a new installation you can export the variable
+before `configure`. Both standalone and split default to `false`.
+An external HTTPS Toolbox needs no local binary.
+
+`toolbox-init` downloads Google MCP Toolbox 1.20.0 from Google Cloud Storage
+and verifies its SHA-256. Runtime services mount the binary read-only and
+start it over stdio for each request. No extra port or Docker socket is needed.
+To remove the binary, set the flag to `false` and run `sh taskonaut.sh up` again.
+
 ### Choose Temporal
 
 For Temporal Cloud or an existing self-hosted server, keep the unattended
@@ -507,13 +534,12 @@ Do not change an existing sign-in policy to run this command.
 sh taskonaut.sh initialize
 ```
 
-`initialize` prepares the schemas and leaves the roles stopped. If setup
-generated the administrator password, retrieve it in a private terminal with
-`sh taskonaut.sh password`. Enter the password at the next prompt, or pipe it
-from a secret manager with `--password-stdin`:
+`initialize` prepares the schemas and leaves the roles stopped. Enter the
+administrator's password at the next prompt, or pipe it from a secret manager
+with `--password-stdin`:
 
 ```sh
-sh taskonaut.sh install-first-graph "$AGENT_MODEL"
+sh taskonaut.sh install-first-graph "$AGENT_MODEL" "$TASKONAUT_ADMIN_LOGIN"
 ```
 
 This publishes the [default workflow](../../docs/default-workflow.md) with the
@@ -543,12 +569,6 @@ The setup service checks PostgreSQL, reads and writes a small encrypted storage
 probe, checks the Temporal namespace and selected gateway model, and then
 prepares application schemas. These
 checks do not execute a model or start a computer.
-
-Retrieve the generated initial password only in your private terminal:
-
-```sh
-sh taskonaut.sh password
-```
 
 Run `sh taskonaut.sh status`, open `TASKONAUT_PUBLIC_URL`, and sign in. This
 checks readiness and access without sending a model request or starting a
@@ -663,34 +683,43 @@ Missing installation state alongside populated schemas requires restoring the
 original state backup; the package does not generate replacement keys for that
 data.
 
-### Lost standalone administrator password
+### Lost local administrator password
 
 An operator with access to the containers and state volume can reset the
-existing, enabled `TASKONAUT_ADMIN_USER` account. Wait for important runs to
+existing, enabled local administrator account. Wait for important runs to
 finish: the reset signs this administrator out, revokes their personal MCP
 tokens and stops their active turns.
-From the installation directory, restore any credentials normally supplied
+For standalone installations, restore any credentials normally supplied
 through the environment, including `LITELLM_API_KEY`. Use the helper for all
 three steps so Compose uses the correct project and reads literal values safely:
 
 ```sh
 sh taskonaut.sh stop
-sh taskonaut.sh reset-administrator-password
+sh taskonaut.sh reset-administrator-password --login YOUR_LOGIN
 sh taskonaut.sh up
 ```
 
 `stop` stops only the application. The reset requires the initialized installation
 and its current image revision. Enter a different password of at least 16
 characters at the hidden prompt. For automation, pipe one line from a secret
-manager to `sh taskonaut.sh reset-administrator-password --password-stdin`.
+manager to `sh taskonaut.sh reset-administrator-password --login YOUR_LOGIN --password-stdin`.
 Do not pass the new password as a command argument or edit `.env`.
 
 Conversations, files, settings and encryption keys are retained. The command
-does not create accounts. `sh taskonaut.sh password` still shows the initial
-password, not the new one. Split installations use a separate sign-in policy:
-the reset refuses them, including OIDC-only installations.
+does not create accounts.
+
+For split installations, run `sh taskonaut.sh reset-administrator-password
+--login YOUR_LOGIN` without stopping the roles. The account must already be an
+enabled local administrator. The command does not change the sign-in policy or
+enable password login on an SSO-only installation.
 
 ## Maintenance upgrades
+
+When upgrading a split installation from shared password sign-in in `local`
+or `both` mode, supply `TASKONAUT_ADMIN_LOGIN` and `TASKONAUT_ADMIN_PASSWORD`
+once for the first named administrator. This account does not inherit the
+shared identity's private data. Existing named accounts are never reset by
+these settings. An SSO-only upgrade does not need them.
 
 ### Retained runtime source capture is unavailable
 
@@ -809,8 +838,22 @@ timestamps without starting serving roles or running migrations. It accepts:
   admission reservation. The receipt supplies the charge; the reservation and
   local coverage error stay recorded.
 
-The command records the evidence hash in an audit event and marks the undelivered
-response as failed. It does not replay inference or change the turn's outcome.
+For these cases the command marks the undelivered response as failed.
+
+For a failed turn with a completed, unpriced included-only request and matching
+completed usage, the operator can instead restore missing route attribution.
+Verify that the gateway dispatched exactly once through an approved included-only
+deployment with no retries or fallback. A zero spend column alone is not proof.
+Add `included_route` to the evidence object with `billing: "included-only"`,
+the verified `model_id` and `single_dispatch: true`. Include the exact
+`litellm_call_id`, `model_group`, `model_id`, UTC `startTime`, `prompt_tokens`,
+`completion_tokens`, `total_tokens` and `spend: "0"` in `record`.
+Both records must lack a charge, receipt and reservation. The command binds the
+receipt and sets both cost sources to `included_only`; the price stays missing
+and the completed statuses do not change.
+
+The command records the evidence hash in an audit event. It does not replay
+inference or change the turn's outcome.
 An ineligible or already settled request is unchanged; inspect
 `failure_reconciled` before proceeding.
 
@@ -837,10 +880,9 @@ The strict `OperatingInferenceGrant` manifest contains `version: 1`, a stable
 `grant_id`, `owner_reference`, `acceptance_reference`, the complete `budget` and
 `budget_digest`, `predecessor_budget` and `predecessor_digest`,
 `predecessor_configuration_sha256`, `source_state_sha256`, `source_revision` and
-the recorded upgrade's `target_revision`. The prospective grant has a ceiling
-no greater than USD 50, a per-response output limit of at most 8192 tokens,
-conservative input bounds and explicit
-tariff ceilings. File hashes bind reviewed inputs; they do not establish financial
+the recorded upgrade's `target_revision`. The initial grant has a ceiling
+no greater than USD 50, conservative input bounds and explicit tariff
+ceilings. File hashes bind reviewed inputs; they do not establish financial
 authority or prove that a supplied snapshot matches the stopped installation.
 Independent acceptance must check those facts before approval.
 
@@ -858,15 +900,21 @@ adding explicitly accepted metered routes, or raising its total ceiling with a
 new owner acceptance. The amendment does not create a new allowance, change the
 fixed start, reset settled spend, refund a failed or unpriced reservation, or
 reinstall the product. It keeps the same `grant_id`, `owner_reference` and
-`since`; the ceiling may rise up to USD 50 and never fall, while `output_limit`
-may only rise.
+`since`. The cost ceiling cannot decrease. To remove the explicit token caps,
+add verified `native` bounds to every tariff, then omit `output_limit` and
+`max_input_tokens` from both the amended budget and candidate configuration.
+Keep `max_cost_usd` unchanged unless separately approved. Recompute the digest and
+record a distinct owner acceptance for those terms. The USD 50 cap applies
+only to the initial grant. A larger response allowance increases the amount
+reserved before each request; it does not raise the spending limit.
 Every existing tariff alias must remain at its exact input/output price; only
 new aliases may be added, and each added alias must resolve to a literal
-`litellm` route, never a subscription route. `max_input_tokens` and an existing
-`request_bytes` may only decrease; a grant that keeps `request_bytes` must keep
+`litellm` route, never a subscription route. Existing `native` bounds must stay
+intact. If retained, `output_limit` cannot decrease and `max_input_tokens`
+cannot increase. A grant that sets both input and byte limits must keep
 `max_input_tokens >= request_bytes * 4`. Omitting `request_bytes` in a new grant
 leaves Decisions at its 131,072-byte protocol bound; an amendment may not add or
-remove the field.
+remove that field or increase its value.
 
 Use the same protected stopped, drained upgrade as approval: a real release
 whose source and target revisions differ, all roles stopped, the installed
@@ -892,8 +940,8 @@ not claim raw file-byte preservation. Normal configuration loading validates
 the same chain, so a corrupt history or a current grant that does not link to
 the history tail refuses startup. An identical retry returns `already_amended`
 without another history entry or state-byte change. A stale state or
-configuration snapshot, changed identity, start, ceiling or output, removed or
-repriced alias, widened input bound, inconsistent input/byte pair, missing or
+configuration snapshot, changed identity or start, reduced spending ceiling,
+removed or repriced alias, inconsistent input/byte pair, missing or
 subscription route, malformed chain, wrong tail or failed fence refuses without
 mutating protected state. The existing `approve-operating-grant` still refuses
 to replace an installed grant. No schema migration or runtime start is
@@ -962,6 +1010,13 @@ confirmed. On resume the coordinator uses the saved visit results rather than
 running completed branches again.
 
 ### Verify-only apply
+
+If the installed controller still counts a reviewed, settled continuation as
+active, run `begin-upgrade --revision TARGET_SHA --source-revision SOURCE_SHA`
+from the verified target image in split mode. Use full commit IDs. The target
+checks the installed schema, all running source roles and the live worker
+before closing ingress. This does not confirm the action or change its review.
+Pending actions and active guest operations still block the drain.
 
 `apply-upgrade` accepts `--verify-only` for a package that must not migrate, reset
 or reinitialize. After the real locked comparison it requires the source schema

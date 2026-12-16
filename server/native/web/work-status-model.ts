@@ -1,5 +1,5 @@
 import type {
-  EffectReconcileResult, FailureRuntimeView, GoalView, PendingRequests, PlanStep, SessionDetail, SessionEffect, TurnView,
+  EffectReconcileResult, GoalView, PendingRequests, PlanStep, SessionDetail, SessionEffect, TurnView,
 } from "./generated/api"
 
 /** Each concept keeps its own durable state. Completion of one never implies another. */
@@ -133,24 +133,6 @@ const goalReasons: Record<string, FailureReason> = {
 
 export function goalReason(reason: string | undefined): FailureReason | null {
   return reason ? goalReasons[reason] ?? null : null
-}
-
-/**
- * Turn-failure diagnostics carry only whitelisted exception identifiers, so the
- * mapping never reads provider bodies or tool payloads.
- */
-export function failureReason(chain: FailureRuntimeView["exception_chain"]): FailureReason | null {
-  for (const cause of [...chain].reverse()) {
-    const kind = cause.application_type ?? cause.type
-    if (/BudgetExceeded|InsufficientQuota/.test(kind)) return "budget_denial"
-    if (kind === "UncertainToolOutcome") return "unknown_effect"
-    if (kind === "PermissionError" || kind === "CapabilityExpired") return "revoked_grant"
-    if (kind === "FileNotFoundError") return "missing_resource"
-    if (kind === "WorkspaceUnavailableError") return "missing_environment"
-    if (kind === "InferenceAdmissionError" || kind === "ModelError" || kind === "ModelHTTPError"
-        || kind === "UnexpectedModelBehavior") return "provider_error"
-  }
-  return null
 }
 
 // A paused team, incomplete answer or busy computer can keep the same pending turn.

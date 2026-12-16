@@ -178,6 +178,10 @@ async def skip_obsolete(runtime: Runtime, delivery: Delivery, *, product: bool) 
 
 
 def obsolete_notice(delivery: Delivery, status: str, product: bool) -> bool:
+    if delivery.identity in {
+        f"product-slack:{delivery.turn_id}:failed:debug", f"slack-answer:{delivery.turn_id}:debug",
+    }:
+        return True
     destination = json.loads(delivery.destination)
     kind = delivery.identity.removeprefix(f"product-slack:{delivery.turn_id}:").split(":")[0] if product else ""
     # Suppress known-unsent lifecycle chatter left by older deployments, even

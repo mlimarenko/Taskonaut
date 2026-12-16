@@ -236,6 +236,7 @@ export function duplicateGraphNode(
   }
 
   const clone = structuredClone(source)
+  if (clone.kind === "agent") delete clone.handoff_sources
   clone.id = duplicatedId
   clone.label = `${source.label} (${copySuffix})`
 

@@ -79,7 +79,7 @@ Run this in a Linux terminal with Docker Compose, curl and a LiteLLM-compatible
 model gateway. The installer creates `taskonaut-docker/` in the current directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.9/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.10/install.sh | bash
 ```
 
 The installer asks for the model gateway URL, key and model alias,
@@ -119,7 +119,8 @@ uv run --no-sync --directory server taskonaut dev --port 8787
 
 Open `http://127.0.0.1:8787`. Local chat needs `LITELLM_API_BASE`,
 `LITELLM_API_KEY` and `TASKONAUT_MODEL` for an alias available to that key. Set
-`WORKSPACE_PASSWORD` privately to create the local administrator.
+`TASKONAUT_ADMIN_LOGIN` and `TASKONAUT_ADMIN_PASSWORD` in the environment before
+the first start to create the local administrator.
 
 ## Example
 
@@ -143,6 +144,12 @@ In **Settings → Connections → Add connection**, choose a service and give th
 connection a name. Alongside GitLab, GitHub, YouTrack, Slack, Piping and other
 services, workspace accounts support read-only access to Sentry, Grafana,
 VictoriaMetrics, Prometheus, Zabbix, BookStack and Confluence.
+
+In **Settings → Data sources**, administrators can publish selected reads from
+[Google MCP Toolbox](https://github.com/googleapis/mcp-toolbox). Choose a database
+or cloud service, test the connection and preview a parameterized SQL query or a
+predefined read. [Select the tools for an agent step](./docs/en/CONNECTORS.md#data-sources)
+before running the process in a chat.
 
 <img src="./server/docs/assets/native/connectors.png" width="680" alt="Choosing Piping in the Add a named connection dialog.">
 

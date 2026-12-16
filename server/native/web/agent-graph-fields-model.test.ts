@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { AgentGraphDefinitionOutput, ConnectionView, ConnectorToolRefOutput } from "./generated/api"
-import { connectorInstances, declaredTerminalMap, graphIdentifierPattern, graphToolRows, parseGraphInteger, setConnectorSelection, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleConnectorRow, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model.ts"
+import { connectorInstances, declaredTerminalMap, exclusiveReferenceOptions, graphIdentifierPattern, graphToolRows, newExclusiveSources, parseGraphInteger, setConnectorSelection, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleConnectorRow, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model.ts"
+import { PROCESS_STARTER_TEMPLATES } from "./agent-graph-templates.ts"
 
 type Node = Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "agent" }>
 type Subflow = Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "subworkflow" }>
@@ -33,6 +34,27 @@ function subflow(overrides: Partial<Subflow> = {}): Subflow {
     ...overrides,
   }
 }
+
+test("exclusive choices follow serial executor and exclude invalid providers and consumers", () => {
+  const graph = PROCESS_STARTER_TEMPLATES[0].build("model-a", "en", () => "edge")
+  const consumer = node({ id: "consumer" })
+  const valid = node({ id: "valid", outputs: ["result"] })
+  const empty = node({ id: "empty" })
+  const fan = subflow({ fan_out: { item_key: "item", index_key: null, max_concurrency: 1 } as NonNullable<Subflow["fan_out"]> })
+  const serial = { ...graph, nodes: [consumer, valid, empty, fan], edges: [], needs: [], artifact_outputs: [] }
+  assert.deepEqual(exclusiveReferenceOptions(serial, consumer), { allowed: true, nodes: [valid] })
+  assert.equal(exclusiveReferenceOptions(serial, fan).allowed, false)
+  assert.equal(exclusiveReferenceOptions({ ...serial, artifact_outputs: [{ id: "out", node_id: valid.id, name: "out", type: "text" }] }, consumer).allowed, false)
+  assert.equal(exclusiveReferenceOptions({ ...serial, needs: [{ node_id: consumer.id, source_node_id: valid.id, artifact_ids: [] }] }, consumer).allowed, false)
+  const edge = { id: "a", source_node_id: valid.id, target_node_id: consumer.id, on_outcome: "done" }
+  assert.equal(exclusiveReferenceOptions({ ...serial, edges: [edge, { ...edge, id: "b" }] }, consumer).allowed, false)
+})
+
+test("conversion retains the existing reference and field, including a missing provider", () => {
+  const original = { kind: "reference" as const, node_id: "missing", field: "selected" }
+  const other = node({ id: "other", outputs: ["output"] })
+  assert.deepEqual(newExclusiveSources(original, [other]), [original, { kind: "reference", node_id: "other", field: "output" }])
+})
 
 function grant(id: string, kind: string, agent_operations: string[], instance_id = id, read_only = false): ConnectionView {
   return { id, kind, instance_id, read_only, name: id, agent_operations, available_operations: agent_operations,
@@ -139,6 +161,15 @@ test("MCP selection round trips per grant, excludes later names and removes the 
   assert.deepEqual(reopened.map(item => item.rows.map(row => row.checked)), [[true, false, false], [true, true]])
   const cleared = toggleConnectorRow(restored, reopened[0].tools[0], "inventory.list", false)
   assert.deepEqual(cleared.tools, [builtin, ...second.tools])
+})
+
+test("Toolbox tools are pinned to their named connection", () => {
+  const source = grant("source", "toolbox", ["toolbox_mcp"])
+  const [instance] = connectorInstances([source], [], [], new Map([[source.id, ["find_orders", "customers"]]]))
+  const selected = toggleConnectorRow(node(), instance.tools[0], "find_orders", true)
+  assert.deepEqual(selected.tools.at(-1), { kind: "connector", operation: "toolbox_mcp", grant_id: "source", required: false, mcp_tools: ["find_orders"] })
+  const [reopened] = connectorInstances([source], [], selected.tools, new Map([[source.id, ["find_orders", "customers"]]]))
+  assert.deepEqual(reopened.rows.map(row => row.checked), [true, false])
 })
 
 test("bulk selection changes only listed names and leaves earlier whole-token grants alone", () => {

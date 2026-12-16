@@ -1,6 +1,8 @@
 """Check the image's API and restart behavior in offline containers."""
 import argparse
 import json
+import os
+import secrets
 from pathlib import Path
 import subprocess
 import time
@@ -30,7 +32,7 @@ status = Path('/proc/1/status').read_text().splitlines()
 assert next(line for line in status if line.startswith('Uid:')).split()[1:] == ['10001'] * 4
 with httpx.Client(base_url='http://127.0.0.1:8787') as client:
     assert client.get('/api/me').status_code == 401
-    login = client.post('/api/login', json={'username':'admin','password':'synthetic-smoke-password'})
+    login = client.post('/api/login', json={'username':'admin','password':os.environ['TASKONAUT_ADMIN_PASSWORD']})
     login.raise_for_status()
     assert client.post('/api/sessions', json={'title': 'Missing CSRF'}).status_code == 403
     client.headers['x-taskonaut-csrf'] = login.json()['csrf']
@@ -59,6 +61,7 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     prefix = 'taskonaut-smoke-' + uuid4().hex[:8]
+    os.environ['TASKONAUT_ADMIN_PASSWORD'] = secrets.token_urlsafe(24)
     containers, volumes, evidence = [], [], []
     python = '/app/.venv/bin/python'
 
@@ -76,7 +79,7 @@ def main():
         name = prefix + suffix
         containers.append(name)
         docker('run', '-d', '--network', 'none', '--name', name, '-v', f'{volume}:/var/data',
-               '-e', 'DATA_DIR=/var/data/taskonaut', '-e', 'WORKSPACE_PASSWORD=synthetic-smoke-password',
+               '-e', 'DATA_DIR=/var/data/taskonaut', '-e', 'TASKONAUT_ADMIN_LOGIN=admin', '-e', 'TASKONAUT_ADMIN_PASSWORD',
                *environment, args.image, *command)
         return name
 

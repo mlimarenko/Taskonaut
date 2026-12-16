@@ -168,6 +168,7 @@ def _service(native: Database):
     database = SimpleNamespace(
         sessions=native.sessions, tracer=trace.get_tracer("gateway-capacity-test"),
         settings=SimpleNamespace(product_mode="existing", postgres_url=None,
+                                 model_timeout_seconds=native.settings.model_timeout_seconds,
                                  inference_acceptance=policy, inference_budget=None),
         _check_product_turn=AsyncMock(), scope_grants=AsyncMock(return_value=[]),
         acceptance=SimpleNamespace(authorize_reviewer=AsyncMock()),
@@ -341,6 +342,17 @@ class GatewayCapacityOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("automatic retry", notice.lower())
 
     async def test_finite_graph_allowance_refusal_reaches_its_platform_notice(self):
+        for basis, attribution in (
+            ("graph_inference_requests", "process reached"),
+            ("node_inference_requests", "process step reached"),
+            ("authority_inference_requests", "retained authority"),
+        ):
+            error = ApplicationError("provider secret", type=admission_error_type(basis), non_retryable=True)
+            notice = public_inference_message(_activity_error(error))
+            self.assertIn(attribution, notice)
+            self.assertIn("request was not sent", notice)
+            self.assertNotIn("provider secret", notice)
+            self.assertNotIn("budget", notice)
         self.assertEqual(admission_error_type("graph_model_steps"), GRAPH_MODEL_STEPS_EXHAUSTED_TYPE)
         self.assertEqual(admission_error_type("provider_quota"), INFERENCE_ADMISSION_DENIED_TYPE)
         model = ApplicationError(

@@ -458,6 +458,37 @@
         "title": "AccountWriteConnection",
         "type": "object"
       },
+      "AdvisoryCIPolicy-Input": {
+        "additionalProperties": false,
+        "description": "Owner opt-in to accept an exact merge request whose checks are all advisory.\n\nThe pipeline must be a terminal successful ``merge_request_event`` with at\nleast one observed job or bridge. The pipeline state itself remains a\nrequired observed check; real advisory statuses stay advisory and retained.",
+        "properties": {
+          "kind": {
+            "const": "all_advisory",
+            "default": "all_advisory",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "title": "AdvisoryCIPolicy",
+        "type": "object"
+      },
+      "AdvisoryCIPolicy-Output": {
+        "additionalProperties": false,
+        "description": "Owner opt-in to accept an exact merge request whose checks are all advisory.\n\nThe pipeline must be a terminal successful ``merge_request_event`` with at\nleast one observed job or bridge. The pipeline state itself remains a\nrequired observed check; real advisory statuses stay advisory and retained.",
+        "properties": {
+          "kind": {
+            "const": "all_advisory",
+            "default": "all_advisory",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "AdvisoryCIPolicy",
+        "type": "object"
+      },
       "AgentEdge": {
         "additionalProperties": false,
         "properties": {
@@ -912,6 +943,16 @@
               }
             ]
           },
+          "fallback_effort": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReasoningEffort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "fallback_model": {
             "anyOf": [
               {
@@ -926,6 +967,16 @@
             ],
             "title": "Fallback Model"
           },
+          "handoff_sources": {
+            "default": [],
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "title": "Handoff Sources",
+            "type": "array"
+          },
           "id": {
             "pattern": "^[a-z][a-z0-9_-]{0,63}$",
             "title": "Id",
@@ -935,6 +986,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Input",
                   "input": "#/components/schemas/InputBinding-Input",
                   "literal": "#/components/schemas/LiteralBinding-Input",
                   "reference": "#/components/schemas/ReferenceBinding-Input"
@@ -950,6 +1002,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Input"
                 }
               ]
             },
@@ -1055,6 +1110,16 @@
               }
             ]
           },
+          "fallback_effort": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReasoningEffort"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "fallback_model": {
             "anyOf": [
               {
@@ -1069,6 +1134,16 @@
             ],
             "title": "Fallback Model"
           },
+          "handoff_sources": {
+            "default": [],
+            "items": {
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "title": "Handoff Sources",
+            "type": "array"
+          },
           "id": {
             "pattern": "^[a-z][a-z0-9_-]{0,63}$",
             "title": "Id",
@@ -1078,6 +1153,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Output",
                   "input": "#/components/schemas/InputBinding-Output",
                   "literal": "#/components/schemas/LiteralBinding-Output",
                   "reference": "#/components/schemas/ReferenceBinding-Output"
@@ -1093,6 +1169,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Output"
                 }
               ]
             },
@@ -3897,14 +3976,6 @@
             "title": "Local Admin Ready",
             "type": "boolean"
           },
-          "local_credential_kind": {
-            "enum": [
-              "accounts",
-              "workspace"
-            ],
-            "title": "Local Credential Kind",
-            "type": "string"
-          },
           "login_policy": {
             "enum": [
               "local",
@@ -3968,7 +4039,6 @@
           "revision",
           "mutable",
           "supported_modes",
-          "local_credential_kind",
           "local_admin_ready",
           "sso_ready",
           "sso_display_name",
@@ -7678,6 +7748,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Input",
                   "input": "#/components/schemas/InputBinding-Input",
                   "literal": "#/components/schemas/LiteralBinding-Input",
                   "reference": "#/components/schemas/ReferenceBinding-Input"
@@ -7693,6 +7764,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Input"
                 }
               ]
             },
@@ -7785,6 +7859,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Output",
                   "input": "#/components/schemas/InputBinding-Output",
                   "literal": "#/components/schemas/LiteralBinding-Output",
                   "reference": "#/components/schemas/ReferenceBinding-Output"
@@ -7800,6 +7875,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Output"
                 }
               ]
             },
@@ -8171,16 +8249,19 @@
             ],
             "title": "Library Refs"
           },
-          "namespace": {
+          "namespaces": {
             "anyOf": [
               {
-                "type": "string"
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Namespace"
+            "title": "Namespaces"
           },
           "path_prefix": {
             "anyOf": [
@@ -8309,7 +8390,7 @@
           "known_hosts",
           "read_units",
           "api_server",
-          "namespace",
+          "namespaces",
           "kinds",
           "ca_pem",
           "path_prefix"
@@ -8423,17 +8504,20 @@
             ],
             "title": "Library Refs"
           },
-          "namespace": {
+          "namespaces": {
             "anyOf": [
               {
-                "maxLength": 63,
-                "type": "string"
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Namespace"
+            "title": "Namespaces"
           },
           "path_prefix": {
             "anyOf": [
@@ -8612,6 +8696,7 @@
               "kubernetes",
               "api",
               "piping",
+              "toolbox",
               "sonarqube",
               "planfix",
               "sentry",
@@ -9375,6 +9460,21 @@
             ],
             "title": "Expected Source Fingerprint"
           },
+          "expected_visibility": {
+            "anyOf": [
+              {
+                "enum": [
+                  "private",
+                  "shared"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Visibility"
+          },
           "goal_generation": {
             "anyOf": [
               {
@@ -9528,6 +9628,7 @@
               "kubernetes",
               "api",
               "piping",
+              "toolbox",
               "sonarqube",
               "planfix",
               "sentry",
@@ -10113,6 +10214,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Input",
                   "input": "#/components/schemas/InputBinding-Input",
                   "literal": "#/components/schemas/LiteralBinding-Input",
                   "reference": "#/components/schemas/ReferenceBinding-Input"
@@ -10128,6 +10230,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Input"
                 }
               ]
             },
@@ -10211,6 +10316,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Output",
                   "input": "#/components/schemas/InputBinding-Output",
                   "literal": "#/components/schemas/LiteralBinding-Output",
                   "reference": "#/components/schemas/ReferenceBinding-Output"
@@ -10226,6 +10332,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Output"
                 }
               ]
             },
@@ -10289,6 +10398,135 @@
           "choices"
         ],
         "title": "DecisionNode",
+        "type": "object"
+      },
+      "DefaultBranchPushPolicy-Input": {
+        "additionalProperties": false,
+        "description": "Opt-in delivery acceptance where CI runs only on protected default-branch pushes.\n\nThe owner seals the protected default target branch, base SHA and CI config\ndigest before review. The source SHA comes from the submitted candidate.\nAcceptance requires the post-merge push pipeline and its complete jobs and\nbridges inventory. The optional disjoint exact job-name sets are sealed\nbefore review and every selected name must appear as a job. Only a selected\nallow-failure diagnostic's failed result is advisory. Only a selected\nallow-failure publication in manual state with both timestamps present and\nnull can be deferred at source. Successful jobs remain required and green;\nall other states, started publications, and bridges remain strict. Actual\nadvisory results are retained. Omitted sets preserve existing identities.",
+        "properties": {
+          "base_sha": {
+            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+            "title": "Base Sha",
+            "type": "string"
+          },
+          "ci_config_digest": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Ci Config Digest",
+            "type": "string"
+          },
+          "ci_config_path": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Ci Config Path",
+            "type": "string"
+          },
+          "deferred_publication_jobs": {
+            "items": {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^\\S(?:.*\\S)?$",
+              "type": "string"
+            },
+            "title": "Deferred Publication Jobs",
+            "type": "array"
+          },
+          "diagnostic_jobs": {
+            "items": {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^\\S(?:.*\\S)?$",
+              "type": "string"
+            },
+            "title": "Diagnostic Jobs",
+            "type": "array"
+          },
+          "kind": {
+            "const": "default_branch_push",
+            "default": "default_branch_push",
+            "title": "Kind",
+            "type": "string"
+          },
+          "target_branch": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Target Branch",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_branch",
+          "ci_config_path",
+          "base_sha",
+          "ci_config_digest"
+        ],
+        "title": "DefaultBranchPushPolicy",
+        "type": "object"
+      },
+      "DefaultBranchPushPolicy-Output": {
+        "additionalProperties": false,
+        "description": "Opt-in delivery acceptance where CI runs only on protected default-branch pushes.\n\nThe owner seals the protected default target branch, base SHA and CI config\ndigest before review. The source SHA comes from the submitted candidate.\nAcceptance requires the post-merge push pipeline and its complete jobs and\nbridges inventory. The optional disjoint exact job-name sets are sealed\nbefore review and every selected name must appear as a job. Only a selected\nallow-failure diagnostic's failed result is advisory. Only a selected\nallow-failure publication in manual state with both timestamps present and\nnull can be deferred at source. Successful jobs remain required and green;\nall other states, started publications, and bridges remain strict. Actual\nadvisory results are retained. Omitted sets preserve existing identities.",
+        "properties": {
+          "base_sha": {
+            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+            "title": "Base Sha",
+            "type": "string"
+          },
+          "ci_config_digest": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Ci Config Digest",
+            "type": "string"
+          },
+          "ci_config_path": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Ci Config Path",
+            "type": "string"
+          },
+          "deferred_publication_jobs": {
+            "items": {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^\\S(?:.*\\S)?$",
+              "type": "string"
+            },
+            "title": "Deferred Publication Jobs",
+            "type": "array"
+          },
+          "diagnostic_jobs": {
+            "items": {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^\\S(?:.*\\S)?$",
+              "type": "string"
+            },
+            "title": "Diagnostic Jobs",
+            "type": "array"
+          },
+          "kind": {
+            "const": "default_branch_push",
+            "default": "default_branch_push",
+            "title": "Kind",
+            "type": "string"
+          },
+          "target_branch": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Target Branch",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "target_branch",
+          "ci_config_path",
+          "base_sha",
+          "ci_config_digest"
+        ],
+        "title": "DefaultBranchPushPolicy",
         "type": "object"
       },
       "DelegationCreate": {
@@ -10509,8 +10747,28 @@
       },
       "DeliveryAcceptancePolicy-Input": {
         "additionalProperties": false,
-        "description": "Owner terms for one reviewed merge request delivery.\n\nA new source branch is observed at submission. For an existing merge\nrequest, the owner can bind the candidate before submission.",
+        "description": "Owner terms for one reviewed merge request delivery.\n\nA new source branch is observed at submission. For an existing merge\nrequest, the owner can bind the candidate before submission. The optional\ntracker Review stage leaves live target verification outstanding after\nindependent source acceptance and a confirmed host merge.",
         "properties": {
+          "advisory_ci": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AdvisoryCIPolicy-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "default_branch_push": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DefaultBranchPushPolicy-Input"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "expected_target_protected": {
             "default": true,
             "title": "Expected Target Protected",
@@ -10608,6 +10866,18 @@
             "pattern": "^\\S(?:.*\\S)?$",
             "title": "Target Branch",
             "type": "string"
+          },
+          "tracker_completion_stage": {
+            "anyOf": [
+              {
+                "const": "review",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tracker Completion Stage"
           }
         },
         "required": [
@@ -10620,8 +10890,28 @@
       },
       "DeliveryAcceptancePolicy-Output": {
         "additionalProperties": false,
-        "description": "Owner terms for one reviewed merge request delivery.\n\nA new source branch is observed at submission. For an existing merge\nrequest, the owner can bind the candidate before submission.",
+        "description": "Owner terms for one reviewed merge request delivery.\n\nA new source branch is observed at submission. For an existing merge\nrequest, the owner can bind the candidate before submission. The optional\ntracker Review stage leaves live target verification outstanding after\nindependent source acceptance and a confirmed host merge.",
         "properties": {
+          "advisory_ci": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AdvisoryCIPolicy-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "default_branch_push": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DefaultBranchPushPolicy-Output"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "expected_target_protected": {
             "default": true,
             "title": "Expected Target Protected",
@@ -10719,6 +11009,18 @@
             "pattern": "^\\S(?:.*\\S)?$",
             "title": "Target Branch",
             "type": "string"
+          },
+          "tracker_completion_stage": {
+            "anyOf": [
+              {
+                "const": "review",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tracker Completion Stage"
           }
         },
         "required": [
@@ -10750,9 +11052,16 @@
             "type": "integer"
           },
           "pipeline_id": {
-            "exclusiveMinimum": 0.0,
-            "title": "Pipeline Id",
-            "type": "integer"
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pipeline Id"
           },
           "sha": {
             "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
@@ -11133,9 +11442,16 @@
             "type": "string"
           },
           "pipeline_id": {
-            "exclusiveMinimum": 0.0,
-            "title": "Pipeline Id",
-            "type": "integer"
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pipeline Id"
           },
           "pipeline_source": {
             "maxLength": 512,
@@ -11406,6 +11722,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Input",
                   "input": "#/components/schemas/InputBinding-Input",
                   "literal": "#/components/schemas/LiteralBinding-Input",
                   "reference": "#/components/schemas/ReferenceBinding-Input"
@@ -11421,6 +11738,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Input"
                 }
               ]
             },
@@ -11514,6 +11834,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Output",
                   "input": "#/components/schemas/InputBinding-Output",
                   "literal": "#/components/schemas/LiteralBinding-Output",
                   "reference": "#/components/schemas/ReferenceBinding-Output"
@@ -11529,6 +11850,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Output"
                 }
               ]
             },
@@ -12462,6 +12786,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Input",
                   "input": "#/components/schemas/InputBinding-Input",
                   "literal": "#/components/schemas/LiteralBinding-Input",
                   "reference": "#/components/schemas/ReferenceBinding-Input"
@@ -12477,6 +12802,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Input"
                 }
               ]
             },
@@ -12616,6 +12944,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Output",
                   "input": "#/components/schemas/InputBinding-Output",
                   "literal": "#/components/schemas/LiteralBinding-Output",
                   "reference": "#/components/schemas/ReferenceBinding-Output"
@@ -12631,6 +12960,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Output"
                 }
               ]
             },
@@ -12820,6 +13152,58 @@
           "explanation"
         ],
         "title": "EvidenceVerdict",
+        "type": "object"
+      },
+      "ExclusiveReferenceBinding-Input": {
+        "additionalProperties": false,
+        "description": "Exactly one source must execute, regardless of the value it produces.",
+        "properties": {
+          "kind": {
+            "const": "exclusive_reference",
+            "title": "Kind",
+            "type": "string"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ReferenceBinding-Input"
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "title": "Sources",
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "sources"
+        ],
+        "title": "ExclusiveReferenceBinding",
+        "type": "object"
+      },
+      "ExclusiveReferenceBinding-Output": {
+        "additionalProperties": false,
+        "description": "Exactly one source must execute, regardless of the value it produces.",
+        "properties": {
+          "kind": {
+            "const": "exclusive_reference",
+            "title": "Kind",
+            "type": "string"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ReferenceBinding-Output"
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "title": "Sources",
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "sources"
+        ],
+        "title": "ExclusiveReferenceBinding",
         "type": "object"
       },
       "ExternalApprover": {
@@ -13177,6 +13561,10 @@
             ],
             "title": "Output Tokens"
           },
+          "partial_tokens": {
+            "title": "Partial Tokens",
+            "type": "boolean"
+          },
           "requests": {
             "anyOf": [
               {
@@ -13190,6 +13578,38 @@
           }
         },
         "title": "FailureUsageView",
+        "type": "object"
+      },
+      "Field": {
+        "additionalProperties": false,
+        "properties": {
+          "choices": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Choices",
+            "type": "array"
+          },
+          "default": {
+            "default": "",
+            "title": "Default",
+            "type": "string"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "required": {
+            "default": true,
+            "title": "Required",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "Field",
         "type": "object"
       },
       "FolderName": {
@@ -16037,6 +16457,28 @@
             ],
             "title": "Default"
           },
+          "folder_defaults": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "maxLength": 65536,
+                  "type": "string"
+                },
+                {
+                  "maximum": 9007199254740991.0,
+                  "minimum": -9007199254740991.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            },
+            "description": "Exact personal folder names and their defaults for a new private web chat.",
+            "maxProperties": 32,
+            "title": "Folder Defaults",
+            "type": "object"
+          },
           "key": {
             "maxLength": 64,
             "minLength": 1,
@@ -16118,6 +16560,28 @@
               }
             ],
             "title": "Default"
+          },
+          "folder_defaults": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "maxLength": 65536,
+                  "type": "string"
+                },
+                {
+                  "maximum": 9007199254740991.0,
+                  "minimum": -9007199254740991.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            },
+            "description": "Exact personal folder names and their defaults for a new private web chat.",
+            "maxProperties": 32,
+            "title": "Folder Defaults",
+            "type": "object"
           },
           "key": {
             "maxLength": 64,
@@ -17099,6 +17563,11 @@
               }
             ]
           },
+          "process_withdrawn": {
+            "default": false,
+            "title": "Process Withdrawn",
+            "type": "boolean"
+          },
           "selection": {
             "anyOf": [
               {
@@ -17125,6 +17594,7 @@
           "latest",
           "selection",
           "instance",
+          "process_withdrawn",
           "parameters",
           "youtrack_issue",
           "pinned_graph"
@@ -19908,7 +20378,7 @@
             "items": {
               "type": "string"
             },
-            "maxItems": 20,
+            "maxItems": 64,
             "minItems": 1,
             "title": "Namespaces",
             "type": "array"
@@ -20209,13 +20679,14 @@
             "writeOnly": true
           },
           "username": {
-            "default": "",
             "maxLength": 200,
+            "minLength": 1,
             "title": "Username",
             "type": "string"
           }
         },
         "required": [
+          "username",
           "password"
         ],
         "title": "Login",
@@ -20285,6 +20756,81 @@
           "logout_url"
         ],
         "title": "LogoutResult",
+        "type": "object"
+      },
+      "ManagedInput": {
+        "additionalProperties": false,
+        "properties": {
+          "credential": {
+            "anyOf": [
+              {
+                "format": "password",
+                "maxLength": 8192,
+                "minLength": 1,
+                "type": "string",
+                "writeOnly": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Credential"
+          },
+          "engine": {
+            "pattern": "^[a-z][a-z0-9_-]{0,62}$",
+            "title": "Engine",
+            "type": "string"
+          },
+          "kind": {
+            "const": "managed",
+            "default": "managed",
+            "title": "Kind",
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "maxProperties": 32,
+            "title": "Options",
+            "type": "object"
+          }
+        },
+        "required": [
+          "engine",
+          "options"
+        ],
+        "title": "ManagedInput",
+        "type": "object"
+      },
+      "ManagedSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "engine": {
+            "pattern": "^[a-z][a-z0-9_-]{0,62}$",
+            "title": "Engine",
+            "type": "string"
+          },
+          "kind": {
+            "const": "managed",
+            "default": "managed",
+            "title": "Kind",
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "maxProperties": 32,
+            "title": "Options",
+            "type": "object"
+          }
+        },
+        "required": [
+          "engine",
+          "options"
+        ],
+        "title": "ManagedSettings",
         "type": "object"
       },
       "ManifestRef": {
@@ -20873,6 +21419,21 @@
               }
             ]
           },
+          "expected_visibility": {
+            "anyOf": [
+              {
+                "enum": [
+                  "private",
+                  "shared"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Visibility"
+          },
           "goal_generation": {
             "anyOf": [
               {
@@ -21030,6 +21591,19 @@
       },
       "NewSession": {
         "properties": {
+          "folder_id": {
+            "anyOf": [
+              {
+                "maxLength": 36,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Id"
+          },
           "model": {
             "anyOf": [
               {
@@ -21095,6 +21669,21 @@
                 "type": "null"
               }
             ]
+          },
+          "expected_visibility": {
+            "anyOf": [
+              {
+                "enum": [
+                  "private",
+                  "shared"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Visibility"
           },
           "goal_generation": {
             "anyOf": [
@@ -21756,6 +22345,7 @@
               "kubernetes",
               "api",
               "piping",
+              "toolbox",
               "sonarqube",
               "planfix",
               "sentry",
@@ -22057,6 +22647,33 @@
           }
         },
         "title": "Page",
+        "type": "object"
+      },
+      "PasswordChange": {
+        "additionalProperties": false,
+        "properties": {
+          "current_password": {
+            "format": "password",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Current Password",
+            "type": "string",
+            "writeOnly": true
+          },
+          "new_password": {
+            "format": "password",
+            "maxLength": 4096,
+            "minLength": 12,
+            "title": "New Password",
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "current_password",
+          "new_password"
+        ],
+        "title": "PasswordChange",
         "type": "object"
       },
       "PendingEffect": {
@@ -23143,6 +23760,121 @@
           "read_only"
         ],
         "title": "PolicyChange",
+        "type": "object"
+      },
+      "PostgresInput": {
+        "additionalProperties": false,
+        "properties": {
+          "database": {
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_-]{0,62}$",
+            "title": "Database",
+            "type": "string"
+          },
+          "host": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$",
+            "title": "Host",
+            "type": "string"
+          },
+          "kind": {
+            "const": "postgres",
+            "default": "postgres",
+            "title": "Kind",
+            "type": "string"
+          },
+          "password": {
+            "anyOf": [
+              {
+                "format": "password",
+                "maxLength": 8192,
+                "minLength": 1,
+                "type": "string",
+                "writeOnly": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Password"
+          },
+          "port": {
+            "default": 5432,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Port",
+            "type": "integer"
+          },
+          "sslmode": {
+            "default": "verify-full",
+            "enum": [
+              "require",
+              "verify-full",
+              "disable"
+            ],
+            "title": "Sslmode",
+            "type": "string"
+          },
+          "username": {
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$",
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host",
+          "database",
+          "username"
+        ],
+        "title": "PostgresInput",
+        "type": "object"
+      },
+      "PostgresSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "database": {
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_-]{0,62}$",
+            "title": "Database",
+            "type": "string"
+          },
+          "host": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$",
+            "title": "Host",
+            "type": "string"
+          },
+          "kind": {
+            "const": "postgres",
+            "default": "postgres",
+            "title": "Kind",
+            "type": "string"
+          },
+          "port": {
+            "default": 5432,
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Port",
+            "type": "integer"
+          },
+          "sslmode": {
+            "default": "verify-full",
+            "enum": [
+              "require",
+              "verify-full",
+              "disable"
+            ],
+            "title": "Sslmode",
+            "type": "string"
+          },
+          "username": {
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$",
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host",
+          "database",
+          "username"
+        ],
+        "title": "PostgresSettings",
         "type": "object"
       },
       "PredicateWait-Input": {
@@ -26640,6 +27372,13 @@
             "title": "Domains",
             "type": "array"
           },
+          "local_users": {
+            "items": {
+              "$ref": "#/components/schemas/SettingsAccount"
+            },
+            "title": "Local Users",
+            "type": "array"
+          },
           "note": {
             "title": "Note",
             "type": "string"
@@ -26659,6 +27398,7 @@
         },
         "required": [
           "users",
+          "local_users",
           "activity",
           "domains",
           "source",
@@ -28421,6 +29161,163 @@
         "title": "PullRequests",
         "type": "object"
       },
+      "PushReobservationReceipt": {
+        "properties": {
+          "pipeline_id": {
+            "title": "Pipeline Id",
+            "type": "integer"
+          },
+          "receipt_id": {
+            "title": "Receipt Id",
+            "type": "string"
+          },
+          "submission_id": {
+            "title": "Submission Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "receipt_id",
+          "submission_id",
+          "pipeline_id"
+        ],
+        "title": "PushReobservationReceipt",
+        "type": "object"
+      },
+      "PushReobservationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "consent": {
+            "const": true,
+            "title": "Consent",
+            "type": "boolean"
+          },
+          "deferred_publication_jobs": {
+            "items": {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^\\S(?:.*\\S)?$",
+              "type": "string"
+            },
+            "title": "Deferred Publication Jobs",
+            "type": "array"
+          },
+          "diagnostic_jobs": {
+            "items": {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^\\S(?:.*\\S)?$",
+              "type": "string"
+            },
+            "title": "Diagnostic Jobs",
+            "type": "array"
+          },
+          "pipeline_id": {
+            "exclusiveMinimum": 0.0,
+            "title": "Pipeline Id",
+            "type": "integer"
+          },
+          "submission_id": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Submission Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "submission_id",
+          "pipeline_id",
+          "diagnostic_jobs",
+          "deferred_publication_jobs",
+          "consent"
+        ],
+        "title": "PushReobservationRequest",
+        "type": "object"
+      },
+      "Query": {
+        "additionalProperties": false,
+        "properties": {
+          "columns": {
+            "items": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,62}$",
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "title": "Columns",
+            "type": "array"
+          },
+          "description": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "name": {
+            "pattern": "^[a-z][a-z0-9_]{0,62}$",
+            "title": "Name",
+            "type": "string"
+          },
+          "parameters": {
+            "items": {
+              "$ref": "#/components/schemas/QueryParameter"
+            },
+            "maxItems": 12,
+            "title": "Parameters",
+            "type": "array"
+          },
+          "schema_name": {
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,62}$",
+            "title": "Schema Name",
+            "type": "string"
+          },
+          "table": {
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,62}$",
+            "title": "Table",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table",
+          "columns",
+          "name",
+          "description"
+        ],
+        "title": "Query",
+        "type": "object"
+      },
+      "QueryParameter": {
+        "additionalProperties": false,
+        "properties": {
+          "column": {
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,62}$",
+            "title": "Column",
+            "type": "string"
+          },
+          "name": {
+            "pattern": "^[a-z][a-z0-9_]{0,62}$",
+            "title": "Name",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "string",
+              "integer",
+              "boolean",
+              "float"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "column",
+          "type"
+        ],
+        "title": "QueryParameter",
+        "type": "object"
+      },
       "Question": {
         "additionalProperties": false,
         "description": "One multiple-choice question.",
@@ -28905,6 +29802,38 @@
         "title": "ReferenceBinding",
         "type": "object"
       },
+      "Relation": {
+        "additionalProperties": false,
+        "properties": {
+          "columns": {
+            "items": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,62}$",
+              "type": "string"
+            },
+            "maxItems": 1600,
+            "minItems": 1,
+            "title": "Columns",
+            "type": "array"
+          },
+          "schema_name": {
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,62}$",
+            "title": "Schema Name",
+            "type": "string"
+          },
+          "table": {
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,62}$",
+            "title": "Table",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table",
+          "columns"
+        ],
+        "title": "Relation",
+        "type": "object"
+      },
       "ReleaseUpdate": {
         "properties": {
           "current_version": {
@@ -28950,6 +29879,140 @@
           "release_url"
         ],
         "title": "ReleaseUpdate",
+        "type": "object"
+      },
+      "RemoteInput": {
+        "additionalProperties": false,
+        "properties": {
+          "base_url": {
+            "maxLength": 2048,
+            "title": "Base Url",
+            "type": "string"
+          },
+          "kind": {
+            "const": "remote",
+            "default": "remote",
+            "title": "Kind",
+            "type": "string"
+          },
+          "token": {
+            "anyOf": [
+              {
+                "format": "password",
+                "maxLength": 8192,
+                "minLength": 1,
+                "type": "string",
+                "writeOnly": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Token"
+          },
+          "toolset": {
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$",
+            "title": "Toolset",
+            "type": "string"
+          }
+        },
+        "required": [
+          "base_url",
+          "toolset"
+        ],
+        "title": "RemoteInput",
+        "type": "object"
+      },
+      "RemoteSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "base_url": {
+            "maxLength": 2048,
+            "title": "Base Url",
+            "type": "string"
+          },
+          "kind": {
+            "const": "remote",
+            "default": "remote",
+            "title": "Kind",
+            "type": "string"
+          },
+          "toolset": {
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$",
+            "title": "Toolset",
+            "type": "string"
+          }
+        },
+        "required": [
+          "base_url",
+          "toolset"
+        ],
+        "title": "RemoteSettings",
+        "type": "object"
+      },
+      "RemoteTool-Input": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "maxLength": 4096,
+            "title": "Description",
+            "type": "string"
+          },
+          "input_schema": {
+            "additionalProperties": true,
+            "title": "Input Schema",
+            "type": "object"
+          },
+          "name": {
+            "pattern": "^[a-zA-Z0-9_.-]{1,128}$",
+            "title": "Name",
+            "type": "string"
+          },
+          "read_only": {
+            "default": true,
+            "title": "Read Only",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "input_schema"
+        ],
+        "title": "RemoteTool",
+        "type": "object"
+      },
+      "RemoteTool-Output": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "maxLength": 4096,
+            "title": "Description",
+            "type": "string"
+          },
+          "input_schema": {
+            "additionalProperties": true,
+            "title": "Input Schema",
+            "type": "object"
+          },
+          "name": {
+            "pattern": "^[a-zA-Z0-9_.-]{1,128}$",
+            "title": "Name",
+            "type": "string"
+          },
+          "read_only": {
+            "default": true,
+            "title": "Read Only",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "input_schema",
+          "read_only"
+        ],
+        "title": "RemoteTool",
         "type": "object"
       },
       "RenameConnectionInstance": {
@@ -30319,6 +31382,18 @@
             "title": "Page Size",
             "type": "integer"
           },
+          "project": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9]+-[0-9]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
           "project_index": {
             "default": 0,
             "minimum": 0.0,
@@ -30817,6 +31892,10 @@
             "title": "Archived",
             "type": "boolean"
           },
+          "can_change_visibility": {
+            "title": "Can Change Visibility",
+            "type": "boolean"
+          },
           "can_manage": {
             "title": "Can Manage",
             "type": "boolean"
@@ -30895,6 +31974,21 @@
               }
             ],
             "title": "Parent Turn Id"
+          },
+          "pending_visibility": {
+            "anyOf": [
+              {
+                "enum": [
+                  "private",
+                  "shared"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Visibility"
           },
           "pinned": {
             "title": "Pinned",
@@ -30975,9 +32069,11 @@
           "workspace",
           "save_warning",
           "updated_at",
+          "folder",
+          "can_change_visibility",
+          "pending_visibility",
           "can_manage",
           "pinned",
-          "folder",
           "unread",
           "swarm_id",
           "parent_session_id",
@@ -31379,9 +32475,9 @@
           "workspace",
           "save_warning",
           "updated_at",
+          "folder",
           "can_manage",
           "pinned",
-          "folder",
           "participated",
           "unread"
         ],
@@ -31910,6 +33006,10 @@
             "title": "Deleted",
             "type": "boolean"
           },
+          "folder": {
+            "title": "Folder",
+            "type": "string"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -31981,7 +33081,8 @@
           "deleted",
           "workspace",
           "save_warning",
-          "updated_at"
+          "updated_at",
+          "folder"
         ],
         "title": "SessionSummary",
         "type": "object"
@@ -32135,6 +33236,49 @@
         "title": "SessionUpdateResult",
         "type": "object"
       },
+      "SessionVisibilityChange": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_pending_visibility": {
+            "anyOf": [
+              {
+                "enum": [
+                  "private",
+                  "shared"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Pending Visibility"
+          },
+          "expected_visibility": {
+            "enum": [
+              "private",
+              "shared"
+            ],
+            "title": "Expected Visibility",
+            "type": "string"
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "shared"
+            ],
+            "title": "Visibility",
+            "type": "string"
+          }
+        },
+        "required": [
+          "visibility",
+          "expected_visibility",
+          "expected_pending_visibility"
+        ],
+        "title": "SessionVisibilityChange",
+        "type": "object"
+      },
       "SessionWorkspace": {
         "properties": {
           "can_upload": {
@@ -32253,14 +33397,6 @@
             "title": "Local Admin Ready",
             "type": "boolean"
           },
-          "local_credential_kind": {
-            "enum": [
-              "accounts",
-              "workspace"
-            ],
-            "title": "Local Credential Kind",
-            "type": "string"
-          },
           "login_policy": {
             "enum": [
               "local",
@@ -32320,7 +33456,6 @@
           "revision",
           "mutable",
           "supported_modes",
-          "local_credential_kind",
           "local_admin_ready",
           "sso_ready",
           "sso_display_name",
@@ -33835,6 +34970,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Input",
                   "input": "#/components/schemas/InputBinding-Input",
                   "literal": "#/components/schemas/LiteralBinding-Input",
                   "reference": "#/components/schemas/ReferenceBinding-Input"
@@ -33850,6 +34986,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Input"
                 }
               ]
             },
@@ -33990,6 +35129,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Output",
                   "input": "#/components/schemas/InputBinding-Output",
                   "literal": "#/components/schemas/LiteralBinding-Output",
                   "reference": "#/components/schemas/ReferenceBinding-Output"
@@ -34005,6 +35145,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Output"
                 }
               ]
             },
@@ -34463,6 +35606,10 @@
             "title": "Deleted",
             "type": "boolean"
           },
+          "folder": {
+            "title": "Folder",
+            "type": "string"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -34539,6 +35686,7 @@
           "workspace",
           "save_warning",
           "updated_at",
+          "folder",
           "swarm_id"
         ],
         "title": "SwarmSession",
@@ -35125,6 +36273,290 @@
         "title": "ToolResultActivity",
         "type": "object"
       },
+      "ToolboxCatalog": {
+        "additionalProperties": false,
+        "properties": {
+          "relations": {
+            "items": {
+              "$ref": "#/components/schemas/Relation"
+            },
+            "title": "Relations",
+            "type": "array"
+          },
+          "tools": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteTool-Output"
+            },
+            "title": "Tools",
+            "type": "array"
+          }
+        },
+        "required": [
+          "tools",
+          "relations"
+        ],
+        "title": "ToolboxCatalog",
+        "type": "object"
+      },
+      "ToolboxDiscover": {
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "discriminator": {
+              "mapping": {
+                "managed": "#/components/schemas/ManagedInput",
+                "postgres": "#/components/schemas/PostgresInput",
+                "remote": "#/components/schemas/RemoteInput"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RemoteInput"
+              },
+              {
+                "$ref": "#/components/schemas/PostgresInput"
+              },
+              {
+                "$ref": "#/components/schemas/ManagedInput"
+              }
+            ],
+            "title": "Source"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "title": "ToolboxDiscover",
+        "type": "object"
+      },
+      "ToolboxPreview": {
+        "additionalProperties": false,
+        "properties": {
+          "rows": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "maxItems": 100,
+            "title": "Rows",
+            "type": "array"
+          }
+        },
+        "required": [
+          "rows"
+        ],
+        "title": "ToolboxPreview",
+        "type": "object"
+      },
+      "ToolboxProfile": {
+        "additionalProperties": false,
+        "properties": {
+          "engine": {
+            "title": "Engine",
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/Field"
+            },
+            "title": "Fields",
+            "type": "array"
+          },
+          "google": {
+            "title": "Google",
+            "type": "boolean"
+          },
+          "group": {
+            "enum": [
+              "sql",
+              "analytics",
+              "distributed",
+              "documents",
+              "graph",
+              "cache",
+              "search",
+              "cloud"
+            ],
+            "title": "Group",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "sql": {
+            "title": "Sql",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "engine",
+          "label",
+          "group",
+          "fields",
+          "google",
+          "sql"
+        ],
+        "title": "ToolboxProfile",
+        "type": "object"
+      },
+      "ToolboxPublish": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "minimum": 0.0,
+            "title": "Generation",
+            "type": "integer"
+          },
+          "queries": {
+            "items": {
+              "$ref": "#/components/schemas/Query"
+            },
+            "maxItems": 32,
+            "title": "Queries",
+            "type": "array"
+          },
+          "source": {
+            "discriminator": {
+              "mapping": {
+                "managed": "#/components/schemas/ManagedInput",
+                "postgres": "#/components/schemas/PostgresInput",
+                "remote": "#/components/schemas/RemoteInput"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RemoteInput"
+              },
+              {
+                "$ref": "#/components/schemas/PostgresInput"
+              },
+              {
+                "$ref": "#/components/schemas/ManagedInput"
+              }
+            ],
+            "title": "Source"
+          },
+          "tools": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteTool-Input"
+            },
+            "maxItems": 100,
+            "title": "Tools",
+            "type": "array"
+          }
+        },
+        "required": [
+          "source",
+          "generation"
+        ],
+        "title": "ToolboxPublish",
+        "type": "object"
+      },
+      "ToolboxSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "queries": {
+            "items": {
+              "$ref": "#/components/schemas/Query"
+            },
+            "title": "Queries",
+            "type": "array"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "discriminator": {
+                  "mapping": {
+                    "managed": "#/components/schemas/ManagedSettings",
+                    "postgres": "#/components/schemas/PostgresSettings",
+                    "remote": "#/components/schemas/RemoteSettings"
+                  },
+                  "propertyName": "kind"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RemoteSettings"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PostgresSettings"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ManagedSettings"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "tools": {
+            "items": {
+              "$ref": "#/components/schemas/RemoteTool-Output"
+            },
+            "title": "Tools",
+            "type": "array"
+          }
+        },
+        "required": [
+          "source",
+          "tools",
+          "queries"
+        ],
+        "title": "ToolboxSettings",
+        "type": "object"
+      },
+      "ToolboxTest": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": true,
+            "title": "Arguments",
+            "type": "object"
+          },
+          "query": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Query"
+              },
+              {
+                "pattern": "^[a-z][a-z0-9_]{0,62}$",
+                "type": "string"
+              }
+            ],
+            "title": "Query"
+          },
+          "source": {
+            "discriminator": {
+              "mapping": {
+                "managed": "#/components/schemas/ManagedInput",
+                "postgres": "#/components/schemas/PostgresInput"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PostgresInput"
+              },
+              {
+                "$ref": "#/components/schemas/ManagedInput"
+              }
+            ],
+            "title": "Source"
+          }
+        },
+        "required": [
+          "source",
+          "query",
+          "arguments"
+        ],
+        "title": "ToolboxTest",
+        "type": "object"
+      },
       "Tree": {
         "additionalProperties": false,
         "properties": {
@@ -35327,6 +36759,10 @@
       },
       "TurnFailureDetails": {
         "properties": {
+          "confirmed_actions": {
+            "title": "Confirmed Actions",
+            "type": "integer"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -35356,9 +36792,12 @@
               }
             ]
           },
-          "model": {
-            "title": "Model",
-            "type": "string"
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Models",
+            "type": "array"
           },
           "notes": {
             "items": {
@@ -35366,6 +36805,10 @@
             },
             "title": "Notes",
             "type": "array"
+          },
+          "reasoning_only": {
+            "title": "Reasoning Only",
+            "type": "boolean"
           },
           "recent_failures": {
             "items": {
@@ -35400,6 +36843,10 @@
             "title": "Turn Id",
             "type": "string"
           },
+          "unverified_actions": {
+            "title": "Unverified Actions",
+            "type": "integer"
+          },
           "usage": {
             "$ref": "#/components/schemas/FailureUsageView"
           },
@@ -35413,7 +36860,10 @@
           "turn_id",
           "workflow_id",
           "status",
-          "model",
+          "models",
+          "confirmed_actions",
+          "unverified_actions",
+          "reasoning_only",
           "summary",
           "created_at",
           "finished_at",
@@ -35803,6 +37253,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Input",
                   "input": "#/components/schemas/InputBinding-Input",
                   "literal": "#/components/schemas/LiteralBinding-Input",
                   "reference": "#/components/schemas/ReferenceBinding-Input"
@@ -35818,6 +37269,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Input"
                 }
               ]
             },
@@ -35942,6 +37396,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Output",
                   "input": "#/components/schemas/InputBinding-Output",
                   "literal": "#/components/schemas/LiteralBinding-Output",
                   "reference": "#/components/schemas/ReferenceBinding-Output"
@@ -35957,6 +37412,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Output"
                 }
               ]
             },
@@ -37467,6 +38925,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Input",
                   "input": "#/components/schemas/InputBinding-Input",
                   "literal": "#/components/schemas/LiteralBinding-Input",
                   "reference": "#/components/schemas/ReferenceBinding-Input"
@@ -37482,6 +38941,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Input"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Input"
                 }
               ]
             },
@@ -37587,6 +39049,7 @@
             "additionalProperties": {
               "discriminator": {
                 "mapping": {
+                  "exclusive_reference": "#/components/schemas/ExclusiveReferenceBinding-Output",
                   "input": "#/components/schemas/InputBinding-Output",
                   "literal": "#/components/schemas/LiteralBinding-Output",
                   "reference": "#/components/schemas/ReferenceBinding-Output"
@@ -37602,6 +39065,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/InputBinding-Output"
+                },
+                {
+                  "$ref": "#/components/schemas/ExclusiveReferenceBinding-Output"
                 }
               ]
             },
@@ -41488,6 +42954,192 @@
         "summary": "Update Settings"
       }
     },
+    "/api/product/connections/{instance_id}/toolbox": {
+      "get": {
+        "operationId": "getToolboxSettings",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instance_id",
+            "required": true,
+            "schema": {
+              "title": "Instance Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolboxSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Editor"
+      }
+    },
+    "/api/product/connections/{instance_id}/toolbox/discover": {
+      "post": {
+        "operationId": "discoverToolbox",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instance_id",
+            "required": true,
+            "schema": {
+              "title": "Instance Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolboxDiscover"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolboxCatalog"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Inspect Source"
+      }
+    },
+    "/api/product/connections/{instance_id}/toolbox/preview": {
+      "post": {
+        "operationId": "previewToolbox",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instance_id",
+            "required": true,
+            "schema": {
+              "title": "Instance Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolboxTest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolboxPreview"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview"
+      }
+    },
+    "/api/product/connections/{instance_id}/toolbox/publish": {
+      "post": {
+        "operationId": "publishToolbox",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instance_id",
+            "required": true,
+            "schema": {
+              "title": "Instance Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolboxPublish"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationConnectionConnected"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Publish"
+      }
+    },
     "/api/product/environments": {
       "get": {
         "operationId": "listProductEnvironments",
@@ -43144,6 +44796,28 @@
         "summary": "File"
       }
     },
+    "/api/product/toolbox/profiles": {
+      "get": {
+        "operationId": "listToolboxProfiles",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ToolboxProfile"
+                  },
+                  "title": "Response Listtoolboxprofiles",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Profiles"
+      }
+    },
     "/api/pull-requests/statuses": {
       "post": {
         "operationId": "listPullRequestStatuses",
@@ -44787,6 +46461,55 @@
         "summary": "Return Delivery"
       }
     },
+    "/api/sessions/{session_id}/goal/push-reobservation": {
+      "post": {
+        "operationId": "reobserveGoalPushPipeline",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PushReobservationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushReobservationReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reobserve Push"
+      }
+    },
     "/api/sessions/{session_id}/links": {
       "post": {
         "operationId": "attachSessionLink",
@@ -45809,6 +47532,55 @@
           }
         },
         "summary": "Upload Session File"
+      }
+    },
+    "/api/sessions/{session_id}/visibility": {
+      "put": {
+        "operationId": "changeSessionVisibility",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionVisibilityChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionUpdateResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Change Visibility"
       }
     },
     "/api/sessions/{session_id}/workspace": {
@@ -47269,6 +49041,47 @@
           }
         },
         "summary": "Overview",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/settings/password": {
+      "post": {
+        "operationId": "changeMyPassword",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasswordChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogoutResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Change Password",
         "tags": [
           "settings"
         ]
@@ -49520,6 +51333,7 @@
                 "kubernetes",
                 "api",
                 "piping",
+                "toolbox",
                 "sonarqube",
                 "planfix",
                 "sentry",

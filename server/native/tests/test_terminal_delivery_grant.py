@@ -7,7 +7,7 @@ import unittest
 from app.connection_authority import set_policy
 from fastapi import HTTPException
 from native.tests.connection_instances import catalog_grants
-from native.tests.test_gitlab_account_authority import AccountAuthorityTests
+from native.tests.test_gitlab_account_authority import AccountAuthorityFixture
 from native.tests.test_graph_evidence_gate import terminal_delivery_graph
 from sqlalchemy import select
 
@@ -19,7 +19,7 @@ from taskonaut.models import Event, Turn, User
 
 class TerminalDeliveryGrantTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        await AccountAuthorityTests.asyncSetUp(self)
+        await AccountAuthorityFixture.asyncSetUp(self)
 
     async def test_host_pin_keeps_grant_out_of_preparation_and_rechecks_catalog(self):
         source_data = terminal_delivery_graph()

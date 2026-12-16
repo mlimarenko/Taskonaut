@@ -1,12 +1,14 @@
 """One sign-in-policy mutation owner and its operator transport gates."""
 
-import sqlite3
 import unittest
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 from app.authentication import (
-    PolicyConflict, PolicyError, PolicyNoAdministrator, PolicyNotConfigured, apply_policy_in,
+    PolicyConflict,
+    PolicyError,
+    PolicyNoAdministrator,
+    PolicyNotConfigured,
+    apply_policy_in,
 )
 from app.database import sqlite_connection
 from app.user_roles import UserRoles
@@ -20,7 +22,8 @@ SCHEMA = '''
     CREATE TABLE user_roles(email TEXT, role TEXT, revision INTEGER, updated_by TEXT, updated_at TEXT);
     CREATE TABLE external_identities(issuer TEXT, subject TEXT, email TEXT, user_id TEXT);
     CREATE TABLE login_states(state_hash TEXT);
-    CREATE TABLE native.taskonaut_users(id TEXT PRIMARY KEY, enabled INTEGER, auth_version INTEGER);
+    CREATE TABLE native.taskonaut_users(id TEXT PRIMARY KEY, enabled INTEGER, auth_version INTEGER,
+        role TEXT, password TEXT);
 '''
 
 
@@ -31,9 +34,11 @@ class PolicyOwnerTests(unittest.TestCase):
         self.conn.executescript(SCHEMA)
         self.conn.execute("INSERT INTO authentication_policy VALUES(1,'sso',1,'bootstrap','then')")
         self.conn.execute("INSERT INTO login_states VALUES('pending')")
+        self.conn.execute("INSERT INTO users VALUES('local:aaa','local','','Admin','now',1)")
+        self.conn.execute("INSERT INTO native.taskonaut_users VALUES('local:aaa',1,1,'admin','scrypt:hash')")
+        self.conn.commit()
         self.settings = SimpleNamespace(
-            taskonaut_native_schema='native', workspace_password='a-long-workspace-password',
-            cloudflare_access_login=False, oidc_issuer='https://issuer.example',
+            taskonaut_native_schema='native', cloudflare_access_login=False, oidc_issuer='https://issuer.example',
             oidc_enabled=lambda: True,
             organization_admins=lambda: {'admin@example.test'},
             organization_identity_allowed=lambda email: True,
@@ -68,12 +73,15 @@ class PolicyOwnerTests(unittest.TestCase):
         self.assertEqual((row['login_policy'], row['revision'], row['updated_by']), ('sso', 1, 'bootstrap'))
         self.assertEqual(self.conn.execute('SELECT count(*) FROM login_states').fetchone()[0], 1)
 
-    def test_missing_workspace_password_refuses_local_modes(self):
-        self.settings.workspace_password = ''
-        for mode in ('local', 'both'):
-            with self.subTest(mode=mode), self.assertRaises(PolicyNotConfigured):
-                self.apply(mode=mode)
-        self.assertEqual(self.policy()['revision'], 1)
+    def test_local_mode_does_not_require_workspace_password(self):
+        policy, local, sso, changed = self.apply(mode='local')
+        self.assertTrue(changed)
+        self.assertTrue(local)
+        self.assertTrue(sso)
+        self.assertEqual((policy.login_policy, policy.revision), ('local', 2))
+        row = self.policy()
+        self.assertEqual((row['login_policy'], row['revision']), ('local', 2))
+        self.assertEqual(self.conn.execute('SELECT count(*) FROM login_states').fetchone()[0], 0)
 
     def test_missing_oidc_refuses_sso_modes(self):
         self.settings.oidc_enabled = lambda: False
@@ -84,7 +92,8 @@ class PolicyOwnerTests(unittest.TestCase):
         self.assertEqual(self.policy()['revision'], 1)
 
     def test_policy_without_usable_administrator_is_refused(self):
-        self.conn.execute("INSERT INTO native.taskonaut_users VALUES('shared:password:admin',0,3)")
+        self.conn.execute("INSERT INTO users VALUES('local:bbb','local','','Admin','now',0)")
+        self.conn.execute("INSERT INTO native.taskonaut_users VALUES('local:bbb',0,1,'admin','scrypt:hash')")
         self.conn.execute(
             "INSERT INTO users VALUES('oidc:admin','oidc','admin@example.test','Admin','now',0)",
         )

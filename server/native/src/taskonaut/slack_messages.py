@@ -12,6 +12,7 @@ from .links import PR_MENTION
 from .pull_requests import parse_pr_url
 
 VIOLET = "#5B3FD1"
+FAILURE_NOTICE = "This task stopped before it completed. Open the Taskonaut session for details."
 NAVIGATION_ACTIONS = {"taskonaut_open_session", "taskonaut_view_pr", "taskonaut_review_pr"}
 PR_REFERENCE_LABEL = re.compile(
     r"(?:reference(?:\s+(?:PR|pull request))?|PR|pull request)"

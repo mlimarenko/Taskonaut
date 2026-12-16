@@ -177,6 +177,24 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
         digest_hex = hashlib.sha256(json.dumps(reference, sort_keys=True).encode()).hexdigest()
         return str(uuid5(NAMESPACE_URL, "taskonaut/canonical-connection/" + digest_hex)), digest_hex
 
+    def kubernetes_grants(self, instance_id):
+        grants = [grant for pair_instance, grant in self.pairs() if pair_instance == instance_id]
+        indexed = {grant.policy["product"]["kubernetes_namespace"]: grant for grant in grants}
+        self.assertEqual(len(indexed), len(grants))
+        return indexed
+
+    def stored_connection(self, instance_id):
+        return self.store.rows(
+            "SELECT encrypted,generation FROM connections WHERE instance_id=?", (instance_id,),
+        )[0]
+
+    def audit_actions(self, instance_id):
+        return [
+            row["action"] for row in self.store.rows(
+                "SELECT action FROM connection_audit WHERE instance_id=? ORDER BY id", (instance_id,),
+            )
+        ]
+
     async def test_disconnect_only_revokes_the_confirmed_generation(self):
         from connection_instances import connect
 
@@ -806,6 +824,174 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
             captured + 1,
         )
 
+    async def test_toolbox_publication_binds_queries_and_revokes_previous_grant(self):
+        from app.toolbox_models import Relation
+        from connection_instances import create_instance
+
+        from taskonaut.agent_graph_contracts import AgentNode
+        from taskonaut.connections import explicit_connector_selection
+
+        source = {"kind": "postgres", "host": "db.example.com", "database": "reporting",
+                  "username": "reports", "password": "synthetic-password"}
+        query = {"schema_name": "public", "table": "orders", "name": "order_status",
+                 "description": "Order status", "columns": ["status"],
+                 "parameters": [{"name": "order_id", "column": "id", "type": "integer"}]}
+        relation = Relation(schema_name="public", table="orders", columns=["id", "status"])
+        body = {"source": source, "queries": [query], "generation": 1}
+        with (patch("app.toolbox.relations", AsyncMock(return_value=[relation])),
+              patch("app.toolbox_managed.relations", AsyncMock(return_value=[relation])),
+              patch("app.toolbox_managed._run", AsyncMock(return_value=[{"status": "sent"}])) as execute):
+            async with self.client() as client:
+                instance = await create_instance(client, "toolbox", "Warehouse")
+                key = instance["id"]
+                path = f"/api/product/connections/{key}/toolbox"
+                response = await client.post(path + "/discover", json={"source": source})
+                self.assertEqual(response.json()["relations"], [relation.model_dump()])
+                [sql] = response.json()["tools"]
+                self.assertEqual((sql["name"], sql["read_only"]), ("execute_sql", False))
+                command = {"source": source, "query": "execute_sql", "arguments": {"sql": "SELECT 1"}}
+                self.assertEqual((await client.post(path + "/preview", json=command)).status_code, 422)
+                forged = {**body, "tools": [{**sql, "read_only": True}]}
+                self.assertEqual((await client.post(path + "/publish", json=forged)).status_code, 422)
+                preview = {"source": source, "query": query, "arguments": {"order_id": 7}}
+                response = await client.post(path + "/preview", json=preview)
+                self.assertEqual(response.json(), {"rows": [{"status": "sent"}]})
+                response = await client.post(path + "/publish", json=body)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual((await client.post(path + "/publish", json=body)).status_code, 409)
+                editor = await client.get(path)
+                self.assertNotIn("password", editor.text)
+                self.assertNotIn(source["password"], (await client.get("/api/product/connections")).text)
+                [(_, grant)] = self.pairs()
+                self.assertTrue(grant.read_only)
+                self.assertNotIn(source["password"], repr(grant))
+                node = AgentNode.model_validate({
+                    "id": "reader", "label": "Read", "selection": {"model": "test"}, "outcomes": ["done"],
+                    "tools": [{"kind": "connector", "operation": "toolbox_mcp",
+                               "grant_id": grant.id, "mcp_tools": ["order_status"]}],
+                })
+                call = {"method": "tools/call", "name": "order_status", "arguments": {"order_id": 7}}
+                self.assertEqual(explicit_connector_selection(node, grant.id, "toolbox_mcp", call), {"order_status"})
+                with self.assertRaises(PermissionError):
+                    explicit_connector_selection(node, grant.id, "toolbox_mcp", {**call, "name": "unselected"})
+                result = await self.service.execution.call(
+                    lambda c: c.call("toolbox_mcp", call, instance_id=key),
+                )
+                self.assertEqual(result["structuredContent"]["rows"], [{"status": "sent"}])
+                for invalid in ({"name": "unpublished"}, {"arguments": {"order_id": True}}):
+                    with self.assertRaises(ConnectorError):
+                        await self.service.execution.call(
+                            lambda c, invalid=invalid: c.call("toolbox_mcp", {**call, **invalid}, instance_id=key),
+                        )
+                self.assertEqual(execute.await_count, 2)
+                saved = editor.json()["source"]
+                moved = {"source": {**saved, "host": "other.example.com"}}
+                self.assertEqual((await client.post(path + "/discover", json=moved)).status_code, 502)
+                body.update(source=saved, generation=2)
+                query["columns"] = ["missing"]
+                self.assertEqual((await client.post(path + "/publish", json=body)).status_code, 502)
+                self.assertEqual(self.pairs()[0][1].id, grant.id)
+                query["columns"] = ["id"]
+                body["tools"] = [sql]
+                self.assertEqual((await client.post(path + "/publish", json=body)).status_code, 200)
+                replacement = self.pairs()[0][1]
+                self.assertNotEqual(replacement.id, grant.id)
+                self.assertFalse(replacement.read_only)
+                self.assertEqual(await self.service.connectors.toolbox.tool_names(
+                    await self.service.connectors.credentials(key)), ["execute_sql", "order_status"])
+                with self.assertRaises(ConnectorError):
+                    await self.service.execution.call(
+                        lambda c: c.call("toolbox_mcp", {**call, "name": "execute_sql"}, instance_id=key),
+                    )
+
+    async def test_toolbox_admin_only_and_no_unverified_remote_tools(self):
+        from app.toolbox_models import RemoteTool
+        from connection_instances import create_instance
+
+        source = {"kind": "remote", "base_url": "https://data.example.com", "toolset": "support",
+                  "token": "synthetic-remote-credential"}
+        tool = RemoteTool(name="orders", description="Orders", input_schema={"type": "object"})
+        async with self.client() as client:
+            instance = await create_instance(client, "toolbox", "Remote")
+            path = f"/api/product/connections/{instance['id']}/toolbox"
+            body = {"source": source, "tools": [tool.model_dump()], "generation": 1}
+
+            def forbid(request, *, mutation=False, admin=False):
+                if admin:
+                    raise HTTPException(403)
+
+            with patch.object(self.source_security, "require", forbid):
+                self.assertEqual((await client.get(path)).status_code, 403)
+                self.assertEqual((await client.get("/api/product/toolbox/profiles")).status_code, 403)
+                self.assertEqual((await client.post(path + "/publish", json=body)).status_code, 403)
+            with patch("app.toolbox_remote.catalog", AsyncMock(return_value=[tool])):
+                forged = {**body, "tools": [{**tool.model_dump(), "input_schema": {"type": "string"}}]}
+                self.assertEqual((await client.post(path + "/publish", json=forged)).status_code, 502)
+                self.assertEqual((await client.post(path + "/publish", json=body)).status_code, 200)
+            self.assertNotIn(source["token"], (await client.get(path)).text)
+            (_, grant), = self.pairs()
+            self.assertTrue(grant.read_only)
+            self.assertEqual(await self.service.connectors.toolbox.tool_names(
+                await self.service.connectors.credentials(instance["id"]),
+            ), ["orders"])
+            changed = tool.model_copy(update={"read_only": False})
+            body["generation"] = 2
+            with patch("app.toolbox_remote.catalog", AsyncMock(return_value=[changed])):
+                self.assertEqual((await client.post(path + "/publish", json=body)).status_code, 502)
+                self.assertEqual(self.pairs()[0][1].id, grant.id)
+                body["tools"] = [changed.model_dump()]
+                self.assertEqual((await client.post(path + "/publish", json=body)).status_code, 200)
+            [row] = (await client.get("/api/product/connections")).json()
+            self.assertFalse(row["read_only_enforced"])
+            self.assertFalse(row["read_only"])
+            self.assertEqual([item["name"] for item in row["tools"]], ["toolbox_execute_mcp"])
+            self.assertNotEqual(self.pairs()[0][1].id, grant.id)
+            policy_path = f"/api/product/connections/{instance['id']}/policy"
+            policy = {"enabled": False, "read_only": True, "excluded_tools": []}
+            self.assertEqual((await client.patch(policy_path, json=policy)).status_code, 422)
+            policy["read_only"] = False
+            self.assertEqual((await client.patch(policy_path, json=policy)).status_code, 200)
+            self.assertFalse(self.pairs())
+
+    async def test_managed_toolbox_binds_the_resource_to_its_saved_credential(self):
+        from connection_instances import create_instance
+
+        profiles = "/api/product/toolbox/profiles"
+        options = {"host": "cache.example.com", "key": "orders:latest"}
+        source = {"kind": "managed", "engine": "redis", "options": options, "credential": "synthetic-cache-key"}
+        async with self.client() as client:
+            with patch("app.toolbox.binary_path", return_value=None):
+                self.assertEqual((await client.get(profiles)).json(), [])
+            with patch("app.toolbox.binary_path", return_value="/usr/bin/toolbox"):
+                catalog = (await client.get(profiles)).json()
+            engines = {p["engine"] for p in catalog}
+            self.assertTrue({"redis", "mysql", "postgres", "cloud_sql_mysql", "bigquery"} <= engines)
+            self.assertEqual(len(engines), len(catalog))
+            instance = await create_instance(client, "toolbox", "Cache")
+            path = f"/api/product/connections/{instance['id']}/toolbox"
+            for change in ({"engine": "unknown"}, {"options": {**options, "commands": "PING"}},
+                           {"options": {**options, "database": "invalid"}}):
+                response = await client.post(path + "/discover", json={"source": {**source, **change}})
+                self.assertEqual(response.status_code, 422)
+                self.assertNotIn(source["credential"], response.text)
+            with patch("app.toolbox_managed._execute", AsyncMock(return_value=[{"value": "ok"}])) as execute:
+                tools = (await client.post(path + "/discover", json={"source": source})).json()["tools"]
+                self.assertEqual([t["name"] for t in tools], ["get_value"])
+                publish = {"source": source, "tools": tools, "generation": 1}
+                forged = {**publish, "tools": [{**tools[0], "name": "ping"}]}
+                self.assertEqual((await client.post(path + "/publish", json=forged)).status_code, 502)
+                self.assertEqual((await client.post(path + "/publish", json=publish)).status_code, 200)
+                saved = await client.get(path)
+                self.assertNotIn(source["credential"], saved.text)
+                preview = {"source": saved.json()["source"], "query": "get_value", "arguments": {}}
+                self.assertEqual((await client.post(path + "/preview", json=preview)).json()["rows"], [{"value": "ok"}])
+                self.assertEqual(execute.await_args.args[1]["commands"], [["GET", options["key"]]])
+                execute.reset_mock()
+                for change in ({"query": "ping"}, {"arguments": {"key": "other"}},
+                               {"source": {**preview["source"], "options": {**options, "key": "other"}}}):
+                    self.assertEqual((await client.post(path + "/preview", json={**preview, **change})).status_code, 502)
+                execute.assert_not_awaited()
+
     async def test_enrollment_health_and_audit_commit_with_the_credential(self):
         self.seed_connection(GITLAB_SOLO, "gitlab", "GitLab Solo")
 
@@ -1011,7 +1197,7 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scoped_settings_preserve_write_fields_and_reject_multiple_targets(self):
         from app.infrastructure_connections import CONNECTIONS
-        from native.tests.test_scoped_connection_enrollment import api_body, kubernetes_body, ssh_body
+        from native.tests.test_scoped_connection_enrollment import api_body, ssh_body
 
         one = CONNECTIONS["ssh"](ssh_body()).as_credentials()
         instance_id = str(uuid5(NAMESPACE_URL, "synthetic-ssh-write"))
@@ -1036,11 +1222,9 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
 
         ssh = ssh_body()
         ssh["hosts"].extend(ssh_body("host-b.example")["hosts"])
-        kubernetes = kubernetes_body()
-        kubernetes["namespaces"].append("team-b")
         api = api_body()
         api["paths"].append("/v1/other")
-        for provider, raw in (("ssh", ssh), ("kubernetes", kubernetes), ("api", api)):
+        for provider, raw in (("ssh", ssh), ("api", api)):
             with self.subTest(provider=provider):
                 instance_id = str(uuid5(NAMESPACE_URL, f"synthetic-multi-{provider}"))
                 original = self.seed_connection(instance_id, provider, f"multi-{provider}", CONNECTIONS[provider](raw).as_credentials())
@@ -1054,6 +1238,277 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
                 row = self.store.rows("SELECT encrypted,generation FROM connections WHERE instance_id=?", (instance_id,))[0]
                 self.assertEqual(row["encrypted"], original)
                 self.assertEqual(row["generation"], 1)
+
+    async def test_kubernetes_additive_namespaces_preserve_exact_prior_scope_and_add_grant(self):
+        from app.connection_authority import ADDITIVE_NAMESPACE_AUDIT_ACTION
+        from app.infrastructure_connections import CONNECTIONS, target_fingerprint
+        from native.tests.test_scoped_connection_enrollment import kubernetes_body
+
+        instance_id = str(uuid5(NAMESPACE_URL, "synthetic-kubernetes-add"))
+        self.seed_connection(instance_id, "kubernetes", "Kubernetes", None)
+        verify = AsyncMock(return_value="Kubernetes")
+        with patch.object(self.service.connectors, "verify", new=verify):
+            async with self.client() as client:
+                enrolled = await client.put(
+                    f"/api/product/connections/{instance_id}/credentials", json=kubernetes_body(),
+                )
+                self.assertEqual(enrolled.status_code, 200, enrolled.text)
+                before_row = self.stored_connection(instance_id)
+                before_grant = self.kubernetes_grants(instance_id)["team-a"]
+
+                added = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"namespaces": ["team-a", "team-b"]},
+                )
+                self.assertEqual(added.status_code, 200, added.text)
+                listed = next(
+                    row for row in (await client.get("/api/product/connections")).json()
+                    if row["id"] == instance_id
+                )
+        row = self.stored_connection(instance_id)
+        self.assertEqual(row["generation"], before_row["generation"] + 1)
+        self.assertNotEqual(row["encrypted"], before_row["encrypted"])
+        before_credentials = json.loads(self.security.unseal(before_row["encrypted"]))
+        saved = json.loads(self.security.unseal(row["encrypted"]))
+        self.assertEqual(saved["namespaces"], ["team-a", "team-b"])
+        self.assertEqual(saved[AUTHORITY], before_credentials[AUTHORITY])
+        self.assertEqual(
+            authority(saved, row["encrypted"]),
+            authority(before_credentials, before_row["encrypted"]),
+        )
+        self.assertEqual(
+            self.audit_actions(instance_id),
+            ["Connected for the organization", ADDITIVE_NAMESPACE_AUDIT_ACTION],
+        )
+        self.assertTrue(self.service.connectors.policy(instance_id)["read_only"])
+        self.assertEqual(listed["settings"]["namespaces"], ["team-a", "team-b"])
+        self.assertNotIn("namespace", listed["settings"])
+        self.assertTrue(listed["read_only"])
+
+        after_grants = self.kubernetes_grants(instance_id)
+        self.assertEqual(set(after_grants), {"team-a", "team-b"})
+        self.assertEqual(after_grants["team-a"], before_grant)
+        self.assertEqual(after_grants["team-a"].id, before_grant.id)
+        self.assertEqual(after_grants["team-a"].revision, before_grant.revision)
+        self.assertEqual(
+            await self.service.resolve_grants(
+                "actor", [before_grant.id], shared_session=True, surface="automation",
+            ),
+            [before_grant],
+        )
+        connection = CONNECTIONS["kubernetes"](saved)
+        reference = {
+            "provider": "kubernetes", "personal_owner": None, "repository_id": None,
+            "access": "organization", "policy_audit": 1,
+            "epoch": authority(saved, row["encrypted"]), "read_only": True,
+            "excluded_tools": [], "kubernetes_namespace": "team-a",
+            "target_sha256": target_fingerprint(connection, "team-a"),
+        }
+        expected_id, _ = self.canonical_identity(reference)
+        self.assertEqual(after_grants["team-a"].id, expected_id)
+        expected_new_id, _ = self.canonical_identity({
+            **reference, "kubernetes_namespace": "team-b",
+            "target_sha256": target_fingerprint(connection, "team-b"),
+        })
+        self.assertEqual(after_grants["team-b"].id, expected_new_id)
+        self.assertNotEqual(after_grants["team-b"].id, before_grant.id)
+        self.assertEqual(after_grants["team-a"].policy["product"]["kubernetes_namespace"], "team-a")
+        self.assertEqual(after_grants["team-b"].policy["product"]["kubernetes_namespace"], "team-b")
+
+        async def allow():
+            return None
+        old_scope = await self.service.credentials_for_grant(after_grants["team-a"], authorize=allow)
+        new_scope = await self.service.credentials_for_grant(after_grants["team-b"], authorize=allow)
+        self.assertEqual(old_scope["namespaces"], ["team-a"])
+        self.assertEqual(new_scope["namespaces"], ["team-b"])
+
+    async def test_kubernetes_namespace_removal_and_readd_do_not_restore_old_grants(self):
+        from app.connection_authority import ADDITIVE_NAMESPACE_AUDIT_ACTION
+        from native.tests.test_scoped_connection_enrollment import kubernetes_body
+
+        instance_id = str(uuid5(NAMESPACE_URL, "synthetic-kubernetes-remove"))
+        self.seed_connection(instance_id, "kubernetes", "Kubernetes", None)
+        verify = AsyncMock(return_value="Kubernetes")
+        with patch.object(self.service.connectors, "verify", new=verify):
+            async with self.client() as client:
+                enrolled = await client.put(
+                    f"/api/product/connections/{instance_id}/credentials", json=kubernetes_body(),
+                )
+                self.assertEqual(enrolled.status_code, 200, enrolled.text)
+                initial = self.kubernetes_grants(instance_id)["team-a"]
+
+                added = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"namespaces": ["team-a", "team-b"]},
+                )
+                self.assertEqual(added.status_code, 200, added.text)
+                added_grants = self.kubernetes_grants(instance_id)
+                self.assertEqual(added_grants["team-a"], initial)
+                removed_target = added_grants["team-b"]
+
+                removed = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"namespaces": ["team-a"]},
+                )
+                self.assertEqual(removed.status_code, 200, removed.text)
+                after_removal = self.kubernetes_grants(instance_id)
+                self.assertEqual(set(after_removal), {"team-a"})
+                self.assertNotEqual(after_removal["team-a"].id, initial.id)
+                for stale in (initial.id, removed_target.id):
+                    with self.assertRaises(HTTPException) as refused:
+                        await self.service.resolve_grants(
+                            "actor", [stale], shared_session=True, surface="automation",
+                        )
+                    self.assertEqual(refused.exception.status_code, 403)
+
+                readded = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"namespaces": ["team-a", "team-b"]},
+                )
+                self.assertEqual(readded.status_code, 200, readded.text)
+                after_readd = self.kubernetes_grants(instance_id)
+                self.assertEqual(set(after_readd), {"team-a", "team-b"})
+                self.assertEqual(after_readd["team-a"], after_removal["team-a"])
+                self.assertNotEqual(after_readd["team-b"].id, removed_target.id)
+                for stale in (initial.id, removed_target.id):
+                    with self.assertRaises(HTTPException) as refused:
+                        await self.service.resolve_grants(
+                            "actor", [stale], shared_session=True, surface="automation",
+                        )
+                    self.assertEqual(refused.exception.status_code, 403)
+        self.assertEqual(
+            self.audit_actions(instance_id),
+            [
+                "Connected for the organization",
+                ADDITIVE_NAMESPACE_AUDIT_ACTION,
+                "Updated organization connection settings",
+                ADDITIVE_NAMESPACE_AUDIT_ACTION,
+            ],
+        )
+        self.assertEqual(self.stored_connection(instance_id)["generation"], 5)
+
+    async def test_kubernetes_namespace_settings_refuse_nonadmin_without_rotation(self):
+        from native.tests.test_scoped_connection_enrollment import kubernetes_body
+
+        instance_id = str(uuid5(NAMESPACE_URL, "synthetic-kubernetes-nonadmin"))
+        self.seed_connection(instance_id, "kubernetes", "Kubernetes", None)
+        with patch.object(self.service.connectors, "verify", new=AsyncMock(return_value="Kubernetes")):
+            async with self.client() as client:
+                enrolled = await client.put(
+                    f"/api/product/connections/{instance_id}/credentials", json=kubernetes_body(),
+                )
+                self.assertEqual(enrolled.status_code, 200, enrolled.text)
+
+        before_row = self.stored_connection(instance_id)
+        before_grant = self.kubernetes_grants(instance_id)["team-a"]
+        original_require = self.source_security.require
+
+        def deny(_request, *, mutation=False, admin=False):
+            raise HTTPException(403, "An organization administrator must perform this action.")
+
+        self.source_security.require = deny
+        verify = AsyncMock(return_value="Kubernetes")
+        try:
+            with patch.object(self.service.connectors, "verify", new=verify):
+                async with self.client() as client:
+                    response = await client.put(
+                        f"/api/product/connections/{instance_id}/settings",
+                        json={"namespaces": ["team-a", "team-b"]},
+                    )
+        finally:
+            self.source_security.require = original_require
+        self.assertEqual(response.status_code, 403, response.text)
+        self.assertEqual(self.stored_connection(instance_id), before_row)
+        self.assertEqual(self.audit_actions(instance_id), ["Connected for the organization"])
+        self.assertEqual(self.kubernetes_grants(instance_id)["team-a"], before_grant)
+        verify.assert_not_awaited()
+
+    async def test_kubernetes_kind_and_supplied_token_changes_rotate_grants(self):
+        from native.tests.test_scoped_connection_enrollment import kubernetes_body
+
+        instance_id = str(uuid5(NAMESPACE_URL, "synthetic-kubernetes-rotate"))
+        self.seed_connection(instance_id, "kubernetes", "Kubernetes", None)
+        body = kubernetes_body()
+        verify = AsyncMock(return_value="Kubernetes")
+        with patch.object(self.service.connectors, "verify", new=verify):
+            async with self.client() as client:
+                enrolled = await client.put(
+                    f"/api/product/connections/{instance_id}/credentials", json=body,
+                )
+                self.assertEqual(enrolled.status_code, 200, enrolled.text)
+                initial = self.kubernetes_grants(instance_id)["team-a"]
+
+                changed_kinds = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"kinds": ["deployment", "pod"]},
+                )
+                self.assertEqual(changed_kinds.status_code, 200, changed_kinds.text)
+                after_kinds = self.kubernetes_grants(instance_id)["team-a"]
+                self.assertNotEqual(after_kinds.id, initial.id)
+                with self.assertRaises(HTTPException) as refused:
+                    await self.service.resolve_grants(
+                        "actor", [initial.id], shared_session=True, surface="automation",
+                    )
+                self.assertEqual(refused.exception.status_code, 403)
+
+                supplied_token = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"namespaces": ["team-a", "team-b"], "token": body["token"]},
+                )
+                self.assertEqual(supplied_token.status_code, 200, supplied_token.text)
+        self.assertEqual(
+            self.audit_actions(instance_id),
+            [
+                "Connected for the organization",
+                "Updated organization connection settings",
+                "Updated organization connection settings",
+            ],
+        )
+        after_token = self.kubernetes_grants(instance_id)
+        self.assertEqual(set(after_token), {"team-a", "team-b"})
+        self.assertNotEqual(after_token["team-a"].id, after_kinds.id)
+        self.assertNotEqual(after_token["team-a"].id, initial.id)
+
+    async def test_kubernetes_namespace_addition_rotates_when_policy_is_not_read_only(self):
+        from native.tests.test_scoped_connection_enrollment import kubernetes_body
+
+        instance_id = str(uuid5(NAMESPACE_URL, "synthetic-kubernetes-policy-write"))
+        self.seed_connection(instance_id, "kubernetes", "Kubernetes", None)
+        verify = AsyncMock(return_value="Kubernetes")
+        with patch.object(self.service.connectors, "verify", new=verify):
+            async with self.client() as client:
+                enrolled = await client.put(
+                    f"/api/product/connections/{instance_id}/credentials", json=kubernetes_body(),
+                )
+                self.assertEqual(enrolled.status_code, 200, enrolled.text)
+                policy_change = await client.patch(
+                    f"/api/product/connections/{instance_id}/policy",
+                    json={"enabled": True, "read_only": False, "excluded_tools": []},
+                )
+                self.assertEqual(policy_change.status_code, 200, policy_change.text)
+                before_grant = self.kubernetes_grants(instance_id)["team-a"]
+
+                added = await client.put(
+                    f"/api/product/connections/{instance_id}/settings",
+                    json={"namespaces": ["team-a", "team-b"]},
+                )
+                self.assertEqual(added.status_code, 200, added.text)
+        self.assertFalse(self.service.connectors.policy(instance_id)["read_only"])
+        after_grant = self.kubernetes_grants(instance_id)["team-a"]
+        self.assertNotEqual(after_grant.id, before_grant.id)
+        with self.assertRaises(HTTPException) as refused:
+            await self.service.resolve_grants(
+                "actor", [before_grant.id], shared_session=True, surface="automation",
+            )
+        self.assertEqual(refused.exception.status_code, 403)
+        self.assertEqual(
+            self.audit_actions(instance_id),
+            [
+                "Connected for the organization",
+                "Updated organization connection policy",
+                "Updated organization connection settings",
+            ],
+        )
 
     async def test_account_settings_bodies_accept_new_credentials(self):
         for provider in ("gitlab", "sonarqube"):
@@ -1246,3 +1701,108 @@ class ConnectionInstanceTests(unittest.IsolatedAsyncioTestCase):
         )[0]
         self.assertIsNone(policy["checked_at"])
         self.assertEqual(policy["check_status"], "needs_attention")
+
+    async def test_connection_snapshot_reuses_rows_within_snapshot(self):
+        from sqlalchemy import create_engine, event, text
+
+        self.seed_gitlab(GITLAB_FIRST, "GitLab First", "synthetic-token", marker="synthetic-authority-first")
+        self.seed_gitlab(GITLAB_SECOND, "GitLab Second", "synthetic-token", marker="synthetic-authority-second")
+
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        with engine.connect() as connection:
+            connection.execute(text(
+                "CREATE TABLE connections (instance_id TEXT PRIMARY KEY, provider TEXT, name TEXT, "
+                "encrypted TEXT, label TEXT, generation INTEGER, updated_at TEXT)"
+            ))
+            for row in self.store.rows("SELECT * FROM connections"):
+                columns = ("instance_id", "provider", "name", "encrypted", "label", "generation", "updated_at")
+                connection.execute(text(
+                    "INSERT INTO connections VALUES (" + ",".join(":" + name for name in columns) + ")"
+                ), {name: row[name] for name in columns})
+            calls = []
+            def count_sql(_conn, _cursor, statement, parameters, _context, _many):
+                calls.append((statement, repr(parameters)))
+            event.listen(engine, "before_cursor_execute", count_sql)
+            from taskonaut.product_connection_store import GITHUB_CONNECTION, ConnectionSnapshot
+            snap = ConnectionSnapshot(connection, None, reuse_connection_rows=True)
+            query = "SELECT * FROM connections WHERE instance_id=?"
+            for _ in range(3):
+                row, = snap.rows(query, (GITLAB_FIRST,))
+                self.assertEqual(row["provider"], "gitlab")
+                row["provider"] = "changed"
+            self.assertEqual(snap.rows(query, (GITLAB_SECOND,))[0]["instance_id"], GITLAB_SECOND)
+            self.assertEqual(snap.rows(GITHUB_CONNECTION, (GITLAB_FIRST,)), [])
+            self.assertEqual(snap.rows(query, (GITLAB_SOLO,)), [])
+            ids = {row["instance_id"] for row in snap.rows("SELECT * FROM connections")}
+            self.assertTrue({GITLAB_FIRST, GITLAB_SECOND} <= ids)
+            self.assertEqual(len(calls), 1, calls)
+            # A fresh snapshot re-reads: the cache dies with the snapshot, so a
+            # revocation is observed on the very next grant check and nothing
+            # is persisted across grant checks.
+            snap2 = ConnectionSnapshot(connection, None, reuse_connection_rows=True)
+            snap2.rows("SELECT * FROM connections WHERE instance_id=?", (GITLAB_FIRST,))
+            self.assertEqual(len(calls), 2, calls)
+
+    async def test_resolve_grants_reuses_rows_and_observes_next_call_revocation(self):
+        from types import SimpleNamespace
+
+        from fastapi import HTTPException
+        from sqlalchemy import create_engine, event, text
+
+        for instance_id in (GITLAB_FIRST, GITLAB_SECOND, GITLAB_SOLO):
+            self.seed_gitlab(instance_id, instance_id, "synthetic-token", marker=instance_id)
+        expected = sorted((grant for _, grant in self.pairs(surface="slack")), key=lambda grant: grant.id)
+        selections = [grant.id for grant in expected]
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        calls = []
+        with engine.connect() as connection:
+            connection.execute(text(
+                "CREATE TABLE connections (instance_id TEXT PRIMARY KEY, provider TEXT, name TEXT, "
+                "encrypted TEXT, label TEXT, generation INTEGER, updated_at TEXT)"
+            ))
+            connection.execute(text(
+                "CREATE TABLE connection_policies (instance_id TEXT PRIMARY KEY, enabled INTEGER, "
+                "read_only INTEGER, checked_at TEXT, check_status TEXT, excluded_tools TEXT)"
+            ))
+            connection.execute(text("CREATE TABLE connection_audit (id INTEGER, instance_id TEXT, action TEXT)"))
+            for row in self.store.rows("SELECT * FROM connections"):
+                columns = ("instance_id", "provider", "name", "encrypted", "label", "generation", "updated_at")
+                connection.execute(text(
+                    "INSERT INTO connections VALUES (" + ",".join(":" + name for name in columns) + ")"
+                ), {name: row[name] for name in columns})
+                connection.execute(text(
+                    "INSERT INTO connection_policies VALUES (:id,1,0,NULL,NULL,'[]')"
+                ), {"id": row["instance_id"]})
+
+            def count_sql(_conn, _cursor, statement, parameters, _context, _many):
+                calls.append((statement, repr(parameters)))
+            event.listen(engine, "before_cursor_execute", count_sql)
+
+            async def run_sync(callback):
+                return callback(connection)
+            db = SimpleNamespace(run_sync=run_sync)
+
+            def assert_snapshot(queries):
+                for table in ("connections", "connection_policies", "connection_audit"):
+                    self.assertEqual(sum(f'FROM "{table}"' in sql for sql, _ in queries), 1, queries)
+
+            resolved = await self.service.resolve_grants(
+                "actor", selections, shared_session=True, surface="slack", db=db,
+            )
+            self.assertEqual(resolved, expected)
+            assert_snapshot(calls)
+
+            # Revoke the second instance: the very next grant check refuses it
+            # and re-reads (no persistent permission cache).
+            connection.execute(text(
+                "UPDATE connection_policies SET enabled=0 WHERE instance_id=:id"
+            ), {"id": GITLAB_SECOND})
+            before_count = len(calls)
+            with self.assertRaises(HTTPException) as refused:
+                await self.service.resolve_grants(
+                    "actor", selections, shared_session=True, surface="slack", db=db,
+                )
+            self.assertEqual(refused.exception.status_code, 403)
+            assert_snapshot(calls[before_count:])

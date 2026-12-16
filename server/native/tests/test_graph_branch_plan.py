@@ -12,6 +12,8 @@ from taskonaut.agent_graph_api import routes
 from taskonaut.agent_graph_contracts import (
     AgentGraphDefinition,
     GraphPortable,
+    SubworkflowFanOut,
+    WaitNode,
     persisted_content_digest,
 )
 from taskonaut.agent_graph_plan import readiness
@@ -315,6 +317,42 @@ class PlanEndpointTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BranchingContractTests(unittest.TestCase):
+    def test_exclusive_sources_are_distinct_declared_outputs_of_other_serial_nodes(self):
+        left = {"node_id": "left", "field": "source_sha"}
+        right = {"node_id": "right", "field": "sha"}
+        binding = {"kind": "exclusive_reference", "sources": [left, right]}
+        definition = graph(
+            [node("start", ["create", "reuse"]), node("left", ["done"]) | {"outputs": ["source_sha"]},
+             node("right", ["done"]) | {"outputs": ["sha"]}, node("join", ["done"]) | {"inputs": {"head": binding}}],
+            [edge("create", "start", "create", "left"), edge("reuse", "start", "reuse", "right"),
+             edge("created", "left", "done", "join"), edge("reused", "right", "done", "join"),
+             edge("finish", "join", "done", None)],
+        )
+        parsed = AgentGraphDefinition.model_validate(definition)
+        self.assertEqual(AgentGraphDefinition.model_validate_json(parsed.model_dump_json()), parsed)
+        with self.assertRaises(ValueError):
+            SubworkflowFanOut(items=binding, item_key="item")
+        with self.assertRaisesRegex(ValueError, "Only predicate waits"):
+            WaitNode(
+                id="pause", label="Pause", inputs={"head": binding}, reason="Wait", timeout_seconds=5,
+                wait={"kind": "timer", "duration_seconds": 1}, outcomes=("satisfied", "timeout", "unavailable"),
+                limits=parsed.nodes[0].limits,
+            )
+        with self.assertRaisesRegex(ValueError, "serial consumer"):
+            AgentGraphDefinition.model_validate(definition | {
+                "artifact_outputs": [{"id": "memo", "node_id": "start", "name": "memo.md", "type": "file"}],
+            })
+        for sources, error in (
+            ([left], "at least 2"),
+            ([left, left], "distinct source nodes"),
+            ([left, right | {"node_id": "absent"}], "unknown node"),
+            ([left, right | {"node_id": "join"}], "own output"),
+            ([left, right | {"field": "source_sha"}], "undeclared output field"),
+        ):
+            with self.subTest(sources=sources), self.assertRaisesRegex(ValueError, error):
+                binding["sources"] = sources
+                AgentGraphDefinition.model_validate(definition)
+
     def test_end_and_targets_cannot_share_one_outcome(self):
         mixed = graph(
             [node("start", ["go"]), node("next", ["done"])],

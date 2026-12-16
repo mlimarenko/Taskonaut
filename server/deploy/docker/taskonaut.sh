@@ -11,11 +11,11 @@ usage() {
         'Usage: sh taskonaut.sh configure [--from-env] [--secrets-from-env] [--topology standalone|split] [--temporal external|bundled]' \
         '       sh taskonaut.sh prepare-runner BYTES_PER_VOLUME INODES_PER_VOLUME' \
         '       sh taskonaut.sh initialize' \
-        '       sh taskonaut.sh install-first-graph MODEL [--password-stdin]' \
+        '       sh taskonaut.sh install-first-graph MODEL LOGIN [--password-stdin]' \
         '       sh taskonaut.sh up [--timeout SECONDS]' \
         '       sh taskonaut.sh stop  (standalone maintenance)' \
-        '       sh taskonaut.sh status|validate|check|password|recover-setup' \
-        '       sh taskonaut.sh reset-administrator-password [--password-stdin]' \
+        '       sh taskonaut.sh status|validate|check|recover-setup' \
+        '       sh taskonaut.sh reset-administrator-password [--login LOGIN] [--password-stdin]' \
         '       sh taskonaut.sh pause|resume|maintenance-status  (split installations)' \
         '       sh taskonaut.sh upgrade registry/image:version sha256:manifest-digest source-sha'
 }
@@ -90,9 +90,9 @@ if [ "$action" = configure ]; then
         --env TASKONAUT_DATABASE_URL --env OBJECT_STORAGE_BUCKET --env OBJECT_STORAGE_REGION \
         --env OBJECT_STORAGE_ENDPOINT --env OBJECT_STORAGE_PREFIX --env TASKONAUT_NATIVE_OBJECT_PREFIX \
         --env OBJECT_STORAGE_ACCESS_KEY_ID --env OBJECT_STORAGE_SECRET_ACCESS_KEY --env OBJECT_STORAGE_SESSION_TOKEN \
-        --env LITELLM_API_BASE --env LITELLM_API_KEY --env AGENT_MODEL \
+        --env LITELLM_API_BASE --env LITELLM_API_KEY --env LITELLM_INCLUDED_API_KEY --env AGENT_MODEL \
         --env LITELLM_SPEND_RECOVERY_BASE --env LITELLM_SPEND_RECOVERY_ENABLED \
-        --env TASKONAUT_MODEL --env TASKONAUT_MODEL_ROUTES \
+        --env TASKONAUT_MODEL --env TASKONAUT_MODEL_ROUTES --env TASKONAUT_ACCEPTANCE_REVIEW \
         --env TASKONAUT_INFERENCE_BUDGET --env TASKONAUT_INFERENCE_ACCEPTANCE \
         --env MODAL_TOKEN_ID --env MODAL_TOKEN_SECRET --env MODAL_APP_NAME --env TASKONAUT_MODAL_RUNTIME \
         --env SANDBOX_PROVIDER --env LAMBDA_REGION --env LAMBDA_PROFILE \
@@ -102,16 +102,16 @@ if [ "$action" = configure ]; then
         --env LAMBDA_IMAGE --env LAMBDA_IMAGE_VERSION --env LAMBDA_CHECKPOINT_BUCKET --env LAMBDA_CHECKPOINT_PREFIX \
         --env LAMBDA_EXECUTION_ROLE_ARN --env LAMBDA_EGRESS_CONNECTOR --env SNAPSHOT_TIMEOUT_SECONDS \
         --env TEMPORAL_ADDRESS --env TEMPORAL_NAMESPACE --env TEMPORAL_TLS --env TEMPORAL_API_KEY \
-        --env TASKONAUT_TEMPORAL_DATABASE_PASSWORD \
+        --env TASKONAUT_TEMPORAL_DATABASE_PASSWORD --env TASKONAUT_TOOLBOX_ENABLED \
         --env CLOUDFLARE_ACCESS_CLIENT_ID --env CLOUDFLARE_ACCESS_CLIENT_SECRET \
         --env CLOUDFLARE_ACCESS_TEAM_DOMAIN --env CLOUDFLARE_ACCESS_AUDIENCE --env CLOUDFLARE_ACCESS_BROKER_AUDIENCE \
         --env CLOUDFLARE_ACCESS_WEBHOOK_PATHS --env CLOUDFLARE_ACCESS_LOGIN \
-        --env AUTH_LOGIN_POLICY --env PASSWORD_LOGIN_ENABLED --env AUTH_LOGIN_POLICY_BOOTSTRAP --env WORKSPACE_MEMBER_PASSWORD \
+        --env AUTH_LOGIN_POLICY --env PASSWORD_LOGIN_ENABLED --env AUTH_LOGIN_POLICY_BOOTSTRAP \
         --env OIDC_ISSUER --env OIDC_CLIENT_ID --env OIDC_CLIENT_SECRET --env OIDC_ALLOWED_ENDPOINT_ORIGINS \
         --env OIDC_MACHINE_CLIENT_ID --env OIDC_MACHINE_AUDIENCE --env OIDC_MACHINE_SUBJECT \
         --env OIDC_MACHINE_USER_ID \
         --env OIDC_DISPLAY_NAME --env ORGANIZATION_NAME --env ORGANIZATION_ALLOWED_DOMAINS --env ORGANIZATION_ALLOWED_EMAILS --env ORGANIZATION_ADMIN_EMAILS \
-        --env WORKSPACE_PASSWORD --env SESSION_SECRET --env ENCRYPTION_KEY --env TASKONAUT_NATIVE_ENCRYPTION_KEY \
+        --env SESSION_SECRET --env ENCRYPTION_KEY --env TASKONAUT_NATIVE_ENCRYPTION_KEY \
         --entrypoint "$python" "$image" -m taskonaut.install_config --directory /install --image "$image" "$@"
 fi
 
@@ -134,6 +134,7 @@ if [ -n "$TASKONAUT_RUNNER_IMAGE" ]; then
 fi
 TASKONAUT_BIND_ADDRESS=$(value TASKONAUT_BIND_ADDRESS)
 TASKONAUT_PORT=$(value TASKONAUT_PORT)
+TASKONAUT_TOOLBOX_ENABLED=$(value TASKONAUT_TOOLBOX_ENABLED)
 if [ "$(value SANDBOX_PROVIDER)" = docker ]; then
     security_options=$(docker info --format '{{json .SecurityOptions}}') || fail 'Could not inspect Docker host security options.'
     case "$security_options" in
@@ -162,27 +163,52 @@ COMPOSE_PATH_SEPARATOR=:
 COMPOSE_ENV_FILES=/dev/null
 export COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PATH_SEPARATOR COMPOSE_ENV_FILES TASKONAUT_IMAGE
 export TASKONAUT_BIND_ADDRESS TASKONAUT_PORT TASKONAUT_STATE_VOLUME
+export TASKONAUT_TOOLBOX_ENABLED
 if [ "${TASKONAUT_TEMPORAL_DATABASE_PASSWORD+x}" ]; then export TASKONAUT_TEMPORAL_DATABASE_PASSWORD; fi
 if [ "${TASKONAUT_DATABASE_PASSWORD+x}" ]; then export TASKONAUT_DATABASE_PASSWORD; fi
 if [ "${TASKONAUT_OBJECT_STORAGE_PASSWORD+x}" ]; then export TASKONAUT_OBJECT_STORAGE_PASSWORD; fi
 compose() { docker compose --project-directory "$directory" --env-file /dev/null --project-name "$COMPOSE_PROJECT_NAME" "$@"; }
 command_in_image() { compose run --rm --no-deps setup "$python" -m taskonaut.deployment "$@"; }
 
+# Setup credentials may come from the exported environment or the private
+# configuration file. The password travels only on stdin to a disposable setup
+# container, never in a Compose service environment or the persistent state.
+if [ -n "${TASKONAUT_ADMIN_LOGIN-}" ]; then
+    admin_login=$TASKONAUT_ADMIN_LOGIN
+else
+    admin_login=$(value TASKONAUT_ADMIN_LOGIN)
+fi
+if [ -n "${TASKONAUT_ADMIN_PASSWORD-}" ]; then
+    bootstrap_password=$TASKONAUT_ADMIN_PASSWORD
+else
+    bootstrap_password=$(value TASKONAUT_ADMIN_PASSWORD)
+fi
+unset TASKONAUT_ADMIN_PASSWORD
+export TASKONAUT_ADMIN_LOGIN=$admin_login
+bootstrap_with_password() {
+    printf '%s\n' "$bootstrap_password" | compose run --rm -T setup "$python" -m taskonaut.deployment "$1" --admin-password-stdin
+    bootstrap_password=
+}
+
 case "$action" in
     initialize)
         [ "$#" -eq 0 ] || { usage; exit 1; }
-        compose run --rm -T setup </dev/null
+        if [ -n "$bootstrap_password" ]; then
+            bootstrap_with_password initialize
+        else
+            compose run --rm -T setup </dev/null
+        fi
         ;;
     install-first-graph)
         [ "$(value TASKONAUT_INSTALL_TOPOLOGY)" = split ] || fail 'The first graph is installed in a fresh split installation.'
         case "$#" in
-            1)
-                [ -t 0 ] && [ -t 1 ] || fail 'Use a private terminal, or provide the administrator password with --password-stdin.'
-                compose run --rm --no-deps setup "$python" -m taskonaut.deployment install-first-graph --model "$1"
-                ;;
             2)
-                [ "$2" = --password-stdin ] || { usage; exit 1; }
-                compose run --rm --no-deps -T setup "$python" -m taskonaut.deployment install-first-graph --model "$1" --password-stdin
+                [ -t 0 ] && [ -t 1 ] || fail 'Use a private terminal, or provide the administrator password with --password-stdin.'
+                compose run --rm --no-deps setup "$python" -m taskonaut.deployment install-first-graph --model "$1" --login "$2"
+                ;;
+            3)
+                [ "$3" = --password-stdin ] || { usage; exit 1; }
+                compose run --rm --no-deps -T setup "$python" -m taskonaut.deployment install-first-graph --model "$1" --login "$2" --password-stdin
                 ;;
             *) usage; exit 1 ;;
         esac
@@ -213,6 +239,9 @@ case "$action" in
         fi
         # This cannot migrate or rotate keys, and runs before replacing services.
         command_in_image validate
+        if [ -n "$bootstrap_password" ]; then
+            bootstrap_with_password initialize
+        fi
         compose up -d --wait --wait-timeout "$timeout"
         if compose config --services | grep -qx activate; then
             container=$(compose ps --all --quiet activate)
@@ -227,29 +256,33 @@ case "$action" in
                 fail 'Activation failed. Inspect: docker compose logs activate'
         fi
         command_in_image ready
-        printf '%s\n' 'Sign in and run a real file task to verify model and computer access.' \
-            'To retrieve the generated administrator password privately: sh taskonaut.sh password'
+        printf '%s\n' 'Sign in and run a real file task to verify model and computer access.'
         ;;
-    status|validate|check|password|recover-setup)
+    recover-setup)
+        [ "$#" -eq 0 ] || { usage; exit 1; }
+        if [ -n "$bootstrap_password" ]; then
+            bootstrap_with_password recover-setup
+        else
+            command_in_image recover-setup
+        fi
+        ;;
+    status|validate|check)
         [ "$#" -eq 0 ] || { usage; exit 1; }
         if [ "$action" = status ]; then action=ready; fi
         command_in_image "$action"
         ;;
     reset-administrator-password)
-        [ "$(value TASKONAUT_INSTALL_TOPOLOGY)" != split ] ||
-            fail 'Local administrator recovery applies to the standalone installation; split sign-in uses its own workspace password.'
-        case "$#" in
-            0)
-                [ -t 0 ] && [ -t 1 ] || fail 'Use a private terminal, or provide the administrator password with --password-stdin.'
-                command_in_image reset-administrator-password
-                ;;
-            1)
-                [ "$1" = --password-stdin ] || { usage; exit 1; }
-                [ ! -t 0 ] || fail 'Pipe the new password on standard input; --password-stdin does not accept a terminal.'
-                compose run --rm --no-deps -T setup "$python" -m taskonaut.deployment reset-administrator-password --password-stdin
-                ;;
-            *) usage; exit 1 ;;
-        esac
+        login=admin
+        if [ "$#" -ge 2 ] && [ "$1" = --login ]; then login=$2; shift 2; fi
+        if [ "$#" -eq 1 ] && [ "$1" = --password-stdin ]; then
+            [ ! -t 0 ] || fail 'Pipe the new password on standard input; --password-stdin does not accept a terminal.'
+            compose run --rm --no-deps -T setup "$python" -m taskonaut.deployment reset-administrator-password --login "$login" --password-stdin
+        elif [ "$#" -eq 0 ]; then
+            [ -t 0 ] && [ -t 1 ] || fail 'Use a private terminal, or provide the administrator password with --password-stdin.'
+            command_in_image reset-administrator-password --login "$login"
+        else
+            usage; exit 1
+        fi
         ;;
     pause|resume|maintenance-status)
         [ "$#" -eq 0 ] || { usage; exit 1; }
@@ -261,7 +294,12 @@ case "$action" in
         ;;
     upgrade)
         [ "$#" -eq 3 ] || { usage; exit 1; }
-        exec sh "$directory/upgrade.sh" "$@"
+        if [ -n "$bootstrap_password" ]; then
+            printf '%s\n' "$bootstrap_password" | sh "$directory/upgrade.sh" "$@" --admin-password-stdin
+            bootstrap_password=
+        else
+            sh "$directory/upgrade.sh" "$@"
+        fi
         ;;
     *) usage; exit 1 ;;
 esac

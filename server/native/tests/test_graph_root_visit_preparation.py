@@ -108,7 +108,7 @@ def serial_graph():
     )
 
 
-class RootVisitPreparationTests(unittest.IsolatedAsyncioTestCase):
+class RootVisitFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="graph-root-visit-")
         self.addCleanup(self.directory.cleanup)
@@ -216,6 +216,8 @@ class RootVisitPreparationTests(unittest.IsolatedAsyncioTestCase):
         )
         return await _begin_graph_visit(runtime, prepared)
 
+
+class RootVisitPreparationTests(RootVisitFixture):
     async def test_two_open_root_visits_prepare_and_authorize_their_own_scope(self):
         self.assertTrue(forked_graph().uses_dag)
         self.assertFalse(serial_graph().uses_dag)

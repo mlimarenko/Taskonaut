@@ -81,10 +81,12 @@ class ConnectionPolicy(BaseModel):
         if operation == MCP_OPERATIONS["ironrag"] and product.get("account_scope") != "full":
             return False
         if operation in PROJECT_WRITE_OPERATIONS:
-            if operation in WORK_OPERATIONS and product.get("claim") is not True:
+            shared = product.get("account_scope") == "full" and "project_id" not in product
+            if (shared or operation in WORK_OPERATIONS) and product.get("claim") is not True:
                 return False
-            if (product.get("write") is not True or not product.get("project_id")
-                    or product.get("account_scope")):
+            if product.get("write") is not True or (
+                not shared and (not product.get("project_id") or product.get("account_scope"))
+            ):
                 return False
         elif operation == "youtrack_issue_comment":
             if product.get("account_scope") == "full":
@@ -118,5 +120,9 @@ class ConnectionPolicy(BaseModel):
                 assert_never(requirement)
 
     def permits_connector(self, descriptor: "CapabilityDescriptor", *, kind: str, read_only: bool) -> bool:
+        from app.mcp_tools import toolbox_operation
+
+        if kind == "toolbox" and descriptor.operation != toolbox_operation(read_only):
+            return False
         return (descriptor.provider == kind and (not read_only or descriptor.effect == "read")
                 and self.allows(descriptor.operation))

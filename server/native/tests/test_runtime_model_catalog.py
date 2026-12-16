@@ -2,7 +2,6 @@ import asyncio
 import json
 import tempfile
 import unittest
-from dataclasses import make_dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -14,8 +13,8 @@ from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from pydantic import SecretStr
 from pydantic_ai import DeferredToolRequests
 from pydantic_ai._output import OutputSchema
-from pydantic_ai.messages import ModelRequest, ToolCallPart, ToolReturnPart
-from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.messages import InstructionPart, ModelRequest, ToolCallPart, ToolReturnPart
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 
 from taskonaut.agent import Authority, inference_models
 from taskonaut.agent_graph_api import routes
@@ -25,6 +24,7 @@ from taskonaut.agent_graph_contracts import (
     AgentNode,
     BuiltinToolRef,
     ModelSelection,
+    graph_result_instruction,
     graph_result_output,
 )
 from taskonaut.agent_graph_runtime import NodePolicy
@@ -69,6 +69,17 @@ class RuntimeModelCatalogTests(unittest.IsolatedAsyncioTestCase):
         result = await self.client.get("/api/models")
         self.assertEqual([(item["alias"], item["model_id"]) for item in result.json()], [("analysis", "proxy/reasoner")])
 
+    async def test_model_endpoint_returns_installer_declared_efforts(self):
+        route = self.runtime.settings.route_for("release").model_copy(update={
+            "supported_efforts": (ReasoningEffort.LOW, ReasoningEffort.MAX),
+        })
+        self.runtime.settings.route_for = {
+            "release": route, "analysis": self.runtime.settings.route_for("analysis"),
+        }.__getitem__
+        result = await self.client.get("/api/models")
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()[0]["supported_efforts"], ["low", "max"])
+
     async def test_catalog_keeps_metadata_for_an_unselectable_model(self):
         configured = self.runtime.settings.route_for("release")
         self.runtime.settings.route_for = {
@@ -92,10 +103,45 @@ class RuntimeModelCatalogTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GatewayMaxReasoningWireTests(unittest.IsolatedAsyncioTestCase):
+    async def test_declared_efforts_reach_sdk_responses_wire(self):
+        requests = []
+
+        class Capture(sdk_httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request):
+                body = json.loads(request.content)
+                requests.append(body)
+                payload = {"id": "resp", "object": "response", "model": body["model"], "created_at": 1,
+                           "status": "completed", "output": [{
+                               "type": "message", "id": "msg", "role": "assistant", "status": "completed",
+                               "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+                           }], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+                return sdk_httpx.Response(200, stream=sdk_httpx.ByteStream(json.dumps(payload).encode()))
+
+        client = AsyncOpenAI(base_url="http://127.0.0.1:4141/v1", api_key="fixture", max_retries=0,
+                             http_client=DefaultAsyncHttpxClient(transport=Capture()))
+        self.addAsyncCleanup(client.close)
+        self.enterContext(patch("taskonaut.agent.gateway_client", return_value=client))
+        cases = (("flash", ("low", "max")), ("luna", ("medium",)), ("terra", ("high",)),
+                 ("astra", ("low", "high")), ("sol", ("medium", "xhigh")))
+        for alias, efforts in cases:
+            route = InferenceRoute(alias=alias, model="fixture/" + alias, transport="litellm",
+                                   supported_efforts=efforts)
+            settings = SimpleNamespace(models=[alias], route_for=lambda _, route=route: route,
+                                       gateway_url="http://127.0.0.1:4141/v1",
+                                       gateway_key=SecretStr("fixture"), model_timeout_seconds=10,
+                                       product_mode="standalone")
+            model = inference_models(settings)[alias]
+            for effort in efforts:
+                validate_selection(route, ModelSelection(model=alias, effort=effort))
+                await model.request([ModelRequest.user_text_prompt("Synthetic")],
+                                    {"openai_reasoning_effort": effort}, ModelRequestParameters())
+                self.assertEqual((requests[-1]["model"], requests[-1]["reasoning"]["effort"]),
+                                 (route.model, effort))
+
     async def test_exact_gateway_sol_preserves_its_model_and_max_effort_on_the_wire(self):
         route = InferenceRoute(
             alias="openai/gpt-6.2-sol", model="openai/gpt-6.2-sol",
-            transport="litellm", roles=("admin",),
+            transport="litellm", roles=("admin",), supported_efforts=("max",),
         )
         validate_selection(route, ModelSelection(model=route.alias, effort=ReasoningEffort.MAX))
         settings = SimpleNamespace(
@@ -193,7 +239,8 @@ class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
     async def test_pinned_flash_efforts_and_tool_reasoning_reach_the_responses_wire(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        route = InferenceRoute(alias="flash", model="deepseek-flash", transport="litellm", roles=("admin",))
+        route = InferenceRoute(alias="flash", model="deepseek-flash", transport="litellm", roles=("admin",),
+                               supported_efforts=("none", "low", "high", "max"))
         settings = Settings(
             _env_file=None, data_dir=Path(directory.name), default_model=route.alias,
             gateway_url="http://127.0.0.1:4141/v1", gateway_key=SecretStr("local-catalog-fixture"),
@@ -241,8 +288,6 @@ class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
         admin = User(id="admin", username="admin", display_name="Admin", password="unused", role="admin")
         async with db.sessions.begin() as session:
             session.add(admin)
-        request = make_dataclass("Request", [("model_request_parameters", ModelRequestParameters), ("model_settings", dict)])
-
         async def dispatch(scope, configured, identity, messages):
             token = INFERENCE_ACTIVITY.set(InferenceActivity(db, scope, identity, logical_identity=identity))
             try:
@@ -252,10 +297,12 @@ class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 INFERENCE_ACTIVITY.reset(token)
 
-        for effort in (ReasoningEffort.NONE, ReasoningEffort.HIGH, ReasoningEffort.MAX, None):
+        for effort in (ReasoningEffort.NONE, ReasoningEffort.LOW, ReasoningEffort.HIGH, ReasoningEffort.MAX, None):
             with self.subTest(effort=effort):
+                node_instruction = "Follow the pinned node instructions."
                 node = AgentNode(
                     id="answer", label="Answer", selection=ModelSelection(model=route.alias, effort=effort),
+                    instructions=node_instruction,
                     outcomes=("done",), outputs=("receipt",), tools=(BuiltinToolRef(name="search_tools"),),
                 )
                 definition = AgentGraphDefinition(
@@ -273,7 +320,9 @@ class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
                 prepared = await db.graphs.begin(await db.prepare(turn.id), runtime.objects)
                 scope = prepared.scope
                 self.assertEqual(scope.graph.selection, node.selection)
-                ctx = SimpleNamespace(run_id=scope.root_run_id, deps=scope)
+                self.assertEqual(prepared.chat_final_outcomes, ("done",))
+                ctx = SimpleNamespace(run_id=scope.root_run_id, deps=scope,
+                                      metadata={"taskonaut_chat_started_at": prepared.chat_started_at})
                 schema = OutputSchema.build([graph_result_output(
                     prepared.graph_node, prepared.contract_outcomes, prepared.artifact_outputs,
                 ), DeferredToolRequests])
@@ -282,11 +331,18 @@ class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
                 parameters = ModelRequestParameters(
                     function_tools=[search_tool], output_tools=list(schema.toolset._tool_defs),
                     allow_text_output=schema.allows_text, output_mode=schema.mode,
-                )
-                configured = await NodePolicy(db).before_model_request(
-                    ctx, request(parameters, Authority(db).get_model_settings()(ctx)),
+                    instruction_parts=[InstructionPart(content=node_instruction + graph_result_instruction(
+                        prepared.graph_node, prepared.contract_outcomes, prepared.chat_final_outcomes,
+                    ))],
                 )
                 user_prompt = ModelRequest.user_text_prompt(prepared.prompt)
+                context = ModelRequestContext(
+                    model=runtime.models[scope.model],
+                    messages=[user_prompt],
+                    model_settings=Authority(db).get_model_settings()(ctx),
+                    model_request_parameters=parameters,
+                )
+                configured = await NodePolicy(db).before_model_request(ctx, context)
                 recorded = len(observed)
                 first = await dispatch(scope, configured, "flash-call", [user_prompt])
                 call, = (part for part in first.parts if isinstance(part, ToolCallPart))
@@ -305,6 +361,15 @@ class RuntimeRoleProvisioningTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([body["tool_choice"] for body in wires], [choice] * 2)
                 for body in wires:
                     self.assertEqual({tool["name"] for tool in body["tools"]}, {"search_tools", "final_result"})
+                    self.assertIn(node_instruction, body["instructions"])
+                    self.assertIn("final chat outcome (done)", body["instructions"])
+                    self.assertIn("Elapsed before this reply", body["instructions"])
+                    self.assertIn(
+                        f"This node has {node.limits.inference_requests} of "
+                        f"{node.limits.inference_requests} inference requests remaining "
+                        "including the current request.",
+                        body["instructions"],
+                    )
                 self.assertEqual(
                     [item["call_id"] for item in wires[1]["input"]
                      if item.get("type") in ("function_call", "function_call_output")],

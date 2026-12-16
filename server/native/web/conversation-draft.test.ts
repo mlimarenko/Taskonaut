@@ -1,12 +1,14 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
-  clearConversationDraft, clearConversationDrafts, conversationDraftKey,
+  acceptUnconfirmedFirstGoal, acknowledgeGoalRead, clearConversationDraft, clearConversationDrafts, conversationDraftKey,
   readConversationDraft, submitConversationMessage, subscribeConversationDraft, writeConversationDraft,
 } from "./conversation-draft"
+import { authoritativeFirstGoalOutcome } from "./first-goal-submission"
 import { ApiError } from "./api"
 import { InterfaceError } from "./i18n"
 import type { NewMessage } from "./generated/api"
+import { goalPolicyDraft, goalPolicyTerms } from "./goal-policy"
 
 test("each account and conversation owns its own in-memory draft", () => {
   clearConversationDrafts()
@@ -121,6 +123,82 @@ test("a lost first receipt replays the original request after the conversation p
   }
 })
 
+test("an uncertain first goal only permits retrying its original contract", async () => {
+  const key = conversationDraftKey("user-a", "empty-chat")
+  writeConversationDraft(key, { text: "work", goalMode: true })
+  const terms = goalPolicyTerms({ ...goalPolicyDraft(null), enabled: true, targets: "grant:git", effects: ["read"] }, Date.now())!
+  const body = { prompt: "/goal --budget none work", engineering_contract: terms }
+  const requests: NewMessage[] = []
+  await assert.rejects(submitConversationMessage(key, "composer", body, async message => {
+    requests.push(message); throw new ApiError("", 0, "network")
+  }))
+  await assert.rejects(submitConversationMessage(key, "composer", body, async (message, retry) => {
+    assert.equal(retry, true); requests.push(message); throw new ApiError("", 0, "network")
+  }))
+  await assert.rejects(submitConversationMessage(key, "composer", { ...body, engineering_contract: { ...terms, allowed_effects: ["read", "write"] } }, async () => {}), InterfaceError)
+  await assert.rejects(submitConversationMessage(key, "composer", { prompt: body.prompt }, async () => {}), InterfaceError)
+  await submitConversationMessage(key, "composer", body, async (message, retry) => { assert.equal(retry, true); requests.push(message) })
+  assert.deepEqual(requests[0], requests[1])
+  assert.deepEqual(requests[1], requests[2])
+  acknowledgeGoalRead(key, requests[2])
+  clearConversationDrafts()
+})
+
+test("leaving during a first goal preserves single flight and clears the draft on success", async () => {
+  const key = conversationDraftKey("user-a", "flight")
+  writeConversationDraft(key, { text: "work", goalMode: true })
+  const terms = goalPolicyTerms({ ...goalPolicyDraft(null), enabled: true }, Date.now())!
+  const body = { prompt: "/goal work", engineering_contract: terms }
+  let resolve!: () => void
+  let submitted!: NewMessage
+  const leave = subscribeConversationDraft(key, () => {})
+  const pending = submitConversationMessage(key, "composer", body, message => { submitted = message; return new Promise<void>(done => { resolve = done }) })
+  leave()
+  let notifications = 0
+  const returnToChat = subscribeConversationDraft(key, () => { notifications++ })
+  await assert.rejects(submitConversationMessage(key, "composer", body, async () => {}), InterfaceError)
+  resolve()
+  await pending
+  assert.equal(notifications, 1)
+  returnToChat()
+  assert.equal(readConversationDraft(key).text, "")
+  await assert.rejects(submitConversationMessage(key, "composer", { prompt: "next" }, async () => {}), InterfaceError)
+  acknowledgeGoalRead(key, { ...submitted })
+  await assert.rejects(submitConversationMessage(key, "composer", { prompt: "next" }, async () => {}), InterfaceError)
+  acknowledgeGoalRead(key, submitted)
+  await submitConversationMessage(key, "composer", { prompt: "next" }, async (_, retry) => assert.equal(retry, false))
+  clearConversationDrafts()
+})
+
+test("uncertain submitted terms survive draft edits and account clearing, but not across users or sessions", async () => {
+  const key = conversationDraftKey("user-a", "flight-unknown")
+  const other = conversationDraftKey("user-b", "flight-unknown")
+  const sibling = conversationDraftKey("user-a", "another-session")
+  writeConversationDraft(key, { text: "work", goalMode: true })
+  const terms = goalPolicyTerms({ ...goalPolicyDraft(null), enabled: true }, Date.now())!
+  const body = { prompt: "/goal work", engineering_contract: terms }
+  let reject!: (reason: unknown) => void
+  let original!: NewMessage
+  const pending = submitConversationMessage(key, "composer", body, message => {
+    original = message
+    return new Promise<void>((_, fail) => { reject = fail })
+  })
+  writeConversationDraft(key, { text: "changed" })
+  clearConversationDrafts("user-a")
+  await assert.rejects(submitConversationMessage(key, "composer", body, async () => {}), InterfaceError)
+  await submitConversationMessage(other, "composer", { prompt: "other" }, async message => assert.equal(message.engineering_contract, undefined))
+  await submitConversationMessage(sibling, "composer", { prompt: "other" }, async message => assert.equal(message.engineering_contract, undefined))
+  reject(new ApiError("", 0, "network"))
+  await assert.rejects(pending)
+  await assert.rejects(submitConversationMessage(key, "composer", { prompt: "/goal work" }, async () => {}), InterfaceError)
+  await submitConversationMessage(key, "composer", body, async (message, retry) => {
+    assert.equal(retry, true)
+    assert.deepEqual(message, original)
+  })
+  acknowledgeGoalRead(key, original)
+  clearConversationDrafts()
+})
+
 test("the composer and goal panel retain independent retries", async () => {
   const key = conversationDraftKey("user-a", "goal-session")
   const message = { prompt: "TEXT" }
@@ -157,6 +235,49 @@ test("a retry cannot add back removed attachments or silently replace a chosen p
   assert.equal(new Set(bodies.map(body => body.request_key)).size, 3)
   assert.equal(bodies[1].attachments, undefined)
   assert.equal(bodies[2].graph?.revision, 2)
+  clearConversationDrafts()
+})
+
+test("empty or mismatched authoritative reads keep the unconfirmed first goal until matching proof", async () => {
+  const key = conversationDraftKey("user-a", "reconciled")
+  writeConversationDraft(key, { text: "work", goalMode: true })
+  const terms = goalPolicyTerms({ ...goalPolicyDraft(null), enabled: true, targets: "grant:git-synth", effects: ["read"],
+    policy: "delivery", grant: "git-synth", project: "42", ref: "main", pipeline: "merge_request_event",
+    deliveryIdentity: { tracker_completion_stage: "review" } }, Date.now())!
+  const body = { prompt: "/goal --budget none work", engineering_contract: terms }
+  let pending: { prompt: string; engineering_contract: typeof terms; request_key: string } | undefined
+  const original = await submitConversationMessage(key, "composer", body, async message => {
+    pending = message as typeof pending
+    throw new ApiError("", 0, "network")
+  }).catch((error: unknown) => error)
+  assert.ok(original instanceof ApiError)
+  if (!pending) throw new Error("missing submitted message")
+  const originalMessage = pending
+  assert.equal(authoritativeFirstGoalOutcome(null, originalMessage), "unknown")
+  assert.equal(authoritativeFirstGoalOutcome({
+    objective: "different work", contract: { generation: 1, objective: "different work", session_id: "reconciled", terms },
+  } as never, originalMessage), "unknown")
+  await assert.rejects(submitConversationMessage(key, "composer", { prompt: "changed" }, async () => {}), InterfaceError)
+  await assert.rejects(submitConversationMessage(key, "composer", body, async (message, retry) => {
+    assert.equal(retry, true)
+    assert.equal(message.request_key, originalMessage.request_key)
+    assert.equal(message.engineering_contract, originalMessage.engineering_contract)
+    throw new ApiError("expired", 422)
+  }), ApiError)
+  await assert.rejects(submitConversationMessage(key, "composer", { prompt: "still blocked" }, async () => {}), InterfaceError)
+  assert.deepEqual(readConversationDraft(key), { text: "work", goalMode: true })
+  const matching = {
+    objective: "work", contract: { generation: 1, objective: "work", session_id: "reconciled", terms },
+  } as never
+  assert.equal(authoritativeFirstGoalOutcome(matching, originalMessage), "accepted")
+  acceptUnconfirmedFirstGoal(key, originalMessage)
+  assert.deepEqual(readConversationDraft(key), { text: "", goalMode: false })
+  await assert.rejects(submitConversationMessage(key, "composer", { prompt: "next" }, async () => {}), InterfaceError)
+  acknowledgeGoalRead(key, originalMessage)
+  await submitConversationMessage(key, "composer", { prompt: "next" }, async (message, retry) => {
+    assert.equal(retry, false)
+    assert.notEqual(message.request_key, originalMessage.request_key)
+  })
   clearConversationDrafts()
 })
 

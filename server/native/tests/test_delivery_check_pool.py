@@ -78,7 +78,9 @@ class CheckPoolTests(unittest.IsolatedAsyncioTestCase):
         started, queued, freed = threading.Event(), threading.Event(), threading.Event()
         release = threading.Event()
         initial = self.pool.available
-        submit, finish = self.pool.submit, self.pool.finish
+        submit, refund = self.pool.submit, self.pool.release
+        reply = pool.Handler.reply
+        available_at_reply = []
 
         def run(*args, **kwargs):
             started.set()
@@ -90,15 +92,23 @@ class CheckPoolTests(unittest.IsolatedAsyncioTestCase):
             queued.set()
             return future
 
-        def completed(job, state):
-            finish(job, state)
-            if state == "canceled":
-                freed.set()
+        def refunded(cost):
+            refund(cost)
+            freed.set()
 
-        with patch.object(pool, "run_job", run), patch.object(self.pool, "finish", completed):
+        def respond(handler, status, body=b""):
+            available_at_reply.append(self.pool.available)
+            reply(handler, status, body)
+
+        with (
+            patch.object(pool, "run_job", run),
+            patch.object(self.pool, "release", refunded),
+            patch.object(pool.Handler, "reply", respond),
+        ):
             first = asyncio.create_task(self.check(str(uuid4())))
             try:
                 self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                running = self.pool.available
                 with patch.object(self.pool, "submit", enqueue):
                     second = asyncio.create_task(self.check(str(uuid4())))
                     self.assertTrue(await asyncio.to_thread(queued.wait, 3))
@@ -106,11 +116,13 @@ class CheckPoolTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(asyncio.CancelledError):
                         await second
                 self.assertTrue(await asyncio.to_thread(freed.wait, 3))
+                self.assertEqual(self.pool.available, running)
                 self.assertEqual([j["state"] for j in json.loads(self.pool.status())["jobs"]], ["canceled", "running"])
             finally:
                 release.set()
                 with self.assertRaises(ConnectorError):
                     await first
+        self.assertEqual(available_at_reply, [initial])
         self.assertEqual(initial, self.pool.available)
 
     def test_large_requests_are_bounded_independently_of_job_count(self):

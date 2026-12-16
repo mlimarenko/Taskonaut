@@ -213,16 +213,19 @@ class GraphExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
                                            scoped_operation_name("gitlab", "gitlab-write", "gitlab_create_commit")))
 
     def test_dag_explicit_remote_operations_are_supported(self):
-        from app.mcp_tools import MCP_OPERATIONS
+        from app.mcp_tools import MCP_NAMES, MCP_OPERATIONS
 
         graph = branching().model_dump(mode="json")
         for operation in ("ironrag_search_documents", "ironrag_read_document",
-                          "ironrag_read_text_revision", *MCP_OPERATIONS.values()):
+                          "ironrag_read_text_revision", *MCP_NAMES):
             with self.subTest(operation=operation):
                 graph["nodes"][0]["tools"] = [
                     {"kind": "connector", "operation": operation, "grant_id": "selected"},
                 ]
-                if operation == "ironrag_mcp":
+                explicit_mcp = (
+                    operation in MCP_NAMES and operation != MCP_OPERATIONS["piping"]
+                )
+                if explicit_mcp:
                     with self.assertRaisesRegex(ValueError, "Choose the MCP tools"):
                         AgentGraphDefinition.model_validate(graph)
                     graph["nodes"][0]["tools"][0]["mcp_tools"] = ["server_tool"]
@@ -234,7 +237,7 @@ class GraphExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
                 if operation == "ironrag_mcp":
                     product["account_scope"] = "full"
                 grant = Grant(id="selected", kind=descriptor.provider, revision=1, credential="",
-                              read_only=False, policy={"product": product})
+                              read_only=operation == MCP_OPERATIONS["toolbox"], policy={"product": product})
                 scope = RunScope("session", "turn", "actor", "test", grants=[grant])
                 state, _ = AgentGraphs(SimpleNamespace())._tool_capability(
                     definition, 1, node, node.tools[0], [grant],
@@ -254,7 +257,7 @@ class GraphExecutionGuardTests(unittest.IsolatedAsyncioTestCase):
                                       }})
                 self.assertTrue(permits(node, scope, tool))
                 graph["nodes"][0]["tools"][0]["grant_id"] = None
-                if operation == "ironrag_mcp":
+                if explicit_mcp:
                     with self.assertRaisesRegex(ValueError, "MCP tools require an explicit connection"):
                         AgentGraphDefinition.model_validate(graph)
                     continue

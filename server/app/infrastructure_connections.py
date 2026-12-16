@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from .connector_errors import ConnectorError
 
 MAX_SSH_HOSTS = 20
-MAX_KUBERNETES_NAMESPACES = 20
+MAX_KUBERNETES_NAMESPACES = 64
 MAX_API_PATHS = 20
 MAX_PRIVATE_KEY_BYTES = 32_768
 MAX_KNOWN_HOSTS_BYTES = 32_768

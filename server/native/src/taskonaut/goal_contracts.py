@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Literal
 
-from app.mcp_tools import MCP_OPERATIONS, is_catalog_request
+from app.mcp_tools import MCP_NAMES, is_catalog_request
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .acceptance_contracts import (
@@ -27,7 +27,7 @@ Target = Annotated[str, Field(min_length=1, max_length=550, pattern=r"^(?:grant|
 
 def connector_goal_effect(operation: str, arguments: Mapping[str, object], effect: GoalEffect) -> GoalEffect:
     """Listing an MCP catalog does not invoke any of its tools."""
-    if operation in MCP_OPERATIONS.values() and is_catalog_request(arguments):
+    if operation in MCP_NAMES and is_catalog_request(arguments):
         return "read"
     return effect
 
@@ -85,6 +85,7 @@ CONNECTOR_WRITE_EFFECTS: dict[str, GoalEffect] = {
     "youtrack_issue_claim": "write",
     "youtrack_issue_stop": "write",
     "youtrack_issue_settle": "write",
+    "youtrack_issue_close_duplicate": "write",
     "gitlab_merge_merge_request": "publish", "gitlab_create_release": "publish",
     "sonarqube_quality_gate_select": "write", "sonarqube_project_exclusions_set": "write",
     "slack_send": "publish", "slack_reply": "publish", "slack_edit_message": "write",

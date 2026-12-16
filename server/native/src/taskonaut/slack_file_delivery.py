@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import base64
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, NotRequired, TypedDict, TypeGuard
+from typing import TYPE_CHECKING, TypedDict, TypeGuard
 
 import httpx
 from agentchat.channels.slack import files as slack_files
@@ -20,8 +19,7 @@ if TYPE_CHECKING:
 class _UploadContent(TypedDict):
     filename: str
     title: str | None
-    content: NotRequired[str]
-    digest: NotRequired[str]
+    digest: str
 
 
 class SlackFileContent(TypedDict):
@@ -30,17 +28,6 @@ class SlackFileContent(TypedDict):
 
 
 class SlackFileDelivery:
-    @staticmethod
-    def content(file: UploadFile, *, after: str) -> dict[str, object]:
-        return {
-            "upload": {
-                "filename": file.filename,
-                "title": file.title,
-                "content": base64.b64encode(file.content).decode("ascii"),
-            },
-            "after": after,
-        }
-
     @staticmethod
     def artifact(artifact: Artifact, *, after: str) -> dict[str, object]:
         filename = PurePosixPath(artifact.name).name
@@ -75,9 +62,8 @@ class SlackFileDelivery:
             and isinstance(upload.get("filename"), str)
             and "title" in upload
             and (upload["title"] is None or isinstance(upload["title"], str))
-            and ("content" not in upload or isinstance(upload["content"], str))
-            and ("digest" not in upload or isinstance(upload["digest"], str))
-            and (isinstance(upload.get("content"), str) != isinstance(upload.get("digest"), str))
+            and "content" not in upload
+            and isinstance(upload.get("digest"), str)
         )
 
     @staticmethod
@@ -99,14 +85,7 @@ class SlackFileDelivery:
         before_send: Callable[[], Awaitable[None]],
     ) -> dict[str, object]:
         upload = content["upload"]
-        digest = upload.get("digest")
-        if digest is not None:
-            file_content = await read_artifact(digest)
-        else:
-            encoded_content = upload.get("content")
-            if encoded_content is None:
-                raise ValueError("Slack file upload content is missing.")
-            file_content = base64.b64decode(encoded_content, validate=True)
+        file_content = await read_artifact(upload["digest"])
 
         async def request(api_method: str, payload: dict[str, object]) -> dict[str, object]:
             if api_method == "files.getUploadURLExternal":

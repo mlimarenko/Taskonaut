@@ -88,6 +88,18 @@ test("the builder offers compatible checks without overwriting an existing sourc
   assert.deepEqual(sources[4].ops, allowedComparisons("unknown"))
 })
 
+test("exclusive branch outputs remain unknown typed in the condition builder", () => {
+  const node = createGraphNode("condition", "condition", "")
+  assert.equal(node.kind, "condition")
+  if (node.kind !== "condition") return
+  node.inputs.result = { kind: "exclusive_reference", sources: [
+    { kind: "reference", node_id: "a", field: "value" },
+    { kind: "reference", node_id: "b", field: "value" },
+  ] }
+  const sources = conditionSources(node, { nodes: [node], needs: [], artifact_outputs: [], edges: [], parameters: [] })
+  assert.deepEqual(sources.find(source => source.value === "result")?.ops, allowedComparisons("unknown"))
+})
+
 test("the rule accounts for the server tree limit before the character limit", () => {
   for (const [part, count] of [["x > 0", 50], ["len(x) > 0", 31]] as const) {
     const rule = readRule(Array(count).fill(part).join(" and "))

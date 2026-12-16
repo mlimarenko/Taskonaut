@@ -111,10 +111,12 @@ async def split_guard(
             if expected_version is not None and expected_version != version:
                 raise InstallationError("The native schema does not match the protected installation receipt.")
         cursor = await connection.execute(sql.SQL(
-            "SELECT generation,paused,request_fingerprint FROM {}.{} WHERE id=1 FOR SHARE"
+            "SELECT generation,paused,request_fingerprint,request_key FROM {}.{} WHERE id=1 FOR SHARE"
         ).format(sql.Identifier(native_schema), sql.Identifier("taskonaut_product_drain_state")))
-        if await cursor.fetchone() != (generation, True, fingerprint):
+        row = await cursor.fetchone()
+        if row is None or tuple(row[:3]) != (generation, True, fingerprint):
             raise InstallationError("The pinned maintenance pause changed.")
+        request_key = row[3]
         engine = create_engine(values["TASKONAUT_DATABASE_URL"], connect_args={"server_settings": {
             "search_path": f'"{native_schema}",pg_catalog',
             "statement_timeout": "5000", "lock_timeout": "5000",
@@ -136,9 +138,28 @@ async def split_guard(
             if (status["state"] != "drained" or status["workers"] or status["generation"] != generation
                     or status["request_fingerprint"] != fingerprint or not status["paused"]):
                 raise InstallationError("The pinned maintenance pause is not drained or has live workers.")
+            require_upgrade_work_settled(status, request_key)
             yield version
         finally:
             await engine.dispose()
+
+
+def require_upgrade_work_settled(status: dict, request_key: object) -> None:
+    """A legacy unprefixed upgrade pause may report drained with parked or queued work."""
+    from .product_drain import PLANNED_PREFIX
+
+    if isinstance(request_key, str) and request_key.startswith(PLANNED_PREFIX):
+        return
+    counts = status.get("counts")
+    if (
+        not isinstance(counts, dict)
+        or counts.get("unfinished", 1) != 0
+        or counts.get("effects", 1) != 0
+        or counts.get("requests", 1) != 0
+    ):
+        raise InstallationError(
+            "The legacy maintenance pause still contains unfinished work; finish it with the original image before upgrading."
+        )
 
 
 def recorded_upgrade_pause(state: dict, values: dict, *, resuming: bool = False) -> PausePin:

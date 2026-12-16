@@ -58,13 +58,13 @@ class SwarmService:
         self, db: AsyncSession, mission_id: str, actor: User | None = None,
     ) -> SwarmMission:
         # All writers take the authority/user fence before mission, then sessions.
-        # A database update provides the same serialization on SQLite and Postgres.
+        # The shared actor fence serializes with revocation without upgrading it
+        # again when admission already holds it.
         if actor is not None:
+            from .database import actor_fence
+
             await self.database._actor_product_grant(db, actor)
-            locked = await db.scalar(update(User).where(
-                User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
-            ).values(auth_version=User.auth_version).returning(User.id))
-            if locked is None:
+            if not await actor_fence(db, actor.id, auth_version=actor.auth_version):
                 raise HTTPException(401, "Your access changed. Sign in again.")
         matched = await db.scalar(update(SwarmMission).where(
             SwarmMission.id == mission_id,
@@ -115,11 +115,10 @@ class SwarmService:
         fingerprint = hashlib.sha256(request.model_dump_json().encode()).hexdigest()
         try:
             async with self.database._admission_session(None) as db:
+                from .database import actor_fence
+
                 await self.database._actor_product_grant(db, actor)
-                locked = await db.scalar(update(User).where(
-                    User.id == actor.id, User.enabled.is_(True), User.auth_version == actor.auth_version,
-                ).values(auth_version=User.auth_version).returning(User.id))
-                if locked is None:
+                if not await actor_fence(db, actor.id, auth_version=actor.auth_version):
                     raise HTTPException(401, "Your access changed. Sign in again.")
                 previous = await db.scalar(select(SwarmMission).where(
                     SwarmMission.owner_id == actor.id, SwarmMission.request_key == request.request_key,

@@ -5,11 +5,16 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 from typing import Any
 
 from cryptography.fernet import Fernet
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+
+
+def valid_initial_administrator(login: str, password: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@+-]{0,199}", login)) and 16 <= len(password) <= 4096
 
 
 def password_hash(password: str) -> str:

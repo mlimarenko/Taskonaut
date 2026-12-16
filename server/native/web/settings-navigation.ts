@@ -18,6 +18,7 @@ export type SettingsPageId =
   | "skills"
   | "automations"
   | "connections"
+  | "data-sources"
   | "secrets"
   | "users"
   | "performance"
@@ -53,6 +54,7 @@ export interface SettingsSection {
  */
 export const SETTINGS_SECTIONS = [
   { id: "connections", labelKey: "settings.connections", descriptionKey: "settings.navConnectionsDescription", group: "Workspace", layout: "list" },
+  { id: "data-sources", labelKey: "settings.dataSources", descriptionKey: "settings.navDataSourcesDescription", group: "Workspace", layout: "list", adminOnly: true },
   { id: "general", labelKey: "settings.navGeneral", descriptionKey: "settings.navGeneralDescription", group: "Workspace", layout: "form" },
   { id: "appearance", labelKey: "settings.appearance", descriptionKey: "settings.navAppearanceDescription", group: "Workspace", layout: "list" },
   { id: "secrets", labelKey: "settings.navSecrets", descriptionKey: "settings.navSecretsDescription", group: "Workspace", layout: "list" },

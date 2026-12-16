@@ -218,7 +218,7 @@ class ProductSecrets:
             visible.append(row)
         await self.product.identity.require_current(principal.grant)
         scopes = []
-        if principal.individual or self.security.local_preview():
+        if principal.individual:
             scopes.append("personal")
         if principal.role == "admin":
             scopes.append("organization")

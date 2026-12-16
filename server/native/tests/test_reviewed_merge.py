@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
+import httpx
 import httpx2
 from app import api_operations
 from app.api_operations import API, APIResult
@@ -30,6 +31,7 @@ from app.gitlab import GitLab
 from app.spend import gateway_scope
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
+from native.tests.asyncio_debug import configure_loop_debug
 from pydantic import SecretStr, ValidationError
 from pydantic_ai import RunContext
 from pydantic_ai.models.function import FunctionModel
@@ -46,6 +48,7 @@ from taskonaut.acceptance_contracts import (
     StructuredReviewPolicy,
 )
 from taskonaut.acceptance_models import AcceptanceDispatch, AcceptanceRecord
+from taskonaut.acceptance_review import AcceptanceReviewSelection
 from taskonaut.acceptance_service import REVIEW_QUESTIONS, ReviewOpinion, identity
 from taskonaut.acceptance_tools import AcceptanceCapability
 from taskonaut.contracts import Grant, NewMessage, RunScope
@@ -56,6 +59,7 @@ from taskonaut.goal_models import Goal, GoalReceipt, GoalTurn
 from taskonaut.inference_budget import InferenceBudget, RouteTariff
 from taskonaut.inference_routes import DecisionBound, InferenceRoute
 from taskonaut.models import Base, Connection, ProductTurnAuthority, Session, Turn, User
+from taskonaut.product_connections import ProductConnections
 from taskonaut.product_connector_execution import CanonicalConnectorExecution
 from taskonaut.product_identity import ProductGrant
 from taskonaut.product_inference import ProductInferenceRequest, ProductInferenceService
@@ -94,11 +98,18 @@ class SyntheticGitLab:
         self.state = "opened"
         self.merge_calls = 0
         self.merge_sha = MERGE
+        self.squash_sha = None
+        self.fast_forward = False
         self.lose_put_response = False
         self.source_branch_gone = False
         self.source_head = HEAD
         self.mr_sha = HEAD
         self.pipeline_id = 11
+        self.allow_failure = False
+        self.extra_job_status = "success"
+        self.jobs_reads = 0
+        self.on_jobs_read = None
+        self.branch_protected = True
         self.observed_pipeline_id = 11
         self.pipeline_ref = HEAD_PIPELINE_REF
         self.observed_pipeline_ref = HEAD_PIPELINE_REF
@@ -122,10 +133,14 @@ class SyntheticGitLab:
         value = {
             "id": 70, "iid": 7, "project_id": 1, "source_project_id": 1, "target_project_id": 1,
             "state": self.state, "source_branch": SOURCE_BRANCH, "target_branch": TARGET_BRANCH,
-            "sha": self.mr_sha if self.state == "opened" else MERGE,
+            "sha": self.mr_sha if self.state == "opened" or self.squash_sha or self.fast_forward else MERGE,
             "merge_commit_sha": None if self.state == "opened" else self.merge_sha,
+            "squash_commit_sha": None if self.state == "opened" else self.squash_sha,
+            "squash": self.squash_sha is not None,
             "title": "Reviewed delivery", "description": "",
             "updated_at": UPDATED, "web_url": "https://gitlab.example/p/-/merge_requests/7",
+            "merged_at": UPDATED if self.state == "merged" else None,
+            "diff_refs": {"head_sha": self.mr_sha, "base_sha": NEW},
             "head_pipeline": {
                 "id": self.pipeline_id, "sha": self.mr_sha, "ref": self.pipeline_ref, "source": PIPELINE_SOURCE,
                 "status": "success",
@@ -141,11 +156,16 @@ class SyntheticGitLab:
         }
 
     def jobs(self) -> list[dict]:
+        self.jobs_reads += 1
+        if self.on_jobs_read is not None:
+            self.on_jobs_read(self.jobs_reads)
         identity = {"id": self.observed_pipeline_id, "project_id": 1, "sha": HEAD, "ref": self.observed_pipeline_ref}
         return [
-            {"id": 1, "name": "test", "stage": "test", "status": self.job_status, "allow_failure": False,
+            {"id": 1, "name": "test", "stage": "test", "status": self.job_status,
+             "allow_failure": self.allow_failure,
              "pipeline": identity, "started_at": UPDATED, "finished_at": UPDATED, "retried": False},
-            {"id": 2, "name": "extra", "stage": "test", "status": "success", "allow_failure": False,
+            {"id": 2, "name": "extra", "stage": "test", "status": self.extra_job_status,
+             "allow_failure": self.allow_failure,
              "pipeline": identity, "started_at": UPDATED, "finished_at": UPDATED, "retried": False},
         ]
 
@@ -154,10 +174,12 @@ class SyntheticGitLab:
         from urllib.parse import unquote
 
         decoded = unquote(path)
+        if method == "GET" and decoded == "/projects/1":
+            return {"id": 1, "merge_method": "ff" if self.fast_forward else "merge"}, ""
         if method == "GET" and decoded == "/projects/1/merge_requests/7":
             return self.merge_request(), ""
         if method == "GET" and decoded == "/projects/1/repository/branches/develop":
-            return {"name": TARGET_BRANCH, "protected": True, "commit": {"id": HEAD}}, ""
+            return {"name": TARGET_BRANCH, "protected": self.branch_protected, "commit": {"id": HEAD}}, ""
         if method == "GET" and decoded == f"/projects/1/repository/commits/{SOURCE_BRANCH}":
             if self.source_branch_gone:
                 raise ConnectorError("synthetic missing source branch", status_code=404, dispatched=False)
@@ -288,7 +310,7 @@ class FakeConnectors:
         return {"base_url": "https://gitlab.example", "account_scope": "full", "token": "token"}
 
 
-class FakeConnections:
+class FakeConnections(ProductConnections):
     def __init__(self, database, transport):
         self.database = database
         self.gitlab = transport
@@ -298,7 +320,7 @@ class FakeConnections:
 
     async def resolve_grants(self, actor_id, ids, *, shared_session=False, surface="web", db=None):
         grants = []
-        for connection_id in dict.fromkeys(ids):
+        for connection_id in sorted(set(ids)):
             row = await db.get(Connection, connection_id)
             grants.append(Grant(
                 id=row.id, kind=row.kind, revision=row.revision, credential=row.credential,
@@ -308,13 +330,6 @@ class FakeConnections:
 
     async def instance_id_for_grant(self, grant):
         return "instance"
-
-    async def check(self, scope, grant):
-        if grant not in scope.grants or not grant.policy.get("product"):
-            raise PermissionError("This product account was not selected.")
-        current = await self.database.authorize_scope(scope)
-        if [(g.id, g.revision) for g in current] != [(g.id, g.revision) for g in scope.grants]:
-            raise PermissionError("Connection access changed.")
 
     async def credentials(self, scope, grant, *, write=False):
         await self.check(scope, grant)
@@ -507,6 +522,21 @@ class ReviewedDelivery(unittest.IsolatedAsyncioTestCase):
         await self.read_and_accept(reviewer_scope)
         return submission_id
 
+    async def enable_advisory_ci(self, required_checks=()) -> None:
+        from taskonaut.acceptance_contracts import AdvisoryCIPolicy
+
+        self.policy = self.policy.model_copy(update={
+            "advisory_ci": AdvisoryCIPolicy(), "extra_required_checks": tuple(required_checks),
+        })
+        self.terms = self.terms.model_copy(update={"acceptance_policy": self.policy})
+        self.snapshot = self.snapshot.model_copy(update={"terms": self.terms})
+        self.scope.goal_contract = self.snapshot
+        async with self.database.sessions.begin() as db:
+            goal = await db.get(Goal, "session")
+            goal.contract_terms = self.security.seal(self.terms.model_dump_json())
+            binding = await db.get(GoalTurn, "turn")
+            binding.contract_snapshot = self.security.seal(self.snapshot.model_dump_json())
+
     async def adopt_stand(self) -> None:
         """Select one read-only API grant and pin its expected result digest."""
         from taskonaut.acceptance_contracts import DeliveryStandRequirement
@@ -566,6 +596,7 @@ class ReviewedDelivery(unittest.IsolatedAsyncioTestCase):
 
 class ReviewedDeliveryTests(ReviewedDelivery):
     async def asyncSetUp(self):
+        configure_loop_debug()
         await self.initialize_delivery()
 
     async def test_sonar_observation_from_the_delivery_turn_joins_the_review_material(self):
@@ -586,6 +617,167 @@ class ReviewedDeliveryTests(ReviewedDelivery):
 
     async def test_real_dispatch_merges_once_then_settles(self):
         await self.assert_pinned_delivery_merges()
+
+    async def test_fast_forward_reviewed_flow(self):
+        self.transport.fast_forward = True
+        self.transport.merge_sha = None
+        await self.adopt_candidate_pin()
+        submission_id = await self.prepare_reviewed_delivery()
+        self.assertTrue(await self.service.advance(submission_id))
+        self.assertEqual(self.transport.merge_calls, 1)
+        async with self.database.sessions() as db:
+            row = await db.get(AcceptanceRecord, identity(submission_id, "merge", "receipt"))
+            merge = json.loads(await self.service.objects.get(row.object_id))
+            self.assertEqual((merge["outcome"], merge["merge_commit_sha"]), ("merged", HEAD))
+            decision = await self.service.final(db, submission_id)
+            self.assertTrue(decision.accepted, decision.gaps)
+
+    def test_fast_forward_requires_complete_provider_evidence(self):
+        from app.gitlab import matching_merge, merge_result
+
+        self.transport.fast_forward = True
+        self.transport.state = "merged"
+        self.transport.merge_sha = None
+        mr = self.transport.merge_request()
+        result = merge_result(mr, HEAD, fast_forward=True)
+        self.assertEqual(result["result_sha"], HEAD)
+        image = {**mr, **result}
+        self.assertTrue(matching_merge(image, image))
+        for field in ("merged_at", "reviewed_sha", "diff_head_sha", "id", "iid", "project_id",
+                      "source_branch", "target_branch", "merge_commit_sha", "squash_commit_sha"):
+            with self.subTest(field=field):
+                ack = dict(image)
+                del ack[field]
+                self.assertFalse(matching_merge(ack, image))
+        for field in ("merge_commit_sha", "squash_commit_sha", "merged_at", "diff_refs", "squash"):
+            with self.subTest(missing=field), self.assertRaises(ConnectorError):
+                bad = dict(mr)
+                del bad[field]
+                merge_result(bad, HEAD, fast_forward=True)
+        for change in ({"sha": NEW}, {"diff_refs": {"head_sha": NEW}}, {"merged_at": "bad"},
+                       {"squash": True}, {"state": "opened"}):
+            with self.subTest(change=change), self.assertRaises(ConnectorError):
+                merge_result({**mr, **change}, HEAD, fast_forward=True)
+        with self.assertRaises(ConnectorError):
+            merge_result(mr, HEAD)
+
+    async def test_squash_only_records_the_result_not_the_reviewed_head(self):
+        self.transport.merge_sha = None
+        self.transport.squash_sha = MERGE
+        await self.assert_pinned_delivery_merges()
+
+    async def test_separate_merge_commit_is_final_after_squash(self):
+        self.transport.squash_sha = "e" * 40
+        await self.assert_pinned_delivery_merges()
+
+    def test_squash_requires_exact_merged_head_and_unambiguous_result(self):
+        from app.gitlab import matching_merge, merge_result
+
+        mr = {**self.transport.merge_request(), "state": "merged", "squash": True, "squash_commit_sha": MERGE}
+        args = {"project_id": "1", "iid": 7, "ref": SOURCE_BRANCH, "target_branch": TARGET_BRANCH, "sha": HEAD}
+        ack = GitLab.merge_image(mr, args, merged=True)
+        self.assertTrue(matching_merge(ack, ack))
+        for field in ("id", "iid", "project_id", "source_branch", "target_branch", "result_sha",
+                      "merge_commit_sha", "squash_commit_sha"):
+            with self.subTest(field=field):
+                self.assertFalse(matching_merge({**ack, field: "e" * 40}, ack))
+        for change in (
+            {"sha": "c" * 40}, {"state": "opened"}, {"squash": False}, {"squash_commit_sha": None},
+            {"merge_commit_sha": "bad"}, {"merge_commit_sha": 10**39}, {"squash_commit_sha": "bad"},
+        ):
+            with self.subTest(change=change), self.assertRaises(ConnectorError):
+                merge_result({**mr, **change}, HEAD)
+        del mr["merge_commit_sha"]
+        with self.assertRaises(ConnectorError):
+            merge_result(mr, HEAD)
+
+    async def test_opt_in_all_advisory_mr_pipeline_merges_once(self):
+        await self.enable_advisory_ci()
+        self.transport.allow_failure = True
+        submission_id = await self.prepare_reviewed_delivery()
+
+        self.assertTrue(await self.service.advance(submission_id))
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("merged", 1))
+        async with self.database.sessions() as db:
+            decision = await self.service.final(db, submission_id)
+            assert decision is not None
+            self.assertTrue(decision.accepted, decision.gaps)
+            self.assertEqual([(item.name, item.state) for item in decision.required_checks],
+                             [("pipeline", "success")])
+
+    async def test_absent_advisory_opt_in_keeps_all_advisory_pipeline_strict(self):
+        self.transport.allow_failure = True
+        submission_id = await self.prepare_reviewed_delivery()
+
+        self.assertTrue(await self.service.advance(submission_id))
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
+
+    async def test_advisory_opt_in_merge_still_requires_host_continuation(self):
+        await self.enable_advisory_ci()
+        self.transport.allow_failure = True
+        await self.submit()
+        args = {
+            "project_id": "1", "iid": 7, "sha": HEAD, "ref": SOURCE_BRANCH,
+            "source": PIPELINE_SOURCE, "pipeline_id": 11, "target_branch": TARGET_BRANCH,
+        }
+        with self.assertRaisesRegex(PermissionError, "verified host continuation"):
+            await self.database.authorize_goal_tool(
+                self.scope, "gitlab_merge_merge_request", args, grant_id="grant",
+            )
+
+    async def test_opt_in_all_advisory_rejects_extra_required_retry_failure_before_write(self):
+        await self.enable_advisory_ci(required_checks=("extra",))
+        self.transport.allow_failure = True
+        submission_id = await self.prepare_reviewed_delivery()
+
+        def fail_retry(read_count):
+            if read_count >= 2:
+                self.transport.extra_job_status = "failed"
+
+        self.transport.on_jobs_read = fail_retry
+        self.assertTrue(await self.service.advance(submission_id))
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
+
+    async def test_opt_in_all_advisory_rejects_canceled_extra_required_before_write(self):
+        await self.enable_advisory_ci(required_checks=("extra",))
+        self.transport.allow_failure = True
+        submission_id = await self.prepare_reviewed_delivery()
+
+        def cancel_retry(read_count):
+            if read_count >= 2:
+                self.transport.extra_job_status = "canceled"
+
+        self.transport.on_jobs_read = cancel_retry
+        self.assertTrue(await self.service.advance(submission_id))
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
+
+    async def test_advisory_opt_in_rechecks_target_protection_before_write(self):
+        await self.enable_advisory_ci()
+        self.transport.allow_failure = True
+        submission_id = await self.prepare_reviewed_delivery()
+        self.transport.branch_protected = False
+
+        self.assertTrue(await self.service.advance(submission_id))
+
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
+
+    async def test_protection_changed_during_final_ci_read_blocks_merge(self):
+        await self.enable_advisory_ci()
+        self.transport.allow_failure = True
+        submission_id = await self.prepare_reviewed_delivery()
+
+        def unprotect_on_final_read(read_count):
+            if read_count == 2:
+                self.transport.branch_protected = False
+
+        self.transport.on_jobs_read = unprotect_on_final_read
+        await self.service.advance(submission_id)
+        self.assertFalse(self.transport.branch_protected)
+        self.assertEqual((self.transport.state, self.transport.merge_calls), ("opened", 0))
 
     async def test_pinned_candidate_refuses_other_iid_or_head_before_gitlab(self):
         await self.adopt_candidate_pin()
@@ -713,6 +905,85 @@ class ReviewedDeliveryTests(ReviewedDelivery):
             self.assertTrue(decision.accepted, decision.gaps)
 
     async def test_saved_ack_before_confirm_recovers_without_second_put(self):
+        await self.assert_saved_ack_recovers()
+
+    async def test_squash_ack_before_confirm_recovers_without_second_put(self):
+        self.transport.merge_sha = None
+        self.transport.squash_sha = MERGE
+        await self.assert_saved_ack_recovers()
+
+    async def test_fast_forward_ack_before_confirm_recovers_without_second_put(self):
+        self.transport.fast_forward = True
+        self.transport.merge_sha = None
+        await self.assert_saved_ack_recovers()
+
+    async def test_fast_forward_foreign_ack_is_not_saved(self):
+        self.transport.fast_forward = True
+        self.transport.merge_sha = None
+        gitlab = FakeGitLab(self.transport)
+        lifecycle = SimpleNamespace(prepare=AsyncMock(), acknowledge=AsyncMock(), observe=AsyncMock())
+        gitlab.lifecycle = lifecycle
+        request = gitlab.request
+
+        async def foreign_put(method, path, **kwargs):
+            value, metadata = await request(method, path, **kwargs)
+            if method == "PUT":
+                value["id"] = 71
+            return value, metadata
+
+        gitlab.request = foreign_put
+        with patch.object(gitlab, "publication_checks", new=AsyncMock(return_value={})), self.assertRaises(ConnectorError):
+            await self.publish_fixture_merge(gitlab, pipeline_id=11, source=PIPELINE_SOURCE)
+        lifecycle.acknowledge.assert_not_awaited()
+        self.assertEqual(self.transport.merge_calls, 1)
+
+    async def test_fast_forward_requires_matching_fresh_readback(self):
+        self.transport.fast_forward = True
+        self.transport.merge_sha = None
+        gitlab = FakeGitLab(self.transport)
+        lifecycle = SimpleNamespace(prepare=AsyncMock(), acknowledge=AsyncMock(), observe=AsyncMock())
+        gitlab.lifecycle = lifecycle
+        request = gitlab.request
+
+        async def changed_readback(method, path, **kwargs):
+            value, metadata = await request(method, path, **kwargs)
+            if method == "GET" and path.endswith("/merge_requests/7") and self.transport.state == "merged":
+                value["merged_at"] = "2026-12-03T00:00:00+00:00"
+            return value, metadata
+
+        gitlab.request = changed_readback
+        with patch.object(gitlab, "publication_checks", new=AsyncMock(return_value={})), self.assertRaises(ConnectorError):
+            await self.publish_fixture_merge(gitlab, pipeline_id=11, source=PIPELINE_SOURCE)
+        lifecycle.acknowledge.assert_awaited_once()
+        self.assertEqual(self.transport.merge_calls, 1)
+        self.assertEqual(lifecycle.observe.await_args.args[0], "unknown")
+
+    async def test_fast_forward_project_uses_only_unmodified_identity_and_method(self):
+        gitlab = GitLab(None)
+        config = SimpleNamespace(base_url="https://git.example.test", token=uuid4().hex)
+        project = {"id": 1, "merge_method": "ff", "runners_token": uuid4().hex}
+        value = {"merge_commit_sha": None, "squash_commit_sha": None}
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json=project))
+        async with httpx.AsyncClient(transport=transport) as client:
+            with patch.object(gitlab, "_client", return_value=client), patch.object(
+                gitlab, "configuration", return_value=config,
+            ):
+                observed, _ = await gitlab.request("GET", "/projects/1", credentials=config)
+                self.assertTrue(observed.redacted)
+                self.assertEqual(observed["runners_token"], "[redacted]")
+                self.assertTrue(await gitlab.fast_forward_project(value, "1", config))
+                project["merge_method"] = config.token
+                self.assertFalse(await gitlab.fast_forward_project(value, "1", config))
+
+    async def test_fast_forward_project_must_be_exact_and_explicit(self):
+        gitlab = FakeGitLab(self.transport)
+        value = {"merge_commit_sha": None, "squash_commit_sha": None}
+        for project in ({"id": 2, "merge_method": "ff"}, {"id": 1},
+                        {"id": 1, "merge_method": "merge"}, {"id": "1", "merge_method": "ff"}):
+            with self.subTest(project=project), patch.object(gitlab, "request", new=AsyncMock(return_value=(project, ""))):
+                self.assertFalse(await gitlab.fast_forward_project(value, "1", None))
+
+    async def assert_saved_ack_recovers(self):
         submission_id = await self.prepare_reviewed_delivery()
         original_record = self.service.record
         original_close = self.service._close_merge_scope
@@ -1216,6 +1487,7 @@ class ReviewedDeliveryTests(ReviewedDelivery):
             id=connection_id, kind="gitlab", revision=1, credential="sealed", read_only=False,
             policy=policy,
         ))
+        self.scope.grants.sort(key=lambda grant: grant.id)
         async with self.database.sessions.begin() as db:
             goal = await db.get(Goal, "session")
             goal.connections = json.dumps([grant.id for grant in self.scope.grants])
@@ -1240,6 +1512,58 @@ class ReviewedDeliveryTests(ReviewedDelivery):
     async def final_acceptance(self, submission_id: str):
         async with self.database.sessions() as db:
             return await self.service.final(db, submission_id)
+
+    async def test_candidate_schema_tracks_the_goal_without_leaking_between_turns(self):
+        from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+
+        from taskonaut.agent import builtin_definition_snapshot
+        from taskonaut.agent_graph_contracts import AgentNode, ModelSelection
+        from taskonaut.agent_graph_runtime import NodePolicy
+
+        ctx = RunContext(deps=self.scope, model=FunctionModel(lambda *_: None), usage=RunUsage())
+        capability = AcceptanceCapability(self.service)
+        toolset = capability.get_toolset()
+        name = "submit_acceptance_candidate"
+        original, digest = builtin_definition_snapshot(name, [toolset], {})
+        policy = NodePolicy(self.database)
+        node = AgentNode(id="handoff", label="Handoff", selection=ModelSelection(model="test", effort=None),
+                         outcomes=("submitted", "blocked"))
+        policy.binding = AsyncMock(return_value=node)
+        policy.permitted_tools = AsyncMock(return_value=[True])
+
+        async def parameters():
+            ctx.deps = replace(ctx.deps, graph=SimpleNamespace(node_id=node.id))
+            request = ModelRequestContext(model=ctx.model, messages=[], model_settings=None,
+                                          model_request_parameters=ModelRequestParameters(function_tools=[original]))
+            projected = await policy.before_model_request(ctx, request)
+            self.assertEqual(policy.permitted_tools.call_args.args[1], [original])
+            self.assertEqual(builtin_definition_snapshot(name, [toolset], {})[1], digest)
+            return projected.model_request_parameters.function_tools[0].parameters_json_schema
+
+        delivery = await parameters()
+        self.assertEqual(set(delivery["required"]), {"report", "evidence", "sha", "merge_request_iid"})
+        self.assertEqual(delivery["properties"]["report"]["type"], "string")
+        self.assertEqual(delivery["properties"]["evidence"]["items"]["type"], "string")
+        self.assertNotIn("$defs", delivery)
+        contract = self.scope.goal_contract
+        for phase in ("research", "operation", "runtime", "runnable", "source"):
+            terms = contract.terms.model_copy(update={"acceptance_phase": phase, "acceptance_policy": None})
+            ctx.deps = replace(self.scope, goal_contract=contract.model_copy(update={"terms": terms}))
+            schema = await parameters()
+            fields = schema["properties"]
+            self.assertEqual(set(fields), set(schema["required"]))
+            self.assertNotIn("merge_request_iid", fields)
+            self.assertEqual("sha" in fields, phase not in {"research", "operation"})
+            if phase == "research":
+                self.assertIn(fields["report"]["$ref"].split("/")[-1], schema["$defs"])
+                self.assertEqual(fields["evidence"]["minItems"], 1)
+            else:
+                self.assertEqual(fields["report"]["type"], "string")
+                self.assertNotIn("minItems", fields["evidence"])
+        ctx.deps = replace(self.scope, goal_contract=None)
+        self.assertEqual(await capability.prepare_tools(ctx, [original]), [])
+        ctx.deps = self.scope
+        self.assertEqual(await parameters(), delivery)
 
     async def test_source_reviewer_has_no_runtime_verification(self):
         await self.enable_external_decision()
@@ -1269,7 +1593,7 @@ class ReviewedDeliveryTests(ReviewedDelivery):
         self.assertIn("host_owner_direction", prompt)
         self.assertNotIn("read_acceptance_runtime_verification", prompt)
 
-    async def test_source_reviewer_records_compact_opinion(self):
+    async def test_source_reviewer_preserves_the_full_validated_reason(self):
         await self.enable_external_decision()
         submission_id = await self.submit()
         scope = await self.open_review(submission_id)
@@ -1279,14 +1603,18 @@ class ReviewedDeliveryTests(ReviewedDelivery):
         tool = (await toolset.get_tools(ctx))["submit_acceptance_opinion"]
         args = {"outcome": "accepted", "covered_items": []}
 
+        limit = ReviewOpinion.model_json_schema()["properties"]["reason"]["maxLength"]
         with self.assertRaises(ValidationError) as raised:
-            tool.args_validator.validate_json(json.dumps({**args, "reason": "x" * 161}))
+            tool.args_validator.validate_json(json.dumps({**args, "reason": "x" * (limit + 1)}))
         self.assertEqual(raised.exception.errors()[0]["type"], "string_too_long")
-        self.assertEqual(tool.tool_def.parameters_json_schema["properties"]["reason"]["maxLength"], 160)
+        self.assertEqual(tool.tool_def.parameters_json_schema["properties"]["reason"]["maxLength"], limit)
 
         pinned = await self.service.git_read(scope, FILE_PATH, tree=False, ctx=ctx)
         self.assertEqual(pinned["content"], FILE_TEXT)
-        opinion = {**args, "reason": "The pinned change meets the source criteria."}
+        opinion = {**args, "reason": (
+            "The supported languages define every new history message. Reloading after a failed read "
+            "only refreshes the list and keeps the unsent draft intact without submitting it."
+        )}
         validated = tool.args_validator.validate_json(json.dumps(opinion))
         result = await toolset.call_tool("submit_acceptance_opinion", validated, ctx, tool)
         self.assertEqual(result["status"], "pending_saved_answer")
@@ -1297,6 +1625,20 @@ class ReviewedDeliveryTests(ReviewedDelivery):
             self.assertEqual(saved["opinion"], opinion)
         self.assertFalse(await self.service.advance(submission_id))
         self.assertEqual((self.transport.note_reads, self.transport.merge_calls), (0, 0))
+
+    async def test_rejected_review_explains_why_publication_stopped(self):
+        submission_id = await self.submit()
+        scope = await self.open_review(submission_id)
+        await self.read_review_file(scope)
+        await self.finish_review(scope, ReviewOpinion(outcome="changes_requested", reason="repair needed"))
+
+        self.assertTrue(await self.service.advance(submission_id))
+        decision = await self.final_acceptance(submission_id)
+        assert decision is not None
+        self.assertFalse(decision.accepted)
+        self.assertEqual(self.transport.merge_calls, 0)
+        self.assertEqual([gap.code for gap in decision.gaps], ["review_changes_requested"])
+        self.assertEqual(decision.next_action, decision.gaps[0].next_action)
 
     async def test_external_rejected_review_never_reads_or_waits_for_a_human_note(self):
         await self.enable_external_decision()
@@ -1808,6 +2150,42 @@ class ReviewedDeliveryTests(ReviewedDelivery):
         self.assertEqual([(item.area, item.verdict) for item in pending.review_judgments],
                          [("technical", "accepted"), ("product", "accepted")])
         self.assertEqual(self.transport.merge_calls, 0)
+
+    async def test_structured_decision_keeps_decisions_route_with_reviewer_selection(self):
+        await self.enable_structured_review()
+        submission_id = await self.submit()
+        scope = await self.open_review(submission_id)
+        scope.acceptance_review = AcceptanceReviewSelection.model_validate({
+            "primary": {"model": self.settings.default_model, "effort": "low"},
+        })
+        await self.start_synthetic_decision_broker()
+        await self.read_review_file(scope)
+        sent = []
+
+        async def decide(_transport, request):
+            sent.append(json.loads(request.content))
+            answers = [{
+                "type": "choice", "name": area, "choice": "accepted", "confidence": 0.9,
+                "probabilities": [
+                    {"value": key, "probability": 0.9 if key == "accepted" else 0.1 / (len(choices) - 1)}
+                    for key in choices
+                ],
+            } for area, (_, choices) in REVIEW_QUESTIONS.items()]
+            payload = {"answers": answers, "model": "jev-1.14.0", "usage": {
+                "input_tokens": 100, "input_tokens_details": {"cache_write_tokens": 0, "cached_tokens": 0},
+                "output_tokens": 31, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 131,
+            }}
+            return httpx2.Response(200, headers={
+                "content-type": "application/json", "x-litellm-response-cost": "0.0000042",
+            }, stream=httpx2.ByteStream(json.dumps(payload).encode()))
+
+        with patch.object(httpx2.AsyncHTTPTransport, "handle_async_request", decide):
+            judgments = await self.service.review_decision(scope, submission_id, input_id="review")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["model"], "typesafe/jev-1.14.0")
+        self.assertEqual([(item.area, item.verdict) for item in judgments], [
+            ("technical", "accepted"), ("product", "accepted"),
+        ])
 
     async def test_structured_review_negative_part_is_failed_without_human_note(self):
         await self.enable_structured_review()

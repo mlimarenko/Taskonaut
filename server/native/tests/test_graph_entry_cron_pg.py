@@ -49,6 +49,7 @@ from taskonaut.inference_acceptance import InferenceAcceptance
 from taskonaut.inference_routes import InferenceRoute
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.models import Base, Session, Turn, User
+from taskonaut.product_auth import register_local, seed_local_admin
 from taskonaut.product_automation_context_models import (
     ProductAutomationExecutionContext as ExecutionContext,
 )
@@ -61,13 +62,13 @@ from taskonaut.product_automations import ProductAutomationService, definition_d
 from taskonaut.product_automations import routes as automation_routes
 from taskonaut.product_config import CORE_IDENTITY
 from taskonaut.product_identity import ProductIdentityAdapter
-from taskonaut.security import Security
+from taskonaut.security import Security, password_hash
 from taskonaut.settings import Settings
 
 POSTGRES = os.environ.get("TASKONAUT_TEST_POSTGRES")
 CHAT_MODEL = "cron-chat-model"
 CRON_MODEL = "cron-step-model"
-OWNER = "shared:password:admin"
+LOCAL_PASSWORD = "synthetic-local-password"
 SUPPORT = "0b3f1c52-6f1d-4f0a-9d4e-2a1a7c5e8d90"
 OTHER = "1c4e2d63-7a2e-4f1b-8e5f-3b2b8d6f9ea1"
 SLACK_EVENT = EventTrigger.model_validate({
@@ -186,8 +187,8 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
                 admin.execute(f'CREATE SCHEMA "{schema}"')
             admin.execute(
                 f'CREATE TABLE "{self.product}".users (id text PRIMARY KEY, kind text NOT NULL, '
-                "email text, name text, created_at text NOT NULL, auth_version integer NOT NULL, "
-                "session_version integer NOT NULL, linked_user_id text)"
+                "email text NOT NULL DEFAULT '', name text NOT NULL, linked_user_id text, "
+                "created_at text NOT NULL, updated_at text NOT NULL)"
             )
             admin.execute(
                 f'CREATE TABLE "{self.product}".authentication_policy '
@@ -196,10 +197,6 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             )
             admin.execute(f'INSERT INTO "{self.product}".authentication_policy '
                           "VALUES (1, 'both', 1, 'bootstrap', 'then')")
-            admin.execute(
-                f'INSERT INTO "{self.product}".users VALUES '
-                f"('{OWNER}', 'shared', '', 'Admin', '2026-01-01T00:00:00+00:00', 1, 1, NULL)"
-            )
             # Canonical source tables read through the unchanged product schema.
             admin.execute(
                 f'CREATE TABLE "{self.product}".automations '
@@ -273,16 +270,13 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             await connection.run_sync(Base.metadata.create_all)
         self.addAsyncCleanup(self.database.engine.dispose)
         async with self.database.sessions.begin() as db:
-            db.add(User(id=OWNER, username="admin", display_name="Admin", password="unused",
-                        role="admin", enabled=True, auth_version=1))
+            self.owner = await seed_local_admin(db, self.product, "admin", LOCAL_PASSWORD)
 
         product_settings = ProductSettings(
             _env_file=None, public_url="http://localhost",
             taskonaut_database_url=POSTGRES, taskonaut_database_schema=self.product,
             taskonaut_native_schema=self.native, taskonaut_schema_mode="verify",
             session_secret="s" * 32, encryption_key=Fernet.generate_key().decode(),
-            workspace_password="workspace-password",
-            workspace_member_password="synthetic-member-password",
         )
         self.source_engine = create_async_engine(
             "postgresql+asyncpg://" + POSTGRES.split("://", 1)[1],
@@ -290,9 +284,9 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.source_engine.dispose)
         self.identity = ProductIdentityAdapter(
             product_settings, self.source_engine, schema=self.product,
-            native_engine=self.database.engine, allow_shared_identities=True,
+            native_engine=self.database.engine,
         )
-        self.principal = await self.identity.current(OWNER)
+        self.principal = await self.identity.current(self.owner)
         self.database.product_identity = self.identity
         self.service = ProductAutomationService(
             self.database, self.identity, self.native_settings, AsyncMock(), workspace=None,
@@ -306,35 +300,44 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         })
         self.automation = "a" * 32
         async with self.database.sessions.begin() as db:
-            actor = await db.get(User, OWNER)
+            actor = await db.get(User, self.owner)
             draft = await self.database.graphs.save(graph(), 0, actor, transaction=db)
             await self.database.graphs.publish(graph().id, draft.version, actor, transaction=db)
             db.add(Binding(
-                id=self.automation, owner_id=OWNER,
+                id=self.automation, owner_id=self.owner,
                 authority_version=self.principal.authority_version, source_revision=1,
                 generation=1, state="active", sync_state="ready",
                 definition_digest=definition_digest(self.definition), synced_generation=1,
             ))
             await db.flush()
             db.add(ExecutionContext(
-                automation_id=self.automation, generation=1, owner_id=OWNER,
+                automation_id=self.automation, generation=1, owner_id=self.owner,
                 authority_version=self.principal.authority_version,
                 connection_ids="[]", workspace_context="{}",
                 fingerprint=ProductAutomationService._context_fingerprint(
-                    self.automation, 1, OWNER, self.principal.authority_version, [], {},
+                    self.automation, 1, self.owner, self.principal.authority_version, [], {},
                 ),
             ))
         with psycopg.connect(POSTGRES, autocommit=True) as admin:
             admin.execute(
                 f'INSERT INTO "{self.product}".automations (id,owner_id,revision,paused,definition) '
                 "VALUES (%s,%s,1,1,%s)",
-                (self.automation, OWNER, self.definition.model_dump_json()),
+                (self.automation, self.owner, self.definition.model_dump_json()),
             )
 
     def drop(self):
         with psycopg.connect(POSTGRES, autocommit=True) as admin:
             for schema in (self.product, self.native):
                 admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+    async def add_local_user(self, login: str, role: str) -> str:
+        async with self.database.sessions.begin() as db:
+            row = User(
+                username=login, display_name=login.title(), password=password_hash(LOCAL_PASSWORD),
+                role=role, enabled=True, auth_version=1,
+            )
+            await register_local(db, self.product, row)
+            return row.id
 
     def occurrence(self, at: datetime):
         return f"native:{self.automation}:cron:{at.astimezone(UTC).isoformat()}"
@@ -377,7 +380,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         )
         async with self.database.sessions() as db:
             blockers = await self.service.blockers(
-                db, {"id": "c" * 32, "owner_id": OWNER, "revision": 1}, definition,
+                db, {"id": "c" * 32, "owner_id": self.owner, "revision": 1}, definition,
             )
         self.assertIn("published_graph_requires_explicit_owner_configuration", blockers)
         accepted = self.configuration(
@@ -404,7 +407,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         )))
         # The historical path keeps applying its saved dialog model.
         async with self.database.sessions.begin() as db:
-            actor = await db.get(User, OWNER)
+            actor = await db.get(User, self.owner)
             draft = await self.database.graphs.save(historical_graph(), 0, actor, transaction=db)
             await self.database.graphs.publish(historical_graph().id, draft.version, actor, transaction=db)
             stored = await db.get(AgentGraphDefault, "session:" + session_id)
@@ -416,7 +419,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_declared_event_refuses_the_dialog_override_before_a_snapshot(self):
         async with self.database.sessions.begin() as db:
-            actor = await db.get(User, OWNER)
+            actor = await db.get(User, self.owner)
             draft = await self.database.graphs.save(event_graph(), 0, actor, transaction=db)
             await self.database.graphs.publish(event_graph().id, draft.version, actor, transaction=db)
         trigger = {"id": "mention", "event": SLACK_EVENT.model_dump(mode="json")}
@@ -425,14 +428,14 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_nothing_recorded(lambda: self._configuration_call(refused))
         async with self.database.sessions() as db:
             blockers = await self.service.blockers(
-                db, {"id": "c" * 32, "owner_id": OWNER, "revision": 1}, refused,
+                db, {"id": "c" * 32, "owner_id": self.owner, "revision": 1}, refused,
             )
         self.assertIn("published_graph_requires_explicit_owner_configuration", blockers)
         await self._configuration_call(self.configuration("event-ingress", [trigger]))
 
     async def test_a_historical_graph_without_entries_keeps_the_dialog_override(self):
         async with self.database.sessions.begin() as db:
-            actor = await db.get(User, OWNER)
+            actor = await db.get(User, self.owner)
             draft = await self.database.graphs.save(historical_graph(), 0, actor, transaction=db)
             await self.database.graphs.publish(historical_graph().id, draft.version, actor, transaction=db)
         definition = self.configuration(
@@ -444,7 +447,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
 
     async def _configuration_call(self, definition):
         async with self.database.sessions() as db:
-            await self.service.graph_configuration(db, OWNER, definition, selection_source="new")
+            await self.service.graph_configuration(db, self.owner, definition, selection_source="new")
 
     async def test_launch_fields_and_paused_automation_round_trip(self):
         manifest = graph().model_dump(mode="json")
@@ -470,18 +473,19 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         })
         definition = AgentGraphDefinition.model_validate(manifest)
         async with self.database.sessions.begin() as db:
-            actor = await db.get(User, OWNER)
-            actor.username = "product:" + hashlib.sha256(OWNER.encode()).hexdigest()
+            actor = await db.get(User, self.owner)
             draft = await self.database.graphs.save(definition, 0, actor, transaction=db)
             await self.database.graphs.publish(definition.id, draft.version, actor, transaction=db)
         application = FastAPI()
         application.include_router(automation_routes(self.service))
+        security = self.identity.legacy_security
         sid = "launch-fields-test"
-        cookie = self.identity.legacy_security.signer.dumps({"sid": sid, "role": "admin", "method": "password"})
-        headers = {"origin": "http://localhost", "x-csrf-token": self.identity.legacy_security.csrf(sid)}
-        with psycopg.connect(POSTGRES, autocommit=True) as db:
-            db.execute(f'INSERT INTO "{self.product}".users VALUES '
-                       "('shared:password:member', 'shared', '', 'Member', '2026-01-01T00:00:00+00:00', 1, 1, NULL)")
+        cookie = security.signer.dumps({
+            "sid": sid, "role": "admin", "method": "password",
+            "user_id": self.owner, "auth_version": 1,
+        })
+        headers = {"origin": "http://localhost", "x-csrf-token": security.csrf(sid)}
+        member_id = await self.add_local_user("member", "member")
         schedule = {"id": "cron", "schedule": TIMING.model_dump(mode="json")}
         event = {"id": "event", "event": SLACK_EVENT.model_dump(mode="json")}
         query = {"graph": {"id": definition.id, "revision": 1}, "triggers": [schedule]}
@@ -503,6 +507,15 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
                                  (self.native, "taskonaut_agent_graph_invocations"),
                              ))
 
+        legacy_sid = "legacy-shared-fields-test"
+        legacy_cookie = security.signer.dumps({"sid": legacy_sid, "role": "admin", "method": "password"})
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=application), base_url="http://localhost",
+            cookies={"workspace_session": legacy_cookie},
+            headers={"origin": "http://localhost", "x-csrf-token": security.csrf(legacy_sid)},
+        ) as legacy_client:
+            refused = await legacy_client.post("/api/product/automations/launch-fields", json=query)
+            self.assertEqual(refused.status_code, 401, refused.text)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=application), base_url="http://localhost",
             cookies={"workspace_session": cookie}, headers=headers,
@@ -549,13 +562,13 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             retained = await client.post("/api/product/automations/launch-fields", json=query | {"identity": identity})
             self.assertEqual(retained.status_code, 200, retained.text)
             member_sid = "nonowner-fields-test"
-            member_cookie = self.identity.legacy_security.signer.dumps({
+            member_cookie = security.signer.dumps({
                 "sid": member_sid, "role": "member", "method": "password",
-                "password_tag": hashlib.sha256(b"synthetic-member-password").hexdigest(),
+                "user_id": member_id, "auth_version": 1,
             })
             nonowner = await client.post("/api/product/automations/launch-fields", json=query | {"identity": identity}, headers={
                 "cookie": f"workspace_session={member_cookie}",
-                "x-csrf-token": self.identity.legacy_security.csrf(member_sid),
+                "x-csrf-token": security.csrf(member_sid),
             })
             self.assertEqual(nonowner.status_code, 403, nonowner.text)
             self.assertNotIn("fields", nonowner.json())
@@ -577,19 +590,19 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         self.service.connect.assert_not_awaited()
 
     async def test_owner_retires_a_paused_definition_without_scheduling_and_retains_history(self):
-        async with self.database.sessions.begin() as db:
-            owner = await db.get(User, OWNER)
-            owner.username = "product:" + hashlib.sha256(OWNER.encode()).hexdigest()
-
+        member_id = await self.add_local_user("member", "member")
         application = FastAPI()
         application.include_router(automation_routes(self.service))
         security = self.identity.legacy_security
+        accounts = {"admin": (self.owner, "admin"), "member": (member_id, "member")}
 
         def signed_headers(role):
             sid = f"{role}-retirement-test"
-            claims = {"sid": sid, "role": role, "method": "password"}
-            if role == "member":
-                claims["password_tag"] = hashlib.sha256(b"synthetic-member-password").hexdigest()
+            user_id, claimed_role = accounts[role]
+            claims = {
+                "sid": sid, "role": claimed_role, "method": "password",
+                "user_id": user_id, "auth_version": 1,
+            }
             return {
                 "cookie": f"workspace_session={security.signer.dumps(claims)}",
                 "origin": "http://localhost", "x-csrf-token": security.csrf(sid),
@@ -617,8 +630,6 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             path = f"{root}/{identity}"
             before = saved_source(identity)
             with psycopg.connect(POSTGRES, autocommit=True) as db:
-                db.execute(f'INSERT INTO "{self.product}".users VALUES '
-                           "('shared:password:member', 'shared', '', 'Member', 'then', 1, 1, NULL)")
                 db.execute(
                     f'INSERT INTO "{self.product}".automation_runs VALUES (%s,%s,1,NULL,%s,%s,%s)',
                     ("recorded-occurrence", identity, "completed", "Historical receipt", "2026-01-01T00:00:00+00:00"),
@@ -707,7 +718,6 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         self.service.connect.assert_awaited_once()
 
     async def test_one_youtrack_scope_get_reaches_step_03_once(self):
-        import hashlib
         from unittest.mock import patch
 
         from taskonaut.product_automation_context_models import ProductAutomationEventCursor as Cursor
@@ -726,7 +736,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             youtrack.CREDENTIALS,
         )
         async with self.database.sessions.begin() as db:
-            actor = await db.get(User, OWNER)
+            actor = await db.get(User, self.owner)
             draft = await self.database.graphs.save(youtrack.support_graph(), 0, actor, transaction=db)
             await self.database.graphs.publish(
                 youtrack.support_graph().id, draft.version, actor, transaction=db,
@@ -734,7 +744,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         automation = "d" * 32
         definition = youtrack.youtrack_definition(youtrack.PROJECT_ONE)
         binding = Binding(
-            id=automation, owner_id=OWNER, authority_version=self.principal.authority_version,
+            id=automation, owner_id=self.owner, authority_version=self.principal.authority_version,
             source_revision=1, generation=1, state="active", sync_state="ready",
             definition_digest=definition_digest(definition), synced_generation=1,
         )
@@ -755,7 +765,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             admin.execute(
                 f'INSERT INTO "{self.product}".automations (id,owner_id,revision,paused,definition) '
                 "VALUES (%s,%s,1,1,%s)",
-                (automation, OWNER, definition.model_dump_json()),
+                (automation, self.owner, definition.model_dump_json()),
             )
         async with self.database.sessions.begin() as db:
             cursor = await db.get(Cursor, (automation, YOUTRACK_ENGINE))
@@ -886,10 +896,9 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         ))
 
     async def test_the_verified_event_instance_records_step_03_and_refuses_another_sender(self):
-        import hashlib
 
         async with self.database.sessions.begin() as db:
-            actor = await db.get(User, OWNER)
+            actor = await db.get(User, self.owner)
             draft = await self.database.graphs.save(event_graph(), 0, actor, transaction=db)
             await self.database.graphs.publish(event_graph().id, draft.version, actor, transaction=db)
         automation = "b" * 32
@@ -901,7 +910,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             "connection_ids": [], "harness": CORE_IDENTITY,
         })
         binding = Binding(
-            id=automation, owner_id=OWNER,
+            id=automation, owner_id=self.owner,
             authority_version=self.principal.authority_version, source_revision=1,
             generation=1, state="active", sync_state="ready",
             definition_digest=definition_digest(definition), synced_generation=1,
@@ -923,7 +932,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             admin.execute(
                 f'INSERT INTO "{self.product}".automations (id,owner_id,revision,paused,definition) '
                 "VALUES (%s,%s,1,1,%s)",
-                (automation, OWNER, definition.model_dump_json()),
+                (automation, self.owner, definition.model_dump_json()),
             )
 
         payload = {
@@ -1014,11 +1023,11 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
         events = ProductAutomationEvents(self.service)
         self.service.events = events
         async with self.database.sessions.begin() as db:
-            actor = await db.get(User, OWNER)
+            actor = await db.get(User, self.owner)
             draft = await self.database.graphs.save(manifest, 0, actor, transaction=db)
             await self.database.graphs.publish(manifest.id, draft.version, actor, transaction=db)
             binding = Binding(
-                id=automation, owner_id=OWNER, authority_version=self.principal.authority_version,
+                id=automation, owner_id=self.owner, authority_version=self.principal.authority_version,
                 source_revision=1, generation=1, state="active", sync_state="ready",
                 definition_digest=definition_digest(definition), synced_generation=1,
             )
@@ -1027,7 +1036,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             await db.execute(text(
                 f'INSERT INTO "{self.product}".automation_webhooks VALUES (:id, :provider, :value)'
             ), {"id": automation, "provider": "webhook", "value": self.identity.legacy_security.encrypt(receiver_credential)})
-            await self.service.graph_configuration(db, OWNER, definition, selection_source="new")
+            await self.service.graph_configuration(db, self.owner, definition, selection_source="new")
             await self.service._capture_context(
                 db, binding, definition, self.principal, capture=True, previous_generation=0,
             )
@@ -1035,7 +1044,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             admin.execute(
                 f'INSERT INTO "{self.product}".automations (id,owner_id,revision,paused,definition) '
                 "VALUES (%s,%s,1,1,%s)",
-                (automation, OWNER, definition.model_dump_json()),
+                (automation, self.owner, definition.model_dump_json()),
             )
         application = FastAPI()
         application.include_router(event_routes(events))
@@ -1071,7 +1080,7 @@ class CanonicalCronIngressTests(unittest.IsolatedAsyncioTestCase):
             graph_run = await db.get(AgentGraphRun, run["turn_id"])
             self.assertEqual(graph_run.node_id, "support")
             binding, _ = await self.database.graphs.binding(db, run["turn_id"])
-            scope = RunScope(run["session_id"], run["turn_id"], OWNER, CRON_MODEL, graph=binding)
+            scope = RunScope(run["session_id"], run["turn_id"], self.owner, CRON_MODEL, graph=binding)
             inputs = await self.database.graphs.resolve_node_inputs(db, scope, manifest.node("support"), {}, manifest)
             self.assertEqual(inputs, {"is_bug": True})
             self.assertEqual(await db.scalar(select(func.count()).select_from(Occurrence).where(

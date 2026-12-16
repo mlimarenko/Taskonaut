@@ -1746,7 +1746,8 @@ class EvidenceGateTests(unittest.IsolatedAsyncioTestCase):
     async def test_flash_thinking_is_allowed_for_agents_but_not_for_forced_evidence_deciders(self):
         self.settings.model_routes = [
             *self.settings.model_routes,
-            InferenceRoute(alias="flash", model="deepseek-flash", transport="litellm"),
+            InferenceRoute(alias="flash", model="deepseek-flash", transport="litellm",
+                           supported_efforts=("none", "high", "max")),
         ]
         self.settings.provision_models((MODEL, ALTERNATE, "deepseek-flash"))
         async with self.database.sessions() as db:

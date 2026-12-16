@@ -56,7 +56,7 @@ class ProductHistoryMessageReaderTests(unittest.IsolatedAsyncioTestCase):
             encryption_key=Fernet.generate_key().decode(), oidc_issuer=ISSUER,
             oidc_client_id="fixture", oidc_client_secret=secrets.token_urlsafe(32),
             oidc_allowed_endpoint_origins=[ISSUER], organization_allowed_domains="example.test",
-            organization_admin_emails="admin@example.test", workspace_password=secrets.token_urlsafe(32),
+            organization_admin_emails="admin@example.test",
         )
         self.store = Store(Path(directory.name), database_url=POSTGRES,
                            database_schema=self.product, database_initialize=True)
@@ -79,7 +79,7 @@ class ProductHistoryMessageReaderTests(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as db:
             await db.run_sync(Base.metadata.create_all)
         self.identity = ProductIdentityAdapter(settings, self.engine, schema=self.product,
-                                               native_engine=self.engine, allow_shared_identities=True)
+                                               native_engine=self.engine)
         self.history = ProductHistoryAdapter(self.identity, self.engine, schema=self.product)
         self.member = await self.identity.current(self.ids["member"])
         self.other = await self.identity.current(self.ids["other"])
@@ -165,8 +165,17 @@ class ProductHistoryMessageReaderTests(unittest.IsolatedAsyncioTestCase):
         message_id = self.seed_message(run_id, "В" * MAX_MESSAGE_CHARS + END)
         app = FastAPI()
         app.include_router(history_routes(self.history))
+        legacy_sid = "legacy-shared-history-session"
+        legacy_cookie = self.identity.legacy_security.signer.dumps({
+            "sid": legacy_sid, "role": "admin", "method": "password",
+        })
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
             url = f"/api/product/sessions/{run_id}/messages"
+            refused = await client.get("/api/product/sessions", headers={
+                "origin": ORIGIN, "cookie": f"workspace_session={legacy_cookie}",
+                "x-csrf-token": self.identity.legacy_security.csrf(legacy_sid),
+            })
+            self.assertEqual(refused.status_code, 401)
             headers = self.headers("member")
             page = await client.get(url, headers=headers)
             self.assertEqual(page.status_code, 200)

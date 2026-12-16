@@ -52,6 +52,13 @@ class Page(Args):
 class Search(Page):
     query: str = Field(min_length=1, max_length=2000)
     project_index: int = Field(default=0, ge=0, strict=True)
+    project: str | None = Field(default=None, pattern=r"^[0-9]+-[0-9]+$", strict=True)
+
+    @model_validator(mode="after")
+    def selected_project_has_no_index(self):
+        if self.project is not None and self.project_index != 0:
+            raise ValueError("A selected project cannot be combined with a nonzero project_index.")
+        return self
 
 
 class IssueRead(Page):
@@ -142,23 +149,38 @@ class IssueComment(Args):
 EnumLabel = Annotated[str, Field(min_length=1, max_length=200)]
 
 
-class IssueFindOrCreate(Args):
+class ProjectAction(Args):
+    """A shared connection requires a project pinned by the workflow host."""
+
+    project: str | None = Field(default=None, pattern=r"^[0-9]+-[0-9]+$", strict=True)
+
+
+class ProjectCreationSchema(Args):
+    """Select one exact canonical project to inspect its issue-creation fields. Read only."""
+
+    project: Annotated[str, Field(pattern=r"^[0-9]+-[0-9]+$")]
+
+
+class IssueFindOrCreate(ProjectAction):
     """One issue by an exact locator or a bounded literal search, else one creation."""
 
-    summary: str = Field(min_length=1, max_length=1024)
+    summary: str | None = Field(default=None, min_length=1, max_length=1024)
     description: str | None = Field(default=None, max_length=65536)
     issue_id: ResourceID | None = None
     query: str | None = Field(default=None, min_length=1, max_length=2000)
     required_enums: dict[EnumLabel, EnumLabel] = Field(default_factory=dict, max_length=20)
+    create_if_missing: bool = Field(default=True, strict=True)
 
     @model_validator(mode="after")
     def requires_a_bounded_finder(self):
         if self.issue_id is None and self.query is None:
             raise ValueError("Supply an exact issue_id or a bounded query.")
+        if self.create_if_missing and self.summary is None:
+            raise ValueError("Supply a summary when creation is enabled.")
         return self
 
 
-class IssueClaim(Args):
+class IssueClaim(ProjectAction):
     issue_id: str = Field(pattern=r"^[0-9]+-[0-9]+$")
 
 
@@ -166,13 +188,32 @@ class IssueSettlement(IssueClaim):
     submission_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
 
 
+class IssueDuplicateClose(ProjectAction):
+    issue_id: str = Field(pattern=r"^[0-9]+-[0-9]+$")
+    canonical_issue_id: ResourceID
+    original_session_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,100}$")
+
+
 CLAIM_OPERATION = "youtrack_issue_claim"
 STOP_OPERATION = "youtrack_issue_stop"
 SETTLE_OPERATION = "youtrack_issue_settle"
-WORK_OPERATIONS = frozenset({CLAIM_OPERATION, STOP_OPERATION, SETTLE_OPERATION})
+CLOSE_DUPLICATE_OPERATION = "youtrack_issue_close_duplicate"
+WORK_OPERATIONS = frozenset({
+    CLAIM_OPERATION, STOP_OPERATION, SETTLE_OPERATION, CLOSE_DUPLICATE_OPERATION,
+})
 
 
 TOOLS = {
+    CLOSE_DUPLICATE_OPERATION: CapabilityDescriptor(
+        "youtrack", True, IssueDuplicateClose,
+        "Close one duplicate issue that the exact original private session created and released. "
+        "Requires explicit operator inputs for the duplicate, canonical issue and original session, "
+        "confirmed creation and release receipts, the same authorized project, an Open issue without "
+        "a newer holder or unresolved write, and no intervening edits. Only a deterministic step "
+        "with the enrolled project grant can close the duplicate and include the canonical key in "
+        "the reason. Never repeat an uncertain POST.",
+        operation=CLOSE_DUPLICATE_OPERATION, remote_inference=False,
+    ),
     SETTLE_OPERATION: CapabilityDescriptor(
         "youtrack", True, IssueSettlement,
         "Submit the claimed issue for review and apply the retained independent delivery decision. "
@@ -194,7 +235,10 @@ TOOLS = {
     "youtrack_issue_search": CapabilityDescriptor(
         "youtrack", False, Search,
         ("Search issue titles and full descriptions by case-insensitive literal text in the projects this connection authorizes. "
-        "Follow next_arguments even for empty matches; pages scan source records, not result counts. "
+        "Optionally select one exact numeric project ID (for example 0-1); omit project to scan the authorized scope. "
+        "A selected project cannot be combined with a nonzero project_index. "
+        "A selected project collects up to page_size matches across bounded source pages. "
+        "Follow next_arguments even for empty matches; scanned counts source records. "
         "Offset pagination is not a stable snapshot."), operation="youtrack_issue_search", remote_inference=False,
     ),
     "youtrack_issue_read": CapabilityDescriptor(
@@ -204,9 +248,19 @@ TOOLS = {
          "Follow next_arguments until null to read only further comment pages. Does not read attachments or activity history."),
         operation="youtrack_issue_read", remote_inference=False,
     ),
+    "youtrack_issue_creation_schema": CapabilityDescriptor(
+        "youtrack", False, ProjectCreationSchema,
+        ("List the fields one project requires to create an issue, read only; never creates an issue. "
+         "Select one exact canonical project ID (for example 0-1). Reports every mandatory field, the "
+         "visible choices for required single enums and their actual defaults, and marks incomplete or "
+         "unsupported fields explicitly. Follows the same bounded project field scan and authorization as "
+         "issue creation."), operation="youtrack_issue_creation_schema", remote_inference=False,
+    ),
     "youtrack_article_search": CapabilityDescriptor(
         "youtrack", False, Search,
         ("Search article titles and full Markdown by case-insensitive literal text in the projects this connection authorizes. "
+        "Optionally select one exact numeric project ID (for example 0-1); omit project to scan the authorized scope. "
+        "A selected project cannot be combined with a nonzero project_index. "
         "Follow next_arguments even for empty matches. Offset pagination is not a stable snapshot."), operation="youtrack_article_search", remote_inference=False,
     ),
     "youtrack_article_read": CapabilityDescriptor(
@@ -254,11 +308,13 @@ TOOLS = {
     ),
     "youtrack_issue_find_or_create": CapabilityDescriptor(
         "youtrack", True, IssueFindOrCreate,
-        ("Resolve one issue in the single explicit internal project of this write grant, never a "
-        "project name, key, URL or model-chosen project. An explicit issue_id is read and its project "
+        ("Resolve one issue in a single project. A shared grant requires the internal project ID "
+         "pinned by the workflow, never a model-chosen project. An explicit issue_id is read and its project "
         "checked. Otherwise a bounded case-insensitive literal scan of that project's issues runs; "
         "exactly one match is reused, several are refused as ambiguous without a write, and only a "
-        "complete scan proving no match creates one issue with exact readback. The proposed summary "
+        "complete scan proving no match creates one issue with exact readback by default. Set "
+        "create_if_missing to false to select only: a complete no-match is refused without a write, "
+        "and summary, description and creation fields are not required. The proposed summary "
         "or description must match the query for creation. For required single enums, required_enums "
         "maps exact field names to active project choices. Other required fields need confirmed "
         "defaults; state and user fields are never set. Never repeat an "
@@ -707,9 +763,8 @@ class YouTrack:
         credentials = await self.connectors.credentials(instance_id)
         config = project_connection("youtrack", credentials)
         if name in PROJECT_WRITE_OPERATIONS:
-            # Only the new tracker path is bound to one explicit internal
-            # project; ordinary issue writes keep their existing consent.
-            if not config.write or config.all_projects or len(config.project_ids) != 1:
+            if (not config.write or config.all_projects or len(config.project_ids) != 1
+                    or args["project"] not in (None, config.project_ids[0])):
                 raise failure(
                     "YouTrack find-or-create requires one explicit internal project ID and "
                     "explicit write consent; an account-wide or missing project is refused.",
@@ -756,6 +811,8 @@ class YouTrack:
             return await self._search(name, args, config, send)
         if name == "youtrack_issue_read":
             return await self._issue(args, config, send)
+        if name == "youtrack_issue_creation_schema":
+            return await self._creation_schema_op(name, args, config, send)
         if name == "youtrack_issue_create":
             return await self._create_issue(name, args, config, send)
         if name == "youtrack_issue_update":
@@ -872,7 +929,8 @@ class YouTrack:
                 value = await self.request("GET", f"issues/{identity}", credentials=credentials,
                                            params={"fields": CREATE_ISSUE_FIELDS if expected_fields else ISSUE_FIELDS})
                 after = scoped_resource(value, config, article=False)
-                if getattr(value, "redacted", False) or after["id"] != identity:
+                if (getattr(value, "redacted", False) or after["id"] != identity
+                        or after["project"] != desired.get("project")):
                     return "unknown", "insufficient_evidence", None
                 fields_match = creation_fields_match(value, expected_fields)
                 if fields_match is None:
@@ -920,14 +978,14 @@ class YouTrack:
         return issue, value
 
     async def _project_in_scope(self, project_id, config, send):
-        """Refuse a create outside the admitted project scope before any mutation."""
+        """Require the exact project to be inside the admitted scope."""
         if not config.all_projects:
             if project_id not in config.project_ids:
                 raise failure("The YouTrack project is outside this connection.",
                               code="project_out_of_scope", dispatched=False)
             return
         # Account-wide enrollment still proves the exact canonical project is
-        # visible to this credential; one bounded read precedes the mutation.
+        # visible to this credential via one bounded read.
         project = await send("GET", f"admin/projects/{project_id}", params={"fields": "id,name"})
         if not isinstance(project, dict) or project.get("id") != project_id:
             raise failure("YouTrack did not resolve the selected project.", code="project_out_of_scope",
@@ -1028,13 +1086,40 @@ class YouTrack:
             skip += count
         return matches, False
 
-    async def _creation_fields(self, project, send, required_enums):
-        """Resolve required values against this project's own fields and bundles."""
-        fields = []
-        pending = dict(required_enums)
-        projection = "id,field(id,name,fieldType(id)),canBeEmpty,defaultValues(id),$type"
-        if pending:
-            projection += ",bundle(values(id,name,archived))"
+    @staticmethod
+    def _creation_field_policy(field, kind):
+        if (field["name"].strip().casefold() in {"state", "assignee", "agent", "agent session", "agent host"}
+                or kind in {"state[1]", "user[1]", "user[*]"}):
+            return "protected"
+        return kind if kind in {"enum[1]", "enum[*]"} else "unsupported"
+
+    @staticmethod
+    def _enum_choices(options):
+        names = {}
+        for option in options or []:
+            if not isinstance(option, dict) or option.get("archived") is not False:
+                continue
+            name = option.get("name")
+            if isinstance(name, str) and 1 <= len(name) <= 200:
+                names.setdefault(name, []).append(option)
+        choices = {}
+        for name, matches in names.items():
+            if len(matches) == 1:
+                identity = matches[0].get("id")
+                if isinstance(identity, str) and re.fullmatch(r"[0-9]+-[0-9]+", identity):
+                    choices[name] = {"id": identity, "name": name}
+        return choices
+
+    async def _project_field_records(self, project, send):
+        """Yield validated project custom field records, one page at a time.
+
+        Shared by issue creation (which resolves required values and stops at the
+        first incomplete required field) and by the read-only creation schema
+        discovery (which reports every field explicitly). Bounds the scan by
+        SCAN_PAGES and never widens the project locally.
+        """
+        projection = ("id,field(id,name,fieldType(id)),canBeEmpty,defaultValues(id),$type"
+                      ",bundle(values(id,name,archived))")
         seen = set()
         names = set()
         skip = 0
@@ -1045,13 +1130,10 @@ class YouTrack:
                     params={"fields": projection, "$skip": skip, "$top": SCAN_PAGE_SIZE},
                 ))
             except ConnectorError as error:
-                raise failure("Project fields could not be verified; no issue was created.",
+                raise failure("Project fields could not be verified.",
                               code=error.code, dispatched=False) from error
             if not page:
-                if pending:
-                    raise failure("Only required single enum fields can be selected.",
-                                  code="required_fields_unknown", dispatched=False)
-                return fields
+                return
             if len(page) > SCAN_PAGE_SIZE:
                 break
             for item in page:
@@ -1063,39 +1145,124 @@ class YouTrack:
                         or not isinstance(item.get("canBeEmpty"), bool)
                         or field["id"] in seen or not field["name"]
                         or field["name"].casefold() in names):
-                    raise failure("Project field metadata is incomplete or ambiguous; no issue was created.",
+                    raise failure("Project field metadata is incomplete or ambiguous.",
                                   code="required_fields_unknown", dispatched=False)
                 seen.add(field["id"])
                 names.add(field["name"].casefold())
-                if item["canBeEmpty"]:
-                    continue
-                kind = field["fieldType"]["id"]
-                protected = field["name"].strip().casefold() in {
-                    "state", "assignee", "agent", "agent session", "agent host",
-                }
                 defaults = item.get("defaultValues")
-                if not protected and kind == "enum[1]" and field["name"] in pending:
-                    choice = pending.pop(field["name"])
-                    bundle = item.get("bundle")
-                    options = bundle.get("values") if isinstance(bundle, dict) else None
-                    defaults = [v for v in options if isinstance(v, dict) and v.get("name") == choice
-                                and v.get("archived") is False] if isinstance(options, list) else []
-                if (not isinstance(defaults, list) or not defaults
-                        or any(not isinstance(value, dict) or not isinstance(value.get("id"), str)
-                               or re.fullmatch(r"[0-9]+-[0-9]+", value["id"]) is None for value in defaults)):
-                    raise failure("A required project field has no confirmed default; no issue was created.",
-                                  code="required_fields_unknown", dispatched=False)
-                if protected or kind in {"state[1]", "user[1]", "user[*]"}:
-                    continue
-                if kind not in {"enum[1]", "enum[*]"} or (kind == "enum[1]" and len(defaults) != 1):
-                    raise failure("A required project field has an unsupported type; no issue was created.",
-                                  code="required_fields_unknown", dispatched=False)
-                values = [{"id": value["id"]} for value in defaults]
-                fields.append({"name": field["name"], "$type": "SingleEnumIssueCustomField" if kind == "enum[1]"
-                               else "MultiEnumIssueCustomField", "value": values[0] if kind == "enum[1]" else values})
+                confirmed = (
+                    isinstance(defaults, list)
+                    and all(isinstance(value, dict) and isinstance(value.get("id"), str)
+                            and re.fullmatch(r"[0-9]+-[0-9]+", value["id"])
+                            for value in defaults)
+                )
+                bundle = item.get("bundle")
+                options = bundle.get("values") if isinstance(bundle, dict) else None
+                if not isinstance(options, list):
+                    options = None
+                yield {
+                    "field": field, "canBeEmpty": item["canBeEmpty"],
+                    "kind": field["fieldType"]["id"],
+                    "defaults": [{"id": value["id"]} for value in defaults] if confirmed else None,
+                    "options": options,
+                }
             skip += len(page)
-        raise failure("The project field scan did not complete; no issue was created.",
+        raise failure("The project field scan did not complete.",
                       code="required_fields_unknown", dispatched=False)
+
+    async def _creation_fields(self, project, send, required_enums):
+        """Resolve required values against this project's own fields and bundles."""
+        fields = []
+        pending = dict(required_enums)
+        async for record in self._project_field_records(project, send):
+            field = record["field"]
+            if record["canBeEmpty"]:
+                continue
+            kind = record["kind"]
+            policy = self._creation_field_policy(field, kind)
+            defaults = record["defaults"]
+            if policy == "enum[1]" and field["name"] in pending:
+                selected = pending.pop(field["name"])
+                choice = self._enum_choices(record["options"]).get(selected)
+                defaults = [choice] if choice else []
+            if (not defaults or any(not isinstance(value.get("id"), str)
+                                    or re.fullmatch(r"[0-9]+-[0-9]+", value["id"]) is None
+                                    for value in defaults)):
+                raise failure("A required project field has no confirmed default; no issue was created.",
+                              code="required_fields_unknown", dispatched=False)
+            if policy == "protected":
+                continue
+            if policy == "unsupported" or (policy == "enum[1]" and len(defaults) != 1):
+                raise failure("A required project field has an unsupported type; no issue was created.",
+                              code="required_fields_unknown", dispatched=False)
+            values = [{"id": value["id"]} for value in defaults]
+            fields.append({"name": field["name"],
+                           "$type": "SingleEnumIssueCustomField" if kind == "enum[1]"
+                           else "MultiEnumIssueCustomField",
+                           "value": values[0] if kind == "enum[1]" else values})
+        if pending:
+            raise failure("Only required single enum fields can be selected.",
+                          code="required_fields_unknown", dispatched=False)
+        return fields
+
+    async def _creation_schema(self, project, send):
+        """Describe required creation fields without creating an issue."""
+        fields = []
+        async for record in self._project_field_records(project, send):
+            field = record["field"]
+            kind = record["kind"]
+            policy = self._creation_field_policy(field, kind)
+            required = not record["canBeEmpty"]
+            entry = {"id": field["id"], "name": field["name"], "type": kind,
+                     "required": required, "default": None}
+            if required:
+                defaults = record["defaults"]
+                if policy == "protected":
+                    entry["supported"] = False
+                    entry["incomplete"] = not bool(defaults)
+                    entry["reason"] = ("Protected field; never set on issue creation."
+                                       if defaults else
+                                       "Protected field has no confirmed default; issue creation is blocked.")
+                elif policy == "enum[1]":
+                    entry["choices"] = list(self._enum_choices(record["options"]).values())
+                    entry["selection_supported"] = True
+                    entry["supported"] = True
+                    # The nested bundle response has no continuation or count;
+                    # it cannot prove that the provider returned every choice.
+                    entry["choices_complete"] = False
+                    if defaults is None or not defaults:
+                        entry["incomplete"] = True
+                        entry["reason"] = "Required single enum has no confirmed default; select a choice explicitly."
+                    elif len(defaults) != 1:
+                        entry["incomplete"] = True
+                        entry["reason"] = "Required single enum has several confirmed defaults; select a choice explicitly."
+                    else:
+                        entry["supported"] = True
+                        entry["incomplete"] = False
+                        entry["default"] = defaults[0]
+                elif policy == "enum[*]":
+                    if defaults is None or not defaults:
+                        entry["supported"] = False
+                        entry["incomplete"] = True
+                        entry["reason"] = "Required multi-enum has no confirmed default."
+                    else:
+                        entry["supported"] = True
+                        entry["incomplete"] = False
+                        entry["default"] = defaults
+                else:
+                    entry["supported"] = False
+                    entry["incomplete"] = True
+                    entry["reason"] = f"Unsupported field type {kind} for issue creation."
+            else:
+                entry["supported"] = True
+                entry["incomplete"] = False
+            fields.append(entry)
+        return {"project": {"id": project}, "fields": fields, "complete": True,
+                "coverage": "bounded scan of the project's custom fields"}
+
+    async def _creation_schema_op(self, name, args, config, send):
+        await self._project_in_scope(args["project"], config, send)
+        return await self._creation_schema(args["project"], send)
 
     async def _confirm_issue(self, issue):
         if self.lifecycle is not None:
@@ -1159,6 +1326,9 @@ class YouTrack:
                 issue, instance_id=instance_id, project=project, created=False, matched="search",
                 candidates=[], evidence="Exactly one issue matched the complete bounded project scan.",
             )
+        if not args["create_if_missing"]:
+            raise failure("No issue matched the complete bounded project scan; no write was sent.",
+                          code="no_match", dispatched=False)
         if not self._matches(args, args["query"]):
             raise failure("The same search would not find the proposed issue.",
                           code="unmatchable_issue", dispatched=False)
@@ -1322,7 +1492,11 @@ class YouTrack:
 
     async def _search(self, name, args, config, send):
         index = args["project_index"]
-        if config.all_projects:
+        selected = args.get("project")
+        if selected is not None:
+            await self._project_in_scope(selected, config, send)
+            project = selected
+        elif config.all_projects:
             # Resolve the current scope from one bounded page of the projects the
             # provider authorizes for this token; an empty page ends the scan.
             page = collection(await send(
@@ -1339,22 +1513,64 @@ class YouTrack:
         else:
             project = config.project_ids[index]
         article = name == "youtrack_article_search"
-        matches, scanned = await self._project_page(
-            config, project, args["query"], args["skip"], args["page_size"], send, article=article,
-        )
+        collect = selected is not None and not article
+        matches = []
+        encoded = 0
+        coverage = "literal search; offset pages are not a snapshot"
+        if collect:
+            # Reserve the response envelope under the same decoded-body bound.
+            worst = {
+                "items": [], "scanned": SCAN_PAGES * args["page_size"],
+                "next_arguments": {**args, "skip": args["skip"] + SCAN_PAGES * args["page_size"]},
+                "complete": False, "coverage": coverage,
+            }
+            encoded = len(json.dumps(worst, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
+        scanned = 0
+        terminal = False
+        pages = SCAN_PAGES if collect else 1
+        for _ in range(pages):
+            page_matches, count = await self._project_page(
+                config, project, args["query"], args["skip"] + scanned, args["page_size"],
+                send, article=article, positions=collect,
+            )
+            if not count:
+                terminal = True
+                break
+            if not collect:
+                matches = page_matches
+                scanned += count
+                break
+            # Resume at the first unreturned match, including on short provider pages.
+            consumed = count
+            for row_index, row in page_matches:
+                size = len(json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
+                extra = size + bool(matches)
+                if len(matches) >= args["page_size"] or encoded + extra > MAX_RESPONSE_BYTES:
+                    if not matches:
+                        raise failure("The first matching issue exceeds the search response limit.",
+                                      code="response_too_large")
+                    consumed = row_index
+                    break
+                matches.append(row)
+                encoded += extra
+            scanned += consumed
+            if consumed < count or len(matches) >= args["page_size"]:
+                break
         # A server cap can return fewer rows than $top; only an empty page is terminal.
-        if scanned:
+        if not terminal:
             continuation = {**args, "skip": args["skip"] + scanned}
-        elif config.all_projects or index + 1 < len(config.project_ids):
+        elif selected is None and (config.all_projects or index + 1 < len(config.project_ids)):
             # Account-wide scope advances to the next provider-authorized index.
             continuation = {**args, "skip": 0, "project_index": index + 1}
         else:
             continuation = None
+        if continuation is not None and selected is None:
+            continuation.pop("project", None)
         return {"items": matches, "scanned": scanned, "next_arguments": continuation,
-                "complete": continuation is None, "coverage": "literal search; offset pages are not a snapshot"}
+                "complete": continuation is None, "coverage": coverage}
 
     @staticmethod
-    async def _project_page(config, project, query, skip, page_size, send, *, article):
+    async def _project_page(config, project, query, skip, page_size, send, *, article, positions=False):
         if not re.fullmatch(r"[0-9]+-[0-9]+", project) or not (config.all_projects or project in config.project_ids):
             raise failure("The YouTrack project is outside this connection.", code="project_out_of_scope", dispatched=False)
         kind = "articles" if article else "issues"
@@ -1368,7 +1584,11 @@ class YouTrack:
         if any(row["project"]["id"] != project for row in resources):
             raise failure("YouTrack returned a resource from a different project collection.",
                           code="project_out_of_scope")
-        return [row for row in resources if YouTrack._matches(row, query, article=article)], len(rows)
+        matched = [(row_index, row) for row_index, row in enumerate(resources)
+                   if YouTrack._matches(row, query, article=article)]
+        if positions:
+            return matched, len(rows)
+        return [row for _, row in matched], len(rows)
 
     async def issue_event_page(self, credentials, project, text_contains, skip, page_size):
         """Read one authorized project for a subscription; never enumerate sibling projects."""

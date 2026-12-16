@@ -43,6 +43,7 @@ export async function loadGraphCatalog(sessionId: string | null, signal: AbortSi
     workspaceDefault: workspace.data.graph, instance: session?.data.instance ?? false,
     parameters: session?.data.parameters ?? {}, youtrackIssue: session?.data.youtrack_issue ?? null,
     pinned: session?.data.pinned_graph ?? null,
+    withdrawn: session?.data.process_withdrawn ?? false,
   }
 }
 
@@ -169,8 +170,11 @@ export function AgentGraphSelectionNotice({ state, admin = false, hiddenGraphIds
   const useGraphModel = reference ? <GraphModelResetButton onClick={() => state.choose(reference)} /> : undefined
   let readiness: GraphReadiness | null = null
   const data = catalog.data
-  if (state.processState === "unavailable-pin") readiness = { tone: "alert", text: t("graphs.pinnedUnavailable") }
-  else if (catalog.error && !catalog.data) readiness = { tone: "alert", text: t("graphs.loadError"), action: retry }
+  if (catalog.error && (!data || state.processState === "unavailable-pin")) readiness = { tone: "alert", text: t("graphs.loadError"), action: retry }
+  else if (state.processState === "unavailable-pin") readiness = {
+    tone: "status", text: data?.withdrawn ? t("graphs.withdrawn") : t("graphs.pinnedUnavailable"),
+    action: <Button size="sm" variant="outline" asChild><a href="#">{t("nav.newSession")}</a></Button>,
+  }
   else if (catalog.loading) readiness = { tone: "status", text: t("graphs.loading"), action: retry }
   else if (!data) return null
   else if (reference && !publication && !pin) readiness = {

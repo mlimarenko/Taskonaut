@@ -9,6 +9,7 @@ addressable.
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from cryptography.fernet import Fernet
@@ -80,6 +81,52 @@ class StandaloneInstanceAuthorityTests(unittest.IsolatedAsyncioTestCase):
     async def grants(self, ids: list[str]):
         async with self.runtime.database.sessions() as db:
             return await self.runtime.database.resolve_grants(db, "actor", ids)
+
+    async def test_published_source_follows_the_chat_process_and_retires_its_grant(self):
+        from app.toolbox_models import RemoteTool
+        from test_graph_process_connections import agent_graph
+
+        from taskonaut.agent_graph_contracts import ConnectorToolRef
+
+        self.settings.provision_models(("test",))
+        self.runtime.database.graphs.live_model_routes = AsyncMock(return_value=[self.settings.route_for("test")])
+        base = "/api/product/connections"
+        response = await self.client.post(base, json={"provider": "toolbox", "name": "Reports"})
+        path = f"{base}/{response.json()['id']}"
+        tool = RemoteTool(name="orders", description="Orders", input_schema={"type": "object"})
+        source = {"kind": "remote", "base_url": "https://data.example.com", "toolset": "reports",
+                  "token": "synthetic-remote-credential"}
+        publication = {"source": source, "tools": [tool.model_dump()], "generation": 1}
+        with patch("app.toolbox_remote.catalog", AsyncMock(return_value=[tool])):
+            response = await self.client.post(path + "/toolbox/publish", json=publication)
+            self.assertEqual(response.status_code, 200, response.text)
+        editor = await self.client.get(path + "/toolbox")
+        self.assertNotIn(source["token"], editor.text)
+        catalog = await self.client.get("/api/connections?shared=true&agent_catalog=true")
+        [grant] = catalog.json()
+        self.assertEqual(grant["mcp_operation"], "toolbox_mcp")
+        names = f"/api/agent-graphs/connections/{grant['id']}/mcp-tools"
+        self.assertEqual((await self.client.get(names)).json(), ["orders"])
+        graph = agent_graph((ConnectorToolRef(
+            grant_id=grant["id"], operation="toolbox_mcp", mcp_tools=("orders",), required=True,
+        ),))
+        graphs = "/api/settings/agent-graphs"
+        response = await self.client.post(graphs, json={
+            "expected_version": 0, "definition": graph.model_dump(mode="json"),
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        response = await self.client.post(f"{graphs}/process/publish", json={"expected_version": 1})
+        self.assertEqual(response.status_code, 200, response.text)
+        preview = "/api/agent-graphs/process/revisions/1/connections"
+        response = await self.client.get(preview)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("Reports", response.text)
+        self.assertNotIn(source["token"], response.text)
+        self.assertFalse(response.json()["missing_required"])
+        self.assertEqual((await self.client.delete(path + "?expected_generation=1")).status_code, 409)
+        self.assertEqual((await self.client.delete(path + "?expected_generation=2")).status_code, 200)
+        self.assertEqual((await self.client.get(names)).status_code, 403)
+        self.assertTrue((await self.client.get(preview)).json()["missing_required"])
 
     async def test_rename_keeps_the_grant_and_replacement_rotates_only_the_grant(self):
         account = await self.create("Research")

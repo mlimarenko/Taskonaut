@@ -35,7 +35,7 @@ function state(overrides: Partial<ReturnType<typeof useAgentGraphSelection>> = {
     catalog: {
       data: {
         models: [hidden], publications: [publication], selected: graph, persisted: null,
-        workspaceDefault: graph, instance: false, parameters: {}, youtrackIssue: null, pinned: null,
+        workspaceDefault: graph, instance: false, parameters: {}, youtrackIssue: null, pinned: null, withdrawn: false,
       },
       loading: false, error: "", refresh: () => {},
     },
@@ -82,9 +82,12 @@ test("an unavailable pin explains how to start new work instead of offering a re
     publication: undefined,
     choices: [],
   })} />)
-  assert.match(markup, /role="alert"/)
-  assert.match(markup, /Start a new chat for new tasks/)
-  assert.doesNotMatch(markup, /<(?:button|a)\b/)
+  assert.match(markup, /role="status"/)
+  assert.match(markup, /<a href="#"[^>]*>New chat<\/a>/)
+  assert.doesNotMatch(markup, /unpublished|Retry/)
+  const withdrawn = state({ processState: "unavailable-pin" })
+  withdrawn.catalog.data!.withdrawn = true
+  assert.match(renderToStaticMarkup(<AgentGraphSelectionNotice state={withdrawn} />), /was unpublished/)
 })
 
 test("an available process needs an explicit choice, not a submission warning", () => {

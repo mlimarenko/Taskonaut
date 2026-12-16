@@ -13,12 +13,13 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+from app.project_connections import gitlab_connection
 from cryptography.fernet import Fernet
 from fastapi import HTTPException
+from pydantic_ai.exceptions import ToolFailed
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from pydantic_ai.exceptions import ToolFailed
 
 from taskonaut.connector_effects import (
     ConnectorBinding,
@@ -31,12 +32,11 @@ from taskonaut.database import Database
 from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
 from taskonaut.goal_models import Goal, GoalTurn
 from taskonaut.models import Base, Connection, Effect, Session, Turn, User, now
+from taskonaut.review_job_admission import review_job_target
 from taskonaut.security import Security
 from taskonaut.settings import Settings
 from taskonaut.target_claim_models import TargetClaim
-from taskonaut.target_claims import TargetClaimRefused
-from taskonaut.review_job_admission import review_job_target
-from app.project_connections import gitlab_connection
+from taskonaut.target_claims import TargetClaimBusy, TargetClaimRefused
 
 
 class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
@@ -63,11 +63,11 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
     async def scope(
         self, session_id: str, turn_id: str, *, contract: bool = True,
         effects: tuple[str, ...] = ("read", "write"), targets: tuple[str, ...] | None = None,
-        database: Database | None = None,
+        database: Database | None = None, provider: str = "gitlab",
     ) -> RunScope:
         scope = RunScope(
             session_id, turn_id, "actor", self.settings.default_model,
-            [Grant(id="grant", kind="gitlab", revision=1, credential="sealed")],
+            [Grant(id="grant", kind=provider, revision=1, credential="sealed")],
             "private", "web",
         )
         snapshot = None
@@ -135,6 +135,62 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
         claim = await self.claim_row("grant:grant")
         assert claim is not None
         self.assertEqual((claim.epoch, claim.state, claim.session_id), (1, "claimed", "first"))
+
+    async def test_youtrack_project_search_and_issue_transitions_share_one_grant(self):
+        async with self.database.sessions.begin() as db:
+            await db.execute(update(Connection).where(Connection.id == "grant").values(kind="youtrack"))
+        first = await self.scope("first", "turn-first", provider="youtrack")
+        second = await self.scope("second", "turn-second", provider="youtrack", contract=False)
+
+        async def admit(scope, operation, **args):
+            await self.database.authorize_goal_tool(scope, operation, args, grant_id="grant")
+
+        find = "youtrack_issue_find_or_create"
+        await admit(first, find, project="0-1", query="slow search")
+        await admit(second, find, project="0-2", query="slow search")
+        with self.assertRaises(TargetClaimRefused):
+            await admit(second, find, project="0-1", query="search")
+        await admit(first, "youtrack_issue_claim", project="0-1", issue_id="3-1")
+        await admit(second, "youtrack_issue_claim", project="0-1", issue_id="3-2")
+        for operation in ("youtrack_issue_claim", "youtrack_issue_stop", "youtrack_issue_settle"):
+            with self.subTest(operation=operation), self.assertRaises(TargetClaimRefused):
+                await admit(second, operation, project="0-2", issue_id="3-1")
+        with self.assertRaises(TargetClaimRefused):
+            await admit(second, "youtrack_issue_update", issue_id="PRJ-1")
+
+    async def test_youtrack_exact_issue_selections_parallelize_and_keep_fences(self):
+        async with self.database.sessions.begin() as db:
+            await db.execute(update(Connection).where(Connection.id == "grant").values(kind="youtrack"))
+        first = await self.scope("first", "turn-first", provider="youtrack")
+        second = await self.scope("second", "turn-second", provider="youtrack")
+        third = await self.scope("third", "turn-third", provider="youtrack")
+
+        async def admit(scope, operation, **args):
+            await self.database.authorize_goal_tool(scope, operation, args, grant_id="grant")
+
+        find = "youtrack_issue_find_or_create"
+        await admit(first, find, project="0-1", issue_id="PIP-912", summary="One")
+        await admit(second, find, project="0-1", issue_id="PIP-913", summary="Two")
+        selected = {row.target for row in await self.claim_rows() if row.session_id in {"first", "second"}}
+        self.assertEqual(selected, {
+            "grant:grant:youtrack-issue:PIP-912", "grant:grant:youtrack-issue:PIP-913",
+        })
+        with self.assertRaises(TargetClaimRefused):
+            await admit(third, find, project="0-1", issue_id="PIP-912", summary="One")
+        await admit(first, find, project="0-1", issue_id="3-1", summary="One")
+        for operation, extra in (
+            (find, {"issue_id": "3-1", "summary": "One"}),
+            ("youtrack_issue_claim", {"issue_id": "3-1"}),
+            ("youtrack_issue_stop", {"issue_id": "3-1"}),
+            ("youtrack_issue_settle", {"issue_id": "3-1"}),
+        ):
+            with self.subTest(operation=operation), self.assertRaises(TargetClaimRefused):
+                await admit(third, operation, project="0-1", **extra)
+        await admit(third, "youtrack_issue_claim", project="0-1", issue_id="3-3")
+        await admit(first, find, project="0-1", query="needle", summary="Needle")
+        with self.assertRaises(TargetClaimRefused):
+            await admit(second, find, project="0-1", query="needle", summary="Needle")
+        await admit(third, find, project="0-1", issue_id="PIP-914", summary="Four")
 
     async def test_distinct_gitlab_projects_and_branches_share_one_grant(self):
         scopes = [
@@ -272,12 +328,54 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
             ("gitlab_play_review_job", "gitlab", {"project_id": "1", "job_id": 2}),
             ("gitlab_api_write", "gitlab", {"path": "/projects/1/repository/commits"}),
             ("youtrack_issue_update", "youtrack", {"issue_id": "TSK-1"}),
+            ("youtrack_issue_claim", "youtrack", {"issue_id": "TSK-1"}),
+            ("youtrack_issue_claim", "youtrack", {"issue_id": "03-1"}),
+            ("youtrack_issue_find_or_create", "youtrack", {"project": "PRJ"}),
+            ("youtrack_issue_find_or_create", "youtrack", {"issue_id": "03-1"}),
+            ("youtrack_issue_find_or_create", "youtrack", {"issue_id": "ABC_1"}),
         ):
             with self.subTest(name=name):
                 self.assertEqual(
                     connector_claim_target(name, args, grant_id="grant", provider=provider),
                     "grant:grant",
                 )
+
+    def test_youtrack_exact_selection_uses_the_issue_fence(self):
+        from taskonaut.target_claims import connector_claim_target
+
+        find = "youtrack_issue_find_or_create"
+        for args in (
+            {"project": "0-1", "issue_id": "3-1"},
+            {"issue_id": "3-1"},
+            {"project": "0-1", "issue_id": "PIP-912"},
+            {"issue_id": "PIP-912"},
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(
+                    connector_claim_target(find, args, grant_id="grant", provider="youtrack"),
+                    f"grant:grant:youtrack-issue:{args['issue_id']}",
+                )
+        self.assertEqual(
+            connector_claim_target(
+                find, {"project": "0-1", "issue_id": "ABC-A-1"},
+                grant_id="grant", provider="youtrack",
+            ),
+            "grant:grant:youtrack-issue:ABC-A-1",
+        )
+        self.assertEqual(
+            connector_claim_target(
+                find, {"project": "0-1", "query": "Needle"},
+                grant_id="grant", provider="youtrack",
+            ),
+            "grant:grant:youtrack-project:0-1",
+        )
+        self.assertEqual(
+            connector_claim_target(
+                "youtrack_issue_claim", {"project": "0-1", "issue_id": "PIP-912"},
+                grant_id="grant", provider="youtrack",
+            ),
+            "grant:grant",
+        )
 
     def test_claim_target_uses_real_project_branch_and_iid_fields(self):
         from taskonaut.target_claims import connector_claim_target
@@ -459,9 +557,8 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_effect_cas_rolls_back_one_time_fence(self):
         scope = await self.scope("once-rollback", "once-rollback-turn")
         attempt = await self.review_effect(scope, "visit_1")
-        with patch.object(AsyncSession, "scalar", new=AsyncMock(return_value=None)):
-            with self.assertRaises(ToolFailed):
-                await attempt.claim("POST", "/projects/7/jobs/12/play", {})
+        with patch.object(AsyncSession, "scalar", new=AsyncMock(return_value=None)), self.assertRaises(ToolFailed):
+            await attempt.claim("POST", "/projects/7/jobs/12/play", {})
         self.assertIsNone(await self.claim_row(attempt.once_fence[0]))
         await attempt.claim("POST", "/projects/7/jobs/12/play", {})
         state, evidence = await attempt.retained_state()
@@ -470,9 +567,11 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
     async def test_one_time_insert_collision_refuses_before_claim(self):
         scope = await self.scope("once-collision", "once-collision-turn")
         attempt = await self.review_effect(scope, "visit_1")
-        with patch.object(AsyncSession, "flush", new=AsyncMock(side_effect=IntegrityError("insert", {}, Exception()))):
-            with self.assertRaises(TargetClaimRefused):
-                await attempt.claim("POST", "/projects/7/jobs/12/play", {})
+        with (
+            patch.object(AsyncSession, "flush", new=AsyncMock(side_effect=IntegrityError("insert", {}, Exception()))),
+            self.assertRaises(TargetClaimRefused),
+        ):
+            await attempt.claim("POST", "/projects/7/jobs/12/play", {})
         self.assertIsNone(await self.claim_row(attempt.once_fence[0]))
         state, evidence = await attempt.retained_state()
         self.assertEqual((state, evidence.phase), ("pending", "reserved"))
@@ -615,14 +714,14 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
                 expires_at=int(time.time()) - 5,
             ))
 
-        class Backend:
-            calls: list[bool] = []
+        calls: list[bool] = []
 
+        class Backend:
             def __init__(self, *args, **kwargs) -> None:
                 return None
 
             async def pinned(self, request, fingerprint=None, *, dispatch, authorize):
-                self.calls.append(dispatch)
+                calls.append(dispatch)
                 await authorize(False)
                 return {"exit_code": 0, "timed_out": False, "output_limited": False,
                         "stdout": "ok", "stderr": ""}
@@ -636,7 +735,7 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
                 scope, node, {}, "turn-first", recover=True,
             )
         self.assertEqual(result["stdout"], "ok")
-        self.assertEqual(Backend.calls, [False])
+        self.assertEqual(calls, [False])
 
     async def test_stale_epoch_changed_digest_and_policy_refuse(self):
         scope = await self.scope("first", "turn-first")
@@ -879,7 +978,7 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
 
         for calls in ((broad, narrow), (narrow, broad)):
             winner = await calls[0]()
-            with self.assertRaises(TargetClaimRefused):
+            with self.assertRaises(TargetClaimBusy):
                 await calls[1]()
             await database.target_claims.release(first if calls[0] is broad else second,
                                                   target=winner.target, epoch=winner.epoch)
@@ -906,7 +1005,7 @@ class TargetClaimTests(unittest.IsolatedAsyncioTestCase):
             db.add(Effect(id=binding.effect_id(), session_id=first.session_id, turn_id=first.turn_id,
                           actor_id="actor", tool_name=name, arguments=self.security.seal("{}"), fingerprint="d" * 64,
                           resolution=self.security.seal(evidence.model_dump_json()), state="pending"))
-        with self.assertRaisesRegex(TargetClaimRefused, "unresolved"):
+        with self.assertRaisesRegex(TargetClaimBusy, "unresolved"):
             await self.database.authorize_goal_tool(
                 second, "gitlab_create_commit", {"project_id": "1", "branch": "topic"}, grant_id="grant",
             )

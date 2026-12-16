@@ -1,5 +1,6 @@
 import type { AgentGraphDefinitionOutput } from "./generated/api"
 import { parseGraphNumber } from "./agent-graph-fields-model"
+import { graphUsesDag } from "./agent-graph-node-wiring-model"
 
 export type Condition = Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "condition" }>
 export const conditionBranches = {
@@ -30,7 +31,7 @@ type Binding = Condition["inputs"][string]
 type InputType = "number" | "boolean" | "string" | "container" | "null" | "unknown"
 
 export function inputType(binding: Binding, parameters: AgentGraphDefinitionOutput["parameters"]): InputType {
-  if (binding.kind === "reference") return "unknown"
+  if (binding.kind === "reference" || binding.kind === "exclusive_reference") return "unknown"
   if (binding.kind === "input") {
     if (binding.key === "prompt") return "string"
     const type = parameters.find(item => item.key === binding.key)?.type
@@ -56,8 +57,7 @@ export function allowedComparisons(type: InputType) {
 export function conditionSources(node: Condition, { parameters, nodes, needs, artifact_outputs, edges }:
   Pick<AgentGraphDefinitionOutput, "parameters" | "nodes" | "needs" | "artifact_outputs" | "edges">) {
   // Decision nodes and DAGs require a root invocation.
-  const canNest = !nodes.some(item => item.kind === "decision") && !needs.length && !artifact_outputs.length &&
-    new Set(edges.map(edge => JSON.stringify([edge.source_node_id, edge.on_outcome]))).size === edges.length
+  const canNest = !nodes.some(item => item.kind === "decision") && !graphUsesDag({ needs, artifact_outputs, edges })
   const bindings = new Map(Object.entries(node.inputs))
   const bound = new Set([...bindings.values()].flatMap(b => b.kind === "input" ? [b.key] : []))
   for (const key of [...parameters.map(item => item.key), "prompt"]) {

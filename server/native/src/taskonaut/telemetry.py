@@ -33,10 +33,11 @@ from .structured_logging import fingerprint, log_event, request_id
 
 NAMES = frozenset({
     "taskonaut.http.request", "taskonaut.model.attempt", "taskonaut.tool.call", "taskonaut.tool.attempt",
-    "taskonaut.inference.attempt", "taskonaut.artifact.committed", "taskonaut.browser.command",
+    "taskonaut.inference.admission", "taskonaut.inference.attempt", "taskonaut.artifact.committed", "taskonaut.browser.command",
     "taskonaut.graph.visit", "taskonaut.temporal.workflow_start",
     "taskonaut.history.actor", "taskonaut.history.authority", "taskonaut.history.native",
     "taskonaut.history.legacy", "taskonaut.history.recheck",
+    "taskonaut.connector.authorize", "taskonaut.connector.request",
 })
 TEMPORAL_NAMES = frozenset({
     "StartWorkflow", "SignalWithStartWorkflow", "QueryWorkflow", "SignalWorkflow", "UpdateWorkflow",
@@ -60,14 +61,21 @@ ATTRIBUTES = frozenset({
 # a span.
 HISTORY_LIST_OPERATION_ID = "listHistorySessions"
 HistoryPhase = Literal["actor", "authority", "native", "legacy", "recheck"]
-HISTORY_DB_ATTRIBUTES = frozenset({
-    "taskonaut.history.db.acquire_count", "taskonaut.history.db.acquire_us",
-    "taskonaut.history.db.statement_count", "taskonaut.history.db.statement_us",
-})
+DatabaseArea = Literal["history", "connector"]
+DB_ATTRIBUTES = frozenset(
+    f"taskonaut.{area}.db.{metric}"
+    for area in ("history", "connector")
+    for metric in ("acquire_count", "acquire_us", "statement_count", "statement_us")
+)
+TIMING_ATTRIBUTES = DB_ATTRIBUTES | {
+    "taskonaut.inference.slot_us", "taskonaut.inference.included_wait_us",
+    "taskonaut.inference.gate_us", "taskonaut.inference.hold_us",
+}
 
 
 @dataclass(slots=True)
-class HistoryDatabaseTiming:
+class DatabaseTiming:
+    area: DatabaseArea
     acquire_count: int = 0
     acquire_ns: int = 0
     statement_count: int = 0
@@ -86,23 +94,24 @@ class HistoryDatabaseTiming:
     def attributes(self) -> dict[str, int]:
         if not (self.acquire_count or self.statement_count):
             return {}
+        prefix = f"taskonaut.{self.area}.db."
         return {
-            "taskonaut.history.db.acquire_count": self.acquire_count,
-            "taskonaut.history.db.acquire_us": self.acquire_ns // 1000,
-            "taskonaut.history.db.statement_count": self.statement_count,
-            "taskonaut.history.db.statement_us": self.statement_ns // 1000,
+            prefix + "acquire_count": self.acquire_count,
+            prefix + "acquire_us": self.acquire_ns // 1000,
+            prefix + "statement_count": self.statement_count,
+            prefix + "statement_us": self.statement_ns // 1000,
         }
 
 
-history_database_timing: ContextVar[HistoryDatabaseTiming | None] = ContextVar(
-    "history_database_timing", default=None,
+database_timing: ContextVar[DatabaseTiming | None] = ContextVar(
+    "database_timing", default=None,
 )
 
 
 def _attributes(values: Mapping[str, Any] | None) -> dict[str, str | int | bool]:
     return {
         key: value for key, value in (values or {}).items() if (
-            key in HISTORY_DB_ATTRIBUTES and type(value) is int and value >= 0
+            key in TIMING_ATTRIBUTES and type(value) is int and value >= 0
             or key in ATTRIBUTES and (
                 type(value) in (int, bool) or isinstance(value, str) and 0 < len(value) <= 2000
                 and value.isascii() and value.isprintable()
@@ -226,22 +235,30 @@ def history_phase(
     """
     route = scope.get("route") if scope is not None else None
     if getattr(route, "operation_id", None) != HISTORY_LIST_OPERATION_ID and (
-        scope is not None or history_database_timing.get() is None
+        scope is not None or (outer := database_timing.get()) is None or outer.area != "history"
     ):
         yield
         return
+    with database_phase("history", phase, owned_tracer=owned_tracer):
+        yield
+
+
+@contextmanager
+def database_phase(
+    area: DatabaseArea, phase: HistoryPhase | Literal["authorize"], *, owned_tracer: SafeTracer | None = None,
+) -> Iterator[None]:
     with (owned_tracer if owned_tracer is not None else tracer()).start_as_current_span(
-        f"taskonaut.history.{phase}",
+        f"taskonaut.{area}.{phase}",
     ) as span:
         if not span.is_recording():
             yield
             return
-        timing = HistoryDatabaseTiming()
-        token = history_database_timing.set(timing)
+        timing = DatabaseTiming(area)
+        token = database_timing.set(timing)
         try:
             yield
         finally:
-            history_database_timing.reset(token)
+            database_timing.reset(token)
             span.set_attributes(timing.attributes())
 
 

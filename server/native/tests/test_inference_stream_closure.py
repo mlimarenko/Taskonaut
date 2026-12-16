@@ -75,7 +75,8 @@ class _Database:
 
 def _capture(database, status):
     return SimpleNamespace(
-        graph_output=("output", "fingerprint", 100), values={"request_key": "attempt", "status": status},
+        graph_output=("output", "fingerprint", 100), graph_output_settled=False,
+        values={"request_key": "attempt", "status": status},
         span=trace.INVALID_SPAN,
         activity=SimpleNamespace(database=database, scope=SimpleNamespace(graph=None)),
         admission=None, streaming=True, feed=lambda _chunk: None, end_attempt=lambda: None,
@@ -84,6 +85,266 @@ def _capture(database, status):
 
 
 class StreamClosureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_included_completion_cancellation_conflict_and_timeout_fail_closed(self):
+        complete = b'data: {"type":"response.completed","response":{"status":"completed","object":"response","output":[]}}\n\n'
+        failed = b'data: {"type":"response.failed","response":{"status":"failed"}}\n\n'
+        class Provider(_Stream):
+            def __init__(self, case):
+                self.case = case
+                self.received = asyncio.Event()
+
+            async def __aiter__(self):
+                yield complete
+                self.received.set()
+                if self.case == "conflict":
+                    yield failed
+                else:
+                    await asyncio.Event().wait()
+
+        for case in ("cancel", "conflict", "timeout"):
+            with self.subTest(case=case):
+                database = _Database()
+                activity = InferenceActivity(database, RunScope("session", "turn", "actor", "test"), "activity")
+                request = httpx.Request(
+                    "POST", "http://gateway/v1/responses", json={"model": "model", "stream": True},
+                    extensions={"taskonaut_route": SimpleNamespace(
+                        included_only=True, model="model", alias="test", protocol="responses")},
+                )
+                capture = UsageCapture(activity, "attempt", request)
+                capture.headers(httpx.Response(200, headers={
+                    "content-type": "text/event-stream", "x-inference-billing": "included-only",
+                    "x-litellm-model-id": "model",
+                }))
+                capture.persist = AsyncMock()
+                provider = Provider(case)
+                stream = ObservedStream(provider, capture)
+                pending = asyncio.create_task(anext(aiter(stream)))
+                await asyncio.wait_for(provider.received.wait(), 1)
+                if case == "cancel":
+                    pending.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await pending
+                elif case == "timeout":
+                    with self.assertRaises(TimeoutError):
+                        await asyncio.wait_for(pending, 0.01)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "without a completed response"):
+                        await pending
+                await stream.aclose()
+                self.assertIsNone(capture.values.get("cost_source"))
+                if case != "conflict":
+                    self.assertFalse(capture.exhausted)
+
+    async def test_responses_completion_and_done_chunk_boundaries(self):
+        database = _Database()
+        database.tracer = SafeTracer(trace.get_tracer("test"))
+
+        def frame(value):
+            return b"data: " + json.dumps(value).encode() + b"\n\n"
+
+        completed = frame({"type": "response.completed", "response": {
+            "status": "completed", "usage": {"input_tokens": 2, "output_tokens": 3},
+        }})
+        failed = frame({"type": "response.failed", "response": {"status": "failed"}})
+        incomplete = frame({"type": "response.incomplete", "response": {"status": "incomplete"}})
+        error = frame({"type": "error", "error": {"message": "failed"}})
+        inconsistent = frame({"type": "response.completed", "response": {
+            "status": "completed", "error": {"message": "failed"},
+        }})
+        wrong_object = frame({"type": "response.completed", "response": {
+            "status": "completed", "object": "other",
+        }})
+        wrong_status = frame({"type": "response.completed", "response": {"status": "failed"}})
+        done = b"data: [DONE]\n\n"
+        cases = (
+            (completed + done, True), (completed, True),
+            (done, False), (done + completed, False), (failed + completed + done, False),
+            (completed + failed + done, False), (incomplete + completed + done, False),
+            (error + completed + done, False), (inconsistent + done, False),
+            (wrong_object + done, False), (wrong_status + done, False),
+            (completed + b"data: {invalid}\n\n", False),
+            (completed + b'data: {"type":"response.failed"', False),
+            (b'data: {"type":"response.reasoning_summary_text.delta","delta":"partial"}\n\n', False),
+        )
+        for remote in (False, True):
+            database.product_inference = (
+                SimpleNamespace(remote=True, proxy_request=lambda request, _capture: request) if remote else None
+            )
+            for content, succeeds in cases:
+                for split in (False, True):
+                    with self.subTest(remote=remote, content=content, split=split):
+                        class Chunks(httpx.AsyncByteStream):
+                            def __init__(self, value, fragmented):
+                                self.value, self.fragmented = value, fragmented
+
+                            async def __aiter__(self):
+                                chunks = ((self.value[index:index + 1] for index in range(len(self.value)))
+                                          if self.fragmented else (self.value,))
+                                for chunk in chunks:
+                                    yield chunk
+
+                        async def respond(request, content=content, split=split):
+                            return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"},
+                                                  stream=Chunks(content, split))
+
+                        transport = InferenceUsageTransport(httpx.MockTransport(respond))
+                        activity = InferenceActivity(database, RunScope("session", "turn", "actor", "test"), "activity")
+                        token = INFERENCE_ACTIVITY.set(activity)
+                        try:
+                            with patch.object(UsageCapture, "persist", new_callable=AsyncMock):
+                                async with httpx.AsyncClient(transport=transport) as client:
+                                    if succeeds:
+                                        response = await client.post("http://gateway/v1/responses", json={
+                                            "model": "test", "stream": True,
+                                        })
+                                        self.assertEqual(response.content, content)
+                                    else:
+                                        with self.assertRaisesRegex(RuntimeError, "without a completed response"):
+                                            await client.post("http://gateway/v1/responses", json={
+                                                "model": "test", "stream": True,
+                                            })
+                        finally:
+                            INFERENCE_ACTIVITY.reset(token)
+
+    async def test_complete_reasoning_only_response_retains_sdk_validation_retry(self):
+        from openai import AsyncOpenAI
+        from pydantic_ai import Agent
+        from pydantic_ai.models.openai import OpenAIResponsesModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
+        database = _Database()
+        database.tracer = SafeTracer(trace.get_tracer("test"))
+        activity = InferenceActivity(database, RunScope("session", "turn", "actor", "test"), "activity")
+        requests = []
+        events = [
+            {"type": "response.reasoning_summary_text.delta", "sequence_number": 1, "item_id": "reasoning",
+             "output_index": 0, "summary_index": 0, "delta": "thinking"},
+            {"type": "response.completed", "sequence_number": 2,
+             "response": {"id": "r", "object": "response", "status": "completed", "error": None, "output": []}},
+        ]
+        body = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
+
+        async def respond(request):
+            requests.append(request)
+            if len(requests) > 1:
+                raise RuntimeError("validation retry reached")
+            return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"},
+                                  stream=httpx.ByteStream(body))
+
+        client = AsyncOpenAI(api_key="test", base_url="http://gateway.example/v1", max_retries=0,
+                             http_client=httpx.AsyncClient(transport=InferenceUsageTransport(httpx.MockTransport(respond))))
+        agent = Agent(OpenAIResponsesModel("test", provider=OpenAIProvider(openai_client=client)),
+                      output_type=dict[str, str])
+
+        async def drain_events(_ctx, stream):
+            async for _ in stream:
+                pass
+
+        token = INFERENCE_ACTIVITY.set(activity)
+        try:
+            with patch.object(UsageCapture, "persist", new_callable=AsyncMock), \
+                    self.assertRaisesRegex(RuntimeError, "validation retry reached"):
+                await agent.run("test", event_stream_handler=drain_events)
+            self.assertEqual(len(requests), 2)
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
+            await client.close()
+
+    async def test_partial_tool_call_cannot_run_or_trigger_validation_retry(self):
+        from openai import AsyncOpenAI
+        from pydantic_ai import Agent
+        from pydantic_ai.models.openai import OpenAIResponsesModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
+        database = _Database()
+        database.tracer = SafeTracer(trace.get_tracer("test"))
+        database.product_inference = SimpleNamespace(remote=True, proxy_request=lambda request, _capture: request)
+        activity = InferenceActivity(database, RunScope("session", "turn", "actor", "test"), "activity")
+        requests, calls = [], []
+        events = [
+            {"type": "response.output_item.added", "sequence_number": 1, "output_index": 0,
+             "item": {"type": "function_call", "id": "item", "call_id": "call", "name": "do_work",
+                      "arguments": "", "status": "in_progress"}},
+            {"type": "response.function_call_arguments.delta", "sequence_number": 2, "item_id": "item",
+             "output_index": 0, "delta": "{}"},
+        ]
+        bodies = [
+            b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events),
+            (b'data: {"type":"response.reasoning_summary_text.delta","sequence_number":1,'
+             b'"item_id":"reasoning","output_index":0,"summary_index":0,"delta":"thinking"}\n\n'),
+        ]
+        body = b""
+
+        async def respond(request):
+            requests.append(request)
+            return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"},
+                                  stream=httpx.ByteStream(body))
+
+        client = AsyncOpenAI(api_key="test", base_url="http://gateway.example/v1", max_retries=0,
+                             http_client=httpx.AsyncClient(transport=InferenceUsageTransport(httpx.MockTransport(respond))))
+        agent = Agent(OpenAIResponsesModel("test", provider=OpenAIProvider(openai_client=client)))
+
+        @agent.tool_plain
+        def do_work():
+            calls.append(True)
+            return "done"
+
+        async def drain_events(_ctx, stream):
+            async for _ in stream:
+                pass
+
+        token = INFERENCE_ACTIVITY.set(activity)
+        try:
+            with patch.object(UsageCapture, "persist", new_callable=AsyncMock) as persist:
+                for body in bodies:
+                    requests.clear()
+                    with self.assertRaisesRegex(RuntimeError, "without a completed response"):
+                        await agent.run("test", event_stream_handler=drain_events)
+                    self.assertEqual(len(requests), 1)
+                persist.assert_not_awaited()
+            self.assertEqual(calls, [])
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
+            await client.close()
+
+    async def test_responses_sdk_rejects_truncated_stream_before_consuming_partial_output(self):
+        from openai import AsyncOpenAI
+
+        database = _Database()
+        database.tracer = SafeTracer(trace.get_tracer("test"))
+        activity = InferenceActivity(database, RunScope("session", "turn", "actor", "test"), "activity")
+        partial = b'data: {"type":"response.output_text.delta","sequence_number":1,"delta":"partial","item_id":"i","output_index":0,"content_index":0}\n\n'
+        complete = (b'data: {"type":"response.completed","sequence_number":2,"response":'
+                    b'{"id":"r","status":"completed","error":null,"output":[]}}\n\n')
+
+        for suffix, succeeds in ((b"", False), (b"data: [DONE]\n\n", False),
+                                 (complete + b"data: [DONE]\n\n", True)):
+            with self.subTest(suffix=suffix):
+                async def respond(request, suffix=suffix):
+                    return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"},
+                                          stream=httpx.ByteStream(partial + suffix))
+
+                transport = InferenceUsageTransport(httpx.MockTransport(respond))
+                client = AsyncOpenAI(api_key="test", base_url="http://gateway.example/v1", max_retries=0,
+                                     http_client=httpx.AsyncClient(transport=transport))
+                token = INFERENCE_ACTIVITY.set(activity)
+                try:
+                    with patch.object(UsageCapture, "persist", new_callable=AsyncMock):
+                        stream = await client.responses.create(model="test", input="test", stream=True)
+                        events = []
+                        if succeeds:
+                            async for event in stream:
+                                events.append(event)
+                            self.assertEqual(len(events), 2)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "without a completed response"):
+                                async for event in stream:
+                                    events.append(event)
+                            self.assertEqual(len(events), 1 if not suffix else 0)
+                finally:
+                    INFERENCE_ACTIVITY.reset(token)
+                    await client.close()
+
     async def test_graph_stream_batches_fragments_without_changing_bytes_or_first_response(self):
         class Tokens(_Stream):
             async def __aiter__(self):

@@ -32,6 +32,7 @@ from test_personal_mcp import TOKENS, mcp_client
 
 from taskonaut.api import create_app
 from taskonaut.models import Base, Effect, Session, Turn
+from taskonaut.product_auth import seed_local_admin
 from taskonaut.product_automations import ProductAutomationService
 from taskonaut.product_identity import ProductIdentityAdapter
 from taskonaut.product_mcp import PersonalMcp
@@ -64,7 +65,7 @@ class SkillEditorTests(unittest.IsolatedAsyncioTestCase):
             encryption_key=Fernet.generate_key().decode(), oidc_issuer=ISSUER,
             oidc_client_id="fixture", oidc_client_secret="fixture-secret",
             oidc_allowed_endpoint_origins=[ISSUER], organization_allowed_domains="example.test",
-            organization_admin_emails="admin@example.test", workspace_password="test-workspace-password-long",
+            organization_admin_emails="admin@example.test",
         )
         self.store = Store(Path(directory.name), database_url=POSTGRES,
                            database_schema=self.product, database_initialize=True)
@@ -90,8 +91,12 @@ class SkillEditorTests(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as db:
             await db.run_sync(Base.metadata.create_all)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+        async with self.sessions.begin() as db:
+            self.local_admin_id = await seed_local_admin(
+                db, self.product, "admin", "local-admin-password",
+            )
         self.identity = ProductIdentityAdapter(settings, self.engine, schema=self.product,
-                                               native_engine=self.engine, allow_shared_identities=True)
+                                               native_engine=self.engine)
         self.catalog = ProductSkillCatalog(self.identity)
         self.database = SimpleNamespace(sessions=self.sessions, engine=self.engine,
                                         security=NativeSecurity(Fernet.generate_key()),
@@ -107,12 +112,20 @@ class SkillEditorTests(unittest.IsolatedAsyncioTestCase):
             cookie = SimpleCookie(response.headers["set-cookie"])["workspace_session"].value
             self.headers[who] = {"origin": ORIGIN, "cookie": f"workspace_session={cookie}",
                                  "x-csrf-token": self.identity.legacy_security.csrf(sid)}
-        self.store.identity({"method": "password", "role": "admin"})
-        response = Response()
-        sid = self.identity.legacy_security.new_session(response, role="admin")
-        cookie = SimpleCookie(response.headers["set-cookie"])["workspace_session"].value
-        self.headers["shared"] = {"origin": ORIGIN, "cookie": f"workspace_session={cookie}",
-                                  "x-csrf-token": self.identity.legacy_security.csrf(sid)}
+        security = self.identity.legacy_security
+        sid = "local-admin-editor-session"
+        cookie = security.signer.dumps({
+            "sid": sid, "role": "admin", "method": "password",
+            "user_id": self.local_admin_id, "auth_version": 1,
+        })
+        self.headers["local"] = {"origin": ORIGIN, "cookie": f"workspace_session={cookie}",
+                                 "x-csrf-token": security.csrf(sid)}
+        legacy_sid = "legacy-shared-editor-session"
+        legacy_cookie = security.signer.dumps({
+            "sid": legacy_sid, "role": "admin", "method": "password",
+        })
+        self.headers["shared"] = {"origin": ORIGIN, "cookie": f"workspace_session={legacy_cookie}",
+                                  "x-csrf-token": security.csrf(legacy_sid)}
 
     def drop_schemas(self):
         with psycopg.connect(POSTGRES, autocommit=True) as db:
@@ -208,6 +221,8 @@ class SkillEditorTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_auth_scope_retries_revisions_and_files(self):
         body = self.body()
         headers = self.headers["member"]
+        self.assertEqual((await self.client.post("/api/product/skills", json=body,
+                                                 headers=self.headers["shared"])).status_code, 401)
         for bad in ({**headers, "origin": "http://other"}, {**headers, "x-csrf-token": "bad"}):
             self.assertEqual((await self.client.post("/api/product/skills", json=body, headers=bad)).status_code, 403)
         self.assertEqual((await self.create(scope="organization")).status_code, 403)
@@ -257,9 +272,10 @@ class SkillEditorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(member_detail["capabilities"]["update"])
         admin_detail = (await self.client.get(org_path, headers=self.headers["admin"])).json()
         self.assertTrue(admin_detail["can_manage"])
-        shared = await self.create("shared", name="shared-org", scope="organization")
-        self.assertEqual(shared.status_code, 201, shared.text)
-        self.assertEqual((await self.create("shared", name="shared-personal")).status_code, 403)
+        local = await self.create("local", name="local-org", scope="organization")
+        self.assertEqual(local.status_code, 201, local.text)
+        local_personal = await self.create("local", name="local-personal")
+        self.assertEqual(local_personal.status_code, 201, local_personal.text)
         async with self.sessions() as db:
             actions = (await db.execute(text(f'SELECT action FROM "{self.product}".skill_audit'))).scalars().all()
         self.assertIn("skill_archive", actions)

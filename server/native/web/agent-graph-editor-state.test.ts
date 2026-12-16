@@ -4,11 +4,12 @@ import {
   copyGraphDraft, describeNodeRemoval, nodeRemovalBlock, rebaseGraph, removeGraphNode, replayGraphEdit,
   resolveValidationDisplay, templateDraft, parsePortableDocument, portableImportBody,
   uneditableNumberPaths, externalEventWaitDraft, externalEventWaitIssues, incomingTransitions, outcomeHintKey,
-  blankWaitReasonNodeId, waitReasonFieldId, withEmbeddedDeliveryTarget,
+  blankWaitReasonNodeId, exclusiveBindingFieldId, invalidExclusiveBinding, waitReasonFieldId, withEmbeddedDeliveryTarget,
   type GraphEdit, type ValidationRecord,
 } from "./agent-graph-editor-state.ts"
 import { createGraphNode } from "./agent-graph-fields-model.ts"
 import { duplicateGraphNode } from "./agent-graph-templates.ts"
+import { setOutcomeTargets } from "./agent-graph-node-wiring-model.ts"
 import { ApiError, send, validationIssues } from "./api.ts"
 import type { AgentGraphDefinitionOutput } from "./generated/api"
 
@@ -114,6 +115,28 @@ test("copying does not depend on the visible library or mutate the source defini
   first.nodes[0].label = "Edited copy"
   assert.equal(original.nodes[0].label, "agent")
   assert.equal(second.nodes[0].label, "agent")
+})
+
+test("a handoff survives copying a graph but not disconnecting its source or duplicating the recipient", () => {
+  const original = graph()
+  const recipient = createGraphNode("agent", "report", "test")
+  assert.equal(recipient.kind, "agent")
+  recipient.handoff_sources = ["agent"]
+  original.nodes.push(createGraphNode("deterministic", "record", "test"), recipient)
+  original.edges = [
+    { id: "stop", source_node_id: "agent", on_outcome: "done", target_node_id: "record" },
+    { id: "report", source_node_id: "record", on_outcome: "success", target_node_id: "report" },
+    { id: "end", source_node_id: "report", on_outcome: "done", target_node_id: null },
+  ]
+  const copy = copyGraphDraft(original, "copy")
+  assert.deepEqual(copy.nodes, original.nodes)
+  const duplicate = duplicateGraphNode(copy, "report", () => "end-copy")
+  assert.ok(duplicate)
+  assert.ok(!("handoff_sources" in duplicate.next.nodes[3]))
+  for (const edited of [removeGraphNode(copy, "record"), removeGraphNode(copy, "agent"), setOutcomeTargets(copy, "record", "success", [])]) {
+    assert.ok(!("handoff_sources" in edited.nodes.find(node => node.id === "report")!))
+  }
+  assert.deepEqual(copy.nodes, original.nodes)
 })
 
 test("copy identifiers and Unicode names stay inside the draft contract", () => {
@@ -301,6 +324,39 @@ test("deleting a step also removes every declaration that named it or its output
   assert.deepEqual(next.edges.map(edge => edge.id), ["start-b", "b-end"])
   assertSaves(next)
   assert.equal(removeGraphNode(base, "missing"), base)
+})
+
+test("deleting an exclusive source retains the binding without converting it", () => {
+  const base = fanOut()
+  base.nodes = base.nodes.map(node => node.id === "b" ? { ...node, inputs: {
+    choice: { kind: "exclusive_reference", sources: [
+      { kind: "reference", node_id: "a", field: "file" },
+      { kind: "reference", node_id: "start", field: "result" },
+    ] },
+  } } : node)
+  assert.deepEqual(describeNodeRemoval(base, "a")?.removedInputRefs, [{ nodeId: "b", nodeLabel: "b", inputName: "choice" }])
+  const binding = removeGraphNode(base, "a").nodes.find(node => node.id === "b")?.inputs.choice
+  assert.deepEqual(binding, { kind: "exclusive_reference", sources: [{ kind: "reference", node_id: "start", field: "result" }] })
+  assert.deepEqual(invalidExclusiveBinding(removeGraphNode(base, "a").nodes), { nodeId: "b", inputName: "choice" })
+})
+
+test("the save guard finds invalid exclusive bindings outside the current node", () => {
+  const consumer = createGraphNode("condition", "consumer", "")
+  const a = { ...createGraphNode("agent", "a", ""), outputs: ["result"] }
+  const b = { ...createGraphNode("agent", "b", ""), outputs: ["result"] }
+  const ref = (node_id: string) => ({ kind: "reference" as const, node_id, field: "result" })
+  for (const sources of [[], [ref("a")], [ref("a"), ref("a")], [ref("a"), ref("gone")]]) {
+    const nodes = [a, b, { ...consumer, inputs: { result: { kind: "exclusive_reference" as const, sources } } }]
+    assert.deepEqual(invalidExclusiveBinding(nodes), { nodeId: "consumer", inputName: "result" })
+  }
+  const valid = [a, b, { ...consumer, inputs: { result: { kind: "exclusive_reference" as const, sources: [ref("a"), ref("b")] } } }]
+  assert.equal(invalidExclusiveBinding(valid), null)
+  for (const kind of ["timer", "question", "approval", "external_event", "read_predicate"] as const) {
+    const wait = { ...waitNode("wait", kind, "Waiting"), inputs: valid[2].inputs }
+    assert.deepEqual(invalidExclusiveBinding([a, b, wait]),
+      kind === "read_predicate" ? null : { nodeId: "wait", inputName: "result" })
+  }
+  assert.notEqual(exclusiveBindingFieldId("a-b", "c"), exclusiveBindingFieldId("a", "b-c"))
 })
 
 test("a step is not deleted while it carries the last external declaration", () => {

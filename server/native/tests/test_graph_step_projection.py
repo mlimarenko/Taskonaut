@@ -153,6 +153,55 @@ class StepProjectionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.engine.dispose()
 
+    async def test_failed_turn_reports_its_own_responses_across_visits_without_using_selected_model(self):
+        from taskonaut.api_views import TurnFailureDetails
+        from taskonaut.failure_diagnostics import failure_details
+
+        async with self.sessions.begin() as db:
+            turn = await db.get(Turn, "turn")
+            turn.status, turn.error = "failed", "Run stopped"
+            first = await db.get(InferenceUsage, "usage-1")
+            first.operation, first.response_model = "inference", "first"
+            for name, actor in (("second", "actor"), ("private", "other")):
+                db.add(InferenceUsage(
+                    id=name, request_key=name, session_id="session", turn_id="turn", actor_id=actor,
+                    model="requested", response_model=name, operation="inference", provider_scope="scope",
+                    created_at="2026-01-01T00:01:01+00:00", graph_visit=2, status="interrupted",
+                    input_tokens=8, output_tokens=7, reasoning_tokens=7,
+                ))
+            for state in ("confirmed", "failed", "not_dispatched"):
+                db.add(Effect(id=state, session_id="session", turn_id="turn", actor_id="actor",
+                              tool_name="external", arguments="{}", fingerprint="f", state=state))
+        runtime = SimpleNamespace(database=SimpleNamespace(sessions=self.sessions), settings=SimpleNamespace(
+            model_routes=[SimpleNamespace(model=name) for name in ("first", "second", "private", "echo")],
+        ))
+        with patch("taskonaut.failure_diagnostics.progress_secrets", return_value=[]), \
+                patch("taskonaut.failure_diagnostics.latest_turn_snapshot", return_value=None):
+            details = TurnFailureDetails.model_validate(await failure_details(runtime, turn))
+        self.assertEqual(details.models, ["first", "second"])
+        self.assertEqual(details.usage.model_dump(), {"requests": 2, "input_tokens": 18, "output_tokens": 12})
+        self.assertTrue(details.reasoning_only)
+        self.assertEqual((details.confirmed_actions, details.unverified_actions), (1, 1))
+
+        async with self.sessions.begin() as db:
+            for name, response in (("orphan", None), ("refusal", "arbitrary provider text"), ("echo", "echo")):
+                db.add(InferenceUsage(
+                    id=name, request_key=name, session_id="session", turn_id="turn", actor_id="actor",
+                    model="requested", response_model=response, operation="inference", provider_scope="scope",
+                    created_at="2026-01-01T00:02:01+00:00", graph_visit=2,
+                    status="interrupted" if response is None else "failed",
+                    output_tokens=2 if name == "refusal" else None,
+                ))
+        with patch("taskonaut.failure_diagnostics.progress_secrets", return_value=[]), \
+                patch("taskonaut.failure_diagnostics.latest_turn_snapshot", return_value=None):
+            details = TurnFailureDetails.model_validate(await failure_details(runtime, turn))
+        self.assertNotIn("arbitrary provider text", details.model_dump_json())
+        self.assertEqual(details.models, ["first", "second"])
+        self.assertEqual(details.usage.model_dump(), {
+            "requests": 3, "input_tokens": 18, "output_tokens": 14, "partial_tokens": True,
+        })
+        self.assertFalse(details.reasoning_only)
+
     async def test_retired_piping_launch_receipt_remains_visible_to_its_requester(self):
         from taskonaut.connections import scoped_operation_name
         from taskonaut.connector_effects import RETIRED_PIPING_LAUNCH, ConnectorBinding, ConnectorEvidence

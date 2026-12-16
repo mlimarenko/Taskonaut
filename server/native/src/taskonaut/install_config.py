@@ -19,11 +19,11 @@ ENVIRONMENT_FILE = "compose.environment.json"
 BUNDLED_DATABASE_PASSWORD = "TASKONAUT_DATABASE_PASSWORD"
 BUNDLED_OBJECT_STORAGE_PASSWORD = "TASKONAUT_OBJECT_STORAGE_PASSWORD"
 SECRETS = (
-    "TASKONAUT_DATABASE_URL", "LITELLM_API_KEY", "LITELLM_TRACE_API_KEY",
+    "TASKONAUT_DATABASE_URL", "LITELLM_API_KEY", "LITELLM_INCLUDED_API_KEY", "LITELLM_TRACE_API_KEY",
     "OBJECT_STORAGE_ACCESS_KEY_ID", "OBJECT_STORAGE_SECRET_ACCESS_KEY", "OBJECT_STORAGE_SESSION_TOKEN",
     "TEMPORAL_API_KEY", "TASKONAUT_TEMPORAL_DATABASE_PASSWORD",
     "CLOUDFLARE_ACCESS_CLIENT_ID", "CLOUDFLARE_ACCESS_CLIENT_SECRET", *SECRET_NAMES,
-    "OIDC_CLIENT_SECRET", "WORKSPACE_MEMBER_PASSWORD",
+    "OIDC_CLIENT_SECRET",
 )
 
 
@@ -36,9 +36,8 @@ def runtime_defaults() -> dict[str, str]:
     fields = {
         name.upper(): field for name, field in ProductSettings.model_fields.items()
         if name.startswith(("oidc_", "organization_", "cloudflare_access_", "litellm_spend_recovery_"))
-        or name == "workspace_member_password"
     }
-    for name in ("model_routes", "inference_acceptance", "inference_budget",
+    for name in ("model_routes", "acceptance_review", "inference_acceptance", "inference_budget",
                  "runner_bindings", "runner_capacity", "runner_identity_token_file"):
         field = Settings.model_fields[name]
         fields[str(field.validation_alias)] = field
@@ -53,6 +52,7 @@ DEFAULTS = {
     "TASKONAUT_INSTALLATION_ID": "taskonaut",
     "TASKONAUT_BIND_ADDRESS": "127.0.0.1",
     "TASKONAUT_PORT": "8787",
+    "TASKONAUT_TOOLBOX_ENABLED": "false",
     "TASKONAUT_PUBLIC_URL": "",
     "TASKONAUT_DATABASE_URL": "",
     "OBJECT_STORAGE_BUCKET": "",
@@ -85,11 +85,11 @@ PROMPTS = (
     ("OBJECT_STORAGE_SECRET_ACCESS_KEY", "S3 secret key (blank for workload credentials)", True),
     ("LITELLM_API_BASE", "Model gateway URL, including /v1", False),
     ("LITELLM_API_KEY", "Model gateway API key", True),
+    ("LITELLM_INCLUDED_API_KEY", "Included-only model gateway API key (blank if unused)", True),
     ("AGENT_MODEL", "Responses-capable model name", False),
     ("TASKONAUT_RUNNER_BINDINGS", "Prepared runner bindings JSON (blank for unassigned)", False),
     ("TASKONAUT_RUNNER_CAPACITY", "Prepared shell capacity JSON (blank for none)", False),
     ("TASKONAUT_RUNNER_IDENTITY_TOKEN_FILE", "Worker projected identity token file (blank for unassigned)", False),
-    ("WORKSPACE_PASSWORD", "Initial administrator password (blank to generate)", True),
 )
 
 

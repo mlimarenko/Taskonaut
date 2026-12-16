@@ -294,6 +294,12 @@ async def dispatcher(
             try:
                 from .questions import expire_deferred_requests
                 question_cursor = await expire_deferred_requests(runtime.database, after=question_cursor)
+                from .session_visibility import reconcile
+                try:
+                    async with asyncio.timeout(10):
+                        await reconcile(runtime.database)
+                except Exception:
+                    logger.exception("Could not settle pending conversation access changes.")
                 await dispatch_once(runtime, state)
             except asyncio.CancelledError:
                 raise

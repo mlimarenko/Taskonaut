@@ -15,7 +15,10 @@ from sqlalchemy import select
 from temporalio.service import RPCError
 
 from .acceptance_models import AcceptanceDispatch, AcceptanceRecord, AcceptanceSubmission
-from .acceptance_service import AcceptanceCINotification, AcceptanceCIReceipt, AcceptanceSummary
+from .acceptance_service import (
+    AcceptanceCINotification, AcceptanceCIReceipt, AcceptanceSummary,
+    PushReobservationReceipt, PushReobservationRequest,
+)
 from .acceptance_workflow import AcceptanceWorkflow
 from .goal_models import Goal
 from .models import Artifact, Delivery, Turn, User
@@ -182,6 +185,18 @@ async def delivery_artifact_bytes(runtime: Runtime, delivery: Delivery, digest: 
 
 def routes(runtime: Runtime, actor) -> APIRouter:
     router = APIRouter()
+
+    @router.post(
+        "/api/sessions/{session_id}/goal/push-reobservation",
+        operation_id="reobserveGoalPushPipeline",
+    )
+    async def reobserve_push(
+        session_id: str, body: PushReobservationRequest, user: User = Depends(actor),
+    ) -> PushReobservationReceipt:
+        try:
+            return await runtime.database.acceptance.reobserve_push(user, session_id, body)
+        except PermissionError as error:
+            raise HTTPException(403, str(error)) from error
 
     @router.post(
         "/api/sessions/{session_id}/goal/acceptance-ci-notifications", status_code=202,

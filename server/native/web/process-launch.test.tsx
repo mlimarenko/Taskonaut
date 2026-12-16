@@ -3,11 +3,12 @@ import test from "node:test"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import type { GraphParameterOutput, GraphPublication, ModelDescriptor } from "./generated/api"
-import { LaunchBlockerNotice, ProcessLaunchControl, ProcessLaunchSettingsBody, type useLaunchParameters } from "./process-launch"
+import { LaunchBlockerNotice, ProcessLaunchControl, ProcessLaunchSettingsBody, useLaunchParameters } from "./process-launch"
 import { launchBlocker, parseLaunchParameters } from "./process-launch-state"
 import type { useAgentGraphSelection } from "./agent-graph-selection"
 import { TaskConnectionsNotice, type useTaskConnections } from "./task-connections"
 import { setLocale } from "./i18n"
+import { SessionUpdates } from "./session-updates"
 
 const model: ModelDescriptor = {
   alias: "gpt-5",
@@ -125,6 +126,48 @@ function makeConnections(): ReturnType<typeof useTaskConnections> {
     setIssue: () => {},
   }
 }
+
+test("private chat previews folder defaults without submitting them or changing the publication", () => {
+  const fields: GraphParameterOutput[] = [
+    { key: "project", label: "Project", type: "string", required: true, default: null, choices: [], folder_defaults: { Reports: "0-15" } },
+    { key: "count", label: "Count", type: "integer", required: true, default: 1, choices: [], folder_defaults: { Reports: 0 } },
+    { key: "active", label: "Active", type: "boolean", required: true, default: true, choices: [], folder_defaults: { Reports: false } },
+  ]
+  const publications = [makePublication("report", "Report", 1, fields)]
+  const chat = { id: "c", title: "", archived: false, status: "running", model: "", active_turn: null,
+    visibility: "private", surface: "web", owner_id: "u", folder: "Reports" }
+  function Preview({ session = chat, pinned = false }) {
+    const graph = makeGraphState({ publications, pinned })
+    const params = useLaunchParameters(graph, "c", { session, userId: "u" })
+    assert.deepEqual(params.values, {})
+    if (!params.valid) return <>blocked</>
+    assert.deepEqual(params.declarations.map(field => field.default), ["0-15", 0, false])
+    assert.deepEqual(parseLaunchParameters(params.declarations, { project: "0-16" }).values, { project: "0-16" })
+    return <ProcessLaunchSettingsBody graph={graph} parameters={params} connections={makeConnections()} />
+  }
+  assert.match(renderToStaticMarkup(<Preview />), /value="0-15"/)
+  assert.equal(fields[0].default, null)
+  for (const patch of [{ visibility: "shared" }, { owner_id: "other" }, { surface: "slack" },
+    { folder: "reports" }, { folder: "constructor" }, { folder: "" }]) {
+    assert.equal(renderToStaticMarkup(<Preview session={{ ...chat, ...patch }} />), "blocked")
+  }
+  assert.equal(renderToStaticMarkup(<Preview pinned />), "blocked")
+})
+
+test("launch waits for queued moves and rolls back a failed folder change", async () => {
+  const session = { id: "c", title: "", archived: false, status: "running", owner_id: "u", folder: "" }
+  const updates = new SessionUpdates(async (_, patch) => {
+    if (patch.folder === "Other") throw new Error("move rejected")
+  }, () => {})
+  const first = updates.update(session, { folder: "Reports" })
+  const second = updates.update(session, { folder: "Other" })
+  assert.equal(updates.moving(session.id), true)
+  await first
+  assert.equal(updates.moving(session.id), true)
+  await assert.rejects(second, /move rejected/)
+  assert.equal(updates.moving(session.id), false)
+  assert.equal(updates.apply(session).folder, "Reports")
+})
 
 test("only a selection blocker links to general settings", () => {
   const state = makeConnections()

@@ -933,15 +933,9 @@ class Store:
     def identity_in(self, conn, info):
         if info.get('method') in {'oidc', 'cloudflare'}:
             return self.external_identity_in(conn, info['identity'], method=info['method'])
-        if info.get('method') not in {'password', 'local'}:
-            raise ValueError('Unsupported sign-in method')
-        kind, email = 'shared', ''
-        user_id = 'shared:' + info['method'] + ':' + info.get('role', 'admin')
-        name = 'Local preview' if info['method'] == 'local' else 'Shared password sign-in'
-        stamp = now()
-        conn.execute('INSERT INTO users(id,kind,email,name,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET email=excluded.email,name=excluded.name,updated_at=excluded.updated_at',
-                     (user_id, kind, email, name, stamp, stamp))
-        return user_id
+        if info.get('method') == 'password' and info.get('user_id', '').startswith('local:'):
+            return info['user_id']
+        raise ValueError('Unsupported sign-in method')
 
     def external_actor(self, identity):
         """Read a pinned account from server-verified external claims."""

@@ -176,12 +176,19 @@ def fingerprint(exc: BaseException) -> str:
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
-def exception_fields(exc: BaseException) -> dict[str, Any]:
+def exception_evidence(exc: BaseException) -> dict[str, Any]:
+    """Bounded failure identity without exception text, arguments or locals."""
     return {
         "exception_type": type(exc).__name__,
-        "exception_message": redact_text(str(exc))[:500],
         "stack": _stack(exc),
         "fingerprint": fingerprint(exc),
+    }
+
+
+def exception_fields(exc: BaseException) -> dict[str, Any]:
+    return {
+        "exception_message": redact_text(str(exc))[:500],
+        **exception_evidence(exc),
     }
 
 

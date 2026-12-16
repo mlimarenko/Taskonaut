@@ -19,14 +19,14 @@ from pydantic_ai_harness.ask_user import (
     AskUserResponse,
     ask_user_result,
 )
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from .agent_graph_contracts import WaitDecision, WaitNode
 from .agent_graph_service import GraphBudgetExceeded
 from .agent_graph_wait import GraphWaits
 from .contracts import PreparedTurn
 from .goal_models import Goal
-from .models import Event, Turn, User
+from .models import Event, Turn
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,10 +48,9 @@ async def require_wait_actor(db: AsyncSession, pins: dict[str, Any], actor_id: s
     version, role = pins.get("actor_auth_version"), pins.get("actor_role")
     if pins.get("actor_id") != actor_id or type(version) is not int or not isinstance(role, str):
         raise PermissionError("The wait has no valid original requester authority.")
-    actor = await db.scalar(update(User).where(
-        User.id == actor_id, User.enabled.is_(True), User.auth_version == version, User.role == role,
-    ).values(auth_version=User.auth_version).returning(User.id))
-    if actor is None:
+    from .database import actor_fence
+
+    if not await actor_fence(db, actor_id, auth_version=version, role=role):
         raise PermissionError("The wait requester's authentication or role changed.")
 
 

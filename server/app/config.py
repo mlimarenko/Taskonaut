@@ -160,8 +160,6 @@ class Settings(BaseSettings):
                 'WORKSPACE_ACCESS_CLIENT_ID': self.cloudflare_access_client_id,
                 'WORKSPACE_ACCESS_CLIENT_SECRET': self.cloudflare_access_client_secret}
 
-    workspace_password: str = ""
-    workspace_member_password: str = ""
     auth_login_policy_bootstrap: Literal['local', 'sso', 'both'] | None = None
     oidc_issuer: str = ""
     oidc_client_id: str = ""
@@ -257,6 +255,7 @@ class Settings(BaseSettings):
     encryption_key: str = ""
     litellm_api_base: str = ""
     litellm_api_key: str = ""
+    litellm_included_api_key: str = Field(default="", repr=False)
     litellm_spend_recovery_enabled: bool = True
     litellm_spend_recovery_base: str = ""
 

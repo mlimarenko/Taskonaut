@@ -5,7 +5,7 @@ export const providerNames: Record<string, string> = {
   kubernetes: "Kubernetes", api: "API", piping: "Piping", sonarqube: "SonarQube",
   glitchtip: "GlitchTip", planfix: "Planfix", sentry: "Sentry", grafana: "Grafana",
   victoriametrics: "VictoriaMetrics", prometheus: "Prometheus", zabbix: "Zabbix",
-  bookstack: "BookStack", confluence: "Confluence",
+  bookstack: "BookStack", confluence: "Confluence", toolbox: "Toolbox",
   jira: "Jira", pagerduty: "PagerDuty", pylon: "Pylon",
 }
 

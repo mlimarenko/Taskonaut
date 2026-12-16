@@ -8,6 +8,7 @@ from unittest.mock import patch
 import httpx
 from app.connector_errors import ConnectorError
 from app.gitlab import PIPELINE_CI_COMPARISON_OPERATION, GitLab
+
 from taskonaut.agent_graph_contracts import DeterministicNode
 from taskonaut.agent_graph_service import AgentGraphs
 from taskonaut.remediation_admission import requires_host_only
@@ -137,11 +138,11 @@ class DeliveryCiTests(unittest.IsolatedAsyncioTestCase):
             credentials=CREDENTIALS, merge_request_iid=MR_IID, pipeline_id=PIPELINE,
         )
 
-    async def observe_mr_check(self):
+    async def observe_mr_check(self, **overrides):
         return await GitLab(SimpleNamespace()).call(
             "gitlab_merge_request_ci", {
                 "project_id": PROJECT, "iid": MR_IID, "mr_id": 71, "sha": SHA,
-                "source_branch": SOURCE, "target_branch": TARGET,
+                "source_branch": SOURCE, "target_branch": TARGET, **overrides,
             }, credentials=CREDENTIALS, instance_id="fixture",
         )
 
@@ -402,6 +403,78 @@ class DeliveryCiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.observe_mr_check())["state"], "ready")
         fixture.current_jobs.pop(0)
         self.assertEqual((await self.observe_mr_check())["state"], "advisory_only")
+
+    async def test_advisory_wait_is_optional_and_reports_pending_until_failed_advisory(self):
+        fixture = self.fixture
+        fixture.current_pipeline["status"] = "success"
+        active = check(1, "advisory-tests", "running", pipeline_value=fixture.current_pipeline,
+                       allow_failure=True, finished=None)
+        fixture.current_jobs = [active]
+        default = await self.observe_mr_check()
+        self.assertEqual((default["state"], default["advisory"][0]["status"], default["complete"]),
+                         ("advisory_only", "running", True))
+
+        pending = await self.observe_mr_check(wait_for_advisory=True)
+        self.assertEqual(pending["state"], "pending")
+        self.assertEqual((pending["project_id"], pending["iid"], pending["mr_id"], pending["sha"]),
+                         (PROJECT, MR_IID, 71, SHA))
+        self.assertEqual(pending["pipeline"]["id"], PIPELINE)
+        self.assertEqual(pending["required"], [])
+        self.assertEqual([(row["name"], row["status"], row["allow_failure"]) for row in pending["advisory"]],
+                         [("advisory-tests", "running", True)])
+        self.assertEqual(pending["job_states"], {"advisory-tests": {"id": 1, "status": "running"}})
+        self.assertTrue(pending["complete"])
+
+        active["status"] = "failed"
+        active["finished_at"] = "2026-01-02T00:01:00+00:00"
+        finished = await self.observe_mr_check(wait_for_advisory=True)
+        self.assertEqual(finished["state"], "advisory_only")
+        self.assertEqual(finished["pipeline"]["status"], "success")
+        self.assertEqual(finished["required"], [])
+        self.assertEqual([(row["name"], row["status"], row["allow_failure"]) for row in finished["advisory"]],
+                         [("advisory-tests", "failed", True)])
+        self.assertEqual(finished["job_states"], {"advisory-tests": {"id": 1, "status": "failed"}})
+
+    async def test_advisory_wait_ignores_skipped_and_unstarted_manual_jobs(self):
+        fixture = self.fixture
+        fixture.current_pipeline["status"] = "success"
+        fixture.current_jobs = [
+            check(1, "advisory-skipped", "skipped", pipeline_value=fixture.current_pipeline,
+                  allow_failure=True, started=None, finished=None),
+            check(2, "advisory-manual", "manual", pipeline_value=fixture.current_pipeline,
+                  allow_failure=True, started=None, finished=None),
+        ]
+        result = await self.observe_mr_check(wait_for_advisory=True)
+        self.assertEqual(result["state"], "advisory_only")
+        self.assertEqual([(row["name"], row["status"]) for row in result["advisory"]],
+                         [("advisory-skipped", "skipped"), ("advisory-manual", "manual")])
+
+    async def test_advisory_wait_holds_empty_inventory_pending(self):
+        fixture = self.fixture
+        fixture.current_pipeline["status"] = "success"
+        fixture.current_jobs = []
+        fixture.current_triggers = []
+        default = await self.observe_mr_check()
+        self.assertEqual(default["state"], "blocked")
+        waiting = await self.observe_mr_check(wait_for_advisory=True)
+        self.assertEqual((waiting["state"], waiting["complete"], waiting["pipeline"]["id"]),
+                         ("pending", True, PIPELINE))
+        self.assertEqual((waiting["required"], waiting["advisory"]), ([], []))
+
+    async def test_advisory_wait_does_not_change_state_when_required_jobs_exist(self):
+        fixture = self.fixture
+        fixture.current_pipeline["status"] = "success"
+        fixture.current_jobs = [
+            check(1, "required-tests", "success", pipeline_value=fixture.current_pipeline),
+            check(2, "advisory-tests", "running", pipeline_value=fixture.current_pipeline,
+                  allow_failure=True, finished=None),
+        ]
+        result = await self.observe_mr_check(wait_for_advisory=True)
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual([(row["name"], row["allow_failure"]) for row in result["required"]],
+                         [("required-tests", False)])
+        self.assertEqual([(row["name"], row["status"], row["allow_failure"]) for row in result["advisory"]],
+                         [("advisory-tests", "running", True)])
 
     async def test_named_job_evidence_is_separate_from_ci_policy(self):
         fixture = self.fixture

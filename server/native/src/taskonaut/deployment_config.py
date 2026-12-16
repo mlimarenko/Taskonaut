@@ -23,7 +23,7 @@ class InstallationError(RuntimeError):
 
 
 SECRET_NAMES = (
-    "WORKSPACE_PASSWORD", "SESSION_SECRET", "ENCRYPTION_KEY", "TASKONAUT_NATIVE_ENCRYPTION_KEY",
+    "SESSION_SECRET", "ENCRYPTION_KEY", "TASKONAUT_NATIVE_ENCRYPTION_KEY",
 )
 
 # Only the explicit preactivation install commands open this gate. It admits the
@@ -74,6 +74,10 @@ def write_state(environment: Mapping[str, str], state: dict) -> None:
     descriptor, temporary = tempfile.mkstemp(prefix=".installation-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w") as handle:
+            # The drained cutover still needs the old grant preimage on retry.
+            if not state.get("upgrade") or state["upgrade"].get("phase") == "awaiting_resume":
+                state["secrets"].pop("WORKSPACE_PASSWORD", None)
+                state["secrets"].pop("WORKSPACE_MEMBER_PASSWORD", None)
             json.dump(state, handle, sort_keys=True)
             handle.write("\n")
             handle.flush()
@@ -281,6 +285,8 @@ def validate_operating_budget(budget, state: dict | None) -> None:
 
 def configuration(environment: Mapping[str, str], state: dict | None, *, role: str = "coordinator") -> dict[str, str]:
     values, scope, derived = _configuration_scope(environment, state)
+    values.pop("WORKSPACE_PASSWORD", None)
+    values.pop("WORKSPACE_MEMBER_PASSWORD", None)
     topology, name, product_schema, native_schema, original_prefix, native_prefix, namespace, public_url = derived
     digest = _scope_digest(scope)
     if state is not None:
@@ -290,7 +296,7 @@ def configuration(environment: Mapping[str, str], state: dict | None, *, role: s
             supplied = values.get(field)
             if supplied and supplied != state["secrets"][field]:
                 raise InstallationError(f"{field} differs from the persisted installation key; restore the original value.")
-        values.update(state["secrets"])
+        values.update({name: state["secrets"][name] for name in SECRET_NAMES})
     from .inference_budget import InferenceBudget
 
     try:
@@ -347,7 +353,6 @@ def new_state(environment: Mapping[str, str], values: Mapping[str, str]) -> dict
     native_schema = values["TASKONAUT_NATIVE_DATABASE_SCHEMA"]
     product_schema, _ = fresh_schema_names(values)
     generated = {
-        "WORKSPACE_PASSWORD": secrets.token_urlsafe(24),
         "SESSION_SECRET": secrets.token_urlsafe(48),
         "ENCRYPTION_KEY": Fernet.generate_key().decode(),
         "TASKONAUT_NATIVE_ENCRYPTION_KEY": secrets.token_urlsafe(48),
@@ -355,9 +360,7 @@ def new_state(environment: Mapping[str, str], values: Mapping[str, str]) -> dict
     for name in SECRET_NAMES:
         if environment.get(name):
             generated[name] = environment[name]
-    if len(generated["WORKSPACE_PASSWORD"]) < 16:
-        raise InstallationError("WORKSPACE_PASSWORD must contain at least 16 characters.")
-    if min(len(generated[name]) for name in SECRET_NAMES[1:]) < 32:
+    if min(len(generated[name]) for name in SECRET_NAMES) < 32:
         raise InstallationError("Supply session/encryption keys with at least 32 characters.")
     try:
         Fernet(generated["ENCRYPTION_KEY"].encode())

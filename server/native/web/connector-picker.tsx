@@ -1,5 +1,5 @@
 import { useId } from "react"
-import { Braces, Check, Terminal, type LucideIcon } from "lucide-react"
+import { Braces, Check, Database, Terminal, type LucideIcon } from "lucide-react"
 import bookstackMark from "./assets/connectors/bookstack.png"
 import confluenceMark from "./assets/connectors/confluence.svg"
 import glitchtipMark from "./assets/connectors/glitchtip.png"
@@ -27,6 +27,7 @@ type Mark = { image: string; monochrome?: boolean } | { Icon: LucideIcon }
 
 const marks: Record<Provider, Mark> = {
   api: { Icon: Braces },
+  toolbox: { Icon: Database },
   github: { image: githubMark, monochrome: true },
   gitlab: { image: gitlabMark },
   glitchtip: { image: glitchtipMark },

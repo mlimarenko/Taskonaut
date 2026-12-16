@@ -41,6 +41,7 @@ class PreparedSourceAdmissionTests(unittest.IsolatedAsyncioTestCase):
         environment = {
             'DATA_DIR': tempfile.mkdtemp(prefix='tsk724-install-', dir=_TEST_TMP),
             'TASKONAUT_INSTALLATION_ID': name, 'TASKONAUT_INSTALL_TOPOLOGY': 'split',
+            'TASKONAUT_ADMIN_LOGIN': 'first', 'TASKONAUT_ADMIN_PASSWORD': secrets.token_urlsafe(24),
             'TASKONAUT_DATABASE_URL': os.environ['TSK724_TEST_POSTGRES_URL'],
             'TASKONAUT_PUBLIC_URL': 'https://example.invalid', 'OBJECT_STORAGE_BUCKET': 'fixture',
             'TEMPORAL_ADDRESS': 'localhost:7233', 'TEMPORAL_NAMESPACE': 'fixture',
@@ -76,7 +77,7 @@ class PreparedSourceAdmissionTests(unittest.IsolatedAsyncioTestCase):
                             taskonaut_native_schema=native, agent_model='fixture',
                             encryption_key=Fernet.generate_key().decode(),
                             session_secret=secrets.token_urlsafe(32),
-                            workspace_password=secrets.token_urlsafe(32), auth_login_policy_bootstrap='local')
+                            auth_login_policy_bootstrap='local')
         config = ProductConfig('existing', 'standalone', url, source, native, 'verify',
                                SecretStr(secrets.token_urlsafe(32)), 'test-queue',
                                'sha256-text-fernet-v1', 'test/native', 'fernet-hmac-sha256-v1', True, settings)
@@ -88,7 +89,8 @@ class PreparedSourceAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(conn.execute('SELECT to_regclass(%s)', (f'"{native}".taskonaut_users',)).fetchone()[0])
             with self.assertRaises(DatabaseError):
                 prepare_schema(conn, source, 'verify')
-        result = await provision_product_schemas(config, fresh=True, recovery=True)
+        result = await provision_product_schemas(config, fresh=True, recovery=True,
+                                                 admin_login='first', admin_password=secrets.token_urlsafe(24))
         self.assertEqual(result['product']['status'], 'ready')
         from taskonaut import product_start
 
@@ -127,7 +129,7 @@ class PreparedSourceAdmissionTests(unittest.IsolatedAsyncioTestCase):
             conn.execute(f'CREATE SCHEMA "{source}"')
         settings = Settings(_env_file=None, data_dir=tempfile.mkdtemp(prefix='tsk724-', dir=_TEST_TMP),
                             taskonaut_database_url=url, taskonaut_database_schema=source,
-                            taskonaut_native_schema=native, taskonaut_database_initialize=True,
+                            taskonaut_native_schema=native, taskonaut_database_initialize=True, agent_model='fixture',
                             encryption_key=Fernet.generate_key().decode(), session_secret=secrets.token_urlsafe(32))
         preparation = await asyncio.to_thread(prepare_migration, settings)
         owner = preparation.store.database.owner
@@ -287,10 +289,10 @@ class PreparedSourceAdmissionTests(unittest.IsolatedAsyncioTestCase):
                     prepare_schema(conn, source, 'verify')
 
             settings = Settings(
-                _env_file=None, data_dir=directory, taskonaut_database_url=url,
+                _env_file=None, data_dir=directory, taskonaut_database_url=url, agent_model='fixture',
                 taskonaut_database_schema=source, taskonaut_native_schema=native,
                 taskonaut_database_initialize=True, encryption_key=Fernet.generate_key().decode(),
-                session_secret=secrets.token_urlsafe(32), workspace_password='isolated-test',
+                session_secret=secrets.token_urlsafe(32),
                 auth_login_policy_bootstrap='local',
             )
             config = ProductConfig(
@@ -298,7 +300,8 @@ class PreparedSourceAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 SecretStr(secrets.token_urlsafe(32)), 'test-queue', 'sha256-text-fernet-v1',
                 'test/native', 'fernet-hmac-sha256-v1', True, settings,
             )
-            result = await provision_product_schemas(config, fresh=True, recovery=True)
+            result = await provision_product_schemas(config, fresh=True, recovery=True,
+                                                     admin_login='first', admin_password=secrets.token_urlsafe(24))
             self.assertEqual(result['product']['status'], 'ready')
             with psycopg.connect(url) as conn:
                 prepare_schema(conn, source, 'verify')
@@ -323,12 +326,11 @@ class PreparedSourceAdmissionTests(unittest.IsolatedAsyncioTestCase):
         source, native = 'taskonaut_t' + suffix, 'taskonaut_t' + suffix + '_n'
         with psycopg.connect(url, autocommit=True) as conn:
             conn.execute(f'CREATE SCHEMA "{source}"')
-        settings = Settings(_env_file=None, data_dir=Path(tempfile.mkdtemp(prefix='tsk783-')),
+        settings = Settings(_env_file=None, data_dir=Path(tempfile.mkdtemp(prefix='tsk783-')), agent_model='fixture',
                             taskonaut_database_url=url, taskonaut_database_schema=source,
                             taskonaut_native_schema=native, taskonaut_database_initialize=True,
                             encryption_key=Fernet.generate_key().decode(),
                             session_secret=secrets.token_urlsafe(32),
-                            workspace_password=secrets.token_urlsafe(24),
                             auth_login_policy_bootstrap='local')
         security = SimpleNamespace(encrypt=lambda text: 'sealed:' + text,
                                    decrypt=lambda text: text.removeprefix('sealed:'))

@@ -17,6 +17,22 @@ const { AgentGraphTopology, classifyNodeRole } = await import("./agent-graph-top
 
 setLocale("en")
 
+test("step names stay separate from the action in both diagram and route list", () => {
+  for (const view of ["diagram", "list"] as const) {
+    const markup = renderToStaticMarkup(<Tooltip.Provider><AgentGraphTopology
+      nodes={[
+        { id: "route", kind: "condition", label: "Is delivery needed?", modelLabel: "Condition" },
+        { id: "nested", kind: "subworkflow", label: "Review API changes", modelLabel: "Subworkflow", childSteps: 5 },
+      ]}
+      edges={[{ id: "go", source: "route", target: "nested", label: "review" }]}
+      entry="route" view={view} onSelect={() => {}}
+    /></Tooltip.Provider>)
+    assert.match(markup, /agent-graph-node-name">Is delivery needed\?<\/span><span class="agent-graph-node-action">Choose a route/)
+    assert.match(markup, /agent-graph-kind">Subprocess<\/span><span class="agent-graph-node-count">Steps: 5/)
+    assert.match(markup, /agent-graph-node-name">Review API changes<\/span><span class="agent-graph-node-action">Run a subprocess/)
+  }
+})
+
 test("classifyNodeRole distinguishes start, intermediate, terminal end, mixed, start+end and unconfigured draft warnings", () => {
   const edges = [
     { source: "start", target: "mid" },
@@ -65,7 +81,7 @@ test("topology starts with a compact legend, roving node focus and horizontal ca
     /></Tooltip.Provider>,
   )
 
-  assert.match(markup, /height:76px/)
+  assert.match(markup, /orient="auto" markerUnits="userSpaceOnUse"/)
   assert.match(markup, /aria-label="Show legend"[^>]*aria-expanded="false"/)
   assert.match(markup, /<th scope="row">Links<\/th>/)
   assert.match(markup, /<th scope="row">Steps<\/th>/)
@@ -127,7 +143,7 @@ test("only editable transition diagrams expose step actions, with a single keybo
   assert.match(diagram, /aria-label="Remove step “Review”"/)
   assert.match(diagram, /data-editable="true"/)
   assert.doesNotMatch(diagram, /data-actions=/)
-  assert.match(diagram, /height:84px/)
+  assert.match(diagram, /height:96px/)
   assert.doesNotMatch(diagram, /height:124px/)
   assert.doesNotMatch(render("data", "diagram"), /data-graph-connect|agent-graph-node-actions/)
   const list = render("transitions", "list")

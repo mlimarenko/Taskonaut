@@ -120,7 +120,7 @@ class EditorValidationTests(unittest.IsolatedAsyncioTestCase):
     async def test_preflight_bounds_subworkflow_contracts(self):
         definition = copy.deepcopy(BASE_GRAPH)
         node = {key: value for key, value in definition["nodes"][0].items() if key not in {"selection", "instructions", "tools"}}
-        node.update(kind="subworkflow", graph_id="child", revision=1, outputs=["results"],
+        node.update(kind="subworkflow", graph_id="child", revision=None, outputs=["results"],
                     outcomes=["done", "failed"], success_outcome="done", failure_outcome="failed",
                     terminal_maps={"finish": {"outcome": "success", "outputs": []}})
         definition["nodes"][0] = node

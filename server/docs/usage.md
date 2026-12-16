@@ -665,8 +665,13 @@ The agent reads the project and `gitlab_repository_branch` to obtain the default
 branch's current SHA. It reads files at that SHA, then calls
 `gitlab_create_commit` with the pinned `start_sha`, a commit message and up to
 20 create/update/delete actions. Updates and deletions require the file's
-`last_commit_id`. Text content is limited to 500,000 UTF-8 bytes per commit;
-paths, duplicate actions and unsupported fields are validated before dispatch.
+`last_commit_id`; an ordinary `replace_exact` update may omit it, and the
+connector reads the exact file at `start_sha`, validates its identity and
+provider revision, and sends that verified `last_commit_id` with the
+materialized update. A supplied `last_commit_id` must match the provider
+revision. Prepared patches still require explicit revisions. Text content is
+limited to 500,000 UTF-8 bytes per commit; paths, duplicate actions and
+unsupported fields are validated before dispatch.
 An engineering contract must permit the selected grant and `write`; file
 deletions additionally require `delete`.
 

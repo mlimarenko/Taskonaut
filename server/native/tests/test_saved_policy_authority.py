@@ -9,25 +9,33 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 import httpx
 from app.config import Settings
 from app.database import sqlite_connection
+from app.db import Store as ProductStore
 from app.oidc import OIDCSignIn
 from app.security import Security
 from app.user_roles import UserRoles
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException, Request, Response
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from taskonaut.models import User
-from taskonaut.product_auth import enroll_password, password_login
+from taskonaut.product_auth import authenticate_local, password_login
 from taskonaut.product_identity import ProductIdentityAdapter
+from taskonaut.security import password_hash
 from taskonaut.settings_api import routes
 
 
 class Store:
     schema_updates = False
+    auto_link_identities = False
+    identity_in = ProductStore.identity_in
+    external_identity_in = ProductStore.external_identity_in
+    external_actor_in = staticmethod(ProductStore.external_actor_in)
+    reconcile_email_in = ProductStore.reconcile_email_in
 
     def __init__(self, path):
         self.path = path
@@ -43,12 +51,6 @@ class Store:
             raise
         finally:
             conn.close()
-
-    def identity_in(self, conn, info):
-        actor = f"shared:password:{info['role']}"
-        conn.execute("INSERT INTO users VALUES(?, 'shared', '', 'Shared', 'now', 1) ON CONFLICT(id) DO NOTHING", (actor,))
-        return actor
-
 
 def request(cookie=''):
     return Request({'type': 'http', 'method': 'POST', 'path': '/', 'query_string': b'',
@@ -66,17 +68,17 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
                 CREATE TABLE authentication_policy(id INTEGER PRIMARY KEY, login_policy TEXT, revision INTEGER,
                     updated_by TEXT, updated_at TEXT);
                 INSERT INTO authentication_policy VALUES(1, 'both', 1, 'bootstrap', 'now');
-                CREATE TABLE users(id TEXT PRIMARY KEY,kind TEXT,email TEXT,name TEXT,created_at TEXT,enabled INTEGER);
-                CREATE TABLE taskonaut_users(id TEXT PRIMARY KEY,enabled INTEGER,auth_version INTEGER);
+                CREATE TABLE users(id TEXT PRIMARY KEY,kind TEXT,email TEXT,name TEXT,created_at TEXT,
+                    enabled INTEGER DEFAULT 1,updated_at TEXT);
+                CREATE TABLE taskonaut_users(id TEXT PRIMARY KEY, username TEXT, display_name TEXT,
+                    password TEXT, role TEXT, enabled INTEGER, auth_version INTEGER, slack_user_id TEXT, preferences TEXT);
                 CREATE TABLE user_roles(email TEXT,role TEXT,revision INTEGER);
-                CREATE TABLE external_identities(issuer TEXT,subject TEXT,email TEXT,user_id TEXT);
+                CREATE TABLE external_identities(issuer TEXT,subject TEXT,email TEXT,user_id TEXT,created_at TEXT);
                 CREATE TABLE login_states(state_hash TEXT, browser_hash TEXT, nonce TEXT, verifier TEXT,
                     return_path TEXT, expires REAL, client TEXT);
                 INSERT INTO login_states(state_hash) VALUES('pending');
             ''')
         self.settings = Settings(_env_file=None, public_url='http://localhost',
-                                 workspace_password='a-long-workspace-password',
-                                 workspace_member_password='a-different-member-password',
                                  oidc_issuer='https://identity.example.test', oidc_client_id='browser',
                                  oidc_client_secret='test-secret',
                                  oidc_allowed_endpoint_origins=['https://identity.example.test'],
@@ -86,16 +88,28 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
                                  encryption_key=Fernet.generate_key().decode())
         self.store = Store(self.path)
         self.security = Security(self.settings, UserRoles(self.store, self.settings))
-        self.runtime = SimpleNamespace(product=SimpleNamespace(settings=self.settings, security=self.security, store=self.store),
-                                       provision_gateway_catalog=AsyncMock(),
-                                       database=SimpleNamespace(limit_login=AsyncMock()))
         self.engine = create_async_engine(f'sqlite+aiosqlite:///file:{self.path}?mode=ro&uri=true')
         self.addAsyncCleanup(self.engine.dispose)
-        self.adapter = ProductIdentityAdapter(self.settings, self.engine, allow_shared_identities=True)
+        self.adapter = ProductIdentityAdapter(self.settings, self.engine, schema="main")
+        self.runtime = SimpleNamespace(
+            product=SimpleNamespace(settings=self.settings, security=self.security, store=self.store, identity=self.adapter),
+            provision_gateway_catalog=AsyncMock(),
+            database=SimpleNamespace(limit_login=AsyncMock(), sessions=async_sessionmaker(self.engine, expire_on_commit=False)),
+        )
+        self.admin_id = "local:" + uuid4().hex
+        self.member_id = "local:" + uuid4().hex
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for user_id, login, password, role in (
+                (self.admin_id, "admin", "a-long-workspace-password", "admin"),
+                (self.member_id, "member", "a-different-member-password", "member"),
+            ):
+                db.execute("INSERT INTO users(id,kind,email,name,created_at) VALUES(?, 'local', '', ?, 'now')", (user_id, login))
+                db.execute("INSERT INTO taskonaut_users VALUES(?, ?, ?, ?, ?, 1, 1, NULL, '{}')",
+                           (user_id, login, login, password_hash(password), role))
 
     async def apply_request(self):
         response = Response()
-        await password_login(self.runtime, 'a-long-workspace-password', request(), response)
+        await password_login(self.runtime, 'admin', 'a-long-workspace-password', request(), response)
         cookie = response.headers['set-cookie'].split(';', 1)[0]
         req = request(cookie)
         principal = await self.adapter.authenticate(req)
@@ -107,21 +121,22 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
         return req
 
     async def test_first_install_password_uses_canonical_enrollment_and_policy(self):
-        for password in ('incorrect', 'a-different-member-password'):
+        for login, password in (('admin', 'incorrect'), ('member', 'a-different-member-password')):
             with self.assertRaises(HTTPException):
-                enroll_password(self.runtime, password, admin_only=True)
-        role, _ = enroll_password(self.runtime, 'a-long-workspace-password', admin_only=True)
-        principal = await self.adapter.current(f'shared:password:{role}')
+                await authenticate_local(self.runtime, login, password, admin_only=True)
+        actor_id = await authenticate_local(self.runtime, 'admin', 'a-long-workspace-password', admin_only=True)
+        principal = await self.adapter.current(actor_id)
+        self.assertEqual(actor_id, self.admin_id)
         self.assertEqual((principal.role, principal.enabled), ('admin', True))
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE authentication_policy SET login_policy='sso'")
         with self.assertRaises(HTTPException):
-            enroll_password(self.runtime, 'a-long-workspace-password', admin_only=True)
-        with sqlite3.connect(self.path) as db:
+            await authenticate_local(self.runtime, 'admin', 'a-long-workspace-password', admin_only=True)
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE authentication_policy SET login_policy='both'")
-            db.execute("UPDATE users SET enabled=0 WHERE id='shared:password:admin'")
+            db.execute("UPDATE users SET enabled=0 WHERE id=?", (self.admin_id,))
         with self.assertRaises(HTTPException):
-            enroll_password(self.runtime, 'a-long-workspace-password', admin_only=True)
+            await authenticate_local(self.runtime, 'admin', 'a-long-workspace-password', admin_only=True)
 
     async def test_first_graph_command_authenticates_and_starts_only_product(self):
         from taskonaut import deployment
@@ -145,7 +160,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
             yield
         stdin = StringIO('a-long-workspace-password\n')
         install = AsyncMock(return_value={"model_execution": "not_requested"})
-        args = SimpleNamespace(command="install-first-graph", model="selected", password_stdin=True)
+        args = SimpleNamespace(command="install-first-graph", model="selected", login="admin", password_stdin=True)
         with (patch.object(deployment, "read_state", return_value=state),
               patch.object(deployment, "configuration", return_value=values),
               patch.object(deployment, "state_path", return_value=self.path),
@@ -155,6 +170,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
               patch.object(deployment.deployment_bootstrap, "verify", new_callable=AsyncMock),
               patch.object(deployment.deployment_checks, "settings"),
               patch("taskonaut.product_config.load_product_config"),
+              patch("taskonaut.product_auth.authenticate_local", new_callable=AsyncMock, return_value=self.admin_id) as authenticate,
               patch("taskonaut.runtime.Runtime", return_value=self.runtime),
               patch("taskonaut.agent_graph_installation.configure_default_graph", install),
               patch("sys.stdin", stdin)):
@@ -162,11 +178,12 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["model_execution"], "not_requested")
         self.runtime.provision_gateway_catalog.assert_awaited_once()
         self.runtime.product.start.assert_awaited_once_with(serving=False)
+        authenticate.assert_awaited_once_with(self.runtime, "admin", "a-long-workspace-password", admin_only=True)
         self.runtime.start.assert_not_awaited()
         self.runtime.close.assert_awaited_once()
         intent = install.await_args.args[1]
         self.assertEqual((intent.generation, intent.drain_request_key), (0, "bootstrap"))
-        self.assertEqual(install.await_args.args[3], "shared:password:admin")
+        self.assertEqual(install.await_args.args[3], self.admin_id)
         self.assertTrue(install.await_args.kwargs["first_install"])
 
     async def test_first_graph_requires_the_existing_product_runtime(self):
@@ -179,7 +196,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.close = AsyncMock()
         stdin = StringIO('a-long-workspace-password\n')
         install = AsyncMock()
-        args = SimpleNamespace(command="install-first-graph", model="selected", password_stdin=True)
+        args = SimpleNamespace(command="install-first-graph", model="selected", login="admin", password_stdin=True)
 
         @asynccontextmanager
         async def lock(_values):
@@ -239,11 +256,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost') as client,
             asyncio.TaskGroup() as group,
         ):
-            with (
-                patch.object(self.store, 'connect', delayed_connect),
-                patch.object(self.store, 'external_actor_in', create=True, return_value=None),
-                patch.object(self.store, 'identity_in', return_value='oidc:user'),
-            ):
+            with patch.object(self.store, 'connect', delayed_connect):
                 pending = group.create_task(client.post('/api/auth/oidc/start', headers={'origin': 'http://localhost'}, json={}))
                 try:
                     await asyncio.wait_for(waiting.wait(), timeout=3)
@@ -257,6 +270,10 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
                 callback = await client.get('/auth/oidc/callback', params={'state': state, 'code': 'code'})
                 self.assertEqual((callback.status_code, callback.headers['location']), (303, '/'))
                 self.assertIn('workspace_session', callback.cookies)
+                principal = await self.adapter.authenticate(request(
+                    'workspace_session=' + callback.cookies['workspace_session']
+                ))
+                self.assertEqual((principal.kind, principal.email, principal.role), ('oidc', 'admin@example.test', 'admin'))
         self.assertEqual(checkouts, 4)
 
     async def test_oidc_callback_is_fenced_after_state_consumption(self):
@@ -282,7 +299,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
             enroll.assert_not_called()
         signin.exchange.assert_awaited_once()
         with closing(sqlite3.connect(self.path)) as db:
-            self.assertEqual(db.execute('SELECT count(*) FROM users').fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM users WHERE kind='oidc'").fetchone()[0], 0)
             self.assertEqual(db.execute('SELECT count(*) FROM external_identities').fetchone()[0], 0)
 
     async def test_local_policy_disables_oidc_start_and_callback(self):
@@ -315,7 +332,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cookie_and_grant_are_fenced_by_saved_policy(self):
         response = Response()
-        await password_login(self.runtime, 'a-long-workspace-password', request(), response)
+        await password_login(self.runtime, 'admin', 'a-long-workspace-password', request(), response)
         cookie = response.headers['set-cookie'].split(';', 1)[0]
         self.assertIsNotNone(self.security.session_info(request(cookie)))
         principal = await self.adapter.authenticate(request(cookie))
@@ -327,10 +344,10 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabled_admin_gets_no_cookie(self):
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("INSERT INTO taskonaut_users VALUES('shared:password:admin',0,2)")
+            db.execute("UPDATE taskonaut_users SET enabled=0,auth_version=2 WHERE id=?", (self.admin_id,))
         response = Response()
         with self.assertRaises(HTTPException):
-            await password_login(self.runtime, 'a-long-workspace-password', request(), response)
+            await password_login(self.runtime, 'admin', 'a-long-workspace-password', request(), response)
         self.assertNotIn('set-cookie', response.headers)
 
     async def test_password_entrypoint_obeys_saved_modes(self):
@@ -339,17 +356,17 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
                 db.execute('UPDATE authentication_policy SET login_policy=? WHERE id=1', (mode,))
             response = Response()
             if allowed:
-                await password_login(self.runtime, 'a-long-workspace-password', request(), response)
+                await password_login(self.runtime, 'admin', 'a-long-workspace-password', request(), response)
                 self.assertIn('set-cookie', response.headers)
             else:
                 with self.assertRaises(HTTPException) as denied:
-                    await password_login(self.runtime, 'a-long-workspace-password', request(), response)
-                self.assertEqual(denied.exception.status_code, 403)
+                    await password_login(self.runtime, 'admin', 'a-long-workspace-password', request(), response)
+                self.assertEqual(denied.exception.status_code, 401)
                 self.assertNotIn('set-cookie', response.headers)
 
     async def test_grant_revision_changes_even_when_password_stays_enabled(self):
         response = Response()
-        await password_login(self.runtime, 'a-long-workspace-password', request(), response)
+        await password_login(self.runtime, 'admin', 'a-long-workspace-password', request(), response)
         cookie = response.headers['set-cookie'].split(';', 1)[0]
         principal = await self.adapter.authenticate(request(cookie))
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -371,7 +388,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((changed[0].revision, changed[3]), (2, True))
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute('SELECT login_policy,revision,updated_by FROM authentication_policy').fetchone(),
-                             ('sso', 2, 'shared:password:admin'))
+                             ('sso', 2, self.admin_id))
             self.assertEqual(db.execute('SELECT count(*) FROM login_states').fetchone()[0], 0)
 
     async def test_apply_csrf_and_lockout_roll_back(self):
@@ -386,7 +403,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
         if hasattr(req, '_headers'):
             del req._headers
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("INSERT INTO users VALUES('historical', 'oidc', 'admin@example.test', 'Admin', 'now', 1)")
+            db.execute("INSERT INTO users(id,kind,email,name,created_at) VALUES('historical', 'oidc', 'admin@example.test', 'Admin', 'now')")
         with self.assertRaises(HTTPException) as lockout:
             await self.adapter.apply_authentication_policy(req, 'sso', 1)
         self.assertEqual(lockout.exception.status_code, 409)
@@ -397,7 +414,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
     async def test_apply_rechecks_disabled_actor(self):
         req = await self.apply_request()
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("INSERT INTO taskonaut_users VALUES('shared:password:admin',0,2)")
+            db.execute("UPDATE taskonaut_users SET enabled=0,auth_version=2 WHERE id=?", (self.admin_id,))
         with self.assertRaises(HTTPException) as denied:
             await self.adapter.apply_authentication_policy(req, 'sso', 1)
         self.assertEqual(denied.exception.status_code, 401)
@@ -418,7 +435,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
     async def test_apply_rejects_member(self):
         await self.apply_request()
         response = Response()
-        await password_login(self.runtime, 'a-different-member-password', request(), response)
+        await password_login(self.runtime, 'member', 'a-different-member-password', request(), response)
         req = request(response.headers['set-cookie'].split(';', 1)[0])
         principal = await self.adapter.authenticate(req)
         req.scope['headers'].append((b'x-csrf-token', principal.csrf_token.encode()))
@@ -440,7 +457,7 @@ class SavedAuthorityTests(unittest.IsolatedAsyncioTestCase):
         req = await self.apply_request()
         cookie = req.headers['cookie']
         csrf = req.headers['x-csrf-token']
-        user = User(id='shared:password:admin', username='admin', display_name='Admin',
+        user = User(id=self.admin_id, username='admin', display_name='Admin',
                     password='', role='admin', enabled=True, auth_version=1)
 
         async def actor(request: Request):

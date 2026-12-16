@@ -15,6 +15,7 @@ from app.db import Store, now
 from app.youtrack_tools import YouTrack
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
+from pydantic import ValidationError
 
 from taskonaut.connection_policy import ConnectionPolicy
 from taskonaut.connections import SelectedConnection, admitted_catalog_operation
@@ -177,6 +178,9 @@ class YouTrackAccountAuthorityTests(unittest.IsolatedAsyncioTestCase):
         listed = self.listed(instance_id)
         self.assertEqual(listed["account_scope"], "full")
         self.assertTrue(listed["read_only_enforced"])
+        self.database.settings.youtrack_claim_grant = grant.id
+        enrolled, = await self.grants(instance_id)
+        self.assertNotIn("claim", enrolled.policy["product"])
 
     async def test_account_wide_write_consent_is_persisted_and_grants_write(self):
         verify = AsyncMock(return_value="YouTrack: all projects readable by this account")
@@ -193,6 +197,19 @@ class YouTrackAccountAuthorityTests(unittest.IsolatedAsyncioTestCase):
         grant, = await self.grants(instance_id)
         self.assertFalse(grant.read_only)
         self.assertEqual(grant.policy["product"]["account_scope"], "full")
+        self.assertFalse(ConnectionPolicy.model_validate(grant.policy).allows("youtrack_issue_find_or_create"))
+        self.database.settings.youtrack_claim_grant = grant.id
+        enrolled, = await self.grants(instance_id)
+        self.assertEqual(enrolled.id, grant.id)
+        self.assertNotIn("project_id", enrolled.policy["product"])
+        policy = ConnectionPolicy.model_validate(enrolled.policy)
+        self.assertTrue(policy.allows("youtrack_issue_claim"))
+        self.assertTrue(policy.allows("youtrack_issue_find_or_create"))
+        selected = SelectedConnection(enrolled, policy)
+        self.assertIsNone(admitted_catalog_operation(selected, "youtrack_issue_find_or_create"))
+        self.assertIsNotNone(admitted_catalog_operation(selected, "youtrack_issue_create"))
+        policy.excluded_tools.append("youtrack_issue_claim")
+        self.assertFalse(policy.allows("youtrack_issue_claim"))
 
     async def test_both_or_neither_scope_is_refused_without_provider_io(self):
         verify = AsyncMock(return_value="unused")
@@ -270,6 +287,9 @@ class YouTrackAccountAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.calls = []
         self.projects = ["0-1", "0-2"]
         self.malformed_project_page = False
+        self.search_result_project = None
+        self.search_rows = None
+        self.project_lookup_id = None
         self.issue_project = "7-42"
         self.article = {"id": "10-2", "idReadable": "ABC-A-2", "project": {"id": "0-1"},
                         "summary": "Original", "content": "Before", "updated": 10}
@@ -285,11 +305,18 @@ class YouTrackAccountAdapterTests(unittest.IsolatedAsyncioTestCase):
                 if self.malformed_project_page:
                     return httpx.Response(200, json=[{"id": "not-a-project"}])
                 return httpx.Response(200, json=[{"id": project} for project in self.projects[skip:skip + 1]])
-            if path in {"admin/projects/0-1/issues", "admin/projects/0-2/issues"}:
+            if path in {"admin/projects/0-1", "admin/projects/0-2"}:
+                return httpx.Response(200, json={"id": self.project_lookup_id or path.split("/")[-1]})
+            if path in {f"admin/projects/{project}/{kind}"
+                        for project in self.projects for kind in ("issues", "articles")}:
                 project = path.split("/")[2]
-                rows = [] if skip else [{"id": f"1-{project[-1]}", "idReadable": "ABC-1",
-                                         "project": {"id": project}, "summary": "Hit",
-                                         "description": "body", "updated": 10}]
+                article = path.endswith("/articles")
+                rows = [] if skip else [{"id": f"1-{project[-1]}",
+                                         "idReadable": "ABC-A-1" if article else "ABC-1",
+                                         "project": {"id": self.search_result_project or project}, "summary": "Hit",
+                                         "content" if article else "description": "body", "updated": 10}]
+                if self.search_rows is not None and not article:
+                    rows = self.search_rows(skip, int(params["$top"]), project)
                 return httpx.Response(200, json=rows)
             if path in {"issues/ABC-9", "issues/9-9"}:
                 # The readable ID and its verified internal ID are the same issue.
@@ -344,6 +371,186 @@ class YouTrackAccountAdapterTests(unittest.IsolatedAsyncioTestCase):
             await adapter_call(adapter, "youtrack_issue_search", {"query": "Hit"})
         self.assertEqual(caught.exception.code, "invalid_response")
         self.assertEqual([path for path, _ in self.calls], ["admin/projects"])
+
+    async def test_exact_project_search_pins_pages_for_both_resource_types(self):
+        for operation, kind in (("youtrack_issue_search", "issues"), ("youtrack_article_search", "articles")):
+            for scope in ({"account_scope": "full"}, {"project_ids": ["0-1", "0-2"]}):
+                with self.subTest(operation=operation, scope=scope):
+                    self.calls.clear()
+                    adapter, _ = self.adapter(**scope)
+                    result = await adapter_call(adapter, operation, {
+                        "query": "Hit", "project": "0-2", "page_size": 5,
+                    })
+                    self.assertEqual([item["project"]["id"] for item in result["items"]], ["0-2"])
+                    if kind == "issues":
+                        self.assertTrue(result["complete"])
+                        self.assertIsNone(result["next_arguments"])
+                        expected = (["admin/projects/0-2"] + [f"admin/projects/0-2/{kind}"] * 2
+                                    if "account_scope" in scope else [f"admin/projects/0-2/{kind}"] * 2)
+                    else:
+                        self.assertEqual(result["next_arguments"]["project"], "0-2")
+                        result = await adapter_call(adapter, operation, result["next_arguments"])
+                        self.assertTrue(result["complete"])
+                        self.assertIsNone(result["next_arguments"])
+                        expected = (["admin/projects/0-2", f"admin/projects/0-2/{kind}"] * 2
+                                    if "account_scope" in scope else [f"admin/projects/0-2/{kind}"] * 2)
+                    self.assertEqual([path for path, _ in self.calls], expected)
+                    result = await adapter_call(adapter, operation, {"query": "absent", "project": "0-2"})
+                    self.assertEqual(result["items"], [])
+                    if kind == "issues":
+                        self.assertTrue(result["complete"])
+                        self.assertEqual(result["scanned"], 1)
+                    else:
+                        self.assertEqual(result["next_arguments"]["project"], "0-2")
+                        self.assertEqual(result["next_arguments"]["skip"], 1)
+
+    async def test_scoped_issue_search_crosses_short_pages_to_real_end(self):
+        adapter, _ = self.adapter(project_ids=["0-1", "0-2"])
+        def rows(skip, top, project):
+            return [{"id": f"1-{skip + 1}", "idReadable": f"ABC-{skip + 1}",
+                     "project": {"id": project}, "summary": "Hit" if skip == 2 else "Other",
+                     "description": "", "updated": 10}] if skip < 4 else []
+        self.search_rows = rows
+        result = await adapter_call(adapter, "youtrack_issue_search",
+                                    {"query": "Hit", "project": "0-2", "page_size": 5})
+        self.assertEqual([item["id"] for item in result["items"]], ["1-3"])
+        self.assertEqual(result["scanned"], 4)
+        self.assertTrue(result["complete"])
+        self.assertIsNone(result["next_arguments"])
+        self.assertEqual([params["$skip"] for _, params in self.calls], ["0", "1", "2", "3", "4"])
+        self.assertTrue(all(path == "admin/projects/0-2/issues" for path, _ in self.calls))
+        self.assertTrue(all(params["$top"] == "5" for _, params in self.calls))
+
+    async def test_scoped_issue_search_collects_sparse_matches_across_capped_pages(self):
+        adapter, _ = self.adapter(project_ids=["0-2"])
+        hits = {1, 2, 5}
+        def rows(skip, top, project):
+            return [{"id": f"1-{n + 1}", "idReadable": f"ABC-{n + 1}",
+                     "project": {"id": project}, "summary": "Hit" if n in hits else "Other",
+                     "description": "", "updated": 10} for n in range(skip, min(skip + 2, 7))]
+        self.search_rows = rows
+        result = await adapter_call(adapter, "youtrack_issue_search",
+                                    {"query": "Hit", "project": "0-2", "page_size": 5})
+        self.assertEqual([item["id"] for item in result["items"]], ["1-2", "1-3", "1-6"])
+        self.assertEqual(result["scanned"], 7)
+        self.assertTrue(result["complete"])
+        self.assertIsNone(result["next_arguments"])
+        self.assertEqual([params["$skip"] for _, params in self.calls], ["0", "2", "4", "6", "7"])
+        self.assertTrue(all(params["$top"] == "5" for _, params in self.calls))
+
+    async def test_scoped_issue_search_stops_at_page_size_and_resumes_without_gap(self):
+        adapter, _ = self.adapter(project_ids=["0-2"])
+        hits = {0, 1, 2, 3, 5, 6, 7, 8, 10}
+        def rows(skip, top, project):
+            return [{"id": f"1-{n + 1}", "idReadable": f"ABC-{n + 1}",
+                     "project": {"id": project}, "summary": "Hit" if n in hits else "Other",
+                     "description": "", "updated": 10} for n in range(skip, min(skip + top, 11))]
+        self.search_rows = rows
+        result = await adapter_call(adapter, "youtrack_issue_search",
+                                    {"query": "Hit", "project": "0-2", "page_size": 5})
+        self.assertEqual([item["id"] for item in result["items"]],
+                         ["1-1", "1-2", "1-3", "1-4", "1-6"])
+        self.assertEqual(result["scanned"], 6)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["next_arguments"]["skip"], 6)
+        following = await adapter_call(adapter, "youtrack_issue_search", result["next_arguments"])
+        self.assertEqual([item["id"] for item in following["items"]], ["1-7", "1-8", "1-9", "1-11"])
+        self.assertEqual(following["scanned"], 5)
+        self.assertTrue(following["complete"])
+        self.assertIsNone(following["next_arguments"])
+        self.assertEqual([params["$skip"] for _, params in self.calls], ["0", "5", "6", "11"])
+
+    async def test_scoped_issue_search_bounds_serialized_result_and_resumes_without_gap(self):
+        adapter, _ = self.adapter(project_ids=["0-2"])
+        def rows(skip, top, project):
+            return [{"id": f"1-{skip + 1}", "idReadable": f"ABC-{skip + 1}",
+                     "project": {"id": project}, "summary": "Hit", "description": "x" * 400,
+                     "updated": 10}] if skip < 3 else []
+        self.search_rows = rows
+        with patch("app.youtrack_tools.MAX_RESPONSE_BYTES", 1400):
+            result = await adapter_call(adapter, "youtrack_issue_search",
+                                        {"query": "Hit", "project": "0-2", "page_size": 5})
+            self.assertEqual([item["id"] for item in result["items"]], ["1-1", "1-2"])
+            self.assertEqual(result["scanned"], 2)
+            self.assertFalse(result["complete"])
+            self.assertEqual(result["next_arguments"]["skip"], 2)
+            following = await adapter_call(adapter, "youtrack_issue_search", result["next_arguments"])
+        self.assertEqual([item["id"] for item in following["items"]], ["1-3"])
+        self.assertEqual(following["scanned"], 1)
+        self.assertTrue(following["complete"])
+        self.assertIsNone(following["next_arguments"])
+        self.assertEqual([params["$skip"] for _, params in self.calls], ["0", "1", "2", "2", "3"])
+        with patch("app.youtrack_tools.MAX_RESPONSE_BYTES", 600):
+            with self.assertRaises(ConnectorError) as caught:
+                await adapter_call(adapter, "youtrack_issue_search",
+                                   {"query": "Hit", "project": "0-2", "page_size": 5})
+        self.assertEqual(caught.exception.code, "response_too_large")
+
+    async def test_scoped_issue_search_budget_continuation_and_empty_end(self):
+        adapter, _ = self.adapter(project_ids=["0-2"])
+        def rows(skip, top, project):
+            return [{"id": f"1-{skip + 1}", "idReadable": f"ABC-{skip + 1}",
+                     "project": {"id": project}, "summary": "Other", "description": "", "updated": 10}]
+        self.search_rows = rows
+        result = await adapter_call(adapter, "youtrack_issue_search",
+                                    {"query": "absent", "project": "0-2", "skip": 7, "page_size": 5})
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["scanned"], 20)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["next_arguments"]["skip"], 27)
+        self.assertEqual(len(self.calls), 20)
+        self.search_rows = lambda skip, top, project: []
+        following = await adapter_call(adapter, "youtrack_issue_search", result["next_arguments"])
+        self.assertEqual(following["scanned"], 0)
+        self.assertTrue(following["complete"])
+        self.assertIsNone(following["next_arguments"])
+
+    async def test_scoped_issue_search_finds_match_after_900_rows(self):
+        adapter, _ = self.adapter(project_ids=["0-2"])
+        def rows(skip, top, project):
+            return [{"id": f"1-{n + 1}", "idReadable": f"ABC-{n + 1}",
+                     "project": {"id": project}, "summary": "Hit" if n == 900 else "Other",
+                     "description": "", "updated": 10}
+                    for n in range(skip, min(skip + top, 950))]
+        self.search_rows = rows
+        result = await adapter_call(adapter, "youtrack_issue_search",
+                                    {"query": "Hit", "project": "0-2", "page_size": 100})
+        self.assertEqual([item["id"] for item in result["items"]], ["1-901"])
+        self.assertEqual(result["scanned"], 950)
+        self.assertTrue(result["complete"])
+        self.assertIsNone(result["next_arguments"])
+        self.assertEqual(len(self.calls), 11)
+
+    async def test_exact_project_search_refuses_scope_conflicts_and_wrong_results(self):
+        for operation in ("youtrack_issue_search", "youtrack_article_search"):
+            with self.subTest(operation=operation):
+                adapter, _ = self.adapter(project_ids=["0-1"])
+                self.calls.clear()
+                with self.assertRaises(ConnectorError) as caught:
+                    await adapter_call(adapter, operation, {"query": "Hit", "project": "0-2"})
+                self.assertEqual(caught.exception.code, "project_out_of_scope")
+                self.assertEqual(self.calls, [])
+                denied, _ = self.adapter(account_scope="full")
+                denied.connectors.allowed = lambda *_args, **_kwargs: False
+                with self.assertRaises(ConnectorError) as caught:
+                    await adapter_call(denied, operation, {"query": "Hit", "project": "0-1"})
+                self.assertEqual(caught.exception.code, "access_denied")
+                self.assertEqual(self.calls, [])
+                for args in ({"project": "ABC"}, {"project": "0-1", "project_index": 1}):
+                    with self.assertRaises(ValidationError):
+                        await adapter_call(adapter, operation, {"query": "Hit", **args})
+                self.assertEqual(self.calls, [])
+                adapter, _ = self.adapter(account_scope="full")
+                self.project_lookup_id = "0-1"
+                with self.assertRaises(ConnectorError) as caught:
+                    await adapter_call(adapter, operation, {"query": "Hit", "project": "0-2"})
+                self.assertEqual(caught.exception.code, "project_out_of_scope")
+                self.project_lookup_id = None
+                self.search_result_project = "0-1"
+                with self.assertRaises(ConnectorError) as caught:
+                    await adapter_call(adapter, operation, {"query": "Hit", "project": "0-2"})
+                self.assertEqual(caught.exception.code, "project_out_of_scope")
+                self.search_result_project = None
 
     async def test_account_wide_read_keeps_canonical_project_identity(self):
         adapter, _ = self.adapter(account_scope="full")

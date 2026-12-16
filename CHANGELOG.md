@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.0.10
+
+### Sign-in and upgrades
+
+- Sign in with individual local accounts, manage users and roles, and revoke
+  access without relying on a shared identity. New installations bootstrap a
+  named administrator; existing private resources remain tied to their owners.
+- **Before upgrading a split installation with shared password sign-in**
+  (`local` or `both`), supply `TASKONAUT_ADMIN_LOGIN` and
+  `TASKONAUT_ADMIN_PASSWORD` once. The new administrator does not inherit
+  the shared account's private data. SSO-only installations do not need
+  these settings. See the [upgrade guide](server/deploy/docker/README.md#maintenance-upgrades).
+
+### Chats and processes
+
+- Chat owners can change a conversation's audience between turns. The
+  interface shows access and authors, remembers the audience for new chats,
+  and preserves drafts and their intended audience across navigation.
+- Create private chats in a selected folder and use folder settings for the
+  first run. Find a message within a conversation and distinguish an
+  unpublished process from a loading failure.
+- Each block shows its type, name and action. Curved arrows separate incoming
+  routes. Open a pinned subprocess revision in read-only mode and follow an
+  exit back to the parent without losing unsaved edits.
+- Run summaries include work progress and timing. Failed or stopped turns
+  show a compact reason and diagnostic details without repeating alerts.
+
+### Data sources and integrations
+
+- Choose a database or Google Cloud service in Settings → Data sources.
+  Preview SQL queries and predefined reads or select read-only tools
+  from an external Google MCP Toolbox. Each agent step needs an explicit
+  selection of published tools. Queries run with the source's permissions.
+- Connect to Trino and OceanBase, and select a database in MindsDB. Source
+  configuration and Toolbox queries are accessible from Connections.
+- Scope Kubernetes access to multiple namespaces and YouTrack searches and
+  operations to selected projects. GitLab tools can find project files by
+  code search and inspect or search long CI logs.
+
+### Delivery and models
+
+- Reviewed delivery can verify a default-branch push or the result of a merge
+  against the exact source revision and configured checks. Advisory merge
+  request checks can be included by explicit choice.
+- Delivery carries verified values and relevant handoff evidence between
+  steps, preserves issue claims through interruption, and stops when a
+  required graph outcome is blocked.
+- Choose reasoning effort independently for primary and fallback models and
+  configure the model, effort and reserve used for acceptance. Model-specific
+  context compaction and improved budget accounting preserve limits and
+  attribution across requests.
+- Included-only model routes use broker accounting and verified completion
+  receipts; interrupted or incomplete streams no longer count as completed
+  responses.
+
 ## 0.0.9
 
 - The connection picker and README now show service logos for monitoring,

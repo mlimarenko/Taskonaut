@@ -10,9 +10,16 @@ services:
       DATA_DIR: /data
       TASKONAUT_CORE: pydantic
       PORT: "8787"
+      TASKONAUT_TOOLBOX_BINARY: /toolbox/toolbox
+      TASKONAUT_ADMIN_LOGIN: ""
+      TASKONAUT_ADMIN_PASSWORD: ""
     volumes:
       - taskonaut-state:/data
+      - taskonaut-toolbox:/toolbox:ro
       - ./error-reporting-dsn:/run/taskonaut-error-reporting/dsn:ro
+    depends_on:
+      toolbox-init:
+        condition: service_completed_successfully
     restart: unless-stopped
     stop_grace_period: 300s
     healthcheck:
@@ -28,3 +35,42 @@ services:
     restart: "no"
     healthcheck:
       disable: true
+  toolbox-init:
+    image: ${TASKONAUT_IMAGE:?Set TASKONAUT_IMAGE to the selected release image tag}
+    pull_policy: ${TASKONAUT_PULL_POLICY:-missing}
+    user: "root"
+    entrypoint: ["/app/.venv/bin/python"]
+    command:
+      - -c
+      - |
+        import hashlib, os, platform, shutil, urllib.request
+        from pathlib import Path
+        dest = Path("/toolbox/toolbox")
+        enabled = os.environ["TASKONAUT_TOOLBOX_ENABLED"].lower()
+        if enabled == "false":
+            dest.unlink(missing_ok=True)
+            raise SystemExit(0)
+        if enabled != "true" or platform.machine() != "x86_64":
+            raise SystemExit("Set TASKONAUT_TOOLBOX_ENABLED=true only on Linux amd64.")
+        url = "https://storage.googleapis.com/mcp-toolbox-for-databases/v1.20.0/linux/amd64/toolbox"
+        def verified(path):
+            with path.open("rb") as binary:
+                return hashlib.file_digest(binary, "sha256").hexdigest() == "b4bd7d2499822ad0274dc1d5a5a69c9230c870885e2501ed5670d76bdb76e1a9"
+        if dest.exists() and verified(dest):
+            raise SystemExit(0)
+        dest.unlink(missing_ok=True)
+        tmp = dest.with_suffix(".tmp")
+        try:
+            with urllib.request.urlopen(url, timeout=300) as response, tmp.open("wb") as out:
+                shutil.copyfileobj(response, out)
+            if not verified(tmp):
+                raise SystemExit("Toolbox checksum mismatch.")
+            tmp.chmod(0o755)
+            tmp.replace(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+    restart: "no"
+    environment:
+      TASKONAUT_TOOLBOX_ENABLED: ${TASKONAUT_TOOLBOX_ENABLED:-false}
+    volumes:
+      - taskonaut-toolbox:/toolbox

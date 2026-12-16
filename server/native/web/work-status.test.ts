@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { AcceptanceSummary, GoalView, PendingRequests, PlanStep } from "./generated/api"
 import {
-  acceptanceState, advertisedActions, classifyActionFailure, currentPlanStep, deliveryState, failureReason, goalReason,
+  acceptanceState, advertisedActions, classifyActionFailure, currentPlanStep, deliveryState, goalReason,
   laneLabelKey, laneTone, workStatus, type PlanStepView, type WorkStatusInput,
 } from "./work-status-model.ts"
 
@@ -209,14 +209,6 @@ test("action failures keep stale, revoked, missing and unknown distinct", () => 
   assert.equal(classifyActionFailure(failure(409, "Stop the active task first."), "reconcile"), "unknown_effect")
   assert.equal(classifyActionFailure(failure(403, "The standing inference budget is exhausted."), "goal"), "budget_denial")
   assert.equal(classifyActionFailure(new Error("network"), "answer"), null)
-})
-
-test("failure diagnostics map only whitelisted exception identifiers", () => {
-  assert.equal(failureReason([{ type: "ActivityError", application_type: "GraphBudgetExceeded" }]), "budget_denial")
-  assert.equal(failureReason([{ type: "UncertainToolOutcome" }]), "unknown_effect")
-  assert.equal(failureReason([{ type: "PermissionError" }]), "revoked_grant")
-  assert.equal(failureReason([{ type: "FileNotFoundError" }]), "missing_resource")
-  assert.equal(failureReason([{ type: "ValueError" }]), null)
 })
 
 test("only exact application-owned goal reasons are classified", () => {

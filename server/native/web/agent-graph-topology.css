@@ -51,6 +51,7 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   border-bottom: 1px solid var(--ui-border);
   background: var(--agent-graph-surface);
 }
+.agent-graph-topology-options,
 .agent-graph-topology-view-toggle {
   display: inline-flex;
   flex-wrap: wrap;
@@ -129,13 +130,14 @@ html[data-brand-accent="teal"] .agent-graph-topology {
 }
 .agent-graph-topology-legend {
   display: grid;
-  grid-template-columns: auto 1fr;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   align-items: center;
   max-block-size: calc(100% - 32px);
   font-size: .75rem;
   line-height: 1.35;
 }
+.agent-graph-topology-legend[hidden] { display: none; }
 .agent-graph-link-prompt {
   display: flex;
   gap: 8px;
@@ -174,6 +176,15 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   overscroll-behavior: contain;
 }
 .agent-graph-legend-body > ul { padding: 2px 12px 6px; border-bottom: 1px solid var(--ui-border); }
+.agent-graph-legend-body .agent-graph-kind-key {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(124px, 1fr));
+  gap: 8px;
+  padding-block: 8px 12px;
+}
+.agent-graph-topology-options { flex-wrap: wrap; align-items: center; margin-inline-start: auto; }
+.agent-graph-topology-options [aria-pressed="true"] { background: var(--ui-secondary); }
+.agent-graph-topology-options button, .agent-graph-legend-toggle { min-height: 44px; }
 .agent-graph-legend-body table {
   inline-size: 100%;
   border-collapse: collapse;
@@ -251,6 +262,7 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   stroke: var(--route-ink, var(--ui-muted));
   stroke-width: 1.5px;
   stroke-linejoin: round;
+  stroke-linecap: round;
 }
 .agent-graph-edge-loop { stroke-dasharray: 5 3; }
 .agent-graph-edge:where([data-route-tone="incoming"], [data-route-tone="outgoing"]) { stroke-width: 2px; }
@@ -372,7 +384,6 @@ html[data-brand-accent="teal"] .agent-graph-topology {
 [data-graph-step]:is(:hover, :focus-within, [data-selected="true"], :has([aria-expanded="true"])) .agent-graph-node-actions {
   visibility: visible;
 }
-[data-graph-step][data-editable] .agent-graph-node-head { gap: 12px; }
 /* Actions float beside the selected block instead of shortening its icon row or
    covering the caption of an incoming route. The rail is never reserved. */
 [data-graph-step][data-editable] .agent-graph-node-actions {
@@ -435,28 +446,26 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   z-index: 5;
 }
 
-/* Route role geometry: distinguishable without color, including forced-colors. */
-.agent-graph-topology .agent-graph-role-start {
-  border-inline-start-width: 4px;
-  border-inline-start-color: var(--agent-graph-start);
+[data-block-kind="condition"] { --step-ink: light-dark(#6841b8, #c3a7ff); }
+[data-block-kind="agent"] { --step-ink: light-dark(#1959ac, #8ebeff); }
+[data-block-kind="wait"] { --step-ink: light-dark(#835b02, #f5d37d); }
+[data-block-kind="workspace"] { --step-ink: light-dark(#006789, #68d9f7); }
+[data-block-kind="subworkflow"] { --step-ink: light-dark(#a22970, #f5a6d4); }
+[data-block-kind="decision"] { --step-ink: light-dark(#a73d2a, #ffa996); }
+[data-block-kind="evidence_gate"] { --step-ink: light-dark(#00694e, #6fe1b9); }
+[data-block-kind="deterministic"] { --step-ink: light-dark(#465773, #c0ccdf); }
+svg[data-block-kind], .agent-graph-kind-key svg, .agent-graph-kind, .agent-graph-node-head .agent-graph-node-glyph {
+  color: var(--step-ink, var(--ui-muted));
 }
-.agent-graph-topology .agent-graph-role-end {
-  border-style: double;
-  border-width: 3px;
-  border-color: var(--agent-graph-end);
-}
-.agent-graph-topology .agent-graph-role-start-end {
-  border-style: double;
-  border-width: 3px;
-  border-inline-start-style: solid;
-  border-inline-start-width: 4px;
-  border-color: var(--agent-graph-end);
-  border-inline-start-color: var(--agent-graph-start);
-}
-.agent-graph-topology .agent-graph-role-mixed {
-  border-bottom-style: double;
-  border-bottom-width: 3px;
-  border-bottom-color: var(--agent-graph-mixed);
+.agent-graph-node [data-block-kind="subworkflow"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 8px -6px;
+  height: 5px;
+  border: 1px solid var(--step-ink);
+  border-top: 0;
+  border-radius: 0 0 5px 5px;
+  pointer-events: none;
 }
 .agent-graph-topology .agent-graph-node-unconfigured {
   border-style: dashed;
@@ -473,9 +482,32 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   display: grid;
   flex: 1;
   align-content: center;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
 }
+.agent-graph-kind {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  margin-inline-end: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-graph-node-action, [data-emphasize-action] .agent-graph-node-name:has(+ .agent-graph-node-action) {
+  font-size: 12px;
+  font-weight: 450;
+  line-height: 16px;
+  color: var(--ui-muted);
+}
+.agent-graph-node .agent-graph-node-action {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+[data-emphasize-action] .agent-graph-node-name:has(+ .agent-graph-node-action) { order: 1; }
+[data-emphasize-action] .agent-graph-node-action { color: var(--ui-foreground); font-size: 13px; font-weight: 600; }
+.agent-graph-list-node .agent-graph-node-action { overflow-wrap: anywhere; }
 .agent-graph-node-icons {
   display: flex;
   align-items: center;
@@ -484,7 +516,7 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   min-width: 0;
   overflow: hidden;
 }
-.agent-graph-node-icons > * { flex: none; }
+.agent-graph-node-icons > :not(.agent-graph-kind) { flex: none; }
 .agent-graph-node-flag {
   display: inline-flex;
   flex: none;
@@ -596,35 +628,23 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.agent-graph-node-entry .agent-graph-node-glyph,
-.agent-graph-node-visited .agent-graph-node-glyph {
-  color: var(--ui-foreground);
-}
-
-/* Selection: one accent border and a tinted surface, never a second contour. */
-.agent-graph-node[aria-pressed="true"] {
+.agent-graph-topology .agent-graph-node[aria-pressed="true"] {
   border-color: var(--ui-primary);
-  background: var(--ui-selection);
+  box-shadow: 0 0 0 2px var(--agent-graph-surface), 0 0 0 3px var(--ui-primary);
 }
-.agent-graph-node[aria-pressed="true"]:hover {
+.agent-graph-topology .agent-graph-node[aria-pressed="true"]:hover {
   border-color: var(--ui-primary);
 }
-.agent-graph-node[aria-pressed="true"] .agent-graph-node-glyph {
-  color: var(--ui-primary);
-}
-/* The tinted selection surface needs the stronger text pair for AA contrast. */
 :is(.agent-graph-node, .agent-graph-list-node)[aria-pressed="true"] .agent-graph-node-badge,
 .agent-graph-list-card-selected .agent-graph-list-target {
   color: var(--ui-foreground);
 }
 .agent-graph-node-badge-warning svg { color: var(--ui-danger); }
-.agent-graph-node[aria-pressed="true"] .agent-graph-node-port-in { background: var(--agent-graph-incoming); }
 .agent-graph-node[aria-pressed="true"] .agent-graph-node-port-out { background: var(--agent-graph-outgoing); }
 .agent-graph-node-active {
   border-color: var(--ui-primary);
 }
 
-/* Connected ports mark where stored edges attach: input above, outcome below. */
 .agent-graph-node-port {
   position: absolute;
   left: 50%;
@@ -636,7 +656,6 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   background: var(--ui-control-border);
   pointer-events: none;
 }
-.agent-graph-node-port-in { top: -5px; }
 .agent-graph-node-port-out { bottom: -5px; }
 
 /* Equivalent readable route list for 320px / narrow viewports. */
@@ -655,36 +674,9 @@ html[data-brand-accent="teal"] .agent-graph-topology {
   background: var(--ui-background);
   overflow: hidden;
 }
-.agent-graph-list-card.agent-graph-role-start {
-  border-inline-start-width: 4px;
-  border-inline-start-color: var(--agent-graph-start);
-}
-.agent-graph-list-card.agent-graph-role-end {
-  border-style: double;
-  border-width: 3px;
-  border-color: var(--agent-graph-end);
-}
-.agent-graph-list-card.agent-graph-role-start-end {
-  border-style: double;
-  border-width: 3px;
-  border-inline-start-style: solid;
-  border-inline-start-width: 4px;
-  border-color: var(--agent-graph-end);
-  border-inline-start-color: var(--agent-graph-start);
-}
-.agent-graph-list-card.agent-graph-role-mixed {
-  border-bottom-style: double;
-  border-bottom-width: 3px;
-  border-bottom-color: var(--agent-graph-mixed);
-}
-.agent-graph-list-card.agent-graph-node-unconfigured {
-  border-style: dashed;
-  border-width: 2px;
-  border-color: var(--agent-graph-incomplete);
-}
 .agent-graph-list-card-selected {
   border-color: var(--ui-primary);
-  background: var(--ui-selection);
+  box-shadow: inset 0 0 0 1px var(--ui-primary);
 }
 .agent-graph-list-node {
   display: flex;

@@ -34,6 +34,7 @@ from .deployment_config import (
     state_path,
     write_state,
 )
+from .security import valid_initial_administrator
 
 
 def read_recovery_password(password_stdin: bool) -> str:
@@ -82,6 +83,7 @@ async def initialize_locked(environment: dict[str, str], state: dict | None, val
         await deployment_bootstrap.verify(values)
         write_state(environment, state)
         return {"installation": "verified", "revision": state["revision"], "model_execution": "not_checked"}
+    validate_initial_administrator(values)
     await asyncio.to_thread(deployment_bootstrap.require_empty, values)
     if values["TASKONAUT_PRODUCT_MODE"] == "existing":
         ingress(environment, ready=False)
@@ -101,6 +103,15 @@ async def initialize_locked(environment: dict[str, str], state: dict | None, val
         state["activation_pending"] = False
     write_state(environment, state)
     return {"installation": "initialized", "revision": state["revision"], "model_execution": "not_checked"}
+
+
+def validate_initial_administrator(values: dict[str, str]) -> None:
+    login = values.get("TASKONAUT_ADMIN_LOGIN", "")
+    password = values.get("TASKONAUT_ADMIN_PASSWORD", "")
+    if not login and not password and values["TASKONAUT_PRODUCT_MODE"] == "existing":
+        return
+    if not valid_initial_administrator(login, password):
+        raise InstallationError("Provide TASKONAUT_ADMIN_LOGIN and a password of 16–4096 characters for the initial administrator.")
 
 
 def control_intent(values: dict[str, str], status: dict, request_key: str) -> dict:
@@ -170,7 +181,7 @@ async def reconcile_control(values: dict[str, str], command: str, intent: dict) 
     return receipt
 
 
-async def health(values: dict[str, str]) -> None:
+async def health(values: dict[str, str], *, expected_revision: str | None = None) -> None:
     identities = {}
     async with httpx.AsyncClient(timeout=10) as client:
         for role in ("coordinator", "broker", "worker", "api"):
@@ -181,7 +192,7 @@ async def health(values: dict[str, str]) -> None:
             if (
                 response.headers.get("X-Taskonaut-Core") != "pydantic-v1"
                 or response.headers.get("X-Taskonaut-Role") != role
-                or response.headers.get("X-Taskonaut-Build") != values["TASKONAUT_BUILD_SHA"]
+                or response.headers.get("X-Taskonaut-Build") != (expected_revision or values["TASKONAUT_BUILD_SHA"])
                 or not response.headers.get("X-Taskonaut-Owner")
             ):
                 raise InstallationError("A running role has a different release or runtime identity.")
@@ -390,10 +401,21 @@ async def activate(environment: dict[str, str], state: dict, values: dict[str, s
 
 
 async def begin_upgrade(args: argparse.Namespace, environment: dict[str, str], state: dict, values: dict[str, str]) -> dict:
+    from .product_drain import PLANNED_PREFIX
+    from .product_schema import PRODUCT_SCHEMA_VERSION
+
     if not re.fullmatch(r"[0-9a-f]{40}", args.revision) or args.revision == state["revision"]:
         raise InstallationError("Select a different release image with its full embedded revision.")
     upgrade = state.get("upgrade")
-    if state["revision"] != values["TASKONAUT_BUILD_SHA"] or (
+    build = values["TASKONAUT_BUILD_SHA"]
+    source = args.source_revision
+    if source is not None and (
+        not re.fullmatch(r"[0-9a-f]{40}", source) or build != args.revision
+        or values["TASKONAUT_PRODUCT_MODE"] != "existing" or state.get("activation_pending")
+        or installed_schema_receipt(state) != PRODUCT_SCHEMA_VERSION
+    ):
+        raise InstallationError("Target-image drain requires the exact target and an active matching schema.")
+    if state["revision"] != (source or build) or (
         upgrade is None and state["phase"] != "initialized"
     ) or (
         upgrade is not None and (
@@ -402,20 +424,31 @@ async def begin_upgrade(args: argparse.Namespace, environment: dict[str, str], s
         )
     ):
         raise InstallationError("The source installation is not a settled baseline.")
-    await health(values)
+    await health(values, expected_revision=state["revision"])
+    if source is not None:
+        await deployment_bootstrap.verify(values)
     status = await control(values, "status")
     if upgrade is None:
         if status["paused"]:
             raise InstallationError("Finish the existing maintenance operation before starting an upgrade.")
-        intent = uuid4().hex
-        upgrade = state["upgrade"] = {
+        intent = PLANNED_PREFIX + uuid4().hex
+        upgrade = {
             "source": state["revision"], "target": args.revision, "intent": intent, "phase": "requesting_drain",
             "drain_command": control_intent(values, status, intent),
         }
+        if source is not None:
+            # Validate the installed worker contract before closing ingress.
+            current = await control(values, "status", intent=upgrade["drain_command"])
+            if (current["paused"] or current["generation"] != status["generation"]
+                    or current["workers"] != status["workers"] or read_state(environment) != state):
+                raise InstallationError("The installed source changed during drain preflight.")
+        state["upgrade"] = upgrade
         write_state(environment, state)
     ingress(environment, ready=False)
     if "drain_command" not in upgrade:
         raise InstallationError("The earlier upgrade lacks its exact drain command; inspect its native receipt before recovery.")
+    if not upgrade["drain_command"].get("request_key", "").startswith(PLANNED_PREFIX):
+        raise InstallationError("The earlier upgrade uses a parking drain; inspect and recover it explicitly.")
     await reconcile_control(values, "request", upgrade["drain_command"])
     async with asyncio.timeout(args.timeout):
         while True:
@@ -477,6 +510,62 @@ async def upgrade_mcp_storage(environment: dict, state: dict, values: dict, *, r
         await engine.dispose()
 
 
+async def seed_upgrade_local_administrator(
+    environment: dict[str, str], state: dict, values: dict[str, str],
+) -> None:
+    """Provision the first named local administrator for a drained split upgrade."""
+    from app.database import identifier
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from .postgres import create_engine
+    from .product_auth import seed_local_admin
+    from .product_config import load_product_config
+
+    config = load_product_config(values)
+    assert config is not None and config.product_schema and config.native_schema
+    settings = deployment_checks.settings(values)
+    engine = create_engine(
+        settings.sqlalchemy_url,
+        connect_args={"server_settings": {"search_path": f'"{config.native_schema}",pg_catalog'}},
+    )
+    try:
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with sessions.begin() as db:
+            await deployment_bootstrap.transfer_external_grants(
+                db, config.legacy_settings(), {
+                    "WORKSPACE_PASSWORD": state["secrets"]["WORKSPACE_PASSWORD"],
+                    "WORKSPACE_MEMBER_PASSWORD": environment.get("WORKSPACE_MEMBER_PASSWORD", ""),
+                },
+            )
+            product_schema = identifier(config.product_schema)
+            policy = await db.scalar(text(
+                f"SELECT login_policy FROM {product_schema}.authentication_policy WHERE id=1"
+            ))
+            if policy not in {"local", "both", "sso"}:
+                raise InstallationError("The current authentication policy is unavailable.")
+            if policy == "sso":
+                return
+            has_local = await db.scalar(text(
+                f"SELECT 1 FROM {product_schema}.users WHERE kind='local' LIMIT 1"
+            ))
+            if has_local:
+                return
+            login = environment.get("TASKONAUT_ADMIN_LOGIN", "") or values.get("TASKONAUT_ADMIN_LOGIN", "")
+            password = environment.get("TASKONAUT_ADMIN_PASSWORD", "") or values.get("TASKONAUT_ADMIN_PASSWORD", "")
+            if not valid_initial_administrator(login, password):
+                raise InstallationError(
+                    "Provide TASKONAUT_ADMIN_LOGIN and a password of 16–4096 characters "
+                    "for the first local administrator."
+                )
+            try:
+                await seed_local_admin(db, config.product_schema, login, password)
+            except ValueError as error:
+                raise InstallationError(str(error)) from None
+    finally:
+        await engine.dispose()
+
+
 async def apply_upgrade(
     environment: dict[str, str], state: dict, values: dict[str, str], *, verify_only: bool = False,
 ) -> dict:
@@ -487,6 +576,12 @@ async def apply_upgrade(
     installed = installed_schema_receipt(state)
     transition = installed == MCP_UPGRADE_SOURCE
     resuming = resuming_mcp_upgrade(state)
+    legacy_password = "WORKSPACE_PASSWORD" in state.get("secrets", {})
+    if legacy_password and verify_only:
+        raise InstallationError(
+            "--verify-only cannot migrate the legacy shared-password state; "
+            "run apply-upgrade without --verify-only."
+        )
     if transition and verify_only:
         raise InstallationError("--verify-only cannot upgrade the native schema.")
     pin = recorded_upgrade_pause(state, values, resuming=resuming)
@@ -509,6 +604,8 @@ async def apply_upgrade(
             if read_state(environment) != state:
                 raise InstallationError("The installation state changed.")
             await upgrade_mcp_storage(environment, state, values, resuming=resuming)
+        if values.get("TASKONAUT_PRODUCT_MODE") == "existing" and legacy_password:
+            await seed_upgrade_local_administrator(environment, state, values)
         native = await deployment_bootstrap.verify(values)
         native["app_schema"] = PRODUCT_SCHEMA_VERSION
         state.update(phase="initialized", revision=values["TASKONAUT_BUILD_SHA"],
@@ -869,9 +966,9 @@ async def ready(environment: dict[str, str], state: dict, values: dict[str, str]
 async def reset_administrator_password(
     args: argparse.Namespace, environment: dict[str, str], state: dict, values: dict[str, str],
 ) -> dict:
-    """Reset the existing standalone administrator without changing the installation seed."""
+    """Reset an existing local administrator without changing sign-in policy."""
     from pydantic import SecretStr
-    from sqlalchemy import select
+    from sqlalchemy import select, text
 
     from .database import Database
     from .local_account import change_local_account
@@ -879,29 +976,32 @@ async def reset_administrator_password(
     from .product_schema import PRODUCT_SCHEMA_VERSION
     from .security import Security, check_password
 
-    if values["TASKONAUT_PRODUCT_MODE"] != "standalone":
-        raise InstallationError(
-            "Local administrator recovery is supported only for the standalone installation; "
-            "split local sign-in uses its own workspace password and remains unchanged."
-        )
+    standalone = values["TASKONAUT_PRODUCT_MODE"] == "standalone"
     if (
         state["phase"] != "initialized" or state["revision"] != values["TASKONAUT_BUILD_SHA"]
         or state.get("upgrade") or state.get("activation_pending")
-        or state.get("standalone_lock_protocol") != 1
+        or standalone and state.get("standalone_lock_protocol") != 1
         or installed_schema_receipt(state) != PRODUCT_SCHEMA_VERSION
     ):
         raise InstallationError(
-            "Administrator recovery requires the initialized standalone installation at the current image revision."
+            "Administrator recovery requires the initialized installation at the current image revision."
         )
     settings = deployment_checks.settings(values)
     database = Database(settings, Security(settings.master_key))
     try:
-        with standalone_lock(environment):
+        with standalone_lock(environment) if standalone else nullcontext():
             password = read_recovery_password(args.password_stdin)
             async with deployment_bootstrap.installation_lock(values), database.sessions.begin() as db:
                 await deployment_bootstrap.verify(values)
+                if not standalone:
+                    from app.database import identifier
+
+                    schema = values["TASKONAUT_DATABASE_SCHEMA"]
+                    await db.execute(text(
+                        "SELECT pg_advisory_xact_lock(726941, CAST(CAST(:schema AS regnamespace) AS oid)::int)"
+                    ), {"schema": schema})
                 row = await db.scalar(
-                    select(User).where(User.username == settings.administrator).with_for_update()
+                    select(User).where(User.username == args.login).with_for_update()
                 )
                 if row is None:
                     raise InstallationError(
@@ -909,6 +1009,13 @@ async def reset_administrator_password(
                     )
                 if not row.enabled or row.role != "admin":
                     raise InstallationError("The configured local administrator is not an enabled administrator.")
+                if not standalone and (
+                    not row.id.startswith("local:")
+                    or not await db.scalar(text(
+                        f"SELECT 1 FROM {identifier(schema)}.users WHERE id=:id AND kind='local' FOR UPDATE"
+                    ), {"id": row.id})
+                ):
+                    raise InstallationError("The configured administrator is not an existing local account.")
                 if await asyncio.to_thread(check_password, password, row.password):
                     raise InstallationError("The new administrator password must differ from the current password.")
                 await change_local_account(database, db, row, {"password": SecretStr(password)})
@@ -964,6 +1071,7 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
             values = configuration(environment, state, role="worker")
             if state["phase"] not in {"prepared", "failed"} or state["revision"] != values["TASKONAUT_BUILD_SHA"]:
                 raise InstallationError("Setup recovery requires the original failed installation and image.")
+            validate_initial_administrator(values)
             async with deployment_bootstrap.installation_lock(values):
                 await deployment_checks.check(values)
                 schemas = await deployment_bootstrap.provision(values, fresh=True, recovery=True)
@@ -1001,7 +1109,7 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
 
         from .agent_graph_installation import GraphInstallation, configure_default_graph
         from .default_workflow import build_default_workflow
-        from .product_auth import enroll_password
+        from .product_auth import authenticate_local
         from .product_config import load_product_config
         from .product_drain_models import bootstrap_state
         from .product_schema import PRODUCT_SCHEMA_VERSION
@@ -1037,9 +1145,9 @@ async def dispatch(args: argparse.Namespace, environment: dict[str, str]) -> dic
                 await provision_runtime_catalog(runtime)
                 # The initial graph is published while all serving roles are still stopped.
                 await product.start(serving=False)
-                role, _ = await asyncio.to_thread(enroll_password, runtime, password, admin_only=True)
+                principal_id = await authenticate_local(runtime, args.login, password, admin_only=True)
                 del password
-                principal = await identity.current(f"shared:password:{role}")
+                principal = await identity.current(principal_id)
                 if not principal.enabled or principal.role != "admin":
                     raise PermissionError("An enabled administrator is required.")
                 async with runtime.database.sessions.begin() as db:
@@ -1240,17 +1348,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for command in (
-        "initialize", "validate", "ready", "check", "activate", "status", "resume", "namespace",
-        "recover-setup", "recover-maintenance-bootstrap", "finalize-upgrade-paused",
+        "validate", "ready", "check", "activate", "status", "resume", "namespace",
+        "recover-maintenance-bootstrap", "finalize-upgrade-paused",
     ):
         commands.add_parser(command)
+    for command in ("initialize", "recover-setup"):
+        setup = commands.add_parser(command)
+        setup.add_argument("--admin-password-stdin", action="store_true")
     apply_upgrade_command = commands.add_parser("apply-upgrade")
     apply_upgrade_command.add_argument(
         "--verify-only", action="store_true",
         help="Require the source schemas and native manifest to already match the target; never migrate.",
     )
+    apply_upgrade_command.add_argument("--admin-password-stdin", action="store_true")
     upgrade = commands.add_parser("begin-upgrade")
     upgrade.add_argument("--revision", required=True)
+    upgrade.add_argument("--source-revision", help="Drain from the exact target image with a pinned running source.")
     upgrade.add_argument("--timeout", type=int, default=900)
     financial = commands.add_parser("install-financial-state")
     for option in ("manifest", "manifest-sha256", "state-sha256", "source-image", "source-revision"):
@@ -1286,6 +1399,7 @@ def main() -> None:
     graph.add_argument("--timeout", type=int, default=60)
     first_graph = commands.add_parser("install-first-graph")
     first_graph.add_argument("--model", required=True)
+    first_graph.add_argument("--login", required=True)
     first_graph.add_argument("--password-stdin", action="store_true")
     for command in ("capture-workspace-runtime-source", "finalize-workspace-runtime-source", "publish-workspace-runtime-repair"):
         repair = commands.add_parser(command)
@@ -1298,25 +1412,26 @@ def main() -> None:
     pause.add_argument("--timeout", type=int, default=900)
     serve = commands.add_parser("serve")
     serve.add_argument("role", choices=["standalone", "api", "coordinator", "broker", "worker"])
-    commands.add_parser("password")
     reset_admin = commands.add_parser("reset-administrator-password")
+    reset_admin.add_argument("--login", default="admin")
     reset_admin.add_argument("--password-stdin", action="store_true")
     args = parser.parse_args()
     environment = dict(os.environ)
     try:
-        if args.command in {"serve", "password"}:
+        if args.command in {"initialize", "recover-setup", "apply-upgrade"} and args.admin_password_stdin:
+            environment["TASKONAUT_ADMIN_PASSWORD"] = read_recovery_password(True)
+        if args.command == "serve":
             state = read_state(environment)
             if state is None or state["phase"] != "initialized":
                 raise InstallationError("Wait for initialization to complete before starting the application.")
-            if args.command == "password":
-                print(state["secrets"]["WORKSPACE_PASSWORD"])
-                return
             values = configuration(environment, state, role=args.role)
             if state["revision"] != values["TASKONAUT_BUILD_SHA"]:
                 raise InstallationError("Use the initialized image revision or the maintenance upgrade procedure.")
             if (args.role == "standalone") != (values["TASKONAUT_PRODUCT_MODE"] == "standalone"):
                 raise InstallationError("The selected role does not match the persisted installation topology.")
             os.environ.update(values)
+            for name in ("TASKONAUT_ADMIN_LOGIN", "TASKONAUT_ADMIN_PASSWORD", "WORKSPACE_PASSWORD", "WORKSPACE_MEMBER_PASSWORD"):
+                os.environ.pop(name, None)
             from .product_start import main as start
             lock = standalone_lock(environment) if args.role == "standalone" else nullcontext()
             with lock:

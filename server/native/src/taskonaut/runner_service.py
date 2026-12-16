@@ -555,6 +555,8 @@ class DesktopLifecycle:
             raise
 
     def _launch(self, create: bool):
+        from concurrent.futures import Future
+
         code = ('import sys; sys.path.insert(0,"/opt/taskonaut/python"); '
                 'from taskonaut.runner_service import desktop_guest; desktop_guest()')
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(self.home), "LANG": "C.UTF-8",
@@ -562,9 +564,24 @@ class DesktopLifecycle:
                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/taskonaut-dbus",
                "NO_AT_BRIDGE": "0", "GTK_A11Y": "always", "TMPDIR": "/tmp",
                "PYTHONPATH": "/opt/taskonaut/python:/opt/taskonaut/helpers"}
-        return subprocess.Popen([sys.executable, "-I", "-c", code, "create" if create else "resume"],
-                                env=env, user=10000, group=10000, extra_groups=(), start_new_session=True,
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        launched = Future()
+
+        def own_guest() -> None:
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, "-I", "-c", code, "create" if create else "resume"],
+                    env=env, user=10000, group=10000, extra_groups=(), start_new_session=True,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except BaseException as exc:
+                launched.set_exception(exc)
+                return
+            launched.set_result(process)
+            # Linux PDEATHSIG follows the creating thread, not just its process.
+            # Keep that thread alive until the guest exits, including after HTTP reply.
+            process.wait()
+
+        threading.Thread(target=own_guest, name="desktop-guest-owner", daemon=True).start()
+        return launched.result()
 
     def _record(self) -> dict | None:
         try:

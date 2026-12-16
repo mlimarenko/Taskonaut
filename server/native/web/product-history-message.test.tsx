@@ -4,6 +4,7 @@ import test from "node:test"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { TooltipProvider } from "@/components/ui/tooltip"
+import { BackgroundReadProvider } from "./background-read-state"
 import type { HistoryMessage } from "./generated/api"
 import { setLocale } from "./i18n.ts"
 
@@ -25,7 +26,9 @@ const message: HistoryMessage = {
 
 function render(row: HistoryMessage) {
   return renderToStaticMarkup(<TooltipProvider>
-    <MessageContent message={row} sessionId={sessionId} onDenied={() => {}} />
+    <BackgroundReadProvider>
+      <MessageContent message={row} sessionId={sessionId} onDenied={() => {}} />
+    </BackgroundReadProvider>
   </TooltipProvider>)
 }
 

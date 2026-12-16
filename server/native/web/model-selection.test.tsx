@@ -68,9 +68,16 @@ test("a reserve choice stays compact and keeps a missing or duplicate saved alia
   assert.doesNotMatch(empty, /role="alert"/)
 
   const retained = renderToStaticMarkup(
-    <FallbackModelControl models={[pro, decisions, flash]} primary="deepseek-flash" value="deepseek-pro" onChange={() => {}} />,
+    <FallbackModelControl models={[pro, decisions, flash]} primary="deepseek-flash" value="deepseek-pro" effort="high" onChange={() => {}} />,
   )
   assert.match(retained, /DeepSeek Pro/)
+  assert.match(retained, /High/)
+  assert.match(trigger(retained, "Reserve model reasoning"), /disabled=""/)
+  const unsupported = renderToStaticMarkup(
+    <FallbackModelControl models={[pro, flash]} primary="deepseek-pro" value="deepseek-flash" effort="high" onChange={() => {}} />,
+  )
+  assert.match(trigger(unsupported, "Reserve model reasoning"), /aria-invalid="true"/)
+  assert.doesNotMatch(trigger(unsupported, "Reserve model reasoning"), /disabled=""/)
   assert.doesNotMatch(retained, /Not available as a reserve route/)
   assert.doesNotMatch(retained, /The saved reserve route is no longer available/)
 

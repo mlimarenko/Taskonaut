@@ -19,6 +19,7 @@ from taskonaut.agent_graph_contracts import (
     BuiltinToolRef,
     ConnectorToolRef,
     DeterministicNode,
+    GraphAccessUpdate,
     GraphReference,
     LiteralBinding,
     SubworkflowNode,
@@ -31,7 +32,7 @@ from taskonaut.connections import scoped_operation_name
 from taskonaut.contracts import NewMessage
 from taskonaut.inference_usage import InferenceUsage
 from taskonaut.model_catalog import ModelSelection
-from taskonaut.models import Session, Turn
+from taskonaut.models import Session, Turn, User
 
 
 class YouTrackIssueScopeTests(unittest.IsolatedAsyncioTestCase):
@@ -649,16 +650,14 @@ class YouTrackIssueScopeTests(unittest.IsolatedAsyncioTestCase):
                 # Publishing must not create a pin whose exact target is gone.
                 with self.assertRaises(HTTPException) as pin_error:
                     await self.database.graphs.publish(parent_id, 1, self.user)
+                self.assertEqual(pin_error.exception.status_code, 422)
                 self.assertIn("not available", pin_error.exception.detail.lower())
+                self.assertIn("select an available revision", pin_error.exception.detail.lower())
                 continue
-            await self.database.graphs.publish(parent_id, 1, self.user)
             with self.assertRaises(HTTPException) as child_error:
-                await self.database.submit(self.user, "historical", NewMessage(
-                    prompt="nested", request_key=parent_id,
-                    graph=GraphReference(id=parent_id, revision=1),
-                ))
+                await self.database.graphs.publish(parent_id, 1, self.user)
             self.assertEqual(child_error.exception.status_code, 422)
-            self.assertIn("subworkflow", child_error.exception.detail.lower())
+            self.assertIn("issue-scoped graphs cannot be used as subworkflows", child_error.exception.detail.lower())
         async with self.database.sessions() as db:
             # The superseded head is refused, never repointed at revision 2.
             with self.assertRaises(HTTPException):
@@ -684,3 +683,37 @@ class YouTrackIssueScopeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(("unchanged", 1), listed)
         self.assertIn(("unchanged", 2), listed)
         self.assertEqual(self.requests, [])
+
+    async def test_private_subworkflow_revisions_are_hidden_before_pin_resolution(self):
+        owner = User(id="owner", username="owner", display_name="Owner", password="unused", role="admin")
+        async with self.database.sessions.begin() as db:
+            db.add(owner)
+        node = AgentNode(id="agent", label="Agent", selection=ModelSelection(model="test"),
+                         tools=(), outcomes=("done",))
+        child = AgentGraphDefinition(
+            id="private-child", name="Private", entry_node_id="agent", nodes=(node,),
+            edges=(AgentEdge(id="end", source_node_id="agent", on_outcome="done", target_node_id=None),),
+        )
+        await self.database.graphs.save(child, 0, owner)
+        await self.database.graphs.publish(child.id, 1, owner)
+        await self.database.graphs.save(child, 2, owner)
+        await self.database.graphs.publish(child.id, 3, owner)
+        await self.database.graphs.change_access(
+            child.id, GraphAccessUpdate(expected_version=4, owner_id=owner.id, visibility="private"), owner,
+        )
+        for revision in (1, 999):
+            subworkflow = SubworkflowNode(
+                id="child", label="Child", graph_id=child.id, revision=revision,
+                terminal_maps={"end": SubworkflowTerminalMap(outcome="success")},
+                outcomes=("done", "failed"), success_outcome="done", failure_outcome="failed",
+            )
+            parent = AgentGraphDefinition(
+                id=f"private-parent-{revision}", name="Parent", entry_node_id="child", nodes=(subworkflow,),
+                edges=tuple(AgentEdge(id=outcome, source_node_id="child", on_outcome=outcome,
+                                      target_node_id=None) for outcome in subworkflow.outcomes),
+            )
+            await self.database.graphs.save(parent, 0, self.user)
+            with self.assertRaises(HTTPException) as error:
+                await self.database.graphs.publish(parent.id, 1, self.user)
+            self.assertEqual(error.exception.status_code, 403)
+            self.assertEqual(error.exception.detail, "This operation requires additional process permissions.")

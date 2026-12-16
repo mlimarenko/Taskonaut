@@ -484,8 +484,11 @@ Existing requester, role, input, session and grant fences apply to every HTTP ca
   Required downstream summaries must also be successful. The MR is re-read after
   CI observation; the only PUT body is `{"sha": "<exact head>"}`. GitLab enforces
   branch protections and approvals. There is no scheduled merge or bypass.
-  The receipt reports `sha` and the provider's `merge_commit_sha` separately;
-  it does not establish post-merge default-branch CI.
+  The connector retains `sha`, `merge_commit_sha` and `squash_commit_sha`.
+  `result_sha` is the merge commit when present. A squash-only result requires
+  `merge_commit_sha: null`, `squash: true`, a full `squash_commit_sha` and
+  `sha` equal to the reviewed head. The receipt alone does not establish
+  post-merge default-branch CI.
 - `create_release`: `project_id`, `sha`, `ref`, `source`, `pipeline_id` as above,
   plus `tag_name`, `name`, optional `description`, `artifact_job_id`,
   `artifact_path` (repository-relative, no traversal), `artifact_sha256` (lowercase
@@ -508,8 +511,9 @@ The immutable dispatch evidence retains the successful preflight pipeline/check
 observation and, for releases, the verified artifact manifest. These are
 point-in-time observations, not a promise that CI or provider state cannot change.
 Recovery reads only the permanent MR or explicit tag release, even without an
-acknowledgement. Merge recovery requires the same MR ID, head, refs and merged
-state with a full merge commit SHA. Release recovery requires the exact tag,
+acknowledgement. A confirmed merge requires this attempt's saved acknowledgement
+and a merged MR with matching project, MR identity, refs and result commits.
+Release recovery requires the exact tag,
 commit, name and complete description/manifest. Missing evidence stays unknown;
 a different release identity/content is a conflict, never repaired automatically.
 Observations are `atomic=false`, `attribution=not_proven`: multi-read preflight

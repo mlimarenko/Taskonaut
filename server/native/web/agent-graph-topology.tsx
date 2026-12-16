@@ -7,6 +7,8 @@ import { Button } from "@/components/ui"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useI18n, formatNumber } from "./i18n"
 import { nodeKindLabelKeys } from "./agent-graph-fields-model"
+import { toolLabel } from "./tool-labels"
+import type { AgentGraphDefinitionOutput } from "./generated/api"
 import { planGraphTopology, captionTouchTarget, type TopologyRoute } from "./agent-graph-topology-layout"
 import { useGraphConnection } from "./agent-graph-connection"
 import "./agent-graph-topology.css"
@@ -20,6 +22,8 @@ export type TopologyNode = {
   label: string
   modelLabel: string
   kind?: TopologyKind
+  step?: AgentGraphDefinitionOutput["nodes"][number]
+  childSteps?: number
   /** The gate starts this process after approval; the graph itself stays read-only. */
   delivery?: string
   /** Declared outcomes that have no stored transition edge in the draft. */
@@ -76,6 +80,26 @@ export function classifyNodeRole(
 /** One glyph per block kind, shared by the canvas, the palette and the inspector. */
 export const graphNodeGlyphs: Record<TopologyKind, LucideIcon> = {
   agent: Bot, deterministic: Terminal, condition: Split, workspace: FolderCode, wait: Clock, subworkflow: Layers, decision: Waypoints, evidence_gate: ShieldCheck,
+}
+
+const blockKinds = {
+  ...nodeKindLabelKeys, deterministic: "graphs.operation", workspace: "graphs.stepCommand",
+  subworkflow: "graphs.child", evidence_gate: "graphs.gate",
+} as const
+
+function stepAction(node: TopologyNode, t: ReturnType<typeof useI18n>["t"]) {
+  const { step, kind } = node
+  if (!kind) return null
+  if (step?.kind === "deterministic" && step.operation) return toolLabel(step.operation)
+  const action = step?.kind === "wait" ? step.wait.kind : kind
+  return t(`graphs.action.${action}`)
+}
+
+function ArrowMarker({ id, tone }: { id: string; tone?: string }) {
+  return <marker id={id} data-route-tone={tone} markerWidth="13" markerHeight="12" refX="11" refY="6"
+    orient="auto" markerUnits="userSpaceOnUse">
+    <path className={tone ? "agent-graph-arrow" : undefined} fill="currentColor" d="M1 1.5L11.5 6L1 10.5L3.5 6Z" />
+  </marker>
 }
 
 const roleMarks = {
@@ -149,6 +173,7 @@ export function AgentGraphTopology({
   const [available, setAvailable] = useState(0)
   const [panning, setPanning] = useState(false)
   const [legendOpen, setLegendOpen] = useState(false)
+  const [emphasizeAction, setEmphasizeAction] = useState(false)
   const [viewChoice, setViewChoice] = useState<"diagram" | "list" | null>(null)
   const [highlightedRouteKey, setHighlightedRouteKey] = useState<string | null>(null)
   const [rovingTarget, setRovingTarget] = useState<string | null>(null)
@@ -226,8 +251,8 @@ export function AgentGraphTopology({
   const editable = Boolean(editing)
   const { layout, routes } = useMemo(() => planGraphTopology({
     nodes, edges, entry, available, selected, endLabel, touchTarget: captionTouchTarget,
-    overrides: editable ? { nodeHeight: 84 } : undefined,
-  }), [nodes, edges, entry, available, selected, endLabel, editable])
+    overrides: { nodeWidth: 248, nodeHeight: 96 },
+  }), [nodes, edges, entry, available, selected, endLabel])
   // Only a selection change should reveal the rail. Background refreshes recreate actions and layout.
   useLayoutEffect(() => {
     if (!editable || !selected) return
@@ -248,14 +273,10 @@ export function AgentGraphTopology({
   const tip = linkEnd && linkEnd !== linkStart ? { x: linkEnd.x + nodeWidth / 2 + 20, y: linkEnd.y } : link?.point
   const preview = linkStart && linkEnd && linkEnd !== linkStart && linkEnd.y <= linkStart.y
     ? `M ${linkStart.x + nodeWidth} ${linkStart.y + nodeHeight / 2}
-       C ${layout.width} ${linkStart.y + nodeHeight / 2} ${layout.width} ${linkEnd.y + nodeHeight / 2} ${linkEnd.x + nodeWidth} ${linkEnd.y + nodeHeight / 2}`
+       C ${layout.width} ${linkStart.y + nodeHeight} ${layout.width} ${linkEnd.y + nodeHeight} ${linkEnd.x + nodeWidth} ${linkEnd.y + nodeHeight / 2}`
     : linkStart && tip && `M ${linkStart.x + nodeWidth / 2} ${linkStart.y + nodeHeight}
        C ${linkStart.x + nodeWidth} ${linkStart.y + nodeHeight + 34} ${tip.x + nodeWidth / 3} ${tip.y - 34} ${tip.x} ${tip.y}`
-  const incoming = new Set<string>(), outgoing = new Set<string>()
-  for (const edge of edges) {
-    outgoing.add(edge.source)
-    if (edge.target !== null) incoming.add(edge.target)
-  }
+  const outgoing = new Set(edges.map(edge => edge.source))
 
   const roles = new Map(nodes.map(node => [node.id, classifyNodeRole(node, edges, entry, mode)]))
   const legendMarks: RoleMarkKind[] = mode === "data" ? ["start"] : ["start", "end", "mixed"]
@@ -373,10 +394,13 @@ export function AgentGraphTopology({
   // The list has room for the full text badges.
   const renderNodeContent = (node: TopologyNode, summary: NodeRoleSummary, count: number, surface: "diagram" | "list") => {
     const Glyph = node.kind ? graphNodeGlyphs[node.kind] : Shapes
+    const action = stepAction(node, t)
     return <>
-      <span className="agent-graph-node-head">
+      <span className="agent-graph-node-head" data-block-kind={node.kind}>
         <span className="agent-graph-node-icons">
           <span className="agent-graph-node-glyph"><Glyph aria-hidden="true" /></span>
+          {node.kind && <span className="agent-graph-kind">{t(blockKinds[node.kind])}</span>}
+          {node.childSteps !== undefined && <span className="agent-graph-node-count">{t("graphs.inside", { count: node.childSteps })}</span>}
           {renderRoleMarkers(summary)}
           {surface === "diagram" && <>
             {node.delivery && <span className="agent-graph-node-flag agent-graph-node-flag-delivery"
@@ -396,6 +420,7 @@ export function AgentGraphTopology({
           </>}
         </span>
         <span className="agent-graph-node-name">{node.label}</span>
+        {action && action !== node.label && <span className="agent-graph-node-action">{action}</span>}
       </span>
       {surface === "list" && <span className="agent-graph-node-state">
         {node.delivery && <span className="agent-graph-node-delivery" title={t("graphs.deliveryHint")}>{t("graphs.deliveryBadge")}</span>}
@@ -416,16 +441,32 @@ export function AgentGraphTopology({
   const orderedSvgRoutes = [...routes].sort((a, b) => paintOrder(a) - paintOrder(b))
 
   return <div ref={surface} className={`agent-graph-topology${workbench ? " agent-graph-topology-workbench" : ""}`}
-    role="region" aria-label={t("graphs.topology")} data-connecting={link ? "true" : undefined}>
-    {showViewToggle && <div className="agent-graph-topology-controls">
-      <div className="agent-graph-topology-view-toggle" role="group" aria-label={t("graphs.topology")}>
+    role="region" aria-label={t("graphs.topology")} data-connecting={link ? "true" : undefined}
+    data-emphasize-action={emphasizeAction || undefined} onKeyDown={event => {
+      if (event.key !== "Escape" || !legendOpen || event.defaultPrevented) return
+      event.preventDefault()
+      legendToggle.current?.focus({ preventScroll: true })
+      setLegendOpen(false)
+    }}>
+    <div className="agent-graph-topology-controls">
+      {showViewToggle && <div className="agent-graph-topology-view-toggle" role="group" aria-label={t("graphs.topology")}>
         <Button type="button" size="sm" variant="ghost" aria-pressed={viewMode === "diagram"}
           onClick={() => setViewChoice("diagram")}><MapIcon size={14} aria-hidden="true" /><span>{t("graphs.viewDiagram")}</span></Button>
         <Button type="button" size="sm" variant="ghost" aria-pressed={viewMode === "list"}
           onClick={() => setViewChoice("list")}><List size={14} aria-hidden="true" /><span>{t("graphs.viewList")}</span></Button>
+      </div>}
+      <div className="agent-graph-topology-options">
+        <Button type="button" size="sm" variant="ghost" aria-pressed={emphasizeAction}
+          onClick={() => setEmphasizeAction(value => !value)}>{t("graphs.emphasizeAction")}</Button>
+        {viewMode === "diagram" && !link && <Button ref={legendToggle} type="button" size="sm" variant="ghost"
+          className="agent-graph-legend-toggle" aria-label={legendAction} title={legendAction}
+          aria-expanded={legendOpen} aria-controls={legendId} onClick={() => setLegendOpen(!legendOpen)}>
+          {legendOpen ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
+          {t("graphs.legend")}
+        </Button>}
+        {historyControls}
       </div>
-      {historyControls}
-    </div>}
+    </div>
 
     {link && <div className="agent-graph-link-prompt" data-invalid={Boolean(linkError)}>
       <span role="status">{linkError ?? (link.target
@@ -435,19 +476,14 @@ export function AgentGraphTopology({
         <X aria-hidden="true" />{t("editor.cancel")}
       </Button>
     </div>}
-    {viewMode === "diagram" && !link && <div className="agent-graph-topology-legend" onKeyDown={event => {
-      if (event.key !== "Escape" || !legendOpen) return
-      event.preventDefault()
-      legendToggle.current?.focus({ preventScroll: true })
-      setLegendOpen(false)
-    }}>
-      <Button ref={legendToggle} type="button" size="icon-sm" variant="ghost"
-        className="agent-graph-legend-toggle" aria-label={legendAction} title={legendAction}
-        aria-expanded={legendOpen} aria-controls={legendId} onClick={() => setLegendOpen(!legendOpen)}>
-        {legendOpen ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}
-      </Button>
-      {legendOpen && <strong>{t("graphs.legend")}</strong>}
-      <div id={legendId} hidden={!legendOpen} className="agent-graph-legend-body" role="region" aria-label={t("graphs.legend")} tabIndex={0}>
+    {viewMode === "diagram" && !link && <div className="agent-graph-topology-legend" hidden={!legendOpen}>
+      <div id={legendId} className="agent-graph-legend-body" role="region" aria-label={t("graphs.legend")} tabIndex={0}>
+        <ul className="agent-graph-legend-items agent-graph-kind-key" aria-label={t("graphs.blockTypes")}>
+          {(Object.keys(graphNodeGlyphs) as TopologyKind[]).map(kind => {
+            const Glyph = graphNodeGlyphs[kind]
+            return <li key={kind} data-block-kind={kind}><Glyph size={16} aria-hidden="true" />{t(blockKinds[kind])}</li>
+          })}
+        </ul>
         <ul className="agent-graph-legend-items">
           {(["incoming", "outgoing"] as const).map(direction => {
             const { Icon, label } = directionMarks[direction]
@@ -529,10 +565,7 @@ export function AgentGraphTopology({
         style={{ width: layout.width, height: layout.height }}>
         <svg width={layout.width} height={layout.height} aria-hidden="true" focusable="false">
           <defs>
-            {routeTones.map(tone => <marker key={tone} id={`${marker}-${tone}`} data-route-tone={tone}
-              markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-              <path className="agent-graph-arrow" d="M 0 0 L 8 4 L 0 8 z" />
-            </marker>)}
+            {routeTones.map(tone => <ArrowMarker key={tone} id={`${marker}-${tone}`} tone={tone} />)}
           </defs>
           {orderedSvgRoutes.map(route => {
             const isHighlighted = highlightedRoute?.key === route.key
@@ -546,9 +579,7 @@ export function AgentGraphTopology({
         </svg>
         {preview && <svg className="agent-graph-link-preview" width={layout.width} height={layout.height}
           aria-hidden="true" focusable="false" data-invalid={Boolean(linkError)}>
-          <defs><marker id={`${marker}-preview`} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
-            <path fill="currentColor" d="M 0 0 L 7 3.5 L 0 7 z" />
-          </marker></defs>
+          <defs><ArrowMarker id={`${marker}-preview`} /></defs>
           <path d={preview} fill="none" stroke="currentColor" strokeWidth="2" strokeDasharray="5 3" markerEnd={`url(#${marker}-preview)`} />
         </svg>}
 
@@ -571,7 +602,9 @@ export function AgentGraphTopology({
             summary.role === "end" || summary.role === "start-end" ? t("graphs.role.end") : null,
             summary.mixed ? t("graphs.role.mixed") : null,
           ].filter(Boolean).join(" · ")
+          const action = stepAction(node, t)
           const detail = [roleText, kindText && kindText !== node.modelLabel ? kindText : null, node.modelLabel,
+            action !== node.label ? action : null, node.childSteps !== undefined ? t("graphs.inside", { count: node.childSteps }) : null,
             node.delivery ? t("graphs.deliveryBadge") : null,
             summary.unconfiguredCount > 0 ? t("graphs.role.unconfiguredCount", { count: summary.unconfiguredCount }) : null,
             visitText].filter(Boolean).join(" · ")
@@ -595,7 +628,6 @@ export function AgentGraphTopology({
                 onFocus={() => { setRovingTarget(id); connection.aim(id) }}
                 onKeyDown={event => handleNodeKeyDown(event, id)}
                 onClick={() => { if (link) connection.choose(id); else if (!unvisited) onSelect(id, viewMode) }}>
-                {incoming.has(id) && <span className="agent-graph-node-port agent-graph-node-port-in" aria-hidden="true" />}
                 {renderNodeContent(node, summary, count, "diagram")}
                 {outgoing.has(id) && <span className="agent-graph-node-port agent-graph-node-port-out" aria-hidden="true" />}
               </Button>

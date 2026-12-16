@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any, cast
 
-from app.mcp_tools import MCP_OPERATIONS
+from app.mcp_tools import MCP_NAMES
+from openai.types.shared import ReasoningEffort as SDKReasoningEffort
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -15,8 +19,8 @@ from pydantic_ai.capabilities import (
     ToolSearch,
     durable_operation,
 )
-from pydantic_ai.exceptions import AgentRunError, ModelRetry, UserError
-from pydantic_ai.messages import ModelMessage, ToolCallPart
+from pydantic_ai.exceptions import AgentRunError, ModelRetry, ToolFailed, UserError
+from pydantic_ai.messages import InstructionPart, ModelMessage, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.decision import (
     ChoiceAnswer,
@@ -29,8 +33,11 @@ from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai_harness import SummarizingCompaction
+from pydantic_ai_harness.compaction import resolve_context_window
 from temporalio import activity, workflow
 
+from .acceptance_review import selected_review
+from .acceptance_tools import candidate_for_model
 from .agent_graph_contracts import (
     AgentNode,
     DecisionNode,
@@ -52,7 +59,6 @@ from .goal_contracts import connector_goal_effect
 from .graph_frontier import GraphFrontier, GraphTerminalReceipt
 from .inference_routes import DecisionBound
 from .inference_usage import INFERENCE_ACTIVITY
-from .model_catalog import SDKReasoningEffort
 from .telemetry import scope_attributes
 
 
@@ -89,15 +95,13 @@ def permits(node: GraphNode, scope: RunScope, definition: ToolDefinition) -> boo
         # Host-owned evidence decision names no gate or version from the model;
         # the tool resolves the declared decider and the retained version itself.
         return True
-    from pydantic_ai.exceptions import ToolFailed
-
     try:
         operation = canonical_connection_operation(scope, definition.name, definition)
     except ToolFailed:
         return False
     if operation is not None:
         if node.connector_tools_default:
-            if operation[0] in MCP_OPERATIONS.values():
+            if operation[0] in MCP_NAMES:
                 return False
             resolved = resolve_scoped_name(scope, definition.name)
             if resolved is None:
@@ -160,7 +164,7 @@ def permits_scoped_connector(
     if node.connector_tools_default:
         # A default-all node has no explicit ref; without retained authority the
         # admitted operation set is unknown, so the wire cannot advertise it.
-        if policy is None or descriptor.remote_inference or operation in MCP_OPERATIONS.values():
+        if policy is None or descriptor.remote_inference or operation in MCP_NAMES:
             return False
     elif connection.grant.id not in connector_ref_grants(node, scope, operation):
         return False
@@ -170,39 +174,71 @@ def permits_scoped_connector(
     return pinned is not None and pinned == descriptor.authority_digest()
 
 
+class NodeRequestAllowance(BaseModel):
+    """The active node and its authoritative dispatched-request count."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    node: GraphNode
+    used: int = Field(strict=True, ge=0)
+    limit: int = Field(strict=True, ge=0)
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.limit - self.used)
+
+
 class NodePolicy(AbstractCapability[RunScope]):
     id = "taskonaut_node_policy"
 
     def __init__(self, database: Database):
         self.database = database
 
+    @staticmethod
+    def enforce_request_tools(ctx: RunContext[RunScope]) -> None:
+        if ctx.deps.graph is not None and ctx.metadata is not None and ctx.metadata.get("taskonaut_output_only_request"):
+            raise PermissionError("The final graph request permits only its output tool.")
+
     @durable_operation("binding")
-    async def binding(self, scope: RunScope) -> GraphNode:
+    async def binding(self, scope: RunScope, *, with_allowance: bool = False) -> GraphNode | NodeRequestAllowance:
         async with self.database.sessions() as db:
             await self.database.authorize_scope(scope, db=db)
-            return await self.database.graphs.authorize(db, scope)
+            node = await self.database.graphs.authorize(db, scope)
+            if not with_allowance or scope.graph is None or not isinstance(node, AgentNode):
+                return node
+            product = getattr(self.database, "product_mode", "standalone") == "existing"
+            _total, node_count = await self.database.graphs.inference_request_counts(
+                db, scope, node, product=product,
+            )
+            return NodeRequestAllowance(node=node, used=node_count, limit=node.limits.inference_requests)
 
     @durable_operation("permitted_tool")
     async def permitted_tool(self, scope: RunScope, definition: ToolDefinition) -> bool:
-        async with self.database.sessions() as db:
-            await self.database.authorize_scope(scope, db=db)
-            node = await self.database.graphs.authorize(db, scope)
-            return await self._permits_definition(db, node, scope, definition)
+        return (await self._filter_catalog(scope, [definition]))[0]
 
     @durable_operation("permitted_tools")
     async def permitted_tools(self, scope: RunScope, definitions: list[ToolDefinition]) -> list[bool]:
+        return await self._filter_catalog(scope, definitions)
+
+    async def _filter_catalog(self, scope: RunScope, definitions: list[ToolDefinition]) -> list[bool]:
         async with self.database.sessions() as db:
             await self.database.authorize_scope(scope, db=db)
             node = await self.database.graphs.authorize(db, scope)
-            return [await self._permits_definition(db, node, scope, definition) for definition in definitions]
+            # Discovery shares one snapshot. Dispatch still rechecks live authority.
+            policy = None
+            if scope.authority_id is not None:
+                try:
+                    policy = await self.database.graphs.authorize_authority(db, scope)
+                except (PermissionError, ToolFailed):
+                    return [False] * len(definitions)
+            return [await self._permits_definition(db, node, scope, policy, definition) for definition in definitions]
 
     async def _permits_definition(
-        self, db: Any, node: GraphNode, scope: RunScope, definition: ToolDefinition,
+        self, db: Any, node: GraphNode, scope: RunScope, policy: GraphAuthorityPolicy | None, definition: ToolDefinition,
     ) -> bool:
         if not permits(node, scope, definition):
             return False
         binding = canonical_connection_operation(scope, definition.name, definition)
-        if scope.authority_id is None:
+        if policy is None:
             if definition.name == EVIDENCE_TOOL:
                 return False
             # Default-all connector operations require retained authority.
@@ -211,13 +247,9 @@ class NodePolicy(AbstractCapability[RunScope]):
                 and node.connector_tools_default
                 and binding is not None
             )
-        from pydantic_ai.exceptions import ToolFailed
-
         try:
             operation, grant_id = binding if binding is not None else (definition.name, None)
-            await self.database.graphs.authorize_authority(
-                db, scope, operation=operation, grant_id=grant_id, tool_definition=definition,
-            )
+            await self.database.graphs.check_operation(db, scope, node, policy, operation, grant_id, definition)
         except (PermissionError, ToolFailed):
             return False
         return True
@@ -260,26 +292,87 @@ class NodePolicy(AbstractCapability[RunScope]):
             return tool_defs
         return await self._filter_permitted(ctx.deps, tool_defs)
 
+    @staticmethod
+    def _last_request_guidance(node: AgentNode) -> str:
+        text = (
+            "This is this node's last authorized model request. "
+            "Return a declared result now with final_result; do not call other tools."
+        )
+        if "blocked" in node.outcomes:
+            text += ' If the work is not finished, return the declared "blocked" outcome.'
+        return text
+
     async def before_model_request(
         self, ctx: RunContext[RunScope], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         if ctx.deps.graph is None:
             return request_context  # Host-owned reviewer/maintenance is not a task node.
-        node = await self.binding(ctx.deps)
+        allowance: NodeRequestAllowance | None = None
+        if workflow.in_workflow() and not workflow.patched("node-policy-request-allowance-v1"):
+            bound = await self.binding(ctx.deps)
+        else:
+            bound = await self.binding(ctx.deps, with_allowance=True)
+            if isinstance(bound, NodeRequestAllowance):
+                allowance = bound
+        node = bound.node if allowance is not None else bound
         if not isinstance(node, AgentNode):
             raise PermissionError("Non-agent graph nodes cannot dispatch model inference.")
-        definitions = request_context.model_request_parameters.function_tools
+        parameters = request_context.model_request_parameters
+        definitions = parameters.function_tools
         admitted = await self._filter_permitted(ctx.deps, definitions)
-        parameters = replace(
-            request_context.model_request_parameters,
-            native_tools=[],
-            function_tools=admitted,
-        )
         settings = dict(request_context.model_settings or {})
         # Omission remains provider default; it is not explicit reasoning "none".
         settings.pop("openai_reasoning_effort", None)
         if node.selection.effort is not None:
             settings["openai_reasoning_effort"] = node.selection.effort.value
+        output_only = (
+            allowance is not None
+            and allowance.remaining == 1
+            and bool(parameters.output_tools)
+            and not any(tool.name == EVIDENCE_TOOL for tool in admitted)
+            and not node.required_tools()
+            and settings.get("tool_choice") in (None, "auto")
+        )
+        # The SDK retains its prepared execution table even when a request hook
+        # removes definitions from the wire. Fence that table for this request.
+        enforce_output_only = not workflow.in_workflow() or workflow.patched("node-policy-output-only-execution-v1")
+        if enforce_output_only:
+            metadata = getattr(ctx, "metadata", None)
+            if output_only and metadata is None:
+                raise PermissionError("The final graph request requires request-scoped tool authorization.")
+            if metadata is not None:
+                metadata["taskonaut_output_only_request"] = output_only
+        guidance: list[str] = []
+        if started := (getattr(ctx, "metadata", None) or {}).get("taskonaut_chat_started_at"):
+            instant = workflow.now() if workflow.in_workflow() else datetime.now(UTC)
+            seconds = int((instant - datetime.fromisoformat(started)).total_seconds())
+            if seconds >= 0:
+                minutes, seconds = divmod(seconds, 60)
+                guidance.append(f"Elapsed before this reply (minutes:seconds): {minutes}:{seconds:02d}.")
+        if allowance is not None:
+            guidance.append(
+                f"This node has {allowance.remaining} of {allowance.limit} inference requests "
+                "remaining including the current request."
+            )
+        if output_only:
+            guidance.append(self._last_request_guidance(node))
+        if guidance:
+            if parameters.instruction_parts is None:
+                previous = next(
+                    (message.instructions for message in reversed(request_context.messages)
+                     if getattr(message, "instructions", None)),
+                    None,
+                )
+                parts = [InstructionPart(content=previous)] if previous else []
+            else:
+                parts = list(parameters.instruction_parts)
+            parts.append(InstructionPart(content="\n".join(guidance), dynamic=True))
+            parameters = replace(parameters, instruction_parts=parts)
+        parameters = replace(
+            parameters,
+            native_tools=[],
+            function_tools=[] if output_only else [candidate_for_model(ctx.deps, tool) for tool in admitted],
+        )
         return replace(request_context, model_request_parameters=parameters, model_settings=settings)
 
     async def before_tool_execute(
@@ -310,23 +403,27 @@ class NodePolicy(AbstractCapability[RunScope]):
         return output
 
 
+@dataclass(kw_only=True)
 class GraphCompaction(SummarizingCompaction[RunScope]):
     """Keep native summarization on the originating node's admitted selection."""
+
+    request_settings: Callable[[RunContext[RunScope]], OpenAIResponsesModelSettings] = field(repr=False)
+    window_for_alias: Callable[[str], int | None] | None = field(default=None, repr=False)
 
     async def before_model_request(
         self,
         ctx: RunContext[RunScope],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        """Use an agent block's window, never above the reserved input bound."""
+        """Resolve the selected route before applying a graph's narrower window."""
         declared = ctx.deps.graph.context_tokens if ctx.deps.graph is not None else None
-        window = self.context_window
+        window = self.window_for_alias(ctx.deps.model) if self.window_for_alias is not None else None
+        if window is None:
+            window = resolve_context_window(request_context.model)
         if declared is not None:
-            window = declared if window is None else min(declared, window)
-        if window != self.context_window:
-            configured = replace(self, context_window=window)
-            return await super(GraphCompaction, configured).before_model_request(ctx, request_context)
-        return await super().before_model_request(ctx, request_context)
+            window = min(declared, window if window is not None else self.fallback_context_window)
+        configured = replace(self, context_window=window, model_settings=request_context.model_settings)
+        return await super(GraphCompaction, configured).before_model_request(ctx, request_context)
 
     @durable_operation("summarize")
     async def _summarize(
@@ -336,17 +433,24 @@ class GraphCompaction(SummarizingCompaction[RunScope]):
         *,
         previous_summary: str | None = None,
     ) -> str:
-        configured = self
+        # The SDK creates a separate agent for the summary, without the parent
+        # agent's attribution, output bound or single-dispatch settings.
+        settings = dict(self.model_settings or {})
+        settings.update(self.request_settings(ctx))
+        selection = None
         if ctx.deps.graph is not None:
             if ctx.deps.graph.selection is None:
                 raise PermissionError("Non-agent graph nodes cannot dispatch model compaction.")
-            settings = OpenAIResponsesModelSettings()
-            effort = ctx.deps.graph.selection.effort if ctx.deps.graph.selection is not None else None
-            if effort is not None:
-                # Admission intersects the configured model capability and
-                # pinned SDK enum before this derived native activity runs.
-                settings["openai_reasoning_effort"] = cast(SDKReasoningEffort, effort.value)
-            configured = replace(self, model_settings=settings)
+            selection = ctx.deps.graph.selection
+        elif (review := selected_review(ctx.deps)) is not None:
+            selection = review.primary
+        if selection is not None:
+            # Admission intersects the configured model capability and pinned
+            # SDK enum before this derived native activity runs.
+            settings.pop("openai_reasoning_effort", None)
+            if selection.effort is not None:
+                settings["openai_reasoning_effort"] = cast(SDKReasoningEffort, selection.effort.value)
+        configured = replace(self, model_settings=settings)
         # Preserve the SDK's prompt rendering, summary validation, usage and
         # incremental compaction. Only the portable selection binding changes.
         return await super(GraphCompaction, configured)._summarize(
@@ -690,6 +794,16 @@ async def advance_graph_wait(scope: RunScope, input_id: str) -> WaitDecision:
     return await GraphWaits(current().database).advance(scope, input_id)
 
 
+@activity.defn(name="taskonaut_advance_graph_wait_deadline_v1")
+async def advance_graph_wait_deadline(
+    scope: RunScope, input_id: str, deadline: str,
+) -> WaitDecision:
+    from .agent_graph_wait import GraphWaits
+    from .runtime import current
+
+    return await GraphWaits(current().database).advance(scope, input_id, deadline=deadline)
+
+
 @activity.defn(name="taskonaut_prepare_graph_wait_deferred_v1")
 async def prepare_graph_wait_deferred(prepared: PreparedTurn, decision: WaitDecision) -> str:
     from .graph_wait_deferred import GraphWaitDeferred
@@ -705,6 +819,19 @@ async def recover_graph_wait(scope: RunScope, input_id: str) -> WaitDecision:
     from .runtime import current
 
     return await GraphWaits(current().database).advance(scope, input_id, recover=True)
+
+
+@activity.defn(name="taskonaut_recover_graph_wait_deadline_v1")
+async def recover_graph_wait_deadline(
+    scope: RunScope, input_id: str, deadline: str,
+) -> WaitDecision:
+    """Observe retained wait state against the pinned deadline without provider I/O."""
+    from .agent_graph_wait import GraphWaits
+    from .runtime import current
+
+    return await GraphWaits(current().database).advance(
+        scope, input_id, recover=True, deadline=deadline,
+    )
 
 
 @activity.defn(name="taskonaut_consume_graph_wait_deferred_v1")
@@ -735,7 +862,9 @@ GRAPH_ACTIVITIES = [
     cancel_graph_invocation,
     recover_deterministic_node,
     advance_graph_wait,
+    advance_graph_wait_deadline,
     prepare_graph_wait_deferred,
     consume_graph_wait_deferred,
     recover_graph_wait,
+    recover_graph_wait_deadline,
 ]

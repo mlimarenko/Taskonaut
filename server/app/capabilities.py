@@ -40,6 +40,7 @@ KNOWN_EFFECTS: dict[str, GoalEffect] = {
     "youtrack_issue_claim": "write",
     "youtrack_issue_stop": "write",
     "youtrack_issue_settle": "write",
+    "youtrack_issue_close_duplicate": "write",
     "slack_send": "publish",
     "slack_reply": "publish",
     "slack_edit_message": "write",

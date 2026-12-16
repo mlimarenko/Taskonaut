@@ -1,9 +1,29 @@
 import type { AgentGraphDefinitionOutput, GraphImport, GraphPortable } from "./generated/api"
 import { InterfaceError } from "./i18n.ts"
 import { equal, mergeFields, type RebaseConflict } from "./draft-rebase.ts"
+import { acceptsExclusiveInput, pruneDisconnectedHandoffs } from "./agent-graph-node-wiring-model.ts"
 
 type GraphNode = AgentGraphDefinitionOutput["nodes"][number]
 type GraphEdge = AgentGraphDefinitionOutput["edges"][number]
+
+export function exclusiveBindingFieldId(nodeId: string, inputName: string): string {
+  return `exclusive-binding-${encodeURIComponent(JSON.stringify([nodeId, inputName]))}`
+}
+
+export function invalidExclusiveBinding(nodes: readonly GraphNode[]): { nodeId: string; inputName: string } | null {
+  const byId = new Map(nodes.map(node => [node.id, node]))
+  for (const node of nodes) for (const [inputName, binding] of Object.entries(node.inputs)) {
+    if (binding.kind !== "exclusive_reference") continue
+    if (!acceptsExclusiveInput(node) || binding.sources.length < 2 || binding.sources.length > 8 ||
+      new Set(binding.sources.map(ref => ref.node_id)).size !== binding.sources.length ||
+      binding.sources.some(ref => {
+        const source = byId.get(ref.node_id)
+        return !source || source.id === node.id || !source.outputs.includes(ref.field) ||
+          (source.kind === "subworkflow" && source.fan_out !== null)
+      })) return { nodeId: node.id, inputName }
+  }
+  return null
+}
 
 /** A parsed unsafe integer must never be written back over the server's precise authored value. */
 export function uneditableNumberPaths(value: unknown, path = "graph"): string[] {
@@ -154,11 +174,12 @@ const outcomeKey = (edge: GraphEdge) => `${edge.source_node_id}\u0000${edge.on_o
 /** A reference input whose producer was deleted can no longer resolve a visit. */
 function withoutNodeReferences(node: GraphNode, nodeId: string): GraphNode {
   const inputs = Object.entries(node.inputs).filter(([, binding]) => binding.kind !== "reference" || binding.node_id !== nodeId)
+    .map(([name, binding]) => [name, binding.kind === "exclusive_reference"
+      ? { ...binding, sources: binding.sources.filter(ref => ref.node_id !== nodeId) } : binding] as const)
   if (node.kind === "evidence_gate" && node.rework?.from_nodes.includes(nodeId)) {
     const from_nodes = node.rework.from_nodes.filter(id => id !== nodeId)
     return { ...node, inputs: Object.fromEntries(inputs), rework: from_nodes.length ? { ...node.rework, from_nodes } : null }
   }
-  if (inputs.length === Object.keys(node.inputs).length) return node
   return { ...node, inputs: Object.fromEntries(inputs) }
 }
 
@@ -214,7 +235,7 @@ export function removeGraphNode(definition: AgentGraphDefinitionOutput, nodeId: 
     const terminal_edges = result_contract.terminal_edges.filter(id => !removedEdges.has(id))
     result_contract = terminal_edges.length ? { ...result_contract, terminal_edges } : null
   }
-  return {
+  return pruneDisconnectedHandoffs({
     ...definition,
     entry_node_id: definition.entry_node_id === nodeId ? nodes[0].id : definition.entry_node_id,
     nodes: nodes.map(node => withoutNodeReferences(node, nodeId)),
@@ -223,7 +244,7 @@ export function removeGraphNode(definition: AgentGraphDefinitionOutput, nodeId: 
     artifact_outputs: definition.artifact_outputs.filter(output => output.node_id !== nodeId),
     needs: definition.needs.filter(need => need.node_id !== nodeId && need.source_node_id !== nodeId),
     result_contract,
-  }
+  })
 }
 
 export type NodeRemovalImpact = {
@@ -306,7 +327,7 @@ export function describeNodeRemoval(definition: AgentGraphDefinitionOutput, node
   const removedInputRefs: NodeRemovalImpact["removedInputRefs"] = []
   for (const node of remainingNodes) {
     for (const [inputName, binding] of Object.entries(node.inputs)) {
-      if (binding.kind === "reference" && binding.node_id === nodeId) {
+      if ((binding.kind === "reference" && binding.node_id === nodeId) || (binding.kind === "exclusive_reference" && binding.sources.some(ref => ref.node_id === nodeId))) {
         removedInputRefs.push({ nodeId: node.id, nodeLabel: node.label, inputName })
       }
     }
@@ -446,6 +467,7 @@ function graphReferencesIntact(definition: AgentGraphDefinitionOutput): boolean 
   for (const node of definition.nodes) {
     for (const binding of Object.values(node.inputs)) {
       if (binding.kind === "reference" && (!nodeIds.has(binding.node_id) || binding.node_id === node.id)) return false
+      if (binding.kind === "exclusive_reference" && binding.sources.some(ref => !nodeIds.has(ref.node_id) || ref.node_id === node.id)) return false
     }
     if (node.kind === "evidence_gate" && node.rework?.from_nodes.some(id => !nodeIds.has(id))) return false
   }

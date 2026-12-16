@@ -11,12 +11,12 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import AsyncAdaptedQueuePool, PoolProxiedConnection
 
-from .telemetry import history_database_timing
+from .telemetry import database_timing
 
 
-class HistoryTimedPool(AsyncAdaptedQueuePool):
+class TimedPool(AsyncAdaptedQueuePool):
     def connect(self) -> PoolProxiedConnection:
-        timing = history_database_timing.get()
+        timing = database_timing.get()
         if timing is None:
             return super().connect()
         started = time.perf_counter_ns()
@@ -27,20 +27,20 @@ class HistoryTimedPool(AsyncAdaptedQueuePool):
             timing.acquire_ns += time.perf_counter_ns() - started
 
 
-def _time_history_statements(engine: AsyncEngine) -> None:
+def _time_statements(engine: AsyncEngine) -> None:
     @event.listens_for(engine.sync_engine, "before_cursor_execute")
     def start(_conn, _cursor, _statement, _parameters, execution, _many):
-        if (timing := history_database_timing.get()) is not None:
+        if (timing := database_timing.get()) is not None:
             timing.statement_started(execution)
 
     @event.listens_for(engine.sync_engine, "after_cursor_execute")
     def finish(_conn, _cursor, _statement, _parameters, execution, _many):
-        if (timing := history_database_timing.get()) is not None:
+        if (timing := database_timing.get()) is not None:
             timing.statement_finished(execution)
 
     @event.listens_for(engine.sync_engine, "handle_error")
     def fail(exception):
-        if (timing := history_database_timing.get()) is not None:
+        if (timing := database_timing.get()) is not None:
             timing.statement_finished(exception.execution_context)
 
 
@@ -79,9 +79,9 @@ def create_engine(url: str | URL, **options: Any) -> AsyncEngine:
         return await asyncpg.connect(dsn, **connect_args)
 
     if "pool" not in options:
-        options.setdefault("poolclass", HistoryTimedPool)
+        options.setdefault("poolclass", TimedPool)
     engine = create_async_engine(
         parsed.set(drivername="postgresql+asyncpg"), async_creator=connect, **options,
     )
-    _time_history_statements(engine)
+    _time_statements(engine)
     return engine

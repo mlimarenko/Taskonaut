@@ -25,16 +25,24 @@ from app.connectors import (
 from app.db import database as source_database
 from app.gitlab import PREPARE_COMMIT_OPERATION, prepare_commit
 from app.infrastructure_connections import INFRASTRUCTURE_WRITE_OPERATIONS, redacted_input
-from app.mcp_tools import MCP_OPERATIONS, is_catalog_request
+from app.mcp_tools import MCP_NAMES, is_catalog_request
 from app.personal_slack import Selection
 from app.planfix import COMMENT_OPERATION
-from app.youtrack_tools import CLAIM_OPERATION, SETTLE_OPERATION, STOP_OPERATION, WORK_OPERATIONS
+from app.youtrack_tools import (
+    CLAIM_OPERATION,
+    CLOSE_DUPLICATE_OPERATION,
+    PROJECT_WRITE_OPERATIONS,
+    SETTLE_OPERATION,
+    STOP_OPERATION,
+    WORK_OPERATIONS,
+)
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ToolFailed
 
 from .connection_policy import ConnectionPolicy
 from .connections import (
     PINNED_CONNECTOR_OPERATIONS,
+    GraphConnectorCall,
     agent_connector_operation,
     explicit_connector_selection,
     scoped_operation_name,
@@ -42,6 +50,8 @@ from .connections import (
 from .connector_effects import OPERATIONS, ConnectorBinding, ConnectorEffect, ConnectorEvidence
 from .contracts import Grant, RunScope, native_receipt_payload
 from .input_identity import input_identity
+from .target_claims import TargetClaimBusy
+from .telemetry import SafeTracer, database_phase, tracer
 
 if TYPE_CHECKING:
     from .product_connections import ProductConnections
@@ -53,6 +63,10 @@ _HOST_READ_REFUSALS = {
     "sonarqube_project_status": "source_changed",
     "youtrack_article_read": "article_lines_unavailable",
 }
+_HOST_WRITE_REFUSALS = {
+    ("youtrack", CLAIM_OPERATION, "claim_refused"): "refused",
+    ("gitlab", "gitlab_create_commit", "stale_before_image"): "stale_before_image",
+}
 
 # VictoriaLogs keeps only the transport-safe code and, when the provider
 # answered, its numeric status. Response bodies, provider messages and
@@ -63,8 +77,8 @@ _VICTORIALOGS_READ_FAILURES = frozenset({
 })
 
 
-class HostReadRefusal(ToolFailed):
-    """A known host-read failure without any provider message or payload."""
+class HostRefusal(ToolFailed):
+    """A safe host failure reason without any provider message or payload."""
 
     def __init__(self, reason: str, *, status_code: int | None = None):
         super().__init__("Operation failed.")
@@ -84,6 +98,7 @@ class HostInvocation:
     input_turn_id: str = ""
     continuation_id: str = ""
     publication_source_sha: str | None = None
+    acceptance_submission: Any = None
 
 
 def recover_comment_result(evidence: ConnectorEvidence, arguments: dict[str, Any],
@@ -135,11 +150,13 @@ class _Invocation:
     def __init__(
         self, connectors: Any, authorize: Callable[[], Awaitable[None]] | None, *, recheck: bool,
         github_instance: str | None = None, effect: ConnectorEffect | None = None,
+        owned_tracer: SafeTracer | None = None,
     ):
         self.connectors, self.authorize, self.recheck = connectors, authorize, recheck
         self.github_instance = github_instance
         self.loop = asyncio.get_running_loop()
         self.effect: ConnectorEffect | None = effect
+        self.tracer = owned_tracer if owned_tracer is not None else tracer()
 
     async def check(self) -> None:
         authorize = self.authorize
@@ -160,7 +177,7 @@ class _Invocation:
             if not fenced:
                 await self.check()
             method = args[0] if args else kwargs.get("method")
-            if (self.effect is not None and self.effect.binding.operation not in MCP_OPERATIONS.values()
+            if (self.effect is not None and self.effect.binding.operation not in MCP_NAMES
                     and method in {"POST", "PUT", "PATCH", "DELETE"}):
                 path = args[1] if len(args) > 1 else kwargs["path"]
                 payload, params = kwargs.get("json") or {}, kwargs.get("params")
@@ -177,7 +194,8 @@ class _Invocation:
                     payload = cast(dict[str, Any], redacted_evidence(payload, token))
                     params = cast(dict[str, Any] | None, redacted_evidence(params, token))
                 await self.effect.claim(method, path, payload, params=params)
-            result = await request(*args, **kwargs)
+            with self.tracer.start_as_current_span("taskonaut.connector.request"):
+                result = await request(*args, **kwargs)
             if not fenced and (self.recheck or method == "GET"):
                 await self.check()
             return result
@@ -733,8 +751,13 @@ class CanonicalConnectorExecution:
             raise PermissionError("The selected account policy does not permit this operation.")
         if policy.needs_approval(descriptor.approval) and not continuation_ok:
             raise PermissionError("This operation requires an approved agent tool invocation.")
-        args = descriptor.schema.model_validate(arguments).model_dump(exclude_unset=True)
-        return full_name, args
+        from pydantic import ValidationError
+
+        try:
+            validated = descriptor.schema.model_validate(arguments)
+        except ValidationError:
+            raise HostRefusal("invalid_arguments") from None
+        return full_name, validated.model_dump(exclude_unset=True)
 
     async def _remediation_publication(
         self, scope: RunScope, grant: Grant, name: str, args: dict[str, Any],
@@ -850,38 +873,414 @@ class CanonicalConnectorExecution:
         # the pinned issue key; provider messages never become MR text.
         return result["findings"][0]["link"]
 
+    async def _blocked_goal_binding(
+        self, db: Any, scope: RunScope, root: Any, actor: Any,
+    ) -> Any:
+        """Verify the strictly bound, owner-authored blocked goal for this root."""
+        from .goal_models import Goal, GoalTurn
+
+        database = self.connections.database
+        goal = await db.get(Goal, scope.session_id)
+        binding = await db.get(GoalTurn, root.id)
+        if (root.session_id != scope.session_id or root.actor_id != actor.id
+                or goal is None or goal.owner_id != actor.id or goal.auth_version != actor.auth_version
+                or goal.source_turn_id != root.id or goal.status != "blocked"
+                or binding is None or binding.session_id != scope.session_id
+                or binding.generation != goal.generation or binding.generated is not False
+                or database.goals.contract(goal) is None):
+            raise PermissionError("The original goal is not a blocked owner-authored root.")
+        return goal
+
+    async def _blocked_root_claim(
+        self, db: Any, scope: RunScope, root: Any, actor: Any, current_effect_id: str | None,
+    ) -> None:
+        """Require verified blocked provenance for this exact original goal."""
+        from sqlalchemy import select
+
+        from .acceptance_models import AcceptanceDispatch, AcceptanceRecord, AcceptanceSubmission
+        from .acceptance_service import identity
+        from .models import Effect, Session, Turn
+
+        database = self.connections.database
+        acceptance = database.acceptance
+        if root.status != "completed" or root.result_accepted is not True or not root.result_fingerprint:
+            raise PermissionError("The original goal is not a blocked owner-authored root.")
+        goal = await self._blocked_goal_binding(db, scope, root, actor)
+        rows = list(await db.scalars(select(AcceptanceSubmission).where(
+            AcceptanceSubmission.session_id == scope.session_id,
+            AcceptanceSubmission.generation == goal.generation,
+        )))
+        if not rows and goal.acceptance_summary is None:
+            await self._pre_submission_blocked_claim(db, scope, root, current_effect_id)
+            return
+        if not goal.acceptance_summary or len(rows) != 1 or rows[0].turn_id != root.id:
+            raise PermissionError("The original goal has no unambiguous submission.")
+        row, value = await acceptance.load(db, rows[0].id)
+        if await db.scalar(select(AcceptanceDispatch.submission_id).join(
+            AcceptanceSubmission, AcceptanceSubmission.id == AcceptanceDispatch.submission_id,
+        ).where(
+            AcceptanceSubmission.session_id == scope.session_id,
+            AcceptanceDispatch.submission_id != row.id,
+            AcceptanceDispatch.state.not_in(("blocked", "accepted", "obsolete")),
+        ).limit(1)):
+            raise PermissionError("Another acceptance dispatch is still pending.")
+        final = await acceptance.final(db, row.id)
+        dispatch = await db.get(AcceptanceDispatch, row.id)
+        contract = value.scope.goal_contract
+        if (value.scope.actor_id != actor.id or value.scope.session_id != scope.session_id
+                or value.scope.turn_id != root.id or value.scope.visibility != "private"
+                or value.scope.goal_generation != goal.generation or contract is None
+                or contract.generation != goal.generation or contract.session_id != scope.session_id
+                or database.goals.contract(goal) != contract
+                or final is None or final.pending or final.outcome not in {"blocked", "failed"}
+                or final.submission_id != row.id or final.candidate != value.candidate
+                or not await acceptance.matches_final_summary(db, final)
+                or dispatch is None or dispatch.state != "blocked"
+                or json.loads(dispatch.summary) != final.model_dump(mode="json")
+                or json.loads(database.security.unseal(goal.acceptance_summary)) != final.model_dump(mode="json")):
+            raise PermissionError("The original goal has no matching final blocked review decision.")
+        gaps = {gap.code for gap in final.gaps}
+        reviewer = dispatch.reviewer_session_id
+        reviewer_turn = await db.get(Turn, dispatch.reviewer_turn_id) if dispatch.reviewer_turn_id else None
+        reviewer_session = await db.get(Session, reviewer) if reviewer else None
+        if (not reviewer or reviewer == scope.session_id or reviewer in {i.session_id for i in value.implementers}
+                or reviewer_turn is None or reviewer_turn.session_id != reviewer
+                or reviewer_turn.actor_id != actor.id or reviewer_session is None
+                or reviewer_session.owner_id != actor.id or reviewer_session.visibility != "private"):
+            raise PermissionError("The assigned independent reviewer is unavailable.")
+        if "review_changes_requested" in gaps:
+            if any(gap.category in {"evidence_pending", "identity_mismatch", "infrastructure", "superseded"}
+                   for gap in final.gaps):
+                raise PermissionError("The rejected decision contains unresolved or conflicting evidence.")
+            origin = await db.get(AcceptanceRecord, identity(row.id, "origin", root.id))
+            if origin is None or json.loads(await acceptance.objects.get(origin.object_id)) != {
+                "candidate": value.candidate.model_dump(mode="json"), "input_id": row.input_id,
+                "answer_fingerprint": root.result_fingerprint,
+                "implementers": [item.model_dump() for item in value.implementers],
+            }:
+                raise PermissionError("The original submission receipt does not match the root.")
+            review, opinion, fingerprint = await acceptance.assigned_review(db, row.id)
+            saved = await db.get(AcceptanceRecord, identity(row.id, "review", reviewer))
+            if (review.reviewer.session_id != reviewer or review.reviewer.principal_id != f"agent:{reviewer}"
+                    or review.outcome != "changes_requested" or opinion.outcome != "changes_requested"
+                    or review.candidate != final.candidate or review.receipt_id not in final.receipt_references
+                    or review.judgments != final.review_judgments or saved is None
+                    or json.loads(await acceptance.objects.get(saved.object_id)) != {
+                        "receipt": review.model_dump(mode="json"), "answer_fingerprint": fingerprint,
+                    }):
+                raise PermissionError("The independent review does not match the refusal.")
+        elif gaps == {"acceptance_infrastructure_failed"}:
+            from .delegation_models import DelegatedSession
+
+            delegation = await db.get(DelegatedSession, reviewer)
+            if (reviewer_turn.status != "failed" or reviewer_turn.result_accepted is True
+                    or any(i.principal_id == f"agent:{reviewer}" for i in value.implementers)
+                    or delegation is None or (
+                        delegation.parent_session_id, delegation.parent_turn_id, delegation.initial_turn_id,
+                        delegation.actor_id, delegation.tool_call_id,
+                    ) != (scope.session_id, root.id, reviewer_turn.id, actor.id, f"acceptance:{row.id}")
+                    or final.receipt_references or final.review_judgments
+                    or await db.scalar(select(AcceptanceRecord.id).where(
+                        AcceptanceRecord.submission_id == row.id,
+                        AcceptanceRecord.kind.in_(("opinion", "opinion_conflict", "review")),
+                    ).limit(1))):
+                raise PermissionError("The failed reviewer has an opinion or an ambiguous outcome.")
+        else:
+            raise PermissionError("The final decision does not permit release.")
+        if await db.scalar(select(AcceptanceRecord.id).join(
+            AcceptanceSubmission, AcceptanceSubmission.id == AcceptanceRecord.submission_id,
+        ).where(
+            AcceptanceSubmission.session_id == scope.session_id, AcceptanceSubmission.turn_id == root.id,
+            AcceptanceRecord.kind == "merge",
+        ).limit(1)):
+            raise PermissionError("The rejected submission has a merge receipt.")
+        uncertain = select(Effect.id).where(
+            Effect.session_id == scope.session_id,
+            Effect.state.not_in(("confirmed", "not_dispatched")),
+        )
+        if current_effect_id is not None:
+            uncertain = uncertain.where(Effect.id != current_effect_id)
+        if await db.scalar(uncertain.limit(1)) or await db.scalar(select(Effect.id).where(
+            Effect.session_id == reviewer,
+            Effect.state.not_in(("confirmed", "not_dispatched")),
+        ).limit(1)):
+            raise PermissionError("The original turn has an unresolved action; its claim cannot be released.")
+
+    @staticmethod
+    def _release_sessions(scope: RunScope) -> Any:
+        """Select the original private session and every descendant session."""
+        from sqlalchemy import select
+
+        from .delegation_models import DelegatedSession
+        from .models import Session
+
+        descendants = select(DelegatedSession.session_id).where(
+            DelegatedSession.parent_session_id == scope.session_id,
+        ).cte(recursive=True)
+        descendants = descendants.union(select(DelegatedSession.session_id).join(
+            descendants, DelegatedSession.parent_session_id == descendants.c.session_id,
+        ))
+        return select(descendants.c.session_id).union(select(Session.id).where(
+            Session.id == scope.session_id,
+        ))
+
+    async def _require_no_competing_work(
+        self, db: Any, scope: RunScope, root: Any, current_effect_id: str | None,
+    ) -> None:
+        """Reject submission history, unresolved effects and competing descendants."""
+        from sqlalchemy import select
+
+        from .acceptance_models import AcceptanceSubmission
+        from .agent_graph_models import AgentGraphInvocation
+        from .delegation_models import DelegatedSession
+        from .models import Effect, Turn
+
+        sessions = self._release_sessions(scope)
+        if await db.scalar(select(AcceptanceSubmission.id).where(
+            AcceptanceSubmission.session_id.in_(sessions),
+        ).limit(1)):
+            raise PermissionError("The goal has acceptance submission history.")
+        uncertain = select(Effect.id).where(
+            Effect.session_id.in_(sessions), Effect.state.not_in(("confirmed", "not_dispatched")),
+        )
+        if current_effect_id is not None:
+            uncertain = uncertain.where(Effect.id != current_effect_id)
+        if (await db.scalar(uncertain.limit(1))
+                or await db.scalar(select(Turn.id).where(
+                    Turn.session_id.in_(sessions), Turn.id != scope.turn_id,
+                    Turn.status.not_in(("completed", "failed", "stopped", "included")),
+                ).limit(1))
+                or await db.scalar(select(AgentGraphInvocation.id).where(
+                    AgentGraphInvocation.root_turn_id == root.id,
+                    AgentGraphInvocation.state.not_in(("succeeded", "failed", "cancelled")),
+                ).limit(1))
+                or await db.scalar(select(DelegatedSession.session_id).where(
+                    DelegatedSession.parent_session_id.in_(sessions),
+                    DelegatedSession.tool_call_id.like("acceptance:%"),
+                ).limit(1))):
+            raise PermissionError("The original goal has uncertain or competing work.")
+
+    async def _pre_submission_blocked_claim(
+        self, db: Any, scope: RunScope, root: Any, current_effect_id: str | None,
+    ) -> None:
+        """Verify the completed graph and absence of competing pre-submission work."""
+        from .agent_graph_contracts import AgentNode
+        from .agent_graph_models import AgentGraphAdmission, AgentGraphRun
+        from .agent_graph_result import read_result_receipt
+        from .agent_graph_service import _admitted_manifest
+
+        database = self.connections.database
+        await self._require_no_competing_work(db, scope, root, current_effect_id)
+        admission = await db.get(AgentGraphAdmission, root.id)
+        run = await db.get(AgentGraphRun, root.id)
+        if admission is None or admission.root_turn_id != root.id or run is None or run.state != "completed":
+            raise PermissionError("The original root graph is not completed.")
+        definition, _ = _admitted_manifest(admission)
+        receipt = await read_result_receipt(db, database, root.id)
+        if receipt is not None and receipt.state != "satisfied":
+            raise PermissionError("The original graph result is not satisfied.")
+        terminal, _ = await database.graphs.settled_terminal_visits(db, root.id, definition)
+        if len(terminal) != 1:
+            raise PermissionError("The original graph has no unambiguous terminal visit.")
+        node, _, output = terminal[0]
+        if (not isinstance(node, AgentNode) or output.outcome != "blocked"
+                or not any(tool.kind == "builtin" and tool.name == "submit_acceptance_candidate"
+                           for tool in node.tools)):
+            raise PermissionError("The terminal visit is not a blocked submission-capable agent.")
+
+    async def _failed_not_dispatched_claim(
+        self, db: Any, scope: RunScope, root: Any, actor: Any,
+        claim: Any, current_effect_id: str | None,
+    ) -> None:
+        """Free a claim only for a blocked failed root with one withheld commit."""
+        from app.capabilities import descriptor_for
+        from cryptography.fernet import InvalidToken
+        from sqlalchemy import select
+
+        from .agent_graph_contracts import DeterministicNode
+        from .agent_graph_models import AgentGraphAdmission, AgentGraphRun, AgentGraphVisit
+        from .agent_graph_result import read_result_receipt
+        from .agent_graph_service import _admitted_manifest
+        from .connector_effects import load_evidence
+        from .models import Effect
+
+        database = self.connections.database
+        if root.status != "failed" or root.result_accepted is True or root.result_fingerprint:
+            raise PermissionError("The original goal is not a failed owner-authored root.")
+        goal = await self._blocked_goal_binding(db, scope, root, actor)
+        if goal.acceptance_summary is not None:
+            raise PermissionError("The failed root has a final review decision.")
+        await self._require_no_competing_work(db, scope, root, current_effect_id)
+        admission = await db.get(AgentGraphAdmission, root.id)
+        run = await db.get(AgentGraphRun, root.id)
+        if admission is None or admission.root_turn_id != root.id or run is None or run.state != "blocked":
+            raise PermissionError("The failed root graph is not blocked.")
+        try:
+            definition, _ = _admitted_manifest(admission)
+            node = definition.node(run.node_id)
+        except (PermissionError, ValueError, TypeError, StopIteration):
+            raise PermissionError("The failed root graph is unavailable.") from None
+        operation = "gitlab_create_commit"
+        if not isinstance(node, DeterministicNode) or node.operation != operation:
+            raise PermissionError("The failed root graph is not blocked at the withheld commit.")
+        visit = await db.get(AgentGraphVisit, (root.id, run.visit))
+        if (visit is None or visit.node_id != run.node_id or visit.invocation_id is not None
+                or visit.output is not None or visit.output_digest is not None
+                or visit.conversation_ref is not None):
+            raise PermissionError("The failed root commit visit is not pending.")
+        pending = list(await db.scalars(select(AgentGraphVisit).where(
+            AgentGraphVisit.turn_id == root.id,
+            AgentGraphVisit.invocation_id.is_(None),
+            AgentGraphVisit.output.is_(None),
+            AgentGraphVisit.output_digest.is_(None),
+        )))
+        if len(pending) != 1 or pending[0].ordinal != visit.ordinal:
+            raise PermissionError("The failed root graph has ambiguous open visits.")
+        if await read_result_receipt(db, database, root.id) is not None:
+            raise PermissionError("The failed root has a graph result receipt.")
+        claim_key = (claim.created_at, claim.id)
+        effects = list(await db.scalars(select(Effect).where(
+            Effect.session_id.in_(self._release_sessions(scope)),
+        ).order_by(Effect.created_at, Effect.id)))
+        after = [
+            row for row in effects
+            if row.id != current_effect_id and (row.created_at, row.id) > claim_key
+        ]
+        if len(after) != 1:
+            raise PermissionError("The failed root has no sole post-claim withheld commit.")
+        row = after[0]
+        if (row.session_id != scope.session_id or row.turn_id != root.id
+                or row.actor_id != actor.id or row.state != "not_dispatched"):
+            raise PermissionError("The withheld commit receipt is not a proven non-dispatch.")
+        try:
+            raw_arguments = database.security.unseal(row.arguments)
+            if isinstance(raw_arguments, bytes):
+                raw_arguments = raw_arguments.decode()
+            if not isinstance(raw_arguments, str) or row.fingerprint != hashlib.sha256(
+                f"{row.tool_name}:{raw_arguments}".encode()
+            ).hexdigest():
+                raise ValueError
+        except (InvalidToken, ValueError, UnicodeDecodeError):
+            raise PermissionError("The withheld commit receipt identity is invalid.") from None
+        try:
+            evidence = load_evidence(database, row)
+        except ToolFailed:
+            raise PermissionError("The withheld commit receipt is unavailable.") from None
+        binding = evidence.binding
+        descriptor = descriptor_for(binding.operation)
+        grant = next((item for item in binding.scope.grants if item.id == binding.grant_id), None)
+        if (descriptor is None or descriptor.provider != "gitlab" or descriptor.effect == "read"
+                or binding.operation != operation or binding.grant_id != node.grant_id
+                or binding.scope.session_id != scope.session_id
+                or binding.scope.turn_id != root.id or binding.scope.actor_id != actor.id
+                or binding.scope.visibility != "private"
+                or binding.scope.goal_generation != goal.generation
+                or binding.scope.goal_contract != database.goals.contract(goal)
+                or binding.run_id != f"{root.id}:visit:{run.visit}"
+                or binding.call_id != f"visit_{run.visit}"
+                or binding.effect_id() != row.id
+                or grant is None or grant.kind != descriptor.provider or grant.read_only
+                or row.tool_name != scoped_operation_name(grant.kind, grant.id, binding.operation)
+                or evidence.requester_auth_version != actor.auth_version
+                or evidence.requester_role != actor.role
+                or evidence.phase != "reserved" or evidence.dispatch is not None
+                or evidence.acknowledgement is not None or evidence.host_result is not None
+                or evidence.readbacks != [None] or evidence.progress or evidence.manual
+                or len(evidence.observations) != 1
+                or evidence.observations[0].outcome != "not_dispatched"
+                or evidence.observations[0].basis != "stale_before_image"):
+            raise PermissionError("The withheld commit receipt is not the proven pre-dispatch refusal.")
+
     async def _confirmed_tracker_issue(self, scope: RunScope, grant: Grant,
-                                       args: dict[str, Any], *, action: str) -> dict[str, Any]:
-        """The issue this run and grant confirmed before a follow-up action."""
+                                       args: dict[str, Any], *, action: str,
+                                       current_effect_id: str | None = None) -> dict[str, Any]:
+        """Bind a tracker transition to the session's confirmed provider receipt."""
         product = grant.policy.get("product") or {}
         issue_id = args.get("issue_id")
-        project = product.get("project_id")
+        project = args.get("project") if product.get("account_scope") == "full" else product.get("project_id")
         if not isinstance(issue_id, str) or not isinstance(project, str):
             raise PermissionError("The tracker action requires a confirmed issue binding.")
+        if action == CLOSE_DUPLICATE_OPERATION:
+            from .youtrack_duplicate import resolve_duplicate_target
+
+            return await resolve_duplicate_target(
+                self.connections.database, scope, grant, args, project=project,
+            )
         from sqlalchemy import select
 
         from .connector_effects import load_evidence
-        from .models import Effect
+        from .models import Effect, Session, Turn, User
+        from .youtrack_claim import confirmed_claim
 
         decision = None
         if action == SETTLE_OPERATION:
             from .youtrack_delivery import delivery_decision
 
-            decision = await delivery_decision(self.connections.database, scope, args["submission_id"])
-            if decision.issue_id != issue_id or decision.claim_turn_id == decision.root_turn_id:
+            decision = await delivery_decision(
+                self.connections.database, scope, args["submission_id"],
+                grant=grant, issue_id=issue_id, project=project, arguments=args,
+            )
+            same_turn = getattr(decision, "direct_goal", False) is True
+            if (decision.issue_id != issue_id
+                    or (decision.claim_turn_id == decision.root_turn_id) != same_turn):
                 raise PermissionError("The issue is not pinned to this delivery.")
         turn_id = decision.claim_turn_id if decision else scope.turn_id
         require_claim = action in {STOP_OPERATION, SETTLE_OPERATION}
         operation = CLAIM_OPERATION if require_claim else "youtrack_issue_find_or_create"
         full_name = scoped_operation_name(grant.kind, grant.id, operation)
+        receipts = select(Effect).where(
+            Effect.session_id == scope.session_id,
+            Effect.actor_id == scope.actor_id,
+            Effect.tool_name == full_name,
+            Effect.state == "confirmed",
+        )
+        recovery_actor = None
         async with self.connections.database.sessions() as db:
-            rows = (await db.scalars(select(Effect).where(
-                Effect.session_id == scope.session_id,
-                Effect.turn_id == turn_id,
-                Effect.actor_id == scope.actor_id,
-                Effect.tool_name == full_name,
-                Effect.state == "confirmed",
-            ).limit(50))).all()
+            if action == STOP_OPERATION:
+                # Never search backwards for a matching issue behind a newer claim.
+                rows = (await db.scalars(receipts.order_by(Effect.settled_at.desc().nulls_first()).limit(2))).all()
+                if not rows or not rows[0].settled_at or (
+                    len(rows) == 2 and rows[0].settled_at == rows[1].settled_at
+                ):
+                    raise PermissionError("The session has no unambiguous latest claim.")
+                rows = rows[:1]
+                turn_id = rows[0].turn_id
+                if turn_id != scope.turn_id:
+                    from cryptography.fernet import InvalidToken
+
+                    prior = await db.get(Turn, turn_id)
+                    session = await db.get(Session, scope.session_id)
+                    recovery_actor = await db.get(User, scope.actor_id)
+                    if (prior is None or prior.status not in {"failed", "stopped", "completed"} or prior.parent_turn is not None
+                            or prior.actor_id != scope.actor_id or prior.session_id != scope.session_id
+                            or session is None or session.owner_id != scope.actor_id
+                            or session.visibility != "private" or scope.visibility != "private"
+                            or session.active_turn != scope.turn_id or session.deleted or session.archived
+                            or recovery_actor is None or not recovery_actor.enabled):
+                        raise PermissionError("Only the original private-session owner can stop this turn's claim.")
+                    if await db.scalar(select(Effect.id).where(
+                        Effect.session_id == scope.session_id, Effect.turn_id == turn_id,
+                        Effect.state.not_in(("confirmed", "not_dispatched")),
+                    ).limit(1)):
+                        raise PermissionError("The original turn has an unresolved action; its claim cannot be released.")
+                    if prior.status == "completed":
+                        try:
+                            await self._blocked_root_claim(db, scope, prior, recovery_actor, current_effect_id)
+                        except PermissionError:
+                            raise
+                        except (ValueError, TypeError, OSError, KeyError, InvalidToken, ToolFailed) as error:
+                            raise PermissionError("The blocked goal evidence is unavailable.") from error
+                    elif prior.status == "failed":
+                        try:
+                            await self._failed_not_dispatched_claim(
+                                db, scope, prior, recovery_actor, rows[0], current_effect_id,
+                            )
+                        except PermissionError:
+                            raise
+                        except (ValueError, TypeError, OSError, KeyError, InvalidToken, ToolFailed) as error:
+                            raise PermissionError("The failed goal evidence is unavailable.") from error
+            else:
+                rows = (await db.scalars(receipts.where(Effect.turn_id == turn_id).limit(50))).all()
         if decision and len(rows) != 1:
             raise PermissionError("The delivery requires one unambiguous original claim.")
         for row in rows:
@@ -896,23 +1295,24 @@ class CanonicalConnectorExecution:
                     or evidence.binding.scope.turn_id != turn_id):
                 continue
             value = (evidence.host_result or {}).get("value")
+            if require_claim:
+                if recovery_actor is not None and (
+                    evidence.requester_auth_version != recovery_actor.auth_version
+                    or evidence.requester_role != recovery_actor.role
+                    or evidence.binding.scope.visibility != "private" or evidence.binding.effect_id() != row.id
+                ):
+                    continue
+                if recovery_actor is None and value is None:
+                    continue
+                value = confirmed_claim(evidence, grant, issue_id, project)
+                if value is None or (decision and decision.claim_comment_id != value["comment_id"]):
+                    continue
+                return {**value, "decision": decision} if decision else value
             if not isinstance(value, dict) or value.get("issue_id") != issue_id:
                 continue
             if (value.get("project") or {}).get("id") != project:
                 continue
-            if require_claim and (
-                evidence.phase != "dispatch_claimed" or evidence.dispatch is None
-                or evidence.dispatch.path != f"/api/issues/{issue_id}/comments" or not evidence.observations
-                or evidence.observations[-1].outcome != "confirmed"
-                or not evidence.readbacks or evidence.readbacks[-1] != value
-                or value.get("session_id") != scope.session_id or not value.get("comment_id")
-                or evidence.acknowledgement != {"comment_id": value["comment_id"]}
-                or not any((g.id, g.kind, g.revision) == (grant.id, grant.kind, grant.revision)
-                           for g in evidence.binding.scope.grants)
-                or (decision and decision.claim_comment_id != value.get("comment_id"))
-            ):
-                continue
-            return {**value, "decision": decision} if decision else value
+            return value
         raise PermissionError("This target is not the issue confirmed by this run and grant.")
 
     async def _workspace_commit_reader(self, scope: RunScope):
@@ -969,23 +1369,22 @@ class CanonicalConnectorExecution:
         service = self.connections
         # A delivery child may only use its approved project and typed operations.
         from app.capabilities import descriptor_for
-        from sqlalchemy import select
+        from sqlalchemy import func, select
 
         from .goal_models import Goal
         from .models import Event, Turn
 
+        child_prefix = "graph-terminal-delivery-child:"
+        request_prefix = "terminal-delivery:"
+        direct = select(Event.id).where(Event.identity == child_prefix + scope.turn_id)
+        inherited = (
+            select(Turn.id).join(Goal, Goal.source_turn_id == Turn.id)
+            .outerjoin(Event, Event.identity == child_prefix + Turn.id)
+            .where(Goal.session_id == scope.session_id,
+                   Event.id.is_not(None) | (func.substr(Turn.request_key, 1, len(request_prefix)) == request_prefix))
+        )
         async with service.database.sessions() as db:
-            goal = await db.get(Goal, scope.session_id)
-            source = await db.get(Turn, goal.source_turn_id) if goal and goal.source_turn_id else None
-            child_event = await db.scalar(select(Event.id).where(
-                Event.identity == f"graph-terminal-delivery-child:{scope.turn_id}",
-            ))
-            source_event = await db.scalar(select(Event.id).where(
-                Event.identity == f"graph-terminal-delivery-child:{source.id}",
-            )) if source is not None else None
-            delivery = child_event is not None or source_event is not None or (
-                source is not None and source.request_key.startswith("terminal-delivery:")
-            )
+            delivery = await db.scalar(select(direct.exists() | inherited.exists()))
         descriptor = descriptor_for(name)
         if delivery and descriptor is not None and descriptor.effect == "read" and not descriptor.remote_inference:
             await self.terminal_delivery_fence(scope, grant, name, args)
@@ -1004,46 +1403,49 @@ class CanonicalConnectorExecution:
             else:
                 raise PermissionError("Terminal delivery permits only its typed commit and merge request.")
         confirmed_issue = None
-        if name in MCP_OPERATIONS.values() and (host is not None or scope.graph is None or scope.authority_id is None):
+        if name in MCP_NAMES and (host is not None or scope.graph is None or scope.authority_id is None):
             raise PermissionError("MCP requires an explicitly admitted agent-node connection.")
-        await service.check(scope, grant)
-        if name in WORK_OPERATIONS and (host is None or scope.graph is None or grant.kind != "youtrack"
-                                        or grant.id != service.database.settings.youtrack_claim_grant):
-            raise PermissionError("YouTrack lifecycle operations require a deterministic step and the enrolled project grant.")
-        if (name in {"youtrack_issue_comment", *WORK_OPERATIONS} and grant.kind == "youtrack"
-                and (grant.policy.get("product") or {}).get("account_scope") != "full"):
-            confirmed_issue = await self._confirmed_tracker_issue(scope, grant, args, action=name)
+        normal_read = (
+            descriptor is not None
+            and descriptor.effect == "read"
+            and not descriptor.remote_inference
+            and effect is None
+            and not delivery
+            and name not in MCP_NAMES
+            and name not in WORK_OPERATIONS
+            and name not in CONTEXT_OPERATIONS
+            and not scope.acceptance_continuation_id
+            and not (host is not None and host.call_id.startswith("wait_"))
+        )
+        if normal_read:
+            service.require_grant(scope, grant)
+        else:
+            await service.check(scope, grant)
+        product = grant.policy.get("product") or {}
+        shared_tracker = name in PROJECT_WRITE_OPERATIONS and product.get("account_scope") == "full"
+        if (name in WORK_OPERATIONS or shared_tracker) and (
+            host is None or scope.graph is None or grant.kind != "youtrack"
+            or grant.id != service.database.settings.youtrack_claim_grant
+        ):
+            raise PermissionError("YouTrack lifecycle operations require a deterministic step and the enrolled grant.")
+        if name in WORK_OPERATIONS or (
+            name == "youtrack_issue_comment" and grant.kind == "youtrack" and product.get("account_scope") != "full"
+        ):
+            confirmed_issue = await self._confirmed_tracker_issue(
+                scope, grant, args, action=name,
+                **({"current_effect_id": effect.identity} if name == STOP_OPERATION and effect is not None else {}),
+            )
         if effect is not None:
             await effect.check_requester()
-        await service.database.authorize_scope(scope, input_id=input_id)
+        if not normal_read:
+            await service.database.authorize_scope(scope, input_id=input_id)
+        connector_read = None
         if scope.authority_id is not None:
             if scope.graph is None:
                 raise PermissionError("Retained authority requires a graph binding.")
-            from sqlalchemy import select
+            from .connections import require_connector_reservation, require_reservations
 
-            from .agent_graph_models import AgentGraphReservation
-            from .contracts import NativeToolInvocation
-
-            receipt: NativeToolInvocation | None = None
-            if host is None:
-                from app.capabilities import descriptor_for
-
-                if ctx is None:
-                    raise PermissionError("The connector call has no native invocation context.")
-                receipt = NativeToolInvocation.model_validate(native_receipt_payload(ctx.metadata, ctx.tool_call_id))
-                descriptor = descriptor_for(name)
-                if (descriptor is None or receipt.root_id != scope.graph.run_id
-                        or receipt.authority_id != scope.authority_id or receipt.visit != scope.graph.visit
-                        or receipt.run_id != str(ctx.run_id or "") or receipt.call_id != ctx.tool_call_id
-                        or receipt.input_id != input_id or receipt.operation != name or receipt.grant_id != grant.id
-                        or receipt.definition_digest != descriptor.authority_digest()
-                        or receipt.fingerprint != NativeToolInvocation.request_fingerprint(
-                            operation=name, grant_id=grant.id, definition_digest=receipt.definition_digest,
-                            arguments=args, input_id=input_id)):
-                    raise PermissionError("The connector call does not match its retained invocation.")
-                fingerprint = hashlib.sha256(receipt.fingerprint.encode()).hexdigest()
-                identity = receipt.reservation_identity
-            else:
+            if host is not None:
                 fingerprint = hashlib.sha256(json.dumps(
                     [name, grant.id, host.arguments], sort_keys=True, separators=(",", ":"),
                     ensure_ascii=False, allow_nan=False,
@@ -1064,31 +1466,17 @@ class CanonicalConnectorExecution:
                     definition = ToolDefinition(name=full_name, metadata={"taskonaut_connection": {
                         "operation": name, "grant_id": grant.id,
                     }})
-                policy = await service.database.graphs.authorize_authority(
-                    db, scope, operation=name, grant_id=grant.id, tool_definition=definition,
-                )
-                if policy.youtrack_issue is not None:
-                    from .youtrack_issue_scope import check_issue_dispatch
-
-                    check_issue_dispatch(policy.youtrack_issue, grant, name, args)
-                rows = list((await db.scalars(select(AgentGraphReservation).where(
-                    AgentGraphReservation.turn_id == scope.graph.run_id,
-                    AgentGraphReservation.identity.in_([
-                        hashlib.sha256(identity.encode()).hexdigest(),
-                        hashlib.sha256((identity + ":output").encode()).hexdigest(),
-                    ]),
-                ))).all())
-                output_mismatch = False
+                call = GraphConnectorCall(grant, name, args, definition)
+                if normal_read:
+                    connector_read = call
+                else:
+                    await call.authorize(service.database.graphs, db, scope)
                 if host is None:
-                    assert receipt is not None
-                    output_mismatch = next(
-                        row.reserved_units for row in rows if row.kind == "output"
-                    ) != receipt.output_hold
-                if ({row.kind for row in rows} != {"tool", "output"}
-                        or any(row.authority_id != scope.authority_id or row.fingerprint != fingerprint
-                               or row.visit != scope.graph.visit for row in rows)
-                        or output_mismatch):
-                    raise PermissionError("The connector invocation lacks its original accounting reservations.")
+                    if ctx is None:
+                        raise PermissionError("The connector call has no native invocation context.")
+                    await require_connector_reservation(db, scope, grant, name, args, input_id, ctx)
+                else:
+                    await require_reservations(db, scope, identity, fingerprint, None)
         if host is not None and scope.graph is None:
             if not scope.acceptance_continuation_id:
                 raise PermissionError("A host invocation without a graph is not an admitted continuation.")
@@ -1106,6 +1494,27 @@ class CanonicalConnectorExecution:
                 node = await service.database.graphs.authorize(db, scope)
                 deterministic = (isinstance(node, DeterministicNode) and node.operation == name
                                  and node.grant_id == grant.id and host.call_id == f"visit_{scope.graph.visit}")
+                if deterministic and name == CLOSE_DUPLICATE_OPERATION:
+                    from .youtrack_duplicate import check_close_duplicate_dispatch
+
+                    _admission, definition, _routes = await service.database.graphs.definition_for(
+                        db, scope.turn_id, invocation_id=scope.graph.invocation_id,
+                    )
+                    await check_close_duplicate_dispatch(
+                        service.database, db, scope, definition, node, args,
+                    )
+                if shared_tracker:
+                    from .agent_graph_contracts import InputBinding, LiteralBinding
+                    from .agent_graph_instance import admitted_parameters
+
+                    binding = node.inputs.get("project")
+                    project = None
+                    if isinstance(binding, LiteralBinding):
+                        project = binding.value
+                    elif isinstance(binding, InputBinding) and scope.graph.invocation_id is None:
+                        project = (await admitted_parameters(service.database, db, scope.turn_id)).get(binding.key)
+                    if not deterministic or not project or args.get("project") != project:
+                        raise PermissionError("A shared YouTrack action requires a project pinned at admission.")
                 wait = (isinstance(node, WaitNode) and isinstance(node.wait, PredicateWait)
                         and node.wait.operation == name and node.wait.grant_id == grant.id)
                 if wait:
@@ -1142,9 +1551,13 @@ class CanonicalConnectorExecution:
         # One pre-dispatch point for live authority, the engineering contract
         # (when present) and the durable target claim. A missing contract keeps
         # the existing connection policy; the claim still fences the dispatch.
+        def validate_grants(current: list[Grant]) -> None:
+            service.check_grants(scope, current)
+
         await service.database.authorize_goal_tool(
             scope, name, args, input_id=input_id, grant_id=grant.id, claim=claim,
             continuation=bool(scope.acceptance_continuation_id and scope.graph is None),
+            validate_grants=validate_grants, connector_read=connector_read,
         )
         if effect is not None and claim:
             from .goals import Goals
@@ -1165,15 +1578,13 @@ class CanonicalConnectorExecution:
             full_name, args = self._host_request(scope, grant, name, arguments, host_invocation)
         except (TypeError, ValueError, KeyError):
             raise ToolFailed("The connector request is invalid.") from None
-        await self._authorize(scope, grant, name, args, host_invocation.input_id, host_invocation, None,
-                              claim=False)
         if name not in OPERATIONS:
             raise ToolFailed("This operation has no recoverable connector receipt.")
         binding = ConnectorBinding(scope=scope, operation=name, grant_id=grant.id, run_id=host_invocation.run_id,
                                    call_id=host_invocation.call_id, input_id=host_invocation.input_id)
         identity = binding.effect_id()
         async def authorize() -> None:
-            await self._authorize(scope, grant, name, args, host_invocation.input_id, host_invocation, None,
+            await self._authorize(scope, grant, name, args, host_invocation.input_id, host_invocation, effect,
                                   claim=False)
 
         effect = ConnectorEffect(self.connections.database, identity, binding, full_name, arguments, authorize)
@@ -1181,6 +1592,20 @@ class CanonicalConnectorExecution:
             scope, grant, name, args, host_invocation.input_id, host_invocation, effect, claim=False,
         )
         state, evidence = await effect.retained_state()
+        if name == STOP_OPERATION and state in {"pending", "failed"} and confirmed_issue is not None:
+            from .youtrack_claim import recover_stop_operation
+
+            credentials = await self.connections.credentials_for_grant(
+                grant, authorize=authorize, write=True,
+            )
+            try:
+                result = await recover_stop_operation(effect, confirmed_issue, credentials, grant=grant)
+            except ConnectorError as error:
+                raise ToolFailed(str(error)) from None
+            await self._check_reserved_output(scope, host_invocation, result)
+            return await self._retain_confirmed_result(
+                scope, host_invocation, effect, result, credentials,
+            )
         if (state != "confirmed"
                 or not any(item.outcome == "confirmed" for item in evidence.observations)):
             raise ToolFailed("The confirmed connector result is unavailable and will not be repeated.")
@@ -1198,9 +1623,29 @@ class CanonicalConnectorExecution:
                     "The confirmed connector result is unavailable and will not be repeated.",
                 ) from None
             return host_result["value"]
-        if name != "youtrack_issue_comment":
-            raise ToolFailed("The confirmed connector result is unavailable and will not be repeated.")
-        recovered = recover_comment_result(evidence, args, confirmed_issue)
+        recovered = None
+        if name == CLAIM_OPERATION and confirmed_issue is not None:
+            from .youtrack_claim import confirmed_claim
+
+            recovered = confirmed_claim(evidence, grant, args["issue_id"], confirmed_issue["project"]["id"])
+        elif name == STOP_OPERATION and confirmed_issue is not None:
+            from .youtrack_claim import confirmed_stop
+
+            try:
+                from importlib import import_module
+
+                work = import_module("agent_workspace.youtrack.work")
+            except ImportError:
+                work = None
+            if work is not None:
+                recovered = confirmed_stop(
+                    evidence, grant, confirmed_issue, issue=args["issue_id"],
+                    key=confirmed_issue["id_readable"], project=confirmed_issue["project"]["id"],
+                    session=scope.session_id, host=effect.database.settings.installation_id,
+                    arguments=effect.arguments, work=work,
+                )
+        elif name == "youtrack_issue_comment":
+            recovered = recover_comment_result(evidence, args, confirmed_issue)
         if recovered is None:
             raise ToolFailed("The confirmed connector result is unavailable and will not be repeated.")
         await self._check_reserved_output(scope, host_invocation, recovered)
@@ -1265,9 +1710,10 @@ class CanonicalConnectorExecution:
                                        ctx: RunContext[RunScope] | None = None) -> Any:
         """One redaction and JSON projection for every retained host result."""
         from .presentation import redact
+        from .settings import gateway_secret_values
         from .source_captures import credential_secrets
 
-        result = redact(result, [self.connections.database.settings.gateway_key.get_secret_value(),
+        result = redact(result, [*gateway_secret_values(self.connections.database.settings),
                                  *credential_secrets(credentials)])
         await self._check_reserved_output(scope, host_invocation, result, ctx)
         try:
@@ -1385,11 +1831,26 @@ class CanonicalConnectorExecution:
                     await service.database.target_claims.verify_finding_reservation(
                         scope, target=publication.target, intent=ADMISSION_OPERATION, digest=finding_digest,
                     )
-                await self._authorize(
-                    scope, grant, name, args, current_input, host_invocation, effect, ctx, claim=claim,
-                )
+                with database_phase("connector", "authorize", owned_tracer=service.database.tracer):
+                    await self._authorize(
+                        scope, grant, name, args, current_input, host_invocation, effect, ctx, claim=claim,
+                    )
 
-        await authorize()
+        try:
+            await authorize()
+        except TargetClaimBusy:
+            if host_invocation is None or name not in OPERATIONS:
+                raise
+            from .models import Effect
+
+            binding = ConnectorBinding(
+                scope=scope, operation=name, grant_id=grant.id, run_id=run_id, call_id=tool_call_id,
+                input_id=current_input, input_turn_id=host_invocation.input_turn_id,
+            )
+            async with service.database.sessions() as db:
+                if await db.get(Effect, binding.effect_id()) is not None:
+                    raise
+            raise HostRefusal("target_busy") from None
         selected_names = None
         if name in PINNED_CONNECTOR_OPERATIONS:
             async with service.database.sessions() as db:
@@ -1399,7 +1860,7 @@ class CanonicalConnectorExecution:
             try:
                 prepared = prepare_commit(args)
             except ConnectorError as error:
-                raise HostReadRefusal(error.code) from None
+                raise HostRefusal(error.code) from None
             await self._check_reserved_output(scope, host_invocation, prepared, ctx)
             await authorize()
             return prepared
@@ -1566,9 +2027,17 @@ class CanonicalConnectorExecution:
             bot_token = None
         else:
             credentials = await service.credentials(scope, grant, write=write)
+            if name in PROJECT_WRITE_OPERATIONS:
+                # Only this invocation is narrowed. The stored account and its grant never change.
+                if credentials.get("account_scope") == "full":
+                    credentials = {**credentials, "project_ids": [args["project"]]}
+                    del credentials["account_scope"]
+                elif args.get("project") is not None and credentials.get("project_ids") != [args["project"]]:
+                    raise PermissionError("The requested project differs from the selected YouTrack grant.")
             bot_token = None
         invocation = _Invocation(
             service.connectors, request_authority, recheck=not write,
+            owned_tracer=service.database.tracer,
             github_instance=selected_instance if grant.kind == "github" else None,
         )
         if name in OPERATIONS:
@@ -1598,10 +2067,12 @@ class CanonicalConnectorExecution:
                 except ValueError:
                     raise ToolFailed("The connector call does not match its original request.") from None
             effect = ConnectorEffect(
-                service.database, eff_id, binding, full_name, args if name in MCP_OPERATIONS.values() else arguments, authorize,
+                service.database, eff_id, binding, full_name, args if name in MCP_NAMES else arguments, authorize,
             )
             if name == "gitlab_create_merge_request" and host_invocation is not None:
                 effect.publication_source_sha = host_invocation.publication_source_sha
+            if host_invocation is not None and host_invocation.acceptance_submission is not None:
+                effect.acceptance_submission = host_invocation.acceptance_submission
             if review_job is not None:
                 from app.project_connections import gitlab_connection
 
@@ -1627,6 +2098,12 @@ class CanonicalConnectorExecution:
                         "acknowledgement": retained.acknowledgement}
             invocation.effect = effect
 
+        branch_issue = None
+        if effect is not None and name == "gitlab_create_commit" and not args.get("branch"):
+            from .gitlab_issue_proof import claimed_issue_key
+
+            branch_issue = await claimed_issue_key(service.database, scope)
+
         async def operate(bound: Any) -> Any:
             if effect is not None and name in {"gitlab_create_commit", "gitlab_create_merge_request"}:
                 from app.gitlab import GitLabRunProvenance
@@ -1637,6 +2114,7 @@ class CanonicalConnectorExecution:
                     turn_id=effect.binding.scope.turn_id,
                     session_url=session_url(service.database.settings.public_url, effect.binding.scope.session_id),
                     effect_id=effect.identity,
+                    claimed_issue_key=branch_issue,
                 )
 
             async def authorize_read(operation: str, requested: dict[str, Any]) -> None:
@@ -1689,13 +2167,26 @@ class CanonicalConnectorExecution:
             bound.slack_identities.check_requester = lambda *_args, **_kwargs: None
             try:
                 if name in WORK_OPERATIONS:
-                    from .youtrack_claim import run_work_operation
-
                     assert effect is not None
                     target = await effect.native(self._confirmed_tracker_issue(
                         scope, grant, args, action=name,
+                        **({"current_effect_id": effect.identity} if name == STOP_OPERATION else {}),
                     ))
-                    result = await run_work_operation(effect, target, await selected_credentials(selected_instance))
+                    shared_account = grant.policy["product"].get("account_scope") == "full"
+                    if name == CLOSE_DUPLICATE_OPERATION:
+                        from .youtrack_duplicate import run_duplicate_close_operation
+
+                        result = await run_duplicate_close_operation(
+                            effect, target, await selected_credentials(selected_instance),
+                            shared_account=shared_account,
+                        )
+                    else:
+                        from .youtrack_claim import run_work_operation
+
+                        result = await run_work_operation(
+                            effect, target, await selected_credentials(selected_instance),
+                            shared_account=shared_account,
+                        )
                 elif review_job is not None:
                     config = bound.gitlab.configuration(await selected_credentials(selected_instance))
                     result = await bound.gitlab.play_review_job(args, config, instance_id=selected_instance)
@@ -1744,23 +2235,26 @@ class CanonicalConnectorExecution:
                     )
             except ConnectorError as error:
                 if effect is not None:
-                    retained = await effect.native(effect.retained())
-                    if retained.phase == "reserved" and error.dispatched is False:
-                        await effect.observe("not_dispatched", "stale_before_image" if error.code == "stale_before_image"
-                                             else "refused", None)
-                    elif not retained.observations:
-                        await effect.observe("unknown", "insufficient_evidence", None)
+                    await effect.record_error(error)
+                    basis = _HOST_WRITE_REFUSALS.get((grant.kind, name, error.code))
+                    if host_invocation is not None and basis is not None and error.dispatched is False:
+                        state, evidence = await effect.retained_state()
+                        if (state == "not_dispatched" and evidence.phase == "reserved"
+                                and evidence.dispatch is None and evidence.observations
+                                and evidence.observations[-1].outcome == "not_dispatched"
+                                and evidence.observations[-1].basis == basis):
+                            raise HostRefusal(error.code) from None
                 reason = _HOST_READ_REFUSALS.get(name)
                 if (host_invocation is not None and descriptor.effect == "read"
                         and reason is not None and error.code == reason):
-                    raise HostReadRefusal(reason) from None
+                    raise HostRefusal(reason) from None
                 if (host_invocation is not None and descriptor.effect == "read"
                         and name == VICTORIALOGS_INFERENCE_STREAM
                         and error.code in _VICTORIALOGS_READ_FAILURES):
                     status = error.status_code
                     if type(status) is not int or not 100 <= status <= 599:
                         status = None
-                    raise HostReadRefusal(error.code, status_code=status) from None
+                    raise HostRefusal(error.code, status_code=status) from None
                 # Raising retains EffectReceipts' uncertain-write barrier.
                 raise ToolFailed(str(error)) from None
             if write and isinstance(result, dict) and (
@@ -1773,10 +2267,22 @@ class CanonicalConnectorExecution:
         with dispatch_authorization(invocation.check):
             try:
                 result = await source_database(invocation.run, operate)
-            except HostReadRefusal:
+            except HostRefusal:
                 await authorize()
                 raise
-        if name in MCP_OPERATIONS.values():
+        if (
+            name == "gitlab_merge_request" and grant.kind == "gitlab"
+            and args.get("require_repair_branch") and isinstance(result, dict)
+        ):
+            from .gitlab_issue_proof import published_issue_key
+
+            published = None
+            if result.get("branch_issue_key") is None:
+                published = await published_issue_key(
+                    service.database, scope, grant, args, result,
+                )
+            result = {**result, "published_issue_key": published}
+        if name in MCP_NAMES:
             await authorize(claim=False)
             if selected_names is not None and is_catalog_request(args):
                 result = {

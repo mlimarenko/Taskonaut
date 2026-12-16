@@ -24,7 +24,6 @@ from sqlalchemy.exc import IntegrityError
 
 from .acceptance_evidence import delivery_artifact_bytes
 from .contracts import NewMessage
-from .failure_report import FailureReport
 from .links import session_url
 from .models import (
     STANDALONE_SLACK_INSTANCE,
@@ -40,7 +39,7 @@ from .models import (
 from .slack_commands import SlackCommand
 from .slack_control import control_turn
 from .slack_file_delivery import SlackFileDelivery
-from .slack_messages import navigation_action, pr_cards, saved_message, thread_message
+from .slack_messages import FAILURE_NOTICE, navigation_action, pr_cards, saved_message, thread_message
 
 if TYPE_CHECKING:
     from .runtime import Runtime
@@ -275,14 +274,12 @@ async def stage_deliveries(runtime: Runtime) -> None:
         async with runtime.database.sessions() as db:
             if await db.scalar(select(Delivery.id).where(Delivery.identity == identity)):
                 continue
-        failure_report = (
-            await FailureReport.for_turn(runtime, turn) if turn.status == "failed" else None
-        )
-        text = runtime.security.unseal(turn.result).decode() if turn.result else ""
         if turn.status == "waiting":
             text = "Taskonaut needs your response before continuing."
         elif turn.status == "failed":
-            text = failure_report.text if failure_report is not None else ""
+            text = FAILURE_NOTICE
+        else:
+            text = runtime.security.unseal(turn.result).decode() if turn.result else ""
         if not text:
             text = "This task completed without a text answer."
         link = session_url(runtime.settings.public_url, turn.session_id)
@@ -302,16 +299,6 @@ async def stage_deliveries(runtime: Runtime) -> None:
                     destination=destination,
                     content=runtime.security.seal(content),
                 ))
-                if failure_report is not None:
-                    db.add(Delivery(
-                        id=new_id(), identity=f"slack-answer:{turn.id}:debug",
-                        session_id=turn.session_id, turn_id=turn.id,
-                        destination=destination,
-                        content=runtime.security.seal(SlackFileDelivery.content(
-                            failure_report.debug_log,
-                            after=identity,
-                        )),
-                    ))
         except IntegrityError:
             pass
 
@@ -356,8 +343,13 @@ async def deliver_one(runtime: Runtime, client: httpx.AsyncClient, delivery: Del
             or turn.session_id != delivery.session_id or actor is None or not actor.enabled
             or session is None or session.deleted
         ):
-            await db.execute(update(Delivery).where(Delivery.id == delivery.id).values(status="suppressed"))
+            await db.execute(update(Delivery).where(
+                Delivery.id == delivery.id, Delivery.status == "pending",
+            ).values(status="suppressed"))
             return
+        if turn.status == "failed" and delivery.identity == f"slack-answer:{turn.id}":
+            content = thread_message(FAILURE_NOTICE, session_url(runtime.settings.public_url, turn.session_id))
+            is_upload = False
     if not await claim_delivery(runtime, delivery, product=False):
         return
     if is_upload:

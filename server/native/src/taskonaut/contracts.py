@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from .acceptance_contracts import DeliveryAcceptancePolicy
+from .acceptance_review import AcceptanceReviewSelection
 from .agent_graph_contracts import (
     ContextReceipt,
     GraphBinding,
@@ -171,6 +172,8 @@ class RunScope:
     context: ContextReceipt | None = None
     # Exact Temporal parent resolved during preparation; older payloads keep None.
     caller_workflow_id: str | None = None
+    # Exact installation selection pinned for an independent acceptance review.
+    acceptance_review: AcceptanceReviewSelection | None = None
 
     @property
     def root_run_id(self) -> str:
@@ -233,6 +236,8 @@ class PreparedTurn:
     graph_node: GraphNode | None = None
     # None denotes a historical preparation without a projected edge contract.
     contract_outcomes: tuple[str, ...] | None = None
+    chat_final_outcomes: tuple[str, ...] = ()
+    chat_started_at: str | None = None
     # Declared artifact id -> artifact type for this node. Text and file
     # artifacts are strings; json artifacts stay structured.
     artifact_outputs: dict[str, str] = field(default_factory=dict)
@@ -264,9 +269,17 @@ class NewSession(BaseModel):
     title: str = Field(default="New conversation", max_length=300)
     visibility: Literal["private", "shared"] = "shared"
     model: str | None = None
+    folder_id: str | None = Field(default=None, min_length=1, max_length=36)
+
+    @model_validator(mode="after")
+    def private_folder_only(self) -> NewSession:
+        if self.folder_id is not None and self.visibility != "private":
+            raise ValueError("Folders apply only to private sessions.")
+        return self
 
 
 class NewMessage(BaseModel):
+    expected_visibility: Literal["private", "shared"] | None = None
     # Transport provenance is assigned only by verified server ingress. It is
     # deliberately not a request field, even when a client submits these names.
     _event: InboundEvent | None = PrivateAttr(default=None)
@@ -332,6 +345,8 @@ class NewMessage(BaseModel):
             name: True for name in ("engineering_contract", "goal_generation", "goal_status", "graph", "selection", "parameters", "youtrack_issue")
             if getattr(self, name) is None
         }
+        if self.expected_visibility is None:
+            omitted["expected_visibility"] = True
         if not goal and self.reply_to is None:
             omitted["reply_to"] = True
         policy = self.engineering_contract.acceptance_policy if self.engineering_contract else None
@@ -372,6 +387,13 @@ class MessageWithoutIssueScope(NewMessage):
         if self.youtrack_issue is not None:
             raise ValueError("This request does not carry one chat turn's issue scope.")
         return self
+
+
+class SessionVisibilityChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    visibility: Literal["private", "shared"]
+    expected_visibility: Literal["private", "shared"]
+    expected_pending_visibility: Literal["private", "shared"] | None
 
 
 class SessionEdit(BaseModel):

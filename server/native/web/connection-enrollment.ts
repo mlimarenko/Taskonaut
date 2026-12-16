@@ -93,7 +93,7 @@ export type SshEnrollment = {
   readUnits: string
 }
 
-export type KubernetesEnrollment = { apiServer: string; token: string; caPem: string; namespace: string; kinds: KubernetesKind[] }
+export type KubernetesEnrollment = { apiServer: string; token: string; caPem: string; namespaces: string; kinds: KubernetesKind[] }
 export type ApiEnrollment = { baseUrl: string; token: string; pathPrefix: string }
 
 export function accountSettingsBody(baseUrl: string, credential: string, write: boolean | undefined): ConnectionSettingsChangeWritable {
@@ -186,18 +186,21 @@ export function sshSettingsBody(enrollment: SshEnrollment) {
   return sshTarget(enrollment)
 }
 
-/** One exact Kubernetes namespace and the kinds an operator selected, never every kind. */
+/** Explicit Kubernetes namespaces and the kinds an operator selected, never every kind. */
 export function kubernetesConnectionBody(enrollment: KubernetesEnrollment): KubernetesConnectionBody {
   const apiServer = httpsOrigin(enrollment.apiServer)
-  const namespace = enrollment.namespace.trim()
-  if (!namespace || !NAMESPACE.test(namespace)) throw new InterfaceError("connections.kubernetesNamespaceInvalid")
+  const namespaces = enrollment.namespaces.split(/[\s,]+/).filter(Boolean)
+  if (!namespaces.length || namespaces.length > 64 || new Set(namespaces).size !== namespaces.length
+    || namespaces.some(namespace => !NAMESPACE.test(namespace))) {
+    throw new InterfaceError("connections.kubernetesNamespaceInvalid")
+  }
   const kinds = [...new Set(enrollment.kinds)]
   if (!kinds.length || kinds.some(kind => !kubernetesKinds.includes(kind))) {
     throw new InterfaceError("connections.kubernetesKindsInvalid")
   }
   return {
     api_server: apiServer, token: token(enrollment.token), ca_pem: certificate(enrollment.caPem),
-    namespaces: [namespace], kinds,
+    namespaces, kinds,
   }
 }
 

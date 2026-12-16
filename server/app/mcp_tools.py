@@ -13,11 +13,22 @@ from pydantic import (
 from .connector_errors import ConnectorError
 from .connector_schemas import Args
 
-MCP_OPERATIONS = {"piping": "piping_mcp", "ironrag": "ironrag_mcp"}
+MCP_OPERATIONS = {"piping": "piping_mcp", "ironrag": "ironrag_mcp", "toolbox": "toolbox_mcp"}
+TOOLBOX_EXECUTE = "toolbox_execute_mcp"
+MCP_NAMES = frozenset((*MCP_OPERATIONS.values(), TOOLBOX_EXECUTE))
 MAX_CATALOG_TOOLS = 2048
 MAX_TOOL_NAME_LENGTH = 256
 MAX_CATALOG_PAGES = 100
 MAX_CURSOR_LENGTH = 4096
+
+
+def toolbox_operation(read_only: bool) -> str:
+    # Read publications retain their original graph capability and authority digest.
+    return MCP_OPERATIONS["toolbox"] if read_only else TOOLBOX_EXECUTE
+
+
+def mcp_operation(provider: str, *, read_only: bool) -> str | None:
+    return toolbox_operation(read_only) if provider == "toolbox" else MCP_OPERATIONS.get(provider)
 
 
 class MCPToolArgs(Args):

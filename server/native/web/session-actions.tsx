@@ -2,12 +2,14 @@ import React, { createContext, useContext, useEffect, useRef, useState } from "r
 import { useEditorEscape } from "./disclosure"
 import { Archive, Check, ChevronRight, Copy, Folder, FolderPlus, History, Mail, MoreHorizontal, PanelRightOpen, Pencil, Pin, RotateCcw, Trash2, X } from "lucide-react"
 import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Input, Popover, PopoverContent, PopoverTrigger } from "@/components/ui"
-import { createSessionFolder, deleteSessionFolder, renameSessionFolder, type PullRequestStatus, type SessionFolderView } from "./generated/api"
+import { createSession, createSessionFolder, deleteSessionFolder, renameSessionFolder, type PullRequestStatus, type SessionFolderView } from "./generated/api"
 import { deleteSession, restoreSession, updateSession, type SessionDetailSession, type SessionEdit } from "./generated/api"
 import { parentVisitHref } from "./agent-graph-run-presentation"
 import { sessionUpdatePatch, type SessionUpdates } from "./session-updates"
 import { ApiError } from "./api"
-import { useI18n, t as translate, localizedError, formatNumber } from "./i18n"
+import { folderChatConfirmed } from "./folder-chat"
+import { rememberChatVisibility } from "./chat-visibility-preference"
+import { useI18n, t as translate, localizedError, formatNumber, InterfaceError } from "./i18n"
 
 export type SidebarSession = {
   id: string; title: string; owner_id: string; status: string; archived: boolean; deleted?: boolean
@@ -31,6 +33,7 @@ type Actions = {
   optimisticSession: <T extends SidebarSession>(row: T) => T
   openEditor: (editor: Editor) => void
   edit: (row: SidebarSession, body: SessionEdit, message: Notice) => Promise<boolean>
+  createFolderChat: (folder: SessionFolder) => Promise<void>
   copy: (row: SidebarSession) => void
   openComputer: (id: string) => void
   rememberMenuTrigger: (element: HTMLElement | null) => void
@@ -146,10 +149,10 @@ export function SessionMenu({ session, header = false, onOpenSideChat, onOpenPan
   }}</ActionMenu>
 }
 
-export function SessionActionsProvider({ userId, folders, refresh, updates, optimisticSession, onOpenComputer, onDeleted, children }: {
+export function SessionActionsProvider({ userId, folders, refresh, updates, optimisticSession, onOpenComputer, onOpenSession, onDeleted, children }: {
   userId: string; folders: SessionFolder[]; refresh: () => Promise<void>
   updates: SessionUpdates; optimisticSession: <T extends SidebarSession>(row: T) => T
-  onOpenComputer: (id: string) => void; onDeleted: (id: string) => void
+  onOpenComputer: (id: string) => void; onOpenSession: (id: string) => void; onDeleted: (id: string) => void
   children: React.ReactNode
 }) {
   const { t } = useI18n()
@@ -212,6 +215,34 @@ export function SessionActionsProvider({ userId, folders, refresh, updates, opti
     catch (error) { setError({ reason: error }); return false }
     finally { busyRef.current = false; setBusy(false) }
   }
+  async function createFolderChat(folder: SessionFolder) {
+    if (busyRef.current) return
+    busyRef.current = true
+    const sequence = ++editSequence.current
+    setBusy(true); setError(null); setNotice(""); setRenameRetry(null)
+    try {
+      const { data: created } = await createSession({ body: { visibility: "private", folder_id: folder.id } })
+      if (!active.current || sequence !== editSequence.current) return
+      if (!folderChatConfirmed(created, folder, userId)) {
+        setError({ reason: new InterfaceError("nav.folderChatNotConfirmed") })
+        // The server may have created a chat whose summary cannot be opened as
+        // requested. Show its actual state without retrying the create.
+        void refresh()
+        return
+      }
+      rememberChatVisibility(userId, "private")
+      onOpenSession(created.id)
+      setNotice(() => translate('nav.folderChatCreated', { name: created.folder }))
+      await refresh()
+    } catch (reason) {
+      if (!active.current || sequence !== editSequence.current) return
+      setError({ reason })
+      void refresh()
+    } finally {
+      busyRef.current = false
+      if (active.current) setBusy(false)
+    }
+  }
   async function edit(row: SidebarSession, body: SessionEdit, message: Notice) {
     if (sessionIsReadOnly(row) || busyRef.current) return false
     const patch = sessionUpdatePatch(body)
@@ -242,7 +273,7 @@ export function SessionActionsProvider({ userId, folders, refresh, updates, opti
   const named = editor && ["rename", "folder-create", "folder-rename"].includes(editor.action)
   const errorText = error ? error.copy ? t('nav.copyFailed') : error.name !== undefined ? t('nav.renameFailed', { name: error.name, details: localizedError(error.reason) }) : localizedError(error.reason) : ""
   return <ActionsContext.Provider value={{
-    userId, busy, updates, optimisticSession, openEditor, edit, openComputer: onOpenComputer,
+    userId, busy, updates, optimisticSession, openEditor, edit, createFolderChat, openComputer: onOpenComputer,
     feedback: (notice || (error && !editor)) && <div className={`action-toast ${error && !editor ? "error" : ""}`} role={error && !editor ? "alert" : "status"}><span tabIndex={error && !editor ? 0 : undefined}>{error && !editor ? errorText : typeof notice === 'function' ? notice() : notice}</span>
       {error && !editor && renameRetry && <Button type="button" variant="ghost" size="sm" onClick={event => { restoreRetryFocus.current = document.activeElement === event.currentTarget; retryPanel.current = event.currentTarget.closest(".navigation-drawer"); void edit(renameRetry.row, { title: renameRetry.title }, () => translate('nav.sessionRenamed')) }}>{t('nav.retryRename')}</Button>}
       <Button ref={feedbackDismiss} type="button" size="icon-xs" variant="ghost" aria-label={t('nav.dismiss')} onClick={event => {

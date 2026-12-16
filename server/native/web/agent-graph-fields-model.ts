@@ -1,11 +1,28 @@
 import type { AgentGraphDefinitionOutput, ConnectionView, ConnectorToolRefOutput, GraphPublication, ModelSelectionInput, SubworkflowTerminalMapOutput, TerminalGateDeliveryOutput } from "./generated/api"
 import { externalDecision, goalPolicyDeadline } from "./goal-policy"
 import { toolLabel } from "./tool-labels"
+import { acceptsExclusiveInput, graphUsesDag } from "./agent-graph-node-wiring-model"
 
 type GraphNode = AgentGraphDefinitionOutput["nodes"][number]
 type AgentNode = Extract<GraphNode, { kind: "agent" }>
 type SubworkflowNode = Extract<GraphNode, { kind: "subworkflow" }>
 type NodeTool = AgentNode["tools"][number]
+
+export function exclusiveReferenceOptions(definition: AgentGraphDefinitionOutput, consumer: GraphNode) {
+  const allowed = !graphUsesDag(definition) && !definition.nodes.some(node => node.kind === "evidence_gate")
+    && acceptsExclusiveInput(consumer)
+  const nodes = definition.nodes.filter(node => node.id !== consumer.id && node.outputs.some(Boolean)
+    && !(node.kind === "subworkflow" && node.fan_out !== null))
+  return { allowed, nodes }
+}
+
+export function newExclusiveSources(binding: GraphNode["inputs"][string], nodes: readonly GraphNode[]) {
+  const first = binding.kind === "reference" ? binding : null
+  const candidates = nodes.filter(item => item.id !== first?.node_id)
+  return [...(first ? [first] : []), ...candidates.slice(0, first ? 1 : 2).map(item => ({
+    kind: "reference" as const, node_id: item.id, field: item.outputs.find(Boolean) ?? "",
+  }))]
+}
 // A gate and a Decisions step are authored in the portable JSON document; the
 // editor reads their contract but never invents a second creation form.
 type SupportedKind = Exclude<GraphNode["kind"], "subworkflow" | "decision" | "evidence_gate">
@@ -214,7 +231,7 @@ export function setAgentPrimarySelection(node: AgentNode, selection: ModelSelect
     node: {
       ...node,
       selection: { ...node.selection, ...selection, effort: selection.effort ?? null },
-      ...(clearedFallback === null ? {} : { fallback_model: null }),
+      ...(clearedFallback === null ? {} : { fallback_model: null, fallback_effort: null }),
     },
   }
 }

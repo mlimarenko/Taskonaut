@@ -21,6 +21,7 @@ from pydantic_ai.messages import (
     PartEndEvent,
     PartStartEvent,
     ThinkingPartDelta,
+    ToolCallPartDelta,
 )
 from pydantic_ai.models import ModelRequestParameters
 from temporalio.contrib.workflow_streams import WorkflowStream
@@ -35,7 +36,7 @@ _public_stream: ContextVar[WorkflowStream | None] = ContextVar("taskonaut_public
 
 
 class StreamReplayDurability(TemporalDurability[RunScope]):
-    """Reduce only metadata-free thinking deltas after the live activity has completed."""
+    """Reduce compatible deltas only after the live activity has completed."""
 
     async def _load_streamed_activity_result(
         self, result: object, model_request_parameters: ModelRequestParameters,
@@ -49,25 +50,44 @@ class StreamReplayDurability(TemporalDurability[RunScope]):
             nonlocal pending
             if pending is not None:
                 if len(chunks) > 1:
-                    pending = replace(pending, delta=replace(pending.delta, content_delta="".join(chunks)))
+                    if type(pending.delta) is ThinkingPartDelta:
+                        delta = replace(pending.delta, content_delta="".join(chunks))
+                    else:
+                        delta = replace(pending.delta, args_delta="".join(chunks))
+                    pending = replace(pending, delta=delta)
                 events.append(pending)
                 pending = None
                 chunks.clear()
 
         for event in loaded.events:
+            if type(event) is not PartDeltaEvent:
+                flush()
+                events.append(event)
+                continue
+            delta = event.delta
             if (
-                type(event) is PartDeltaEvent and type(delta := event.delta) is ThinkingPartDelta
-                and delta.content_delta is not None
+                type(delta) is ThinkingPartDelta and delta.content_delta is not None
                 and delta.signature_delta is None and delta.provider_name is None and delta.provider_details is None
             ):
-                if pending is not None and pending.index != event.index:
-                    flush()
-                if pending is None:
-                    pending = event
-                chunks.append(delta.content_delta)
+                chunk = delta.content_delta
+            elif (
+                type(delta) is ToolCallPartDelta and type(delta.args_delta) is str and delta.tool_call_id
+                # Reject names and any additional metadata, including future fields.
+                and delta == ToolCallPartDelta(args_delta=delta.args_delta, tool_call_id=delta.tool_call_id)
+            ):
+                chunk = delta.args_delta
             else:
                 flush()
                 events.append(event)
+                continue
+            if pending is not None and (
+                pending.index != event.index or type(pending.delta) is not type(delta)
+                or (type(delta) is ToolCallPartDelta and pending.delta.tool_call_id != delta.tool_call_id)
+            ):
+                flush()
+            if pending is None:
+                pending = event
+            chunks.append(chunk)
         flush()
         return replace(loaded, events=events)
 

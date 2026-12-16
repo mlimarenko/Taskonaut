@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import type { Turn } from "./conversation-state"
 import { setLocale, t, inferenceNonTextInputMessage, inferenceOverloadMessage, inferenceRateLimitMessage } from "./i18n.ts"
 import { failedTurnsByRoot, newestFailedTurn, SaveWarningNotice, TurnFailure } from "./turn-failure"
+import { outcomeCause } from "./turn-outcome"
 
 const preservation = "Work stopped before its conversation state could be saved. Saved downloads remain available."
 const genericTurnError = "The agent could not complete this turn. Inspect the saved activity before repeating a possibly completed action."
@@ -20,6 +21,30 @@ function failedTurn(overrides: Partial<Turn> = {}): Turn {
 
 /** Each notice renders one outer disclosure, which may contain nested details. */
 const visibleText = (markup: string) => markup.replace(/<details\b[\s\S]*<\/details>/, "")
+
+test("historical failures keep their details without announcing old errors or displaying the requested model", () => {
+  const markup = renderToStaticMarkup(<TurnFailure sessionId="session-1" turn={failedTurn()}
+    canInspect historical noSavedAnswer onDenied={() => {}} />)
+  assert.doesNotMatch(markup, /role="(?:alert|status)"|synthetic-model|turn-failure-head/)
+  assert.match(markup, /<summary>/)
+})
+
+test("the confirmed reason wins over secondary provider and cancellation errors", () => {
+  const chain = (...types: string[]) => types.map(application_type => ({ type: "ApplicationError", application_type }))
+  assert.equal(outcomeCause(chain("TimeoutError", "CancelledError")), "deadline")
+  assert.equal(outcomeCause(chain("TaskonautInferencePriorDispatch", "InferenceAdmissionError")), "prior_dispatch")
+  assert.equal(outcomeCause(chain("TaskonautInferenceBudgetHolds", "ModelHTTPError")), "holds")
+  assert.equal(outcomeCause(chain("TaskonautGraphModelStepsExhausted", "InferenceAdmissionError")), "limit")
+  assert.equal(outcomeCause(chain("TaskonautInferenceBudgetExhausted", "ModelHTTPError", "ConflictError")), "budget")
+  assert.equal(outcomeCause(chain("UnexpectedModelBehavior"), true), "reasoning")
+  assert.equal(outcomeCause(chain("UnexpectedModelBehavior")), "provider")
+  assert.equal(outcomeCause(chain("NetworkTimeoutPolicyChanged")), "unknown")
+  assert.equal(outcomeCause(chain("GraphBudgetExceeded")), "limit")
+  assert.equal(outcomeCause(chain("UncertainToolOutcome")), "unknown_effect")
+  assert.equal(outcomeCause(chain("PermissionError")), "permission")
+  assert.equal(outcomeCause(chain("FileNotFoundError")), "missing")
+  assert.equal(outcomeCause(chain("ValueError")), "unknown")
+})
 
 test("a failed turn shows one localized state and keeps record text behind details", () => {
   setLocale("ru")

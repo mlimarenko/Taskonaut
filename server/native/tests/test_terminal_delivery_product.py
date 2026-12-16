@@ -12,7 +12,8 @@ from urllib.parse import unquote
 import httpx
 from app.connection_authority import set_policy
 from fastapi import HTTPException
-from native.tests.test_gitlab_account_authority import AccountAuthorityTests
+from native.tests.asyncio_debug import configure_loop_debug
+from native.tests.test_gitlab_account_authority import AccountAuthorityFixture
 from native.tests.test_graph_evidence_gate import terminal_delivery_graph
 from pydantic import MISSING
 from pydantic_ai import Conversation, ConversationTypeAdapter, RunContext
@@ -62,7 +63,8 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
     tracker_parameters = None
 
     async def asyncSetUp(self):
-        await AccountAuthorityTests.asyncSetUp(self)
+        configure_loop_debug()
+        await AccountAuthorityFixture.asyncSetUp(self)
 
     async def publish_delivery(self, *, internal=False, latest=False, embedded=False):
         stores = NativeStores(self.database.settings)
@@ -131,10 +133,6 @@ class TerminalDeliveryProductTests(unittest.IsolatedAsyncioTestCase):
                 if definition.id == target.id and latest:
                     await self.database.graphs.publish(definition.id, draft.version + 1, actor, transaction=db)
         return objects, GraphReference(id=source.id, revision=1), target.id
-
-    async def test_shared_owner_delivery(self):
-        set_policy(self.store, self.service.security, self.gitlab, True, False)
-        await self.delivery(shared=True)
 
     async def test_shared_delivery_rejects_foreign_participant(self):
         _, reference, _ = await self.publish_delivery()

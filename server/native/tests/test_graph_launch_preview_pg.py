@@ -25,7 +25,7 @@ from app.db import Store, now
 from app.schema_initializers import initialize_authentication_policy, initialize_user_roles
 from app.security import Security as ProductSecurity
 from cryptography.fernet import Fernet
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -42,14 +42,16 @@ from taskonaut.model_catalog import ModelSelection
 from taskonaut.models import Base, Session, User
 from taskonaut.product_connections import ProductConnections
 from taskonaut.product_identity import ProductIdentityAdapter
-from taskonaut.security import Security
+from taskonaut.security import Security, password_hash
 from taskonaut.settings import Settings, _operating_candidate
 
 POSTGRES = os.environ.get("TASKONAUT_TEST_POSTGRES")
 MODEL = "preview-model"
 OWNER = "11111111-1111-4111-8111-111111111111"
 OWNER_EMAIL = "owner@example.test"
-SHARED = "shared:password:admin"
+MEMBER = "local:6f1c2e4a-7b8d-4f90-a1b2-c3d4e5f60718"
+MEMBER_LOGIN = "member"
+MEMBER_PASSWORD = "synthetic-member-password"
 ISSUER = "https://idp.example.test"
 GITLAB_BASE = "https://git.example.test/installation"
 FIRST = "2a222222-2222-4222-8222-222222222222"
@@ -87,8 +89,6 @@ class PrivateLaunchPreviewTests(unittest.IsolatedAsyncioTestCase):
             oidc_allowed_endpoint_origins=[ISSUER],
             organization_allowed_domains="example.test",
             organization_admin_emails=OWNER_EMAIL,
-            workspace_password=secrets.token_urlsafe(24),
-            workspace_member_password=secrets.token_urlsafe(24),
         )
         self.product_security = ProductSecurity(self.product_settings)
         self.store = Store(
@@ -121,18 +121,19 @@ class PrivateLaunchPreviewTests(unittest.IsolatedAsyncioTestCase):
             await connection.run_sync(Base.metadata.create_all)
         self.addAsyncCleanup(self.database.engine.dispose)
         async with self.database.sessions.begin() as db:
-            for user_id, role in ((OWNER, "admin"), (SHARED, "admin")):
-                db.add(
-                    User(
-                        id=user_id,
-                        username=user_id,
-                        display_name=user_id,
-                        password="unused",
-                        role=role,
-                        enabled=True,
-                        auth_version=1,
-                    )
+            db.add(
+                User(
+                    id=OWNER, username=OWNER, display_name=OWNER, password="unused",
+                    role="admin", enabled=True, auth_version=1,
                 )
+            )
+            db.add(
+                User(
+                    id=MEMBER, username=MEMBER_LOGIN, display_name="Member",
+                    password=password_hash(MEMBER_PASSWORD), role="member",
+                    enabled=True, auth_version=1,
+                )
+            )
 
         self.source_engine = create_async_engine(
             "postgresql+asyncpg://" + POSTGRES.split("://", 1)[1],
@@ -143,7 +144,6 @@ class PrivateLaunchPreviewTests(unittest.IsolatedAsyncioTestCase):
             self.source_engine,
             schema=self.product,
             native_engine=self.database.engine,
-            allow_shared_identities=True,
         )
         self.database.product_identity = self.identity
         self.connections = ProductConnections(
@@ -193,7 +193,7 @@ class PrivateLaunchPreviewTests(unittest.IsolatedAsyncioTestCase):
         )
         self.store.execute(
             "INSERT INTO users(id,kind,email,name,created_at,updated_at) VALUES (?,?,?,?,?,?)",
-            (SHARED, "shared", "", "Admin", created, created),
+            (MEMBER, "local", "", "Member", created, created),
         )
         self.store.execute(
             "INSERT INTO external_identities(issuer,subject,email,user_id,created_at) VALUES (?,?,?,?,?)",
@@ -332,7 +332,7 @@ class PrivateLaunchPreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.session_count(), before_sessions)
         self.assertEqual(self.catalog_rows(), before_catalog)
 
-    async def test_existing_private_session_preview_agrees_and_shared_login_stays_denied(self):
+    async def test_existing_private_session_preview_agrees_and_old_shared_login_is_denied(self):
         principal = await self.identity.current(OWNER)
         url = self.preview_url()
         session_id = "session-private-preview"
@@ -358,21 +358,35 @@ class PrivateLaunchPreviewTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await self.session_count(), after_insert)
 
-        shared = await self.identity.current(SHARED)
-        async with self.client(SHARED, shared) as client:
-            denied = await client.get(url, params={"visibility": "private"})
+        member = await self.identity.current(MEMBER)
+        self.assertTrue(member.individual)
+        async with self.client(MEMBER, member) as client:
+            private_preview = await client.get(url, params={"visibility": "private"})
             shared_preview = await client.get(url)
-        self.assertEqual(denied.status_code, 403, denied.text)
-        self.assertEqual(
-            denied.json()["detail"],
-            "Private sessions require individual Google or Cloudflare sign-in.",
-        )
+        self.assertEqual(private_preview.status_code, 200, private_preview.text)
         self.assertEqual(shared_preview.status_code, 200, shared_preview.text)
-        self.assertEqual(
-            {item["id"] for item in shared_preview.json()["connections"]},
-            {self.grants[FIRST], self.grants[SECOND]},
-        )
+        for preview in (private_preview, shared_preview):
+            self.assertEqual(
+                {item["id"] for item in preview.json()["connections"]},
+                {self.grants[FIRST], self.grants[SECOND]},
+            )
         self.assertEqual(await self.session_count(), after_insert)
+
+        security = self.identity.legacy_security
+        legacy_sid = "legacy-shared-preview"
+        legacy_cookie = security.signer.dumps({
+            "sid": legacy_sid, "role": "admin", "method": "password",
+        })
+        request = Request({
+            "type": "http", "http_version": "1.1", "method": "GET", "scheme": "http",
+            "path": "/api/agent-graphs", "raw_path": b"/api/agent-graphs",
+            "query_string": b"",
+            "headers": [(b"cookie", f"workspace_session={legacy_cookie}".encode())],
+            "client": ("127.0.0.1", 50000), "server": ("test", 80),
+        })
+        with self.assertRaises(HTTPException) as refused:
+            await self.identity.authenticate(request)
+        self.assertEqual(refused.exception.status_code, 401)
 
 
 if __name__ == "__main__":  # pragma: no cover - unittest discovery entrypoint

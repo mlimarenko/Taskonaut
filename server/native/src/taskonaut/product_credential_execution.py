@@ -324,7 +324,7 @@ class ProductCredentialExecution:
                     choices.append(self.vault.credentials.metadata(secret, principal.id, principal.role == "admin"))
             context = await self.database.execution_context(db, session)
             private = context.visibility == "private" and context.surface == "web"
-            scopes = (["personal"] if private and own and (principal.individual or self.vault.security.local_preview()) else [])
+            scopes = (["personal"] if private and own and principal.individual else [])
             if principal.role == "admin":
                 scopes.append("organization")
             return {**self.public(row), "credentials": choices, "scopes": scopes,
@@ -419,7 +419,7 @@ class ProductCredentialExecution:
     async def insert_secret(self, db, principal, session_id, body) -> dict:
         if body.scope == "organization" and principal.role != "admin":
             raise HTTPException(403, "Only an administrator may save organization credentials.")
-        if body.scope != "organization" and not (principal.individual or self.vault.security.local_preview()):
+        if body.scope != "organization" and not principal.individual:
             raise HTTPException(403, "Sign in individually to save personal credentials.")
         value = self.vault.credentials.validated_value(body)
         fields = {key: getattr(body, key) for key in (

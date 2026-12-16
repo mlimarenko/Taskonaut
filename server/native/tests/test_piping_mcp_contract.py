@@ -26,6 +26,7 @@ from taskonaut.contracts import Grant
 from taskonaut.models import User
 from taskonaut.product_connections import ProductConnections
 from taskonaut.product_connector_execution import CanonicalConnectorExecution
+from taskonaut.telemetry import tracer
 
 ENDPOINT = "https://piping.example.test/api/v1/mcp"
 FIXTURE_BEARER = "fixture-only-piping-mcp"
@@ -282,6 +283,7 @@ class PipingMCPTests(unittest.IsolatedAsyncioTestCase):
 
 class _GraphDatabase:
     def __init__(self, grants):
+        self.tracer = tracer()
         self.grants = list(grants)
         self.resolved = []
         self.graphs = SimpleNamespace()

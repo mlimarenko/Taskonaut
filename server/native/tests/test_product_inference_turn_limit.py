@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx2 as httpx
+from opentelemetry import trace
 from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -22,7 +23,11 @@ from taskonaut.inference_usage import (
 )
 from taskonaut.model_catalog import ModelSelection
 from taskonaut.models import Session, Turn, User
-from taskonaut.product_inference import InferenceAdmissionError, ProductInferenceRequest, ProductInferenceService
+from taskonaut.product_inference import (
+    InferenceAdmissionError,
+    ProductInferenceRequest,
+    ProductInferenceService,
+)
 
 
 class AdmissionSession(AsyncSession):
@@ -69,8 +74,8 @@ class TurnLimitTests(unittest.IsolatedAsyncioTestCase):
             "max_input_tokens": 4096, "input_usd_per_million": Decimal("0.25"),
             "output_usd_per_million": Decimal("0.42"), "max_cost_usd": Decimal(1),
         })
-        self.database = SimpleNamespace(sessions=self.sessions, settings=SimpleNamespace(
-            inference_acceptance=self.policy, inference_budget=None),
+        self.database = SimpleNamespace(sessions=self.sessions, tracer=trace.NoOpTracer(), settings=SimpleNamespace(
+            inference_acceptance=self.policy, inference_budget=None, model_timeout_seconds=300),
             _check_product_turn=AsyncMock(), scope_grants=AsyncMock(return_value=[]),
             acceptance=SimpleNamespace(authorize_reviewer=AsyncMock()))
         self.settings = SimpleNamespace(taskonaut_separate_broker=False, max_agent_iterations=0)
@@ -166,7 +171,7 @@ class TurnLimitTests(unittest.IsolatedAsyncioTestCase):
             node_id="worker", selection=ModelSelection(model="test", effort=None), visit=1,
         )
         self.database.graphs = SimpleNamespace(admit_inference=AsyncMock(), authorize=AsyncMock(),
-                                               remaining_seconds=AsyncMock(return_value=None))
+                                               remaining_seconds=AsyncMock(return_value=300))
         for n in range(8):
             await self.admit(f"parent-{n}")
         with self.assertRaisesRegex(InferenceAdmissionError, "turn allowance"):

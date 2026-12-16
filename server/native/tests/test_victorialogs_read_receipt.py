@@ -64,7 +64,7 @@ def response(status, body, *, content_type="application/json"):
     return httpx.Response(status, headers={"content-type": content_type}, stream=ResponseStream(body))
 
 
-class VictoriaLogsReadReceiptTests(fixtures.AccountAuthorityTests):
+class VictoriaLogsReadReceiptTests(fixtures.AccountAuthorityFixture):
     def save_instance(self, instance_id, credentials, label):
         connect(self.store, self.service.security, instance_id, credentials, label)
 

@@ -29,7 +29,10 @@ _USAGE: dict[str, Rule] = {
     ), _DETAILS),
 }
 _PAYLOAD: dict[str, Rule] = {
-    **dict.fromkeys(("id", "model", "created_at", "created", "x_litellm_response_cost"), True),
+    **dict.fromkeys((
+        "id", "model", "created_at", "created", "x_litellm_response_cost",
+        "object", "status", "error",
+    ), True),
     "usage": _USAGE,
 }
 _ROOT: dict[str, Rule] = {**_PAYLOAD, "type": True, "response": _PAYLOAD, "choices": True}

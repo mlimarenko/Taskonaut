@@ -26,6 +26,7 @@ const stopReasonLabels = {
   deadline_exhausted: "graphs.rework.deadlineExhausted",
   graph_limit_exhausted: "graphs.rework.graphLimitExhausted",
   budget_exhausted: "graphs.rework.budgetExhausted",
+  budget_holds: "graphs.rework.budgetHolds",
   effectful_child: "graphs.rework.effectfulChild",
   not_declared: "graphs.rework.notDeclared",
   technical_failure: "graphs.rework.technicalFailure",

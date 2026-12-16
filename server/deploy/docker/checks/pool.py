@@ -56,6 +56,11 @@ class Pool:
             self.available -= cost
             return cost
 
+    def release(self, cost):
+        with self.lock:
+            self.available += cost
+        self.admission.release()
+
     def finish(self, job, state):
         with self.lock:
             job["state"] = state
@@ -163,16 +168,15 @@ class Handler(BaseHTTPRequestHandler):
                     if not future.cancel():
                         future.result()
                     return
-            self.reply(200, json.dumps(future.result()).encode())
+            body = json.dumps(future.result()).encode()
         except KeyError:
-            self.reply(422)
+            return self.reply(422)
         except (ValueError, TypeError, RecursionError):
-            self.reply(400)
+            return self.reply(400)
         finally:
             cancel.set()
-            with pool.lock:
-                pool.available += cost
-            pool.admission.release()
+            pool.release(cost)
+        self.reply(200, body)
 
 
 class Server(socketserver.ThreadingUnixStreamServer):

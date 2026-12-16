@@ -848,7 +848,7 @@ export function AgentGraphRun({ turnId, sessionId, linkedVisit, activeTurnId, sc
           ? `${visitLabel(step)} · ${t(visitStateLabels[visitState(step, run.state)])}` : visitLabel(step)} />}
       {activeView === "graph" && publication && <div className="agent-graph-scheme">
         <AgentGraphTopology
-          nodes={publication.definition.nodes.map(item => ({ id: item.id, label: item.label, modelLabel: nodeModelLabel(item), kind: item.kind }))}
+          nodes={publication.definition.nodes.map(item => ({ id: item.id, label: item.label, modelLabel: nodeModelLabel(item), kind: item.kind, step: item }))}
           edges={publication.definition.edges.map(edge => ({ id: edge.id, source: edge.source_node_id, target: edge.target_node_id, label: edge.on_outcome }))}
           entry={publication.definition.entry_node_id} selected={steps.find(item => item.ordinal === selectedOrdinal && !item.delegated)?.node_id}
           active={new Set(runningSteps.filter(step => !step.delegated).map(step => step.node_id))} visits={visitCounts}

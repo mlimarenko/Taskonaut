@@ -40,6 +40,37 @@ function AgentModelOption({ model }: { model: ModelDescriptor }) {
   </SelectItem>
 }
 
+function ReasoningControl({ model, effort, disabled, compact, label, onChange }: {
+  model?: ModelDescriptor
+  effort: ReasoningEffort | null
+  disabled?: boolean
+  compact?: boolean
+  label: string
+  onChange: (value: ReasoningEffort | null) => void
+}) {
+  const { t } = useI18n()
+  const id = useId()
+  const efforts = model?.supported_efforts ?? []
+  if (!efforts.length && effort === null) return null
+  const supported = effort === null || efforts.includes(effort)
+  return <div className="model-selection-field">
+    <Label htmlFor={id} className={compact ? "sr-only" : undefined}>{label}</Label>
+    <Select value={effort ?? "provider-default"} disabled={disabled || !model?.selectable} onValueChange={next => {
+      const selected = efforts.find(item => item === next)
+      if (next === "provider-default" || selected) onChange(selected ?? null)
+    }}>
+      <SelectTrigger id={id} aria-label={label} aria-invalid={!supported}>
+        <SelectValue>{effort === null ? t('chat.providerDefault') : supported ? effortLabel(effort) : t('chat.effortUnavailable')}</SelectValue>
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value="provider-default">{t('chat.providerDefault')}{model?.default_effort ? ` (${effortLabel(model.default_effort)})` : ""}</SelectItem>
+        {efforts.map(item => <SelectItem key={item} value={item}>{effortLabel(item)}</SelectItem>)}
+      </SelectContent>
+    </Select>
+    {model && !supported && <p className="error" role="alert">{t('chat.effortUnavailableError')}</p>}
+  </div>
+}
+
 export function ModelSelectionControl({ models, value, onChange, disabled = false, compact = false, label }: {
   models: readonly ModelDescriptor[]
   value: ModelSelectionInput
@@ -56,9 +87,6 @@ export function ModelSelectionControl({ models, value, onChange, disabled = fals
   // list and availability error; only the option list stays limited to new choices.
   const selected = models.find(model => model.alias === value.model && model.protocol !== "decisions")
   const available = selected !== undefined
-  const efforts = selected?.supported_efforts ?? []
-  const effort = value.effort ?? null
-  const supported = effort === null || efforts.includes(effort)
   return <div className={`model-selection${compact ? " model-selection-compact" : ""}`}>
     <div className="model-selection-field">
       <Label htmlFor={`${id}-model`} className={compact ? "sr-only" : undefined}>{label}</Label>
@@ -69,40 +97,18 @@ export function ModelSelectionControl({ models, value, onChange, disabled = fals
         <SelectContent>{agentModels.map(model => <AgentModelOption model={model} key={model.alias} />)}</SelectContent>
       </Select>
     </div>
-    {efforts.length > 0 || effort !== null ? <div className="model-selection-field">
-      <Label htmlFor={`${id}-effort`} className={compact ? "sr-only" : undefined}>{t('chat.reasoningEffort')}</Label>
-      {/* A changed effort is a new selection, so a hidden saved route keeps its
-          effort read-only until the operator moves to a selectable model. */}
-      <Select value={effort ?? "provider-default"} disabled={disabled || !available || selected?.selectable !== true} onValueChange={next => {
-        const supportedEffort = efforts.find(item => item === next)
-        if (next === "provider-default" || supportedEffort) onChange({ model: value.model, effort: supportedEffort ?? null })
-      }}>
-        <SelectTrigger id={`${id}-effort`} aria-label={t('chat.reasoningEffort')} aria-invalid={!supported}>
-          <SelectValue placeholder={t('chat.providerDefault')}>{effort === null ? t('chat.providerDefault') : supported ? effortLabel(effort) : t('chat.effortUnavailable')}</SelectValue>
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value="provider-default">{t('chat.providerDefault')}{selected?.default_effort ? ` (${effortLabel(selected.default_effort)})` : ""}</SelectItem>
-          {efforts.map(item => <SelectItem key={item} value={item}>{effortLabel(item)}</SelectItem>)}
-        </SelectContent>
-      </Select>
-    </div> : null}
-    {!available || !supported ? <p className="error" role="alert">{!available
-      ? t('chat.modelUnavailableError')
-      : t('chat.effortUnavailableError')}</p> : null}
+    <ReasoningControl label={t('chat.reasoningEffort')} model={selected} effort={value.effort ?? null}
+      compact={compact} disabled={disabled} onChange={effort => onChange({ model: value.model, effort })} />
+    {!available && <p className="error" role="alert">{t('chat.modelUnavailableError')}</p>}
   </div>
 }
 
-/**
- * The optional reserve route for one agent step. It offers the same callable
- * agent routes as the primary picker less the current primary, keeps a saved
- * alias visible when it is missing or no longer offered, and never carries a
- * reasoning effort because the reserve route always uses the provider default.
- */
-export function FallbackModelControl({ models, primary, value, onChange }: {
+export function FallbackModelControl({ models, primary, value, effort, onChange }: {
   models: readonly ModelDescriptor[]
   primary: string
   value: string | null
-  onChange: (value: string | null) => void
+  effort?: ReasoningEffort | null
+  onChange: (value: string | null, effort: ReasoningEffort | null) => void
 }) {
   const { t } = useI18n()
   const id = useId()
@@ -120,10 +126,10 @@ export function FallbackModelControl({ models, primary, value, onChange }: {
       : unavailable ? unavailableLabel
         : selected?.label ?? value
   return <>
-    <div className="model-selection model-selection-compact">
+    <div className="model-selection">
       <div className="model-selection-field">
         <Label htmlFor={`${id}-fallback`}>{label}</Label>
-        <Select value={value ?? noReserve} onValueChange={next => onChange(next === noReserve ? null : next)}>
+        <Select value={value ?? noReserve} onValueChange={next => onChange(next === noReserve ? null : next, null)}>
           <SelectTrigger id={`${id}-fallback`} aria-label={label} aria-invalid={duplicate || unavailable}
             aria-describedby={value === null ? undefined : `${id}-hint${duplicate || unavailable ? ` ${id}-error` : ""}`}>
             <SelectValue placeholder={t('graphFields.fallbackNone')}>{selectedLabel}</SelectValue>
@@ -136,6 +142,8 @@ export function FallbackModelControl({ models, primary, value, onChange }: {
           </SelectContent>
         </Select>
       </div>
+      {value && !duplicate && !unavailable && <ReasoningControl label={t("graphFields.fallbackEffort")}
+        model={selected} effort={effort ?? null} onChange={next => onChange(value, next)} />}
     </div>
     {value !== null && <p id={`${id}-hint`} className="ns-muted">{t('graphFields.fallbackHelp')}</p>}
     {duplicate && <p id={`${id}-error`} className="error" role="alert">{t('graphFields.fallbackDuplicate')}</p>}

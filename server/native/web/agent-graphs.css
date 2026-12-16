@@ -37,6 +37,13 @@
 
 /* Editor shell: the toolbar stays put, the stage and the inspector own their scrolling. */
 .agent-graph-editor { display: grid; gap: 12px; min-width: 0; font-size: 14px; line-height: 1.5; }
+.agent-graph-parent-view:not([hidden]), .agent-graph-subworkflow-view, .agent-graph-subworkflow-view > div:not([hidden]) { display: flex; flex-direction: column; gap: 12px; min-width: 0; min-height: 0; flex: 1 1 auto; }
+.agent-graph-subworkflow { overflow-wrap: anywhere; }
+.agent-graph-subworkflow button, .agent-graph-subworkflow-view button[data-slot="button"] { min-height: 44px; }
+.agent-graph-subworkflow button { white-space: normal; height: auto; }
+.agent-graph-subworkflow > button { width: 100%; }
+.agent-graph-subworkflow-workbench { flex: 1 1 auto; min-height: 18rem; }
+.agent-graph-workbench.agent-graph-subworkflow-workbench > .agent-graph-inspector { overflow-y: auto; gap: 16px; }
 .ns-content[data-layout="workbench"] > div { min-block-size: 0; }
 .ns-content[data-layout="workbench"] .agent-graphs-page.agent-graph-editor { display: flex; flex-direction: column; gap: 12px; block-size: 100%; min-block-size: 0; padding: 14px clamp(12px, 2vw, 24px) 16px; }
 

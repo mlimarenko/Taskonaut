@@ -87,13 +87,20 @@ export function WorkStatusStrip({ view, plan, onRequests, onEditBudget, onResume
   const summary = !settled && !failureSummaryOwned && !(requestClosed && primary.state === "waiting")
     && (laneTone(primary) !== "idle" || status.stopAcknowledged)
     && (!view.goal || laneTone(primary) !== "done")
+  const inlineDetail = Boolean(detail && summary && view.session.active_turn)
+  // Keep the durable model intact; only omit empty or already presented rows.
+  const lanes = status.lanes.filter(lane =>
+    !["none", "idle", "not_configured", "no_submission"].includes(lane.state)
+    && !(summary && (lane.key === primary.key
+      || lane.key === "turn" && primary.key === "run" && lane.state === primary.state))
+    && !(lane.key === "run" && status.lanes.some(other => other.key === "turn" && other.state === lane.state)))
   return <div className="work-status">
     <div className="work-status-main">
       {summary && <p className="work-status-summary" role="status">
         <span className={`work-status-dot is-${laneTone(primary)}`} aria-hidden="true" />
         <span className="work-status-state">{laneLabel}</span>
       </p>}
-      {detail && summary && view.session.active_turn && <span className="work-status-detail" title={detail}>{detail}</span>}
+      {inlineDetail && <span className="work-status-detail">{detail}</span>}
       <div className="work-status-tools">
         {requests ?? resume ?? budget}
         {stop && <span className="work-status-stop">{stop}</span>}
@@ -111,14 +118,14 @@ export function WorkStatusStrip({ view, plan, onRequests, onEditBudget, onResume
     }}>
       <summary>{t("status.title")}</summary>
       {status.stopAcknowledged && <p className="work-status-note">{t("status.stopAcknowledged")}</p>}
-      {detail && <p className="work-status-note">{detail}</p>}
+      {detail && !inlineDetail && <p className="work-status-note">{detail}</p>}
       {progress && <p className="work-status-note">{progress}</p>}
-      <dl className="work-status-lanes">
-        {status.lanes.map(lane => <div className={`work-status-lane is-${laneTone(lane)}`} key={lane.key}>
+      {lanes.length > 0 && <dl className="work-status-lanes">
+        {lanes.map(lane => <div className={`work-status-lane is-${laneTone(lane)}`} key={lane.key}>
           <dt>{t(`status.lane.${lane.key}.name`)}</dt>
           <dd>{t(laneLabelKey(lane))}</dd>
         </div>)}
-      </dl>
+      </dl>}
       {completionNote}
       {requests && (resume ?? budget)}
       {onActivity && <Button type="button" variant="ghost" size="sm" onClick={onActivity}>{t("chat.activity")}</Button>}

@@ -44,6 +44,10 @@ class TargetClaimRefused(PermissionError):
     """The target is held by another writer or the presented claim is stale."""
 
 
+class TargetClaimBusy(TargetClaimRefused):
+    """Another task or its unresolved effect holds the target."""
+
+
 @dataclass(frozen=True)
 class TargetClaimGrant:
     target: str
@@ -79,12 +83,15 @@ def inputs_digest(name: str, args: dict[str, Any], *, grant_id: str | None = Non
 _GITLAB_PROJECT = re.compile(r"^[1-9][0-9]*$")
 _GITLAB_REF = re.compile(r"^[^\s\x00-\x1f\x7f]+$")
 _GITLAB_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_YOUTRACK_ID = re.compile(r"(?:0|[1-9][0-9]*)-(?:0|[1-9][0-9]*)")
+_YOUTRACK_READABLE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:-A)?-[0-9]+")
 _MERGE_REQUEST_OPERATIONS = frozenset({
     "gitlab_update_merge_request", "gitlab_comment_merge_request", "gitlab_merge_merge_request",
 })
 
 
-def _gitlab_project(value: object) -> str | None:
+def gitlab_project_id(value: object) -> str | None:
+    """Return one exact positive decimal GitLab project ID, never an alias or path."""
     if isinstance(value, int) and not isinstance(value, bool):
         value = str(value)
     if (not isinstance(value, str) or not value or len(value) > 512
@@ -111,17 +118,35 @@ def connector_claim_target(
 ) -> str:
     """The canonical target one connector write actually serialises.
 
-    A GitLab branch or merge request is a physical resource: distinct projects
-    and distinct branches or merge requests of one project must not queue
-    behind the selected account. A commit to a branch and a merge request from
-    that branch share the branch target. Operations without a provider-level
-    identity keep the narrower ``grant:<id>`` fence, and the grant allowance is
-    still checked separately by the engineering contract.
+    Operations without an unambiguous resource keep the account-wide fence.
+    The engineering contract still checks the grant separately.
     """
     base = f"grant:{grant_id}"
+    if provider == "youtrack" and grant_id:
+        from app.youtrack_tools import WORK_OPERATIONS
+
+        # An exact existing issue selection only reads and confirms that issue, so
+        # its exact numeric or readable key can share the per-issue fence. Writes
+        # use only the canonical internal ID; discovery or creation serializes
+        # per project because one search phrase can match another search's issue.
+        if name == "youtrack_issue_find_or_create":
+            issue = args.get("issue_id")
+            if isinstance(issue, str) and (
+                _YOUTRACK_ID.fullmatch(issue) or _YOUTRACK_READABLE.fullmatch(issue)
+            ):
+                return f"{base}:youtrack-issue:{issue}"
+            project = args.get("project")
+            if isinstance(project, str) and _YOUTRACK_ID.fullmatch(project):
+                return f"{base}:youtrack-project:{project}"
+        elif name in WORK_OPERATIONS:
+            # A readable key is a mutable alias, so real holder transitions
+            # narrow only on the canonical internal issue ID.
+            issue = args.get("issue_id")
+            if isinstance(issue, str) and _YOUTRACK_ID.fullmatch(issue):
+                return f"{base}:youtrack-issue:{issue}"
     if provider != "gitlab" or not grant_id:
         return base
-    project = _gitlab_project(args.get("project_id"))
+    project = gitlab_project_id(args.get("project_id"))
     if project is None:
         return base
     if name == "gitlab_create_commit":
@@ -195,11 +220,13 @@ class TargetClaims:
         async with self.database.sessions.begin() as session:
             yield session
 
-    async def _lock_gitlab(self, db: AsyncSession, scope: RunScope, target: str) -> str | None:
+    async def _lock_grant(self, db: AsyncSession, scope: RunScope, target: str) -> str | None:
         # Serialize admission, not provider I/O. The first claim may have no row to lock.
         for grant in scope.grants:
             general = f"grant:{grant.id}"
-            if grant.kind != "gitlab" or not (target == general or target.startswith(general + ":gitlab-")):
+            if grant.kind not in {"gitlab", "youtrack"} or not (
+                target == general or target.startswith(f"{general}:{grant.kind}-")
+            ):
                 continue
             if db.get_bind().dialect.name == "postgresql":
                 await db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:target, 0))"), {"target": general})
@@ -215,7 +242,7 @@ class TargetClaims:
                 and session is not None and session.active_turn == turn.id)
 
     async def _check_overlap(self, db: AsyncSession, scope: RunScope, general: str, target: str, stamp: int) -> None:
-        overlap = (TargetClaim.target.startswith(general + ":gitlab-", autoescape=True)
+        overlap = (TargetClaim.target.startswith(general + ":", autoescape=True)
                    if target == general else TargetClaim.target == general)
         foreign = select(TargetClaim).where(overlap, TargetClaim.turn_id != scope.turn_id)
         live = foreign.join(Turn, Turn.id == TargetClaim.turn_id).join(Session, Session.id == TargetClaim.session_id).where(
@@ -223,12 +250,12 @@ class TargetClaims:
             Turn.status == "running", Session.active_turn == Turn.id,
         )
         if await db.scalar(live.limit(1)):
-            raise TargetClaimRefused("Another task holds this engineering target.")
+            raise TargetClaimBusy("Another task holds this engineering target.")
         pending = await db.scalars(select(Effect).where(
             Effect.turn_id.in_(foreign.with_only_columns(TargetClaim.turn_id)), Effect.state == "pending",
         ))
         if any(self._pending_conflicts(row, general, target) for row in pending):
-            raise TargetClaimRefused("The previous holder still has an unresolved effect on this target.")
+            raise TargetClaimBusy("The previous holder still has an unresolved effect on this target.")
 
     def _pending_conflicts(self, effect: Effect, general: str | None, target: str) -> bool:
         if general is None:
@@ -281,7 +308,7 @@ class TargetClaims:
         generation, key = _policy(scope)
         pair = {"effect": effect, "digest": digest}
         async with self._session(None) as db:
-            general = await self._lock_gitlab(db, scope, target)
+            general = await self._lock_grant(db, scope, target)
             stamp = int(time.time())
             expires_at = stamp + max(1, int(ttl))
             if general is not None:
@@ -328,16 +355,15 @@ class TargetClaims:
                     raise TargetClaimRefused("The target claim changed during renewal.")
                 return TargetClaimGrant(target, epoch, digest, generation, key, expires_at)
             if row.state == "claimed" and row.expires_at > stamp and await self._live_holder(db, row):
-                raise TargetClaimRefused("Another task holds this engineering target.")
+                raise TargetClaimBusy("Another task holds this engineering target.")
             # An unresolved effect of the previous holder turn is never preempted:
             # its outcome must be reconciled before another task may write the
-            # target. A pinpoint target only waits for its own branch or MR; a
-            # general target still waits for every pending write of the account.
+            # target. Each session can have only one pending effect.
             pending = await db.scalar(select(Effect).where(
                 Effect.session_id == row.session_id, Effect.turn_id == row.turn_id, Effect.state == "pending",
             ))
             if pending is not None and self._pending_conflicts(pending, general, target):
-                raise TargetClaimRefused("The previous holder still has an unresolved effect on this target.")
+                raise TargetClaimBusy("The previous holder still has an unresolved effect on this target.")
             epoch = await db.scalar(update(TargetClaim).where(
                 TargetClaim.target == target, TargetClaim.epoch == seen,
             ).values(
@@ -361,21 +387,21 @@ class TargetClaims:
             raise TargetClaimRefused("The target claim intent is too long.")
         generation, key = _policy(scope)
         pair = {"effect": effect, "digest": digest}
-        async with self._session(db) as db:
-            row = await db.get(TargetClaim, target, populate_existing=True)
+        async with self._session(db) as transaction:
+            row = await transaction.get(TargetClaim, target, populate_existing=True)
             if row is not None:
                 if row.state != "remediation_held":
                     raise TargetClaimRefused("The target is not available for a remediation reservation.")
                 return FindingReservation(target, row.epoch, "already_reserved")
             expires_at = REMEDIATION_HOLD_EXPIRES_AT
-            db.add(TargetClaim(
+            transaction.add(TargetClaim(
                 target=target, epoch=1, actor_id=scope.actor_id, session_id=scope.session_id,
                 turn_id=scope.turn_id, intent=intent, effect=effect, digests=_admitted_json([pair]),
                 policy_generation=generation, policy_key=key, state="remediation_held",
                 expires_at=expires_at,
             ))
             try:
-                await db.flush()
+                await transaction.flush()
             except IntegrityError as error:
                 raise TargetClaimRefused("Another worker reserved this finding.") from error
             return FindingReservation(target, 1, "reserved")
@@ -391,6 +417,32 @@ class TargetClaims:
                     or (row.policy_generation, row.policy_key) != (generation, key)
                     or _admitted(row.digests) != [{"effect": "write", "digest": digest}]):
                 raise TargetClaimRefused("This run does not own the retained finding reservation.")
+
+    async def verify_once(self, scope: RunScope, *, target: str, effect: str, intent: str, digest: str) -> None:
+        """Verify the permanent stop/settle claim fence created by reserve_once."""
+        _validate(target, effect)
+        generation, key = _policy(scope)
+        async with self._session(None) as db:
+            row = await db.get(TargetClaim, target, populate_existing=True)
+            if (row is None or row.state != "remediation_held" or row.intent != intent
+                    or row.effect != effect
+                    or (row.actor_id, row.session_id, row.turn_id) != (scope.actor_id, scope.session_id, scope.turn_id)
+                    or (row.policy_generation, row.policy_key) != (generation, key)
+                    or _admitted(row.digests) != [{"effect": effect, "digest": digest}]):
+                raise TargetClaimRefused("This run does not own the retained one-shot reservation.")
+
+    async def verify_claimed(self, scope: RunScope, *, target: str, effect: str, intent: str, digest: str) -> None:
+        """Verify the original holder's durable target claim without renewing or extending it."""
+        _validate(target, effect)
+        generation, key = _policy(scope)
+        async with self._session(None) as db:
+            row = await db.get(TargetClaim, target, populate_existing=True)
+            if (row is None or row.state != "claimed" or row.intent != intent
+                    or row.effect != effect
+                    or (row.actor_id, row.session_id, row.turn_id) != (scope.actor_id, scope.session_id, scope.turn_id)
+                    or (row.policy_generation, row.policy_key) != (generation, key)
+                    or {"effect": effect, "digest": digest} not in _admitted(row.digests)):
+                raise TargetClaimRefused("This run does not own the original target claim.")
 
     async def verify(
         self, scope: RunScope, *, target: str, epoch: int, digest: str, effect: str,

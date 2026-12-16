@@ -341,6 +341,22 @@ class BuiltinAuthorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("write_file", tools)
         undeclared, _, _ = self.database.graphs.builtin_snapshot("write_file")
         self.assertFalse(await policy.permitted_tool(scope, undeclared))
+        catalog = [tools["shell"].tool_def, undeclared, definition, replace(definition, sequential=not definition.sequential)]
+        graphs = self.database.graphs
+        with patch.object(graphs, "_verify_authority_chain", wraps=graphs._verify_authority_chain) as verify:
+            self.assertEqual(await policy.permitted_tools(scope, catalog[:1]), [True])
+            one = verify.await_count
+            self.assertGreater(one, 0)
+            verify.reset_mock()
+            self.assertEqual(await policy.permitted_tools(scope, catalog), [True, False, True, False])
+            self.assertEqual(verify.await_count, one)
+        async with self.database.sessions() as db:
+            live = await graphs.authorize_authority(db, scope)
+        with patch.object(graphs, "authorize_authority", side_effect=[live, PermissionError, live, PermissionError]):
+            self.assertFalse(await policy.permitted_tool(scope, definition))
+            self.assertEqual(await policy.permitted_tools(scope, catalog), [False] * len(catalog))
+        with patch.object(graphs, "authorize_authority", side_effect=PermissionError), self.assertRaises(PermissionError):
+            await policy.permitted_tools(scope, catalog)
         self.assertEqual(self.runner.calls, [])
 
     async def test_missing_and_forged_workspace_origin_never_reaches_runner(self):

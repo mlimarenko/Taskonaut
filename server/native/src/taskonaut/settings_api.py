@@ -18,21 +18,22 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from temporalio.service import RPCError
 
 from .agent_graph_contracts import GraphConfiguration
 from .analytics_service import processes as analytics_processes
 from .analytics_service import report as analytics_report
+from .api_views import LogoutResult
 from .general_preferences import GeneralPreferences, general_preferences, preference_document
 from .input_channels import channels as input_channel_catalog
 from .local_account import change_local_account
 from .models import Connection, Session, Turn, User, now
-from .product_auth import ProductUserDirectory, user_directory
+from .product_auth import ProductUserDirectory, register_local, user_directory
 from .product_secrets import CredentialInventory
 from .pull_requests import PullRequestService
-from .security import password_hash
+from .security import check_password, password_hash
 from .settings_models import SettingAutomation, SettingAutomationRun, SettingSecret, SettingSkill
 from .settings_runtime import automation_readiness, reconcile_schedule, require_standalone_schedule_activation
 from .settings_views import (
@@ -122,6 +123,11 @@ class SecretEdit(Input):
     @classmethod
     def nonblank(cls, value: SecretStr | None) -> SecretStr | None:
         return SecretInput.nonblank(value) if value is not None else None
+
+
+class PasswordChange(Input):
+    current_password: SecretStr = Field(min_length=1, max_length=4096)
+    new_password: SecretStr = Field(min_length=12, max_length=4096)
 
 
 class UserInput(Input):
@@ -245,13 +251,28 @@ def automation_view(runtime: Any, row: SettingAutomation) -> SettingsAutomation:
     )
 
 
+async def account_writer(runtime: Any, db: Any, caller: User) -> None:
+    identity = runtime.product_identity
+    if identity is not None:
+        await db.execute(text(
+            "SELECT pg_advisory_xact_lock(726941, CAST(CAST(:schema AS regnamespace) AS oid)::int)"
+        ), {"schema": identity.schema})
+        await identity.authorize_admission(db, caller.product_grant)
+    await lock_actor(db, caller)
+
+
 async def change_user(runtime: Any, caller: User, identity: str, changes: UserEdit) -> SettingsAccount:
     admin(caller)
+    if runtime.product is not None and not identity.startswith("local:"):
+        raise HTTPException(409, "Manage external accounts through organization sign-in.")
     values = changes.model_dump(exclude_none=True)
     async with runtime.database.sessions.begin() as db:
         # A database write lock, not a process-local lock: concurrent admin
         # demotions cannot both observe the other as the last administrator.
-        await db.execute(update(User).where(User.role == "admin").values(auth_version=User.auth_version))
+        if runtime.product is not None:
+            await account_writer(runtime, db, caller)
+        else:
+            await db.execute(update(User).where(User.role == "admin").values(auth_version=User.auth_version))
         fresh = await db.get(User, caller.id)
         if fresh is None or not fresh.enabled or fresh.role != "admin" or fresh.auth_version != caller.auth_version:
             raise HTTPException(403, "Administrator access changed.")
@@ -261,9 +282,10 @@ async def change_user(runtime: Any, caller: User, identity: str, changes: UserEd
         if row.role == "admin" and row.enabled and (
             values.get("role", row.role) != "admin" or not values.get("enabled", row.enabled)
         ):
-            count = await db.scalar(select(func.count()).select_from(User).where(
-                User.role == "admin", User.enabled.is_(True),
-            ))
+            admins = select(func.count()).select_from(User).where(User.role == "admin", User.enabled.is_(True))
+            if runtime.product is not None:
+                admins = admins.where(User.id.startswith("local:"))
+            count = await db.scalar(admins)
             if count == 1:
                 raise HTTPException(409, "Keep at least one enabled administrator.")
         if values:
@@ -341,7 +363,7 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
                 ))
             return SettingsAuthentication(
                 policy_source="fixed", login_policy="local", revision=None, mutable=False,
-                supported_modes=["local"], local_credential_kind="accounts",
+                supported_modes=["local"],
                 local_admin_ready=bool(count), sso_ready=False,
                 sso_display_name="Organization", access_enabled=False,
             )
@@ -356,7 +378,6 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             policy_source="product_store", login_policy=policy.login_policy, revision=policy.revision,
             mutable=not settings.cloudflare_access_login,
             supported_modes=supported_modes(settings, local_ready, sso_ready),
-            local_credential_kind="workspace",
             local_admin_ready=local_ready, sso_ready=sso_ready, sso_display_name=settings.oidc_display_name,
             access_enabled=settings.cloudflare_access_login,
         )
@@ -590,6 +611,25 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
             await db.delete(await resource(db, SettingSecret, identity, user))
         return SettingsDeleted(deleted=True)
 
+    @router.post("/password", operation_id="changeMyPassword")
+    async def change_password(
+        body: PasswordChange, request: Request, response: Response, user: User = Depends(actor),
+    ) -> LogoutResult:
+        if runtime.product is not None and not user.id.startswith("local:"):
+            raise HTTPException(403, "Change your password at your identity provider.")
+        await runtime.database.limit_login(request.client.host if request.client else "unknown", user.id)
+        async with runtime.database.sessions.begin() as db:
+            await account_writer(runtime, db, user)
+            row = await db.get(User, user.id)
+            if not row or not await asyncio.to_thread(check_password, body.current_password.get_secret_value(), row.password):
+                raise HTTPException(403, "Current password is incorrect.")
+            if body.current_password == body.new_password:
+                raise HTTPException(422, "Choose a different password.")
+            await change_local_account(runtime.database, db, row, {"password": body.new_password})
+        request.state.settings_self_auth_change = True
+        response.delete_cookie("workspace_session" if runtime.product is not None else "taskonaut_session")
+        return LogoutResult(signed_out=True)
+
     @router.get("/users", operation_id="listSettingsUsers")
     async def users(user: User = Depends(actor)) -> SettingsAccountList | ProductUserDirectory:
         if runtime.product is not None:
@@ -605,25 +645,24 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
 
     @router.post("/users", status_code=201, operation_id="createSettingsUser")
     async def create_user(body: UserInput, user: User = Depends(actor)) -> SettingsAccount:
-        if runtime.product is not None:
-            raise HTTPException(409, "Manage this account through organization sign-in and product roles.")
         admin(user)
         encoded = await asyncio.to_thread(password_hash, body.password.get_secret_value())
         try:
             async with runtime.database.sessions.begin() as db:
-                await lock_actor(db, user)
+                await account_writer(runtime, db, user)
                 row = User(username=body.username, display_name=body.display_name, password=encoded,
                            role=body.role, enabled=body.enabled)
-                db.add(row)
-                await db.flush()
+                if runtime.product is not None:
+                    await register_local(db, runtime.product.identity.schema, row)
+                else:
+                    db.add(row)
+                    await db.flush()
                 return user_view(row)
         except IntegrityError:
             raise HTTPException(409, "That username already exists.") from None
 
     @router.patch("/users/{identity}", operation_id="updateSettingsUser")
     async def edit_user(identity: str, body: UserEdit, request: Request, user: User = Depends(actor)) -> SettingsAccount:
-        if runtime.product is not None:
-            raise HTTPException(409, "Manage this account through organization sign-in and product roles.")
         result = await change_user(runtime, user, identity, body)
         # A self-edit intentionally revokes this cookie. Its authorized result
         # contains only user metadata and no post-commit external read.
@@ -632,8 +671,6 @@ def routes(runtime: Any, actor: Any) -> APIRouter:
 
     @router.delete("/users/{identity}", operation_id="deleteSettingsUser")
     async def delete_user(identity: str, request: Request, user: User = Depends(actor)) -> SettingsAccount:
-        if runtime.product is not None:
-            raise HTTPException(409, "Manage this account through organization sign-in and product roles.")
         # Preserve FK-backed audit history while revoking every existing session.
         result = await change_user(runtime, user, identity, UserEdit(enabled=False))
         request.state.settings_self_auth_change = identity == user.id

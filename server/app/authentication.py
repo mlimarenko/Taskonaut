@@ -56,13 +56,12 @@ def readiness_in(conn, settings, roles):
     if not native_schema:
         raise ValueError('An explicit native schema is required for authentication readiness.')
     table = identifier(native_schema) + '.' + identifier('taskonaut_users')
-    # Validate the relation even if a first-time SSO candidate has no account.
-    conn.execute(f'SELECT id,enabled,auth_version FROM {table} WHERE 1=0').fetchone()
-    local = False
-    if settings.workspace_password:
-        row = conn.execute('SELECT * FROM users WHERE id=?', ('shared:password:admin',)).fetchone()
-        local = ((row is None or (row['kind'] == 'shared' and source_user_enabled(row)))
-                 and _native_enabled(conn, native_schema, 'shared:password:admin'))
+    admins = conn.execute(
+        f"SELECT u.* FROM users u JOIN {table} n ON n.id=u.id "
+        "WHERE u.kind='local' AND u.id LIKE 'local:%' AND u.email='' "
+        "AND n.enabled AND n.auth_version>=1 AND n.role='admin' AND n.password LIKE 'scrypt:%'"
+    ).fetchall()
+    local = any(source_user_enabled(row) for row in admins)
     sso = False
     if settings.cloudflare_access_login:
         from .cloudflare_access import CloudflareAccess
@@ -96,7 +95,7 @@ def supported_modes(settings, local, sso) -> list[LoginPolicy]:
         modes.append('local')
     if sso:
         modes.append('sso')
-    if settings.workspace_password and settings.oidc_enabled() and (local or sso):
+    if local and sso and settings.oidc_enabled():
         modes.append('both')
     if settings.cloudflare_access_login:
         return [mode for mode in modes if mode == 'sso']
@@ -146,14 +145,6 @@ class PolicyNoAdministrator(PolicyError):
     """The requested mode would leave no usable administrator."""
 
 
-def mode_configured(settings, mode: str) -> bool:
-    return (
-        (mode == 'local' and bool(settings.workspace_password))
-        or (mode == 'sso' and settings.oidc_enabled())
-        or (mode == 'both' and bool(settings.workspace_password) and settings.oidc_enabled())
-    )
-
-
 def apply_policy_in(conn, settings, roles, *, mode: str, revision: int, actor: str):
     """The one sign-in-policy mutation, inside the caller's writer transaction.
 
@@ -179,7 +170,7 @@ def apply_policy_in(conn, settings, roles, *, mode: str, revision: int, actor: s
     local, sso = readiness_in(conn, settings, roles)
     if mode == policy.login_policy:
         return policy, local, sso, False
-    if not mode_configured(settings, mode):
+    if mode in ('sso', 'both') and not settings.oidc_enabled():
         raise PolicyNotConfigured('The selected sign-in method is not configured.')
     if mode not in supported_modes(settings, local, sso):
         raise PolicyNoAdministrator('The selected policy would leave no usable administrator.')

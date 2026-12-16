@@ -32,18 +32,6 @@ class _StoreProxy:
         return getattr(self.resources.store, name)
 
 
-async def local_admin_ready(settings: Any, store: Any, identity: ProductIdentityAdapter) -> bool:
-    if not settings.workspace_password:
-        return False
-
-    def source_ready() -> bool:
-        with store.connect() as conn:
-            row = conn.execute("SELECT * FROM users WHERE id=?", ("shared:password:admin",)).fetchone()
-            return row is None or (row["kind"] == "shared" and identity.source_user_enabled(dict(row)))
-
-    return await asyncio.to_thread(source_ready) and (await identity._native_controls("shared:password:admin"))[0]
-
-
 async def oidc_admin_ready(store: Any, roles: Any, identity: ProductIdentityAdapter) -> bool:
     def candidates() -> list[str | None]:
         result = []
@@ -103,7 +91,7 @@ class ProductResources:
         self.oidc = OIDCSignIn(settings, self.security, self.store_proxy)
         self.identity = ProductIdentityAdapter(
             settings, self.engine, native_engine=self.native_engine,
-            allow_shared_identities=True, oidc=self.oidc,
+            oidc=self.oidc,
         )
         self.history = ProductHistoryAdapter(
             self.identity, self.engine, schema=settings.taskonaut_database_schema,

@@ -3,15 +3,19 @@
 import re
 from typing import Any
 
+from app.connection_authority import POLICY_AUDIT_REVISIONS_QUERY
 from sqlalchemy import text
+
+POLICY_FIELDS = ("enabled", "read_only", "checked_at", "check_status", "excluded_tools")
+GITHUB_CONNECTION = "SELECT encrypted FROM connections WHERE instance_id=? AND provider='github'"
 
 QUERIES = {
     "SELECT * FROM connections": "connections",
     "SELECT * FROM connections WHERE instance_id=?": "connections",
-    "SELECT encrypted FROM connections WHERE instance_id=? AND provider='github'": "connections",
+    GITHUB_CONNECTION: "connections",
     "SELECT * FROM connection_policies": "connection_policies",
-    "SELECT enabled,read_only,checked_at,check_status,excluded_tools FROM connection_policies WHERE instance_id=?": "connection_policies",
-    "SELECT instance_id,MAX(id) AS revision FROM connection_audit GROUP BY instance_id": "connection_audit",
+    f"SELECT {','.join(POLICY_FIELDS)} FROM connection_policies WHERE instance_id=?": "connection_policies",
+    POLICY_AUDIT_REVISIONS_QUERY: "connection_audit",
     "SELECT * FROM users WHERE id=?": "users",
     "SELECT id,email FROM users WHERE kind IN ('google','cloudflare','oidc')": "users",
     "SELECT * FROM users WHERE id IN (?,?)": "users",
@@ -26,20 +30,44 @@ QUERIES = {
 class ConnectionSnapshot:
     schema_updates = False
 
-    def __init__(self, session: Any, schema: str | None):
+    def __init__(self, session: Any, schema: str | None, *, reuse_connection_rows: bool = False):
         if schema is not None and not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", schema):
             raise ValueError("Invalid canonical schema.")
         self.session, self.schema = session, schema
+        # A fresh snapshot per grant check observes revocations on the next call.
+        self._reuse_connection_rows = reuse_connection_rows
+        self._instances: dict[str, dict[str, dict[str, Any]]] = {}
 
     def rows(self, query: str, parameters=(), *, connection=None):
         if connection is not None or query not in QUERIES:
             raise RuntimeError("The canonical grant query changed; review its transaction adapter.")
+        if len(parameters) != query.count("?"):
+            raise ValueError("The canonical grant query parameters changed.")
         table = QUERIES[query]
+        if self._reuse_connection_rows and table in {"connections", "connection_policies"}:
+            if table not in self._instances:
+                rows = self._select(table, f"SELECT * FROM {table}", ())
+                index = {row["instance_id"]: row for row in rows}
+                if len(index) != len(rows):
+                    raise PermissionError("Connection instance identity is ambiguous.")
+                self._instances[table] = index
+            index = self._instances[table]
+            if not parameters:
+                return [row.copy() for row in index.values()]
+            row = index.get(parameters[0])
+            if row is None:
+                return []
+            if table == "connection_policies":
+                return [{key: row[key] for key in POLICY_FIELDS}]
+            if query == GITHUB_CONNECTION:
+                return [{"encrypted": row["encrypted"]}] if row["provider"] == "github" else []
+            return [row.copy()]
+        return self._select(table, query, parameters)
+
+    def _select(self, table, query, parameters):
         qualified = f'"{self.schema}"."{table}"' if self.schema else f'"{table}"'
         query = query.replace("FROM " + table, "FROM " + qualified, 1)
         pieces = query.split("?")
-        if len(parameters) != len(pieces) - 1:
-            raise ValueError("The canonical grant query parameters changed.")
         statement = pieces[0] + "".join(f":p{i}" + part for i, part in enumerate(pieces[1:]))
         return [dict(row) for row in self.session.execute(
             text(statement), {f"p{i}": value for i, value in enumerate(parameters)},

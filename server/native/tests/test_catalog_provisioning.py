@@ -2,16 +2,17 @@
 
 import json
 import os
+import secrets
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from pydantic import SecretStr
 
 from taskonaut import catalog_provisioning as provisioning
-from taskonaut.deployment_config import SECRET_NAMES, write_state
+from taskonaut.deployment_config import SECRET_NAMES, InstallationError, write_state
 from taskonaut.gateway_catalog import GatewayCatalogError
 from taskonaut.inference_budget import InferenceBudget, RouteTariff
 from taskonaut.inference_routes import InferenceRoute
@@ -99,6 +100,48 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn(KEY, json.dumps(receipt))
 
+    async def test_included_catalog_uses_its_credential_and_binds_the_snapshot(self):
+        from pydantic import SecretStr
+
+        route = InferenceRoute(
+            alias="bonus", model="vendor/included-model", transport="litellm", included_only=True,
+            supported_efforts=("high",),
+            native_window={
+                "model": "vendor/included-model", "input_tokens": 200000, "output_tokens": 16000,
+            },
+        )
+        settings = Settings(
+            _env_file=None, product_mode="existing", installation_id="taskonaut",
+            installation_root=self.root, data_dir=self.root / "pydantic",
+            database_url="postgresql://user@host/taskonaut",
+            gateway_url=ENDPOINT, gateway_key=SecretStr(KEY),
+            gateway_included_key=SecretStr("included-key"),
+            default_model="terra",
+            model_routes=[
+                InferenceRoute(alias="terra", model="terra-model", transport="litellm"), route,
+            ],
+        )
+        state = base_state()
+        fetch = AsyncMock(side_effect=[IDENTIFIERS, ("vendor/included-model",)])
+        with patch.object(provisioning, "fetch_gateway_models", fetch):
+            result = await provisioning.materialize(state, settings)
+        self.assertEqual(result, IDENTIFIERS)
+        self.assertEqual([call.args for call in fetch.await_args_list], [
+            (ENDPOINT, settings.gateway_key), (ENDPOINT, settings.gateway_included_key),
+        ])
+        receipt = state[provisioning.SNAPSHOT_FIELD]
+        self.assertEqual(tuple(receipt["included_models"]), ("vendor/included-model",))
+        self.persist(self.root, state)
+        self.assertEqual(provisioning.read_provisioned_models(settings), IDENTIFIERS)
+        self.assertEqual(
+            provisioning.read_provisioned_included_models(settings), ("vendor/included-model",),
+        )
+        missing = base_state()
+        with patch.object(
+            provisioning, "fetch_gateway_models", AsyncMock(side_effect=[IDENTIFIERS, ("other",)]),
+        ), self.assertRaises(InstallationError):
+            await provisioning.materialize(missing, settings)
+
     async def test_gateway_presence_is_not_a_yet_empty_model_list(self):
         class EndpointOnly:
             gateway_url = ENDPOINT
@@ -163,6 +206,48 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
                           AsyncMock(return_value=("another-model",))), self.assertRaises(
                               provisioning.InstallationError):
             await provisioning.materialize(base_state(), pinned)
+
+    async def test_reviewer_primary_and_fallback_routes_must_stay_listed(self):
+        from pydantic import SecretStr
+
+        included = InferenceRoute(
+            alias="bonus", model="vendor/included-model", transport="litellm", included_only=True,
+            supported_efforts=("low",), native_window={
+                "model": "vendor/included-model", "input_tokens": 200000, "output_tokens": 16000,
+            },
+        )
+        reserve = InferenceRoute(
+            alias="reserve", model="reserve-model", transport="litellm", supported_efforts=("medium",),
+        )
+        settings = Settings(
+            _env_file=None, product_mode="existing", installation_id="taskonaut",
+            installation_root=self.root, data_dir=self.root / "pydantic",
+            database_url="postgresql://user@host/taskonaut",
+            gateway_url=ENDPOINT, gateway_key=SecretStr(KEY),
+            gateway_included_key=SecretStr("included-key"),
+            default_model="terra",
+            model_routes=[InferenceRoute(alias="terra", model="terra-model", transport="litellm"), included, reserve],
+            acceptance_review={
+                "primary": {"model": "bonus", "effort": "low"},
+                "fallback": {"model": "reserve", "effort": "medium"},
+            },
+        )
+        listed = ["terra-model", "reserve-model"]
+        state = base_state()
+        with patch.object(
+            provisioning, "fetch_gateway_models",
+            AsyncMock(side_effect=[listed, ["vendor/included-model"]]),
+        ):
+            await provisioning.materialize(state, settings)
+        for label, models, included_models in (
+            ("missing included primary", listed, ["vendor/other"]),
+            ("missing metered fallback", ["terra-model"], ["vendor/included-model"]),
+        ):
+            with self.subTest(case=label), patch.object(
+                provisioning, "fetch_gateway_models",
+                AsyncMock(side_effect=[models, included_models]),
+            ), self.assertRaises(InstallationError):
+                await provisioning.materialize(base_state(), settings)
 
     async def test_materialize_rejects_the_configured_credential_as_a_model(self):
         settings = self.configure()
@@ -273,6 +358,8 @@ class DeploymentWiringTests(unittest.IsolatedAsyncioTestCase):
             "DATA_DIR": str(self.root),
             "TASKONAUT_INSTALLATION_ID": "taskonaut",
             "TASKONAUT_PRODUCT_MODE": "standalone",
+            "TASKONAUT_ADMIN_LOGIN": "owner",
+            "TASKONAUT_ADMIN_PASSWORD": secrets.token_urlsafe(24),
             "TASKONAUT_BUILD_SHA": "e" * 40,
             "TASKONAUT_PUBLIC_URL": "https://taskonaut.invalid",
             "TASKONAUT_DATABASE_URL": "postgresql://taskonaut@127.0.0.1/taskonaut",

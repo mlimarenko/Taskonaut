@@ -1,11 +1,21 @@
 #!/bin/sh
 set -eu
 
-[ "$#" -eq 3 ] || { echo 'Usage: sh upgrade.sh repository:version sha256:manifest-digest source-sha' >&2; exit 1; }
+if [ "$#" -ne 3 ]; then
+    [ "$#" -eq 4 ] && [ "$4" = --admin-password-stdin ] ||
+        { echo 'Usage: sh upgrade.sh repository:version sha256:manifest-digest source-sha [--admin-password-stdin]' >&2; exit 1; }
+fi
 candidate=$1
 expected_digest=$2
 expected_revision=$3
 fail() { echo "$1" >&2; exit 1; }
+admin_password=
+admin_password_stdin=false
+if [ "$#" -eq 4 ]; then
+    admin_password_stdin=true
+    IFS= read -r admin_password || :
+    [ -n "$admin_password" ] || fail 'Administrator password input is empty.'
+fi
 events_pid=
 events_dir=
 cleanup_events() {
@@ -53,6 +63,13 @@ run_candidate() {
     check_tag
     TASKONAUT_IMAGE="$image_id" TASKONAUT_PULL_POLICY=never docker compose run --rm --no-deps setup "$@"
     check_tag
+}
+run_candidate_with_password() {
+    check_tag
+    printf '%s\n' "$admin_password" | TASKONAUT_IMAGE="$image_id" TASKONAUT_PULL_POLICY=never \
+        docker compose run --rm --no-deps -T setup "$@"
+    check_tag
+    admin_password=
 }
 start_candidate() {
     for service in "$@"; do
@@ -102,7 +119,11 @@ else
     TASKONAUT_PULL_POLICY=never docker compose run --rm --no-deps setup /app/.venv/bin/python -m taskonaut.deployment \
         begin-upgrade --revision "$revision"
     docker compose stop proxy api worker broker coordinator
-    run_candidate /app/.venv/bin/python -m taskonaut.deployment apply-upgrade
+    if [ "$admin_password_stdin" = true ]; then
+        run_candidate_with_password /app/.venv/bin/python -m taskonaut.deployment apply-upgrade --admin-password-stdin
+    else
+        run_candidate /app/.venv/bin/python -m taskonaut.deployment apply-upgrade
+    fi
 fi
 
 check_tag

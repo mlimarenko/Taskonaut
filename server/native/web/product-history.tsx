@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label"
 import { ApiError, csrfToken } from "./api"
 import { useI18n, t, formatDate, formatNumber, localizedError, InterfaceError } from "./i18n"
 import { closeDetailsOnEscape, focusUnclaimed } from "./disclosure"
+import { useBackgroundRead } from "./background-read-state"
 import { RefreshButton } from "./product-list"
 import { PageControls, PagedText } from "./page-controls"
 import { appBrand, useDocumentTitle } from "./brand"
@@ -45,26 +46,40 @@ type Load<T> = { key: string; data?: T; loading: boolean; error?: Error }
 
 /** `path` identifies the request (null disables it); `load` performs it. */
 function useJson<T>(path: string | null, enabled: boolean, revision: number, load: (signal: AbortSignal) => Promise<T>,
-  revalidate = 0): Load<T> {
+  revalidate = 0): Load<T> & { recovery: ReturnType<typeof useBackgroundRead> } {
   const key = `${path ?? ""}:${revision}`
   const [result, setResult] = useState<Load<T>>({ key: "", loading: false })
+  const [retry, setRetry] = useState(0)
+  const recovery = useBackgroundRead(path ?? "", () => setRetry(value => value + 1))
   const loader = useRef(load)
   loader.current = load
+  const resultNow = useRef(result)
+  resultNow.current = result
   useEffect(() => {
-    if (!enabled || !path) { setResult({ key, loading: false }); return }
+    if (!enabled || !path) { recovery.success(); setResult({ key, loading: false }); return }
     const controller = new AbortController()
     // Keep the reader mounted during a periodic check, never across a change of request.
     setResult(last => last.key === key && last.data ? last : { key, loading: true })
     void loader.current(controller.signal).then(data => {
-      if (!controller.signal.aborted) setResult({ key, data, loading: false })
+      if (!controller.signal.aborted) {
+        recovery.success()
+        setResult({ key, data, loading: false })
+      }
     }, reason => {
-      if (!controller.signal.aborted) setResult({
-        key, loading: false, error: reason instanceof Error ? reason : new InterfaceError("workspace.historyLoadError"),
-      })
+      if (controller.signal.aborted) return
+      const failure = reason instanceof Error ? reason : new InterfaceError("workspace.historyLoadError")
+      const previous = resultNow.current
+      const preserve = previous.key === key && Boolean(previous.data) && recovery.fail(failure, true)
+      if (preserve) {
+        setResult(previousResult => previousResult.key === key ? { ...previousResult, loading: false, error: undefined } : previousResult)
+      } else {
+        if (!(previous.key === key && Boolean(previous.data))) recovery.fail(failure, false)
+        setResult({ key, loading: false, error: failure })
+      }
     })
     return () => controller.abort()
-  }, [path, enabled, key, revalidate])
-  return enabled && result.key === key ? result : { key, loading: Boolean(enabled && path) }
+  }, [path, enabled, key, revalidate, retry, recovery])
+  return enabled && result.key === key ? { ...result, recovery } : { key, loading: Boolean(enabled && path), recovery }
 }
 
 function denied(error?: Error) {
@@ -237,9 +252,9 @@ function HistoryView({ sessionId, onOpenSession, onStartNewNative, active = true
   }, [])
   useEffect(() => {
     if (!active || !visible) { setSelectedFile(null); return }
-    const interval = window.setInterval(() => setAuthorityRevision(value => value + 1), 30_000)
-    return () => window.clearInterval(interval)
-  }, [active, visible])
+    const timer = window.setTimeout(() => setAuthorityRevision(value => value + 1), detail.recovery.delay(30_000))
+    return () => window.clearTimeout(timer)
+  }, [active, visible, authorityRevision, detail.recovery])
   useLayoutEffect(() => {
     if (!fatal) return
     setSecurityError(fatal)

@@ -68,7 +68,7 @@ export function GraphBlockPalette({ source, trigger, tabIndex, disabled, atLimit
             setOpen(false)
             onPick(item.kind)
           }}>
-            <item.Glyph aria-hidden="true" /><span className="agent-graph-palette-name">{item.label}</span><span className="agent-graph-palette-use">{item.useCase}</span>
+            <item.Glyph data-block-kind={item.kind} aria-hidden="true" /><span className="agent-graph-palette-name">{item.label}</span><span className="agent-graph-palette-use">{item.useCase}</span>
           </Button></li>)}</ul>
         : <p role="status">{t("editor.paletteEmpty")}</p>}
     </PopoverContent>

@@ -195,17 +195,29 @@ class GraphWaits:
         if not retained_timer and input_id != await self.database.goals.acceptance_input_frontier(db, scope.turn_id):
             raise PermissionError("New guidance superseded this wait's input.")
 
-    async def advance(self, scope: RunScope, input_id: str, *, recover: bool = False) -> WaitDecision:
+    async def advance(
+        self, scope: RunScope, input_id: str, *, recover: bool = False, deadline: str | None = None,
+    ) -> WaitDecision:
         if scope.graph is None or not input_id:
             raise PermissionError("Missing graph wait binding.")
         binding = scope.graph
         graphs = self.database.graphs
         identity = self.identity(binding)
+        requested_deadline: datetime | None = None
+        if deadline is not None:
+            try:
+                requested_deadline = datetime.fromisoformat(deadline)
+            except (TypeError, ValueError):
+                raise PermissionError("The graph wait deadline is invalid.") from None
+            if requested_deadline.tzinfo is None or requested_deadline.utcoffset() is None:
+                raise PermissionError("The graph wait deadline must include a timezone.")
         async with self.database.sessions.begin() as db:
             await graphs.lock_run(db, binding.run_id)
             node = await graphs.authorize(db, scope)
             if not isinstance(node, WaitNode):
                 raise PermissionError("The active graph visit is not a wait.")
+            if requested_deadline is not None and node.wait.kind != "read_predicate":
+                raise PermissionError("Only a read predicate wait accepts an absolute deadline.")
             row = await db.scalar(select(Event).where(Event.identity == identity))
             await self.authorize_input(db, scope, node, input_id, row)
             actor = await db.get(User, scope.actor_id, populate_existing=True)
@@ -226,13 +238,40 @@ class GraphWaits:
             resumed = False
             if row is None:
                 if recover:
-                    raise PermissionError("The graph wait has no retained receipt.")
+                    if (node.wait.kind != "read_predicate" or requested_deadline is None
+                            or current < requested_deadline):
+                        raise PermissionError("The graph wait has no retained receipt.")
+                    progress = GraphWaitProgress(
+                        wait_id=identity, mode=node.wait.kind, node_id=node.id, visit=binding.visit,
+                        started_at=(
+                            requested_deadline - timedelta(seconds=node.timeout_seconds)
+                        ).isoformat(),
+                        deadline=requested_deadline.isoformat(), state="timeout", reason=node.reason,
+                        max_attempts=node.wait.max_attempts,
+                    )
+                    state: dict[str, Any] = {
+                        "binding": pins, "progress": progress.model_dump(mode="json"), "result_data": {},
+                    }
+                    db.add(Event(
+                        session_id=scope.session_id, turn_id=scope.turn_id, kind="graph_wait",
+                        identity=identity, content=self.database.security.seal(state),
+                    ))
+                    return WaitDecision(
+                        kind="complete", wait_id=identity, result=NodeResult(
+                            outcome=node.timeout_outcome, summary="Wait timeout.", data={},
+                        ), progress=progress,
+                    )
                 remaining = await graphs.remaining_seconds(db, scope, node)
                 if goal_deadline is not None:
                     remaining = min(remaining, (goal_deadline - datetime.now(UTC)).total_seconds())
-                if node.timeout_seconds >= remaining:
-                    raise PermissionError("The wait expiry must precede the hard graph deadline.")
-                deadline = current + timedelta(seconds=node.timeout_seconds)
+                if requested_deadline is not None:
+                    wait_deadline = requested_deadline
+                    if (wait_deadline - current).total_seconds() >= remaining:
+                        raise PermissionError("The wait expiry must precede the hard graph deadline.")
+                else:
+                    if node.timeout_seconds >= remaining:
+                        raise PermissionError("The wait expiry must precede the hard graph deadline.")
+                    wait_deadline = current + timedelta(seconds=node.timeout_seconds)
                 wait = node.wait
                 cycles = 0
                 correlation = None
@@ -246,11 +285,11 @@ class GraphWaits:
                     )
                     await self._pin_route(
                         db, scope, binding, node, identity, correlation, automation_id, occurrence,
-                        automation_binding, deadline,
+                        automation_binding, wait_deadline,
                     )
                 progress = GraphWaitProgress(
                     wait_id=identity, mode=wait.kind, node_id=node.id, visit=binding.visit,
-                    started_at=current.isoformat(), deadline=deadline.isoformat(), state="waiting", reason=node.reason,
+                    started_at=current.isoformat(), deadline=wait_deadline.isoformat(), state="waiting", reason=node.reason,
                     ready_at=(current + timedelta(seconds=wait.duration_seconds)).isoformat()
                     if wait.kind == "timer" else None,
                     next_check_at=current.isoformat() if wait.kind == "read_predicate" else None,
@@ -291,6 +330,13 @@ class GraphWaits:
                     progress = GraphWaitProgress.model_validate(state["progress"])
                 except (ValueError, KeyError, TypeError) as exc:
                     raise PermissionError("The retained graph wait is invalid.") from exc
+                if (requested_deadline is not None
+                        and progress.state not in {"satisfied", "timeout", "unavailable"}
+                        and requested_deadline < datetime.fromisoformat(progress.deadline)):
+                    # The workflow may narrow the remaining budget, never extend it.
+                    progress = progress.model_copy(
+                        update={"deadline": requested_deadline.isoformat()},
+                    )
 
             assert row is not None
             event = row
@@ -338,12 +384,13 @@ class GraphWaits:
                            current + timedelta(seconds=self.EXTERNAL_RECHECK_SECONDS))
                 return decision("sleep", wake=wake.isoformat())
             if recover:
-                if node.wait.kind in {"timer", "read_predicate"} and current >= datetime.fromisoformat(progress.deadline):
+                expired = current >= datetime.fromisoformat(progress.deadline)
+                if node.wait.kind in {"timer", "read_predicate"} and expired:
                     state.pop("pending", None)
                     return complete("timeout")
                 if state.get("pending"):
                     state.pop("pending")
-                    return complete("unavailable")
+                    return complete("timeout" if expired else "unavailable")
                 if node.wait.kind in {"question", "approval"} and not state.get("resolution") and current < datetime.fromisoformat(progress.deadline):
                     return decision("defer", wake=progress.deadline)
                 wake = progress.ready_at if node.wait.kind == "timer" else progress.next_check_at

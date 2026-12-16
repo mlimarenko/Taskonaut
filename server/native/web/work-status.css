@@ -11,13 +11,13 @@
 .work-status-dot.is-done { background: var(--ui-success); }
 .work-status-dot.is-blocked, .work-status-dot.is-failed { background: var(--ui-danger); }
 .work-status-state { min-width: 0; color: var(--ui-foreground); font-size: var(--ui-text-control); font-weight: 600; overflow-wrap: anywhere; }
-.work-status-detail { flex: 1 1 120px; min-width: 0; color: var(--ui-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work-status-detail { flex: 1 1 120px; min-width: 0; color: var(--ui-muted); overflow-wrap: anywhere; }
 
 .work-status-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
 .work-status-tools:empty { display: none; }
 .work-status [data-slot="button"] { max-width: 100%; height: auto; min-height: max(34px, var(--ui-utility-size)); white-space: normal; overflow-wrap: anywhere; }
 .work-status-stop { display: flex; align-items: center; min-width: 0; }
-.work-status-stop > [data-slot="button"] { color: var(--ui-foreground); font-weight: 550; }
+.work-status-stop > [data-slot="button"] { border: 1px solid currentColor; color: var(--ui-foreground); font-weight: 550; }
 
 .work-status-details { grid-row: 1; grid-column: 2; justify-self: end; min-width: 0; }
 .work-status-details[open] { grid-row: auto; grid-column: 1 / -1; justify-self: stretch; padding-block-end: 5px; }
@@ -52,7 +52,7 @@
 
 @media (max-width: 640px) {
   .work-status-main { gap: 0 4px; }
-  .work-status-detail { flex-basis: 100%; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .work-status-detail { flex-basis: 100%; }
   .work-status [data-slot="button"], .work-status-details > summary { min-height: 44px; }
   .work-status-details > summary { padding-block: 12px; }
   .work-status-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 10px; }

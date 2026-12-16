@@ -1,11 +1,18 @@
-.turn-failure{min-width:0;margin-block:12px;border:1px solid var(--ui-danger-border);border-radius: var(--ui-radius-surface);background:var(--ui-danger-bg);color:var(--ui-danger);overflow:hidden}
+.turn-failure{min-width:0;margin-block:12px;border:1px solid var(--ui-border);border-radius:var(--ui-radius-surface);background:var(--ui-background);color:var(--ui-foreground)}
+.turn-failure.is-historical{margin-block:4px;border:0}
+.turn-failure.is-historical .turn-failure-details{border:0}
+.turn-failure.is-historical .turn-failure-details>summary{color:var(--ui-muted)}
+.failure-activity{margin-block-start:8px}
+.turn-failure:not(.is-session-warning) .turn-failure-head>svg{color:var(--ui-danger)}
 .turn-failure.is-session-warning{border-color:var(--ui-warning-border);background:var(--ui-warning-bg);color:var(--ui-warning)}
 .turn-failure-head{display:flex;align-items:flex-start;gap:10px;padding:12px 16px}
 .turn-failure-head>svg{flex-shrink:0;margin-top:3px}
 .turn-failure-head>div{min-width:0;flex:1}
 .turn-failure-title{margin:0;font-weight:600;overflow-wrap:anywhere}
 .turn-failure-guidance{margin:6px 0 0;color:var(--ui-foreground);font-size:var(--ui-text-body);line-height:1.6;overflow-wrap:anywhere}
-.turn-failure-details{border-top:1px solid var(--ui-danger-border);background:var(--ui-background);color:var(--ui-foreground)}
+.turn-failure-details{border-top:1px solid var(--ui-border);color:var(--ui-foreground)}
+.failure-copy{display:grid;grid-template-columns:minmax(0,1fr)}
+.failure-copy textarea{width:100%;resize:vertical;color:var(--ui-foreground)}
 .turn-failure.is-session-warning .turn-failure-details{border-top-color:var(--ui-warning-border)}
 .turn-failure-details>summary{min-height:44px;padding:10px 16px;font-size:var(--ui-text-meta);cursor:pointer;color:var(--ui-foreground)}
 .turn-failure-details>summary:focus-visible{outline:2px solid var(--ui-primary);outline-offset:-2px}
@@ -18,7 +25,6 @@
 .failure-metadata>div{min-width:0}
 .failure-metadata dt{color:var(--ui-muted);margin-block-end:2px;line-height:1.35}
 .failure-metadata dd{margin:0;color:var(--ui-foreground);overflow-wrap:anywhere;line-height:1.5}
-.failure-metadata-summary dd{font-size:var(--ui-text-body);font-weight:600}
 .failure-metadata-timing{margin-block-start:12px}
 .failure-metadata-identifiers{grid-template-columns:minmax(0,1fr);margin-block:4px 8px}
 .failure-diagnostics{margin-block-start:8px}

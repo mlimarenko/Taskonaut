@@ -44,6 +44,7 @@ from .agent_graph_contracts import (
     GraphUser,
     GraphValidation,
     LaunchReceipt,
+    SubworkflowNode,
     ToolRef,
     parse_persisted_content,
 )
@@ -170,14 +171,12 @@ def routes(runtime, actor) -> APIRouter:
     )
     async def mcp_tools(grant_id: str, user: User = Depends(actor)) -> list[str]:
         from app.connector_errors import ConnectorError
-        from app.mcp_tools import MCP_OPERATIONS
+        from app.mcp_tools import mcp_operation
 
         from .connection_policy import ConnectionPolicy
         from .connections import SelectedConnection, admitted_catalog_operation
 
         product = getattr(runtime, "product_connections", None)
-        if product is None:
-            raise HTTPException(503, "MCP connections are not configured.")
         if not grant_id or len(grant_id) > 128:
             raise HTTPException(403, "Select the current shared MCP connection.")
 
@@ -186,13 +185,18 @@ def routes(runtime, actor) -> APIRouter:
                 grants = await database.resolve_grants(
                     db, user.id, [grant_id], shared_session=True, surface="web",
                 )
-            if len(grants) != 1 or grants[0].id != grant_id or grants[0].kind not in MCP_OPERATIONS:
+            if len(grants) != 1 or grants[0].id != grant_id:
                 raise PermissionError
             selected = SelectedConnection(grants[0], ConnectionPolicy.model_validate(grants[0].policy))
             reference = selected.policy.product
-            if (not reference or reference.get("personal_owner") is not None
-                    or reference.get("access") != "organization" or selected.policy.browser_only
-                    or admitted_catalog_operation(selected, MCP_OPERATIONS[selected.grant.kind]) is None):
+            operation = mcp_operation(selected.grant.kind, read_only=selected.grant.read_only)
+            if not operation or selected.policy.browser_only or admitted_catalog_operation(selected, operation) is None:
+                raise PermissionError
+            if product is None:
+                if selected.grant.kind != "toolbox" or reference is not None:
+                    raise PermissionError
+            elif (not reference or reference.get("personal_owner") is not None
+                  or reference.get("access") != "organization"):
                 raise PermissionError
             return selected.grant
 
@@ -203,7 +207,15 @@ def routes(runtime, actor) -> APIRouter:
                 if await current() != grant:
                     raise PermissionError
 
-            names = await product.mcp_tool_names(grant, authorize=authorize)
+            if product is None:
+                import json
+
+                from app.toolbox import Toolbox
+
+                credentials = json.loads(runtime.security.unseal(grant.credential))
+                names = await Toolbox(None).tool_names(credentials)
+            else:
+                names = await product.mcp_tool_names(grant, authorize=authorize)
             await authorize()
             return names
         except PermissionError:
@@ -248,6 +260,9 @@ def routes(runtime, actor) -> APIRouter:
         with _authoring_validation():
             service.validate_execution_support(body)
             service.validate(body, user, authoring=True)
+            if any(isinstance(node, SubworkflowNode) and node.revision is not None for node in body.nodes):
+                async with database.sessions() as db:
+                    await service.compile_admission(db, user, body, body.entry_node_id, authoring=True)
         return GraphValidation(installation_model_steps=runtime.settings.model_request_limit)
 
     @router.post("/api/settings/agent-graphs/plan", operation_id="previewAgentGraphPlan")
@@ -459,9 +474,11 @@ def routes(runtime, actor) -> APIRouter:
             await database.allowed_session(db, session_id, user)
             instance = await chat_instance(database, db, session_id)
             if instance is not None:
-                service.require_access(await db.get(AgentGraphDraft, instance.graph.id), user)
+                draft = await db.get(AgentGraphDraft, instance.graph.id)
+                service.require_access(draft, user)
                 return GraphSessionConfiguration(
                     graph=instance.graph, selection=instance.selection, instance=True,
+                    process_withdrawn=draft is not None and draft.published_revision is None,
                     parameters=instance.inputs.parameters, youtrack_issue=instance.inputs.youtrack_issue,
                     pinned_graph=await service.executable_pinned_revision(db, instance.graph),
                 )

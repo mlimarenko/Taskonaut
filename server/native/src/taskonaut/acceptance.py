@@ -380,6 +380,18 @@ def ordered_gaps(gaps: Sequence[AcceptanceGap]) -> tuple[AcceptanceGap, ...]:
 
 # One table owns the category and the owner next action of every gap code.
 GAP_RULES: dict[str, tuple[GapCategory, str]] = {
+    "delivery_push_observation_unavailable": (
+        "evidence_missing",
+        "The post-merge push pipeline or complete check inventory was unavailable within the observation window.",
+    ),
+    "delivery_push_checks_unfinished": (
+        "evidence_missing",
+        "The post-merge push checks were not verified within the observation window.",
+    ),
+    "delivery_push_manual_check": (
+        "evidence_missing",
+        "The post-merge push contains a manual check that was not verified.",
+    ),
     "acceptance_pending": (
         "evidence_pending",
         "Wait for the host-assigned independent review and its trusted receipts, then read the settlement.",
@@ -675,12 +687,13 @@ def evaluate_acceptance(
             gaps.append(f"reviewer_not_independent:{review.receipt_id}")
         else:
             independent_reviews.append(review)
-    if (
-        policy.candidate.phase in {"runtime", "runnable", "operation"} or policy.delivery is not None
-    ) and not any(review.outcome == "accepted" for review in independent_reviews):
-        gaps.append("independent_review_missing")
-    if any(review.outcome == "changes_requested" for review in independent_reviews):
+    changes_requested = any(review.outcome == "changes_requested" for review in independent_reviews)
+    if changes_requested:
         gaps.append("review_changes_requested")
+    elif not independent_reviews and (
+        policy.candidate.phase in {"runtime", "runnable", "operation"} or policy.delivery is not None
+    ):
+        gaps.append("independent_review_missing")
     if policy.delivery is not None and policy.delivery.structured_review is not None:
         accepted = [review for review in independent_reviews if review.outcome == "accepted"]
         if accepted and not any(
@@ -741,7 +754,7 @@ def evaluate_acceptance(
                     gaps.append("delivery_merge_foreign")
                 elif "unknown" in outcomes:
                     gaps.append("delivery_merge_unknown")
-                else:
+                elif not changes_requested:
                     gaps.append("delivery_merge_missing")
             if "failed" in outcomes:
                 gaps.append("delivery_merge_failed")

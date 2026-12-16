@@ -85,7 +85,6 @@ def _status(conn, settings: Any, roles: Any) -> dict[str, Any]:
     conn.begin_authority()
     policy = policy_in(conn)
     local, sso = readiness_in(conn, settings, roles)
-    shared = conn.execute("SELECT * FROM users WHERE id=?", ("shared:password:admin",)).fetchone()
     return {
         "command": "status",
         "login_policy": policy.login_policy,
@@ -93,8 +92,6 @@ def _status(conn, settings: Any, roles: Any) -> dict[str, Any]:
         "local_ready": local,
         "sso_ready": sso,
         "supported_modes": supported_modes(settings, local, sso),
-        "password_configured": bool(settings.workspace_password),
-        "shared_admin_present": bool(shared),
         "admins": sorted(roles.admins_in(conn)),
     }
 

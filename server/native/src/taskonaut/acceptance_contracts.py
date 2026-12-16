@@ -98,7 +98,7 @@ class DeliveryCandidatePin(AcceptanceValue):
     iid: int = Field(gt=0, strict=True)
     mr_id: int = Field(gt=0, strict=True)
     sha: CommitSHA
-    pipeline_id: int = Field(gt=0, strict=True)
+    pipeline_id: int | None = Field(gt=0, strict=True)
 
 
 ReviewJudgmentArea = Literal["technical", "product"]
@@ -147,11 +147,62 @@ class StructuredReviewPolicy(AcceptanceValue):
     kind: Literal["technical_product"] = "technical_product"
 
 
+class AdvisoryCIPolicy(AcceptanceValue):
+    """Owner opt-in to accept an exact merge request whose checks are all advisory.
+
+    The pipeline must be a terminal successful ``merge_request_event`` with at
+    least one observed job or bridge. The pipeline state itself remains a
+    required observed check; real advisory statuses stay advisory and retained.
+    """
+
+    kind: Literal["all_advisory"] = "all_advisory"
+
+
+class DefaultBranchPushPolicy(AcceptanceValue):
+    """Opt-in delivery acceptance where CI runs only on protected default-branch pushes.
+
+    The owner seals the protected default target branch, base SHA and CI config
+    digest before review. The source SHA comes from the submitted candidate.
+    Acceptance requires the post-merge push pipeline and its complete jobs and
+    bridges inventory. The optional disjoint exact job-name sets are sealed
+    before review and every selected name must appear as a job. Only a selected
+    allow-failure diagnostic's failed result is advisory. Only a selected
+    allow-failure publication in manual state with both timestamps present and
+    null can be deferred at source. Successful jobs remain required and green;
+    all other states, started publications, and bridges remain strict. Actual
+    advisory results are retained. Omitted sets preserve existing identities.
+    """
+
+    kind: Literal["default_branch_push"] = "default_branch_push"
+    target_branch: Identifier
+    ci_config_path: Identifier
+    base_sha: CommitSHA
+    ci_config_digest: Digest
+    diagnostic_jobs: tuple[Identifier, ...] | MISSING = Field(
+        default=MISSING, exclude_if=lambda value: value is MISSING,
+    )
+    deferred_publication_jobs: tuple[Identifier, ...] | MISSING = Field(
+        default=MISSING, exclude_if=lambda value: value is MISSING,
+    )
+
+    @model_validator(mode="after")
+    def unique_job_names(self):
+        diagnostics = () if self.diagnostic_jobs is MISSING else self.diagnostic_jobs
+        publications = () if self.deferred_publication_jobs is MISSING else self.deferred_publication_jobs
+        if len(set(diagnostics)) != len(diagnostics) or len(set(publications)) != len(publications):
+            raise ValueError("Selected job names must be unique.")
+        if set(diagnostics) & set(publications):
+            raise ValueError("Diagnostic and deferred publication job names must be disjoint.")
+        return self
+
+
 class DeliveryAcceptancePolicy(AcceptanceValue):
     """Owner terms for one reviewed merge request delivery.
 
     A new source branch is observed at submission. For an existing merge
-    request, the owner can bind the candidate before submission.
+    request, the owner can bind the candidate before submission. The optional
+    tracker Review stage leaves live target verification outstanding after
+    independent source acceptance and a confirmed host merge.
     """
 
     kind: Literal["delivery"] = "delivery"
@@ -178,15 +229,54 @@ class DeliveryAcceptancePolicy(AcceptanceValue):
     structured_review: StructuredReviewPolicy | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    # Explicit owner opt-in for an all-advisory merge request pipeline. The
+    # same omission keeps older stored policy bytes unchanged.
+    advisory_ci: AdvisoryCIPolicy | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    # Explicit owner-authored sealed policy for repositories where CI runs only
+    # on protected default-branch pushes. Mutually exclusive with the external
+    # decision path and with all-advisory CI acceptance. The owner seals the
+    # protected target branch, base SHA and CI config digest before review.
+    default_branch_push: DefaultBranchPushPolicy | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    tracker_completion_stage: Literal["review"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def unique_checks(self):
         if len(set(self.extra_required_checks)) != len(self.extra_required_checks):
             raise ValueError("Required check names must be unique.")
+        if self.tracker_completion_stage is not None and (
+            self.external_decision is not None or self.pipeline_source != "merge_request_event"
+            or self.stand is not None
+        ):
+            raise ValueError("Tracker Review requires direct source host merge without a post-merge stand.")
         if self.external_decision is not None and self.stand is not None:
             raise ValueError("An external decision cannot require a post-merge stand.")
         if self.structured_review is not None and self.external_decision is None:
             raise ValueError("Structured review judgments require the external decision path.")
+        if self.advisory_ci is not None and self.external_decision is not None:
+            raise ValueError("All-advisory CI acceptance is only for host merge delivery.")
+        if self.advisory_ci is not None and self.pipeline_source != "merge_request_event":
+            raise ValueError("All-advisory CI acceptance requires merge_request_event pipelines.")
+        if self.default_branch_push is not None and self.external_decision is not None:
+            raise ValueError("Default-branch push delivery is mutually exclusive with the external decision path.")
+        if self.default_branch_push is not None and self.advisory_ci is not None:
+            raise ValueError("Default-branch push delivery is mutually exclusive with all-advisory CI acceptance.")
+        if self.default_branch_push is not None and (
+            self.default_branch_push.target_branch != self.target_branch
+            or not self.expected_target_protected or self.pipeline_source != "merge_request_event"
+        ):
+            raise ValueError("Default-branch push delivery requires the protected target and merge request source.")
+        if self.default_branch_push is not None and self.extra_required_checks:
+            raise ValueError("Default-branch push delivery cannot move owner-required checks across the merge.")
+        if isinstance(self.pinned_candidate, DeliveryCandidatePin) and (
+            (self.pinned_candidate.pipeline_id is None) != (self.default_branch_push is not None)
+        ):
+            raise ValueError("A missing pinned pipeline requires default-branch push delivery.")
         return self
 
 
@@ -388,7 +478,7 @@ class DeliverySubject(AcceptanceValue):
     source_branch: Identifier
     target_branch: Identifier
     sha: CommitSHA
-    pipeline_id: int = Field(gt=0, strict=True)
+    pipeline_id: int | None = Field(gt=0, strict=True)
     pipeline_source: Identifier
     target_protected: bool
     base_sha: CommitSHA | None = Field(default=None, exclude_if=lambda value: value is None)

@@ -6,6 +6,7 @@ import ast
 import json
 import math
 import operator
+from functools import lru_cache
 from typing import Any
 
 
@@ -80,8 +81,14 @@ _COMPARISONS = {
 def _parse_predicate(expression: str) -> ast.Expression:
     if type(expression) is not str or len(expression) > 1000:
         raise PredicateError("Predicate expression is invalid.")
+    return _validated_tree(expression.strip())
+
+
+@lru_cache(maxsize=256)
+def _validated_tree(expression: str) -> ast.Expression:
+    """Share read-only syntax across manifest checks, never context or results."""
     try:
-        tree = ast.parse(expression.strip(), mode="eval")
+        tree = ast.parse(expression, mode="eval")
     except (SyntaxError, ValueError, RecursionError) as exc:
         raise PredicateError("Invalid predicate syntax.") from exc
     stack: list[tuple[ast.AST, int]] = [(tree, 0)]

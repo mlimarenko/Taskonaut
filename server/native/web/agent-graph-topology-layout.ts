@@ -69,12 +69,123 @@ const captionInset = 4
 const laneSidePad = 8
 /** Horizontal separation between parallel gutter tracks when room allows. */
 const laneTrackPitch = 14
-// Terminal branch: a straight run to its own arrowhead, a short leader away
+// Terminal branch: a curved run to its own arrowhead, a short leader away
 // from the shared port, and the room its caption keeps above the head.
 const endArrow = 24
-const endShoulder = 6
 const endLead = 56
 const endGap = 6
+
+// Smooth route curves: every join keeps the same tangent direction and the
+// final approach ends on a diagonal so the marker follows the path instead of
+// snapping to a card edge.
+const minEntryGap = 16
+
+type CurvePoint = { x: number; y: number }
+
+function coord(value: number): string {
+  const rounded = Math.round(value * 100) / 100
+  return Object.is(rounded, -0) ? "0" : String(rounded)
+}
+
+function moveTo(point: CurvePoint): string {
+  return `M ${coord(point.x)} ${coord(point.y)}`
+}
+
+function curveTo(control1: CurvePoint, control2: CurvePoint, to: CurvePoint): string {
+  return `C ${coord(control1.x)} ${coord(control1.y)}, ${coord(control2.x)} ${coord(control2.y)}, ${coord(to.x)} ${coord(to.y)}`
+}
+
+/** A curve from a card's bottom centre to an ending tip with a diagonal tangent. */
+function endingPath(port: number, gapTop: number, x: number): string {
+  const tipY = gapTop + endArrow
+  const offset = Math.abs(x - port)
+  const run = offset > 0.001 ? Math.min(10, Math.max(5, offset * 0.25)) : 6
+  const lead = offset > 0.001 ? 8 : Math.min(10, endArrow * 0.42)
+  const start = { x: port, y: gapTop }
+  return `${moveTo(start)} ${curveTo(
+    { x: port, y: gapTop + endArrow * 0.4 },
+    { x: x + run, y: tipY - lead },
+    { x, y: tipY },
+  )}`
+}
+
+/** A direct curve between adjacent row bands; the hand-off to the head is diagonal. */
+function directPath(port: number, gapTop: number, x2: number, toY: number): string {
+  const drop = toY - gapTop
+  const lead = Math.min(40, drop * 0.45)
+  const dx = x2 - port
+  const travel = dx < -0.5 ? -1 : 1
+  const push = Math.abs(dx) < 0.5 ? 8 : Math.min(26, Math.max(4, Math.abs(dx) * 0.24))
+  const start = { x: port, y: gapTop }
+  return `${moveTo(start)} ${curveTo(
+    { x: port, y: gapTop + lead },
+    { x: x2 - travel * push, y: toY - lead },
+    { x: x2, y: toY },
+  )}`
+}
+
+/**
+ * A flowing detour through the side gutter: a vertical-tangent sweep into the
+ * lane, one gentle outward bow inside the gutter, and a diagonal arrival.
+ */
+function gutterPath(
+  port: number, gapTop: number, laneX: number, bow: number,
+  startY: number, endY: number, x2: number, toY: number,
+): string {
+  const direction = endY >= startY ? 1 : -1
+  const startOffset = Math.max(1, startY - gapTop)
+  const gapAbove = Math.max(1, toY - endY)
+  const horizontalRoom = Math.max(0, laneX - x2)
+  const run = Math.max(6, Math.min(12, horizontalRoom * 0.1))
+  const lead = Math.max(4, Math.min(gapAbove * 0.6, Math.max(5, run * 0.6)))
+  const start = { x: port, y: gapTop }
+  // Give the turn its own arc: a single long cubic with a short vertical
+  // handle looks like a right angle when it spans several columns.
+  const radius = Math.min(18, Math.abs(endY - startY) / 4, horizontalRoom / 3)
+  const shoulder = laneX - radius
+  const handle = radius * 0.5523
+  const laneEntry = { x: laneX, y: startY + direction * radius }
+  const laneExit = { x: laneX, y: endY - direction * radius }
+  const tip = { x: x2, y: toY }
+
+  const leave = curveTo(
+    { x: port + 10, y: gapTop + startOffset * 1.4 },
+    { x: shoulder - (shoulder - port) * 0.32, y: startY },
+    { x: shoulder, y: startY },
+  )
+  const turnIn = curveTo({ x: shoulder + handle, y: startY }, { x: laneX, y: laneEntry.y - direction * handle }, laneEntry)
+
+  const middle = (startY + endY) / 2
+  const halfSpan = Math.abs(laneExit.y - laneEntry.y) / 2
+  const laneHandle = halfSpan / 3
+  const apex = { x: laneX + bow, y: middle }
+  const lane = halfSpan <= 0.001
+    ? ""
+    : [
+        curveTo(
+          { x: laneX, y: laneEntry.y + direction * laneHandle },
+          { x: apex.x, y: middle - direction * laneHandle },
+          apex,
+        ),
+        curveTo(
+          { x: apex.x, y: middle + direction * laneHandle },
+          { x: laneX, y: laneExit.y - direction * laneHandle },
+          laneExit,
+        ),
+      ].join(" ")
+
+  const turnOut = curveTo(
+    { x: laneX, y: laneExit.y + direction * handle },
+    { x: shoulder + handle, y: endY },
+    { x: shoulder, y: endY },
+  )
+  const arrive = curveTo(
+    { x: shoulder - (shoulder - x2) * 0.45, y: endY },
+    { x: x2 + run, y: toY - lead },
+    tip,
+  )
+  return [moveTo(start), leave, turnIn, lane, turnOut, arrive].join(" ")
+}
 
 function graphDepths(nodes: readonly TopologyLayoutNode[], edges: readonly TopologyLayoutEdge[], entry: string): Map<string, number> {
   const order = new Map<string, number>()
@@ -396,9 +507,42 @@ function routeDrafts(layout: TopologyLayout, input: TopologyPlanInput): { drafts
     }
   }
   const { lanes: gutterLanes, count: gutterLaneCount } = assignGutterLanes(gutterIntervals)
-  const trackStart = innerRight + 8
+  const trackStart = innerRight + 20
   const trackEnd = Math.max(trackStart, layout.width - inset - 4)
   const trackStep = gutterLaneCount > 1 ? Math.min(laneTrackPitch, (trackEnd - trackStart) / (gutterLaneCount - 1)) : 0
+
+  // Several transitions into one step land on separate points along its top
+  // edge so their arrowheads stay individually visible.
+  const incoming = new Map<string, { key: string; sourceX: number; sourceY: number }[]>()
+  for (const [key, route] of grouped) {
+    const edge = route[0]
+    if (edge.target === null) continue
+    const from = layout.placements.get(edge.source)
+    const to = layout.placements.get(edge.target)
+    if (!from || !to) continue
+    const list = incoming.get(edge.target) ?? []
+    list.push({ key, sourceX: from.x, sourceY: from.y })
+    incoming.set(edge.target, list)
+  }
+  const entryX = new Map<string, number>()
+  for (const [targetId, list] of incoming) {
+    const to = layout.placements.get(targetId)!
+    const center = to.x + nodeWidth / 2
+    if (list.length === 1) {
+      entryX.set(list[0].key, center)
+      continue
+    }
+    list.sort((a, b) => a.sourceX - b.sourceX || a.sourceY - b.sourceY || (a.key < b.key ? -1 : 1))
+    const margin = Math.min(16, nodeWidth * 0.1)
+    const usable = Math.max(0, nodeWidth - margin * 2)
+    const desired = Math.max(minEntryGap, Math.min(36, nodeWidth / (list.length + 1)))
+    const spacing = Math.min(desired, usable / (list.length - 1))
+    list.forEach((item, index) => {
+      const offset = (index - (list.length - 1) / 2) * spacing
+      const position = Math.min(to.x + nodeWidth - margin, Math.max(to.x + margin, center + offset))
+      entryX.set(item.key, position)
+    })
+  }
 
   const drafts: RouteDraft[] = []
   for (const [key, route] of grouped) {
@@ -421,20 +565,19 @@ function routeDrafts(layout: TopologyLayout, input: TopologyPlanInput): { drafts
     const port = from.x + nodeWidth / 2
     if (!to) {
       // A block that also continues keeps its ending on a short leader: the
-      // arrowhead then lands on its own vertical, clear of the other curves,
-      // and the caption sits below the head instead of over it.
+      // arrowhead then lands on its own run, clear of the other curves, and
+      // the caption sits below the head instead of over it.
       const shared = input.edges.some(other => other.source === edge.source && other.target !== null)
       const x = shared ? Math.max(innerLeft + nodeWidth * 0.12, port - Math.min(endLead, nodeWidth / 3)) : port
-      const path = shared ? `M ${port} ${gapTop} v ${endShoulder} H ${x} v ${endArrow - endShoulder}` : `M ${port} ${gapTop} v ${endArrow}`
+      const path = endingPath(port, gapTop, x)
       drafts.push({
         route: { ...head, target: null, path, loop: false, start: { x: port, y: gapTop }, tip: { x, y: gapTop + endArrow } },
         x, row, minTop: endArrow + endGap, size,
       })
     } else if (rowOf.get(to.id) === row + 1) {
-      const x2 = to.x + nodeWidth / 2
-      const bend = Math.max(20, (to.y - gapTop) / 2)
+      const x2 = entryX.get(key) ?? to.x + nodeWidth / 2
       drafts.push({
-        route: { ...head, target: edge.target, path: `M ${port} ${gapTop} C ${port} ${gapTop + bend}, ${x2} ${to.y - bend}, ${x2} ${to.y}`, loop: false,
+        route: { ...head, target: edge.target, path: directPath(port, gapTop, x2, to.y), loop: false,
           start: { x: port, y: gapTop }, tip: { x: x2, y: to.y } },
         x: (port + x2) / 2, row, size,
       })
@@ -443,9 +586,10 @@ function routeDrafts(layout: TopologyLayout, input: TopologyPlanInput): { drafts
       // track in the right-hand gutter with horizontal captions (no 90° rotation).
       const laneIndex = gutterLanes.get(key) ?? 0
       const laneX = Math.round(trackStart + laneIndex * trackStep)
-      const x2 = to.x + nodeWidth / 2
-      const startOffset = 8 + (laneIndex % 4) * 5
-      const endOffset = 10 + (laneIndex % 4) * 5
+      const bow = Math.max(0, Math.min(10, layout.width - 4 - laneX))
+      const x2 = entryX.get(key) ?? to.x + nodeWidth / 2
+      const startOffset = 12 + (laneIndex % 4) * 5
+      const endOffset = 14 + (laneIndex % 4) * 5
       const startY = gapTop + startOffset
       const endY = Math.max(4, to.y - endOffset)
       const span = { top: Math.min(startY, endY), bottom: Math.max(startY, endY) }
@@ -454,7 +598,7 @@ function routeDrafts(layout: TopologyLayout, input: TopologyPlanInput): { drafts
         route: {
           ...head, target: edge.target, rotate: false, gutter: true, laneIndex,
           loop: isSelf || to.depth <= from.depth,
-          path: `M ${port} ${gapTop} V ${startY} H ${laneX} V ${endY} H ${x2} V ${to.y}`,
+          path: gutterPath(port, gapTop, laneX, bow, startY, endY, x2, to.y),
           start: { x: port, y: gapTop }, tip: { x: x2, y: to.y },
         },
         x: laneX, row, lane: { y: (startY + endY) / 2, span }, size,

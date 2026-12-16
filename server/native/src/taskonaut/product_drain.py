@@ -37,6 +37,15 @@ DRAIN_VERSION = "taskonaut-product-maintenance-v1"
 # Included steering inputs are finished; the parent retains its own drain checks.
 TERMINAL_TURNS = ("completed", "failed", "stopped", "resumed", "included")
 SETTLED_REQUESTS = ("completed", "failed", "not_dispatched")
+PLANNED_PREFIX = "planned-drain-v1:"
+
+
+def planned_worker_id(pid: int, started: str) -> str:
+    return hashlib.sha256(f"{PLANNED_PREFIX}{pid}:{started}".encode()).hexdigest()
+
+
+def planned_pause(state: Any) -> bool:
+    return state.paused and state.request_key.startswith(PLANNED_PREFIX)
 
 
 def request_fingerprint(*, paused, expected_generation, request_key, owner_pid, owner_started,
@@ -235,7 +244,7 @@ class ProductDrainService:
         """Publish intent before SDK polling; an undrained worker never auto-resumes."""
         owner = self._worker_authority()
         started = self._started(owner)
-        identity = hashlib.sha256(f"{owner.owner_pid}:{started}".encode()).hexdigest()
+        identity = planned_worker_id(owner.owner_pid, started)
         async with self.sessions().begin() as db:
             state = await db.get(ProductDrainState, 1, with_for_update=True)
             if state is None:
@@ -294,6 +303,10 @@ class ProductDrainService:
             ]
             if len(expected) != 1:
                 raise ProductDrainError("The expected native worker has not registered.")
+            if paused and request_key.startswith(PLANNED_PREFIX) and any(
+                w.id != planned_worker_id(w.owner_pid, w.owner_started) for w in workers
+            ):
+                raise ProductDrainError("A live worker does not support planned maintenance.")
             if not paused:
                 if expected[0].requested_drain or any(w.requested_drain for w in workers):
                     raise ProductDrainError("A live maintenance worker has not retired.")
@@ -358,10 +371,24 @@ class ProductDrainService:
         )
         e, t, o = effect.c, turn.c, operation.c
 
+        ended = failed_action_attempt(e, t)
+        if for_maintenance:
+            # A resolved continuation is idle, not proof of a successful write.
+            parent = turn.alias("parent")
+            reviewed = select(t.id).join(parent, parent.c.id == t.parent_turn).where(
+                t.status == "included", t.session_id == e.session_id, t.actor_id == e.actor_id,
+                parent.c.session_id == t.session_id, parent.c.actor_id == t.actor_id,
+                parent.c.status.in_(("completed", "failed", "stopped")),
+                parent.c.finished_at.is_not(None),
+            )
+            ended |= (
+                e.state.in_(("reviewed_completed", "reviewed_not_executed"))
+                & e.settled_at.is_not(None) & e.resolution.is_not(None) & e.turn_id.in_(reviewed)
+            )
         effects = select(func.count()).select_from(effect).where(
             e.state.not_in(["confirmed", "not_dispatched"]),
             or_(
-                ~failed_action_attempt(e, t),
+                ~ended,
                 # A failed attempt no longer requires human evidence,
                 # but its bounded guest operation must finish before maintenance.
                 select(o.session_id).where(
@@ -398,8 +425,8 @@ class ProductDrainService:
                 raise ProductDrainError("The maintenance checkpoint does not own this turn.")
             if owner != "parent" or observe_only:
                 # An active child or a coordinator with outstanding children cannot park the turn.
-                return DrainDecision(state.generation, state.paused)
-            if not state.paused:
+                return DrainDecision(state.generation, state.paused and not planned_pause(state))
+            if not state.paused or planned_pause(state):
                 receipts = await db.scalars(select(ProductDrainReceipt).where(
                     ProductDrainReceipt.turn_id == turn_id,
                     ProductDrainReceipt.resumed_generation.is_(None),
@@ -457,21 +484,26 @@ class ProductDrainService:
                   "result_accepted", "finished_at", "result_fingerprint", "error", "usage", "connections")
         projection = tuple(turn.c[name] for name in fields)
         turns = (await db.execute(select(*projection).where(turn.c.status.not_in(TERMINAL_TURNS)))).all()
-        receipts = (await db.execute(select(receipt.c.turn_id, receipt.c.workflow_id, receipt.c.boundary).where(
+        receipts = (await db.execute(select(
+            receipt.c.turn_id, receipt.c.workflow_id, receipt.c.workflow_run_id, receipt.c.boundary,
+        ).where(
             receipt.c.generation == state.generation,
             receipt.c.phase == "parked",
             receipt.c.resumed_generation.is_(None),
         ))).all()
         parked = {r.turn_id: r for r in receipts}
         queued = sum(t.status == "queued" for t in turns)
-        safe = {
+        deferred = {
             t.id for t in turns
             if t.id in parked and parked[t.id].workflow_id == t.workflow_id
-            and (
-                t.status in {"starting", "running", "saving"}
-                or (t.status == "waiting" and bool(t.result_accepted) and bool(t.conversation)
-                    and parked[t.id].boundary == "deferred_waiting")
-            )
+            and t.status == "waiting" and bool(t.result_accepted) and bool(t.conversation)
+            and bool(parked[t.id].workflow_run_id)
+            and parked[t.id].boundary == "deferred_waiting"
+        }
+        safe = deferred | {
+            t.id for t in turns
+            if t.id in parked and parked[t.id].workflow_id == t.workflow_id
+            and t.status in {"starting", "running", "saving"}
         }
         accepted = [t for t in turns if t.status == "accepted"]
         parents = {
@@ -519,7 +551,8 @@ class ProductDrainService:
             for model in (Effect, Turn, ComputerOperation, ProductInferenceRequest, InferenceUsage)
         ), for_maintenance=True)
         return {
-            "queued": queued, "parked": len(safe),
+            "queued": queued, "parked": len(safe), "deferred": len(deferred),
+            "unfinished": len(turns) - len(deferred),
             "unsafe_turns": len(turns) - queued - len(safe) - safe_inputs,
             "effects": effects, "requests": requests,
         }
@@ -541,7 +574,7 @@ class ProductDrainService:
         worker = self._observation_table(ProductDrainWorker)
         worker_name = cast(Any, worker).fullname
         workers = (await db.execute(select(*(worker.c[name] for name in (
-            "owner_pid", "owner_started", "requested_drain", "source_policy", "worker_policy"
+            "id", "owner_pid", "owner_started", "requested_drain", "source_policy", "worker_policy"
         ))).where(text(f'''EXISTS (SELECT 1 FROM pg_stat_activity a
             WHERE a.pid={worker_name}.owner_pid
             AND a.backend_start=CAST({worker_name}.owner_started AS timestamptz))'''))
@@ -549,7 +582,10 @@ class ProductDrainService:
         return {
             **self._receipt(state), "counts": counts,
             "state": ("running" if not state.paused else
-                      "draining" if counts["unsafe_turns"] or counts["effects"] or counts["requests"] else "drained"),
+                      "draining" if counts["unsafe_turns"] or counts["effects"] or counts["requests"]
+                      or (planned_pause(state) and (counts["parked"] != counts["deferred"] or any(
+                          w.id != planned_worker_id(w.owner_pid, w.owner_started) for w in workers
+                      ))) else "drained"),
             "workers": [{"pid": w.owner_pid, "backend_start": w.owner_started,
                          "maintenance_drain": w.requested_drain, "source_policy": w.source_policy,
                          "worker_policy": w.worker_policy} for w in workers],

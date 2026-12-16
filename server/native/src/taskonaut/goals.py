@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 
-from app.mcp_tools import MCP_OPERATIONS
+from app.mcp_tools import MCP_NAMES
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 from pydantic import TypeAdapter
@@ -40,7 +40,7 @@ from .goal_models import Goal, GoalReceipt, GoalTurn
 from .model_catalog import ModelSelection
 from .models import STOPPABLE_TURN_STATES, Effect, Message, MessageSource, Session, Turn, TurnImage, User, now
 from .swarm_models import SwarmMember
-from .target_claims import connector_claim_target
+from .target_claims import connector_claim_target, gitlab_project_id
 
 logger = logging.getLogger(__name__)
 
@@ -248,7 +248,23 @@ class Goals:
                 raise PermissionError("Deleting repository files also requires the engineering delete allowance.")
             if name == "gitlab_api_write" and not {"write", "publish", "deploy", "delete"} <= set(terms.allowed_effects):
                 raise PermissionError("General GitLab API mutations require all engineering mutation allowances.")
-            if name in MCP_OPERATIONS.values() and effect != "read" and not {
+            from .acceptance_contracts import DeliveryAcceptancePolicy
+
+            if (isinstance(terms.acceptance_policy, DeliveryAcceptancePolicy)
+                    and desc.provider == "gitlab" and effect != "read"):
+                if name == "gitlab_api_write":
+                    raise PermissionError(
+                        "Reviewed delivery does not allow the opaque gitlab_api_write operation; "
+                        "use the typed GitLab operation for the sealed project.",
+                    )
+                policy = terms.acceptance_policy
+                expected = gitlab_project_id(policy.project_id)
+                actual = gitlab_project_id(args.get("project_id"))
+                if expected is None or grant.id != policy.grant_id or actual != expected:
+                    raise PermissionError(
+                        "Reviewed delivery GitLab mutations must use the selected grant and exact numeric project.",
+                    )
+            if name in MCP_NAMES and effect != "read" and not {
                 "read", "write", "publish", "deploy", "delete",
             } <= set(terms.allowed_effects):
                 raise PermissionError("An opaque MCP call requires all engineering effect allowances.")
@@ -457,6 +473,11 @@ class Goals:
             dispatch.state = "accepted" if decision.accepted else "blocked"
             if decision.accepted:
                 self.change(goal, "complete", "Authenticated acceptance completed.")
+                from .youtrack_settlement_trigger import admit_direct_youtrack_settlement
+
+                await admit_direct_youtrack_settlement(
+                    self.database, db, goal, row.id, actor=actor,
+                )
             else:
                 self.change(goal, "blocked", summary.gaps[0].code if summary.gaps else "acceptance_not_settled")
                 goal.blocked_count += 1
@@ -565,6 +586,8 @@ class Goals:
         fingerprint = body.request_fingerprint(goal=True)
         async with self.database._admission_session(None) as db:
             session = await self.lock(db, actor, session_id)
+            if body.expected_visibility is not None and body.expected_visibility != session.visibility:
+                raise HTTPException(409, "Conversation access changed. Review the audience before sending.")
             if session.owner_id != actor.id:
                 raise HTTPException(403, "Only the conversation owner can control its goal.")
             if session.surface != "web" or await db.get(SwarmMember, session_id) or await db.get(DelegatedSession, session_id):
@@ -578,6 +601,9 @@ class Goals:
             turn: Turn | None = None
             if action == "view":
                 return {"goal": self.view(goal), "help": HELP}
+            if action in {"set", "resume", "edit"}:
+                from .session_visibility import require_new_turn_access
+                await require_new_turn_access(db, session)
             if action in {"edit", "pause", "resume", "clear"}:
                 if body.goal_generation is None or body.goal_status is None:
                     raise HTTPException(422, "Refresh the goal and supply its generation and status before controlling it.")
@@ -994,6 +1020,45 @@ class Goals:
                 self.change(goal, "blocked", f"Goal continuation blocked: {reason}")
             logger.warning("Goal continuation blocked for %s: %s", session_id, reason)
 
+    async def _newer_owner_input(self, db: AsyncSession, goal: Goal, turn: Turn) -> str | None:
+        return await db.scalar(select(Turn.id).join(
+            GoalTurn, GoalTurn.turn_id == Turn.id,
+        ).where(
+            GoalTurn.session_id == goal.session_id, GoalTurn.generation == goal.generation,
+            GoalTurn.generated.is_(False), Turn.created_at > turn.created_at,
+            Turn.status != "stopped",
+            or_(Turn.status != "included", Turn.parent_turn.is_distinct_from(turn.id)),
+        ).limit(1))
+
+    async def _blocked_delivery_graph_cause(self, db: AsyncSession, turn: Turn) -> str | None:
+        """Fence delivery on verified root outcomes without exposing private evidence."""
+        from .agent_graph_contracts import AgentNode, EvidenceGateNode
+        from .agent_graph_models import AgentGraphAdmission, AgentGraphRun
+        from .agent_graph_result import read_result_receipt
+        from .agent_graph_service import _admitted_manifest
+
+        admission = await db.get(AgentGraphAdmission, turn.id)
+        if admission is None or admission.root_turn_id != turn.id:
+            return None
+        run = await db.get(AgentGraphRun, turn.id)
+        if run is None:
+            return "The root graph has no verified run. Inspect it before resuming."
+        try:
+            definition, _ = _admitted_manifest(admission)
+            receipt = await read_result_receipt(db, self.database, turn.id)
+            if run.state != "completed" or (receipt is not None and receipt.state != "satisfied"):
+                return "The root graph did not complete successfully. Inspect it before resuming."
+            terminal, _ = await self.database.graphs.settled_terminal_visits(db, turn.id, definition)
+            if definition.uses_dag and not terminal:
+                return "The root graph result could not be verified. Inspect it before resuming."
+        except (PermissionError, ValueError, TypeError):
+            return "The root graph result could not be verified. Inspect it before resuming."
+        for node, _visit, output in terminal:
+            if (isinstance(node, EvidenceGateNode) and output.outcome == node.blocked_outcome
+                    or isinstance(node, AgentNode) and output.outcome == "blocked"):
+                return "The root graph ended with a blocked outcome. Inspect it before resuming."
+        return None
+
     async def _tick_in(self, db: AsyncSession, session_id: str) -> None:
         goal = await db.get(Goal, session_id)
         if goal is None or goal.status != "active":
@@ -1045,18 +1110,22 @@ class Goals:
             if goal.token_budget is not None and goal.tokens_used >= goal.token_budget:
                 self.change(goal, "budget_limited", "The goal's token budget was reached.")
                 return
+            if contract is not None:
+                from .acceptance_contracts import DeliveryAcceptancePolicy
+
+                if isinstance(contract.terms.acceptance_policy, DeliveryAcceptancePolicy):
+                    if await self.database.acceptance.pending_for_goal(db, goal) is not None:
+                        return
+                    if await self._newer_owner_input(db, goal, turn) is None:
+                        blocked = await self._blocked_delivery_graph_cause(db, turn)
+                        if blocked is not None:
+                            self.change(goal, "blocked", blocked)
+                            return
             if binding.decision == "complete":
-                newer = await db.scalar(select(Turn.id).join(
-                    GoalTurn, GoalTurn.turn_id == Turn.id,
-                ).where(
-                    GoalTurn.session_id == session_id, GoalTurn.generation == goal.generation,
-                    GoalTurn.generated.is_(False), Turn.created_at > turn.created_at,
-                    Turn.status != "stopped",
-                    # Included steering was handled by this accepted result.
-                    # Admission already invalidated any report made before
-                    # that guidance, including an older queued "Send now".
-                    or_(Turn.status != "included", Turn.parent_turn.is_distinct_from(turn.id)),
-                ).limit(1))
+                # Included steering was handled by this accepted result.
+                # Admission already invalidated any report made before
+                # that guidance, including an older queued "Send now".
+                newer = await self._newer_owner_input(db, goal, turn)
                 if newer is None:
                     if contract is not None:
                         if await self.database.acceptance.pending_for_turn(db, turn.id) is not None:

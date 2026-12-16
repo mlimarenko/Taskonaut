@@ -46,6 +46,7 @@ writes are allowed.
 | **SSH** | Read-only host commands and approved operations | Target and user are part of the connection |
 | **Kubernetes** | Namespace, workload and event reads; approved actions | Kubeconfig is a host secret; namespace scope |
 | **HTTP API** | One reviewed HTTP endpoint | Fixed path and method; not a general fetcher |
+| **[MCP Toolbox](#data-sources)** | SQL queries, predefined reads and external tools | Only published tools selected for an agent step |
 
 The operation list is in `server/app/connectors.py` and the provider adapters. Deep
 reference: [connection-catalog.md](../../server/docs/connection-catalog.md).
@@ -66,6 +67,43 @@ declare it, ask an administrator to select the named connection and its tools
 in the process editor and publish a revision. Select that revision in a new chat.
 
 Revocation closes the grant for new activities; an approval cannot restore it.
+
+## Data sources
+
+Open **Settings → Data sources** as an administrator. Enable the
+[Toolbox runtime](../../server/deploy/docker/README.md) for built-in sources.
+Find the database or service by name or category, name the connection and
+test it with a dedicated read-only account. Use TLS on untrusted networks.
+
+- **External Toolbox.** Enter the HTTPS base URL before `/mcp`, a toolset name
+  and a bearer token. For `https://data.example.com/mcp/support`, use
+  `https://data.example.com` and `support`. Load the catalog and select the
+  reads to publish. Use a trusted server with a read-only database role.
+  `readOnlyHint` describes a tool; it does not enforce database permissions.
+- **SQL.** For PostgreSQL, MySQL, ClickHouse and other SQL sources, enter the
+  connection details. For PostgreSQL prefer `verify-full` with a trusted
+  certificate. Choose a schema, table and
+  result columns. For example, return `status` from `orders` and bind an
+  integer `order_id` to `id`. Preview with a known ID. All filters use equality
+  and must match. A query returns at most 100 rows.
+- **Predefined reads.** Set the resource on the connection, for example a
+  Redis key or a MongoDB collection and string `_id`. Preview the result
+  before publishing. The agent cannot change the resource or supply commands.
+- **Google Cloud.** Upload a service account JSON key. Cloud SQL for PostgreSQL
+  and MySQL and AlloyDB for PostgreSQL require IAM database authentication.
+  Other services offer predefined reads. BigQuery samples up to 50 rows
+  with a 1 GiB billing cap per query. Previewing a read can incur charges.
+
+Publish the selection. In the process editor, select the connection and the
+specific tools on an agent step. Publish the process, then select it in a new
+chat. The chat shows the connections the process uses. The default tool
+catalog does not grant these reads. After
+republishing, select the new grant and republish the affected process.
+Disconnect the source to revoke access.
+
+The model sees tool descriptions, parameters and results. Do not select
+confidential columns. Enforce row visibility in the database, not with a
+filter value the model can choose. The source uses one account for all callers.
 
 ## Monitoring and knowledge bases
 
@@ -146,8 +184,14 @@ and set `PYTHONPATH=/opt/workclient`. Do not point it at the archive:
 `WorkClient` reads `lifecycle-contract.toml` as a regular file.
 
 On installations with `agent-workspace` 0.2.0, an administrator can set
-`TASKONAUT_YOUTRACK_CLAIM_GRANT` to the ID of a single-project write grant and
-set `TASKONAUT_INSTALLATION_ID`. Only deterministic steps can claim the selected
+`TASKONAUT_YOUTRACK_CLAIM_GRANT` to the ID of a writable YouTrack grant and
+set `TASKONAUT_INSTALLATION_ID`. With an account-wide grant, bind `project`
+on each find-or-create, claim, stop and settlement step to the same internal
+project ID. Use a literal or a launch parameter on the root workflow, never
+a model output. Each operation is limited to that project; the stored account
+remains unchanged. A single-project grant already specifies the project.
+
+Only deterministic steps can claim the selected
 issue (`youtrack_issue_claim`) or return it to `Open` without accepting it
 (`youtrack_issue_stop`). Release requires a confirmed claim in the same turn.
 Stop and settlement are mutually exclusive. If a response is lost, both

@@ -2,7 +2,8 @@ import React, { useId } from "react"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 
-export function Choice({ label, value, options, onChange, disabled = false, hint }: {
+export function Choice({ id: givenId, label, value, options, onChange, disabled = false, hint }: {
+  id?: string
   label: string
   value: string
   options: readonly { value: string; label: string }[]
@@ -10,7 +11,8 @@ export function Choice({ label, value, options, onChange, disabled = false, hint
   disabled?: boolean
   hint?: string
 }) {
-  const id = useId()
+  const generatedId = useId()
+  const id = givenId ?? generatedId
   return <div className="ns-field">
     <Label htmlFor={id}>{label}</Label>
     <Select value={value} onValueChange={onChange} disabled={disabled}>

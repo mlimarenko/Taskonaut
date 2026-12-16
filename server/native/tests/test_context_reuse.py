@@ -75,7 +75,7 @@ class ContextCollectionMixin:
                          outcomes=('done',), context=context)
 
 
-class ContextReuseTests(ContextCollectionMixin, test_host_connector_invocation.HostConnectorTests):
+class ContextReuseTests(ContextCollectionMixin, test_host_connector_invocation.HostConnectorFixture):
 
     async def test_repository_file_context_completed_cursor_denies_package(self):
         service, _, _, manifest, _, _ = await self.capture_fixture()
@@ -152,7 +152,7 @@ class ContextReuseTests(ContextCollectionMixin, test_host_connector_invocation.H
               self.assertRaises((PermissionError, HTTPException))):
             await service.inspect(self.scope, 'turn', requirements, manifest, boundary='input')
 
-    async def assert_refresh_final_expiry(self):
+    async def test_repository_file_context_refresh_final_expiry(self):
         service, requirements, ref, manifest, _, _ = await self.capture_fixture()
         before = len(self.calls)
         instant = datetime.now(UTC)
@@ -200,11 +200,8 @@ class ContextReuseTests(ContextCollectionMixin, test_host_connector_invocation.H
         self.assertTrue(Clock.expired)
         self.assertEqual(len(self.calls), before)
 
-    async def test_repository_file_context_required_refresh_final_expiry(self):
-        await self.assert_refresh_final_expiry()
 
-
-class ContextWiringTests(ContextCollectionMixin, test_host_connector_invocation.HostConnectorTests):
+class ContextWiringTests(ContextCollectionMixin, test_host_connector_invocation.HostConnectorFixture):
     """The wiring binds retained captures, never an earlier visit's manifest."""
 
     async def test_repository_file_context_input_boundary_manifest(self):
@@ -274,7 +271,7 @@ class ContextWiringTests(ContextCollectionMixin, test_host_connector_invocation.
             await wiring.bind(prepared, 'resume')
 
 
-class ContextRefreshVisitsTests(ContextReuseTests):
+class ContextRefreshVisitsTests(test_host_connector_invocation.RepositoryContextChecks, ContextReuseTests):
     async def admit(self, operation, *, grant_id=None):
         if operation != 'gitlab_context_read':
             return await super().admit(operation, grant_id=grant_id)
@@ -339,10 +336,10 @@ class ContextRefreshVisitsTests(ContextReuseTests):
         self.assertNotEqual(decision.evidence[0].observation.revisions, old_revision)
 
 
-class ContextOptionalBudgetTests(ContextReuseTests):
+class ContextOptionalBudgetTests(test_host_connector_invocation.RepositoryContextChecks, ContextReuseTests):
     @staticmethod
     def context_arguments():
-        arguments = test_host_connector_invocation.HostConnectorTests.context_arguments()
+        arguments = test_host_connector_invocation.HostConnectorFixture.context_arguments()
         arguments['facets'][0]['required'] = False
         arguments['limits'] = {**arguments['limits'], 'bytes': 1}
         return arguments
@@ -352,7 +349,7 @@ class ContextOptionalBudgetTests(ContextReuseTests):
         pass
 
     @skip("This fixture deliberately exceeds its acquisition budget; final package release is covered by ContextReuseTests.")
-    async def test_repository_file_context_required_refresh_final_expiry(self):
+    async def test_repository_file_context_refresh_final_expiry(self):
         pass
 
     @skip("This fixture deliberately exceeds its acquisition budget; the roundtrip package is covered by ContextReuseTests.")
@@ -384,12 +381,9 @@ class ContextOptionalBudgetTests(ContextReuseTests):
             await service.package(self.scope, 'turn', manifest, boundary='input', max_input_bytes=100000)
 
 
-class ContextOptionalFreshnessTests(ContextReuseTests):
+class ContextOptionalFreshnessTests(test_host_connector_invocation.RepositoryContextChecks, ContextReuseTests):
     @staticmethod
     def context_arguments():
-        arguments = test_host_connector_invocation.HostConnectorTests.context_arguments()
+        arguments = test_host_connector_invocation.HostConnectorFixture.context_arguments()
         arguments['facets'][0]['required'] = False
         return arguments
-
-    async def test_repository_file_context_optional_refresh_final_expiry(self):
-        await self.assert_refresh_final_expiry()

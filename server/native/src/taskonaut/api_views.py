@@ -131,12 +131,12 @@ class SessionSummary(ApiView):
     workspace: dict[str, JsonValue] | None
     save_warning: str | None
     updated_at: str
+    folder: str
 
 
 class SessionListItem(SessionSummary):
     can_manage: bool
     pinned: bool
-    folder: str
     participated: bool
     unread: bool
 
@@ -153,9 +153,10 @@ class SessionSearchPage(ApiView):
 
 
 class SessionDetailSession(SessionSummary):
+    can_change_visibility: bool
+    pending_visibility: Literal["private", "shared"] | None
     can_manage: bool
     pinned: bool
-    folder: str
     unread: bool
     swarm_id: str | None = None
     parent_session_id: str | None = None
@@ -562,6 +563,7 @@ class FailureToolErrorView(FailureActionView):
 
 class FailureUsageView(ApiView):
     requests: int | float | MISSING = absent()
+    partial_tokens: bool | MISSING = absent()
     input_tokens: int | float | MISSING = absent()
     output_tokens: int | float | MISSING = absent()
 
@@ -572,7 +574,10 @@ class TurnFailureDetails(ApiView):
     workflow_id: str
     # Uses the same runtime state vocabulary as TurnView.
     status: str
-    model: str
+    models: list[str]
+    confirmed_actions: int
+    unverified_actions: int
+    reasoning_only: bool
     summary: str
     created_at: str
     finished_at: str | None
@@ -660,9 +665,9 @@ class ConnectionView(ApiView):
     @computed_field
     @property
     def mcp_operation(self) -> str | None:
-        from app.mcp_tools import MCP_OPERATIONS
+        from app.mcp_tools import mcp_operation
 
-        operation = MCP_OPERATIONS.get(self.kind)
+        operation = mcp_operation(self.kind, read_only=self.read_only)
         return operation if operation and operation in self.agent_operations else None
 
 

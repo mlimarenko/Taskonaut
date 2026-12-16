@@ -18,9 +18,10 @@ import test_gitlab_account_authority
 from app.capabilities import CapabilityDescriptor
 from app.connectors import TOOLS, Connectors, published_dispatch_authorization
 from app.gitlab import PREPARE_COMMIT_OPERATION
+from native.tests.asyncio_debug import configure_loop_debug
 from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
 from pydantic_ai.exceptions import ToolFailed
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
 
 from taskonaut.agent import Authority, HarnessActivityContext
 from taskonaut.agent_graph_contracts import (
@@ -61,8 +62,9 @@ from taskonaut.models import Effect, Session, Turn, User
 from taskonaut.product_connector_execution import HostInvocation
 
 
-class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
+class HostConnectorFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        configure_loop_debug()
         task_tmpdir = os.environ.get("TMPDIR", tempfile.gettempdir())
         environment = patch.dict(os.environ, {"TMPDIR": task_tmpdir}, clear=True)
         environment.start()
@@ -70,7 +72,7 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         tempdir = patch.object(tempfile, "tempdir", task_tmpdir)
         tempdir.start()
         self.addCleanup(tempdir.stop)
-        await test_gitlab_account_authority.AccountAuthorityTests.asyncSetUp(self)
+        await test_gitlab_account_authority.AccountAuthorityFixture.asyncSetUp(self)
         self.database.settings.artifact_bucket = ""
         writes = ("write", "confirmed", "retains", "changed_original", "oversized", "uncertain")
         operation = ("gitlab_create_merge_request" if any(part in self._testMethodName for part in writes)
@@ -133,15 +135,19 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         arguments = (self.context_arguments() if operation == "gitlab_context_read" else
                      {"path": "/user"} if operation == "gitlab_api_read" else
                      {"project_id": "9876", "file_path": "readme.txt", "ref": "main"}
-                     if operation == "gitlab_repository_file" else {})
+                     if operation == "gitlab_repository_file" else
+                     self.write_args() if "write_target_busy" in self._testMethodName else {})
+        busy_test = "write_target_busy" in self._testMethodName
         fetch = DeterministicNode(id="fetch", label="Fetch", operation=operation, grant_id=grant_id or self.grant.id,
                                   inputs={key: LiteralBinding(value=value) for key, value in arguments.items()},
-                                  outputs=(output,), outcomes=("success",))
+                                  outputs=(output,), outcomes=("success", "failure") if busy_test else ("success",),
+                                  error_outcome="failure" if busy_test else None)
         check = ConditionNode(id="check", label="Check", predicate="len(item) > 0",
                               inputs={"item": ReferenceBinding(node_id="fetch", field=output)},
                               outcomes=("true", "false", "missing", "error"))
         definition = AgentGraphDefinition(id="test-graph", name="Test graph", entry_node_id="fetch",
             nodes=(fetch, check), edges=(AgentEdge(id="next", source_node_id="fetch", on_outcome="success", target_node_id="check"),
+            *((AgentEdge(id="failed", source_node_id="fetch", on_outcome="failure", target_node_id=None),) if busy_test else ()),
             *(AgentEdge(id=f"end-{outcome}", source_node_id="check", on_outcome=outcome, target_node_id=None)
               for outcome in check.outcomes)))
         graphs = self.database.graphs
@@ -178,6 +184,8 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
                  "required": True, "max_age_seconds": 300, "refresh": "input", "limits": limits}
         return {"facets": [facet], "limits": limits, "native_input_bytes": 100000}
 
+
+class HostInvocationChecks:
     async def test_host_unknown_and_inference_refused_before_provider(self):
         from app.capabilities import CapabilityDescriptor
         from app.connectors import TOOLS
@@ -238,6 +246,126 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["projects"][0]["id"], 42)
         self.assertEqual(len(self.calls), 1)
 
+    def counted_scope_checks(self):
+        calls = []
+        original = self.database.authorize_scope
+
+        async def counted(scope, *, input_id=None, db=None, **options):
+            if db is None:
+                calls.append((scope, input_id))
+            return await original(scope, input_id=input_id, db=db, **options)
+
+        return calls, patch.object(self.database, "authorize_scope", new=counted)
+
+    async def test_normal_read_authorize_reads_live_scope_once(self):
+        host = self.identity("gitlab_projects", {})
+        calls, scope_check = self.counted_scope_checks()
+        with scope_check:
+            await self.service.execution._authorize(
+                self.scope, self.grant, "gitlab_projects", {}, "turn", host, None,
+            )
+        self.assertEqual(calls, [(self.scope, "turn")])
+        self.assertEqual(self.calls, [])
+
+    async def test_normal_read_authorize_checks_full_policy_from_live_grants(self):
+        changed = replace(self.grant, policy={**self.grant.policy, "excluded_tools": ["gitlab_projects"]})
+        scope = replace(self.scope, grants=[changed])
+        host = self.identity("gitlab_projects", {})
+        calls, scope_check = self.counted_scope_checks()
+        with scope_check, self.assertRaisesRegex(PermissionError, "authority changed"):
+            await self.service.execution._authorize(
+                scope, changed, "gitlab_projects", {}, "turn", host, None,
+            )
+        self.assertEqual(calls, [(scope, "turn")])
+        self.assertEqual(self.calls, [])
+
+    async def test_normal_read_next_invocation_observes_grant_change_before_io(self):
+        from app.connection_authority import set_policy
+        from fastapi import HTTPException
+
+        host = self.identity("gitlab_projects", {})
+        calls, scope_check = self.counted_scope_checks()
+        with scope_check:
+            await self.service.execution._authorize(
+                self.scope, self.grant, "gitlab_projects", {}, "turn", host, None,
+            )
+            self.assertEqual(calls, [(self.scope, "turn")])
+            await asyncio.to_thread(
+                set_policy, self.store, self.service.security, self.gitlab,
+                True, False, ["gitlab_projects"],
+            )
+            with self.assertRaises((HTTPException, PermissionError)):
+                await self.service.execution._authorize(
+                    self.scope, self.grant, "gitlab_projects", {}, "turn", host, None,
+                )
+        self.assertEqual(calls, [(self.scope, "turn")] * 2)
+        with self.assertRaises((HTTPException, PermissionError)):
+            await self.service.execution.tool(
+                self.scope, self.grant, "gitlab_projects", {}, host_invocation=host,
+            )
+        self.assertEqual(self.calls, [])
+
+    async def test_normal_read_revocation_during_intermediate_await_refuses_before_dispatch(self):
+        from app.connection_authority import set_policy
+        from fastapi import HTTPException
+
+        host = self.identity("gitlab_projects", {})
+        graphs = self.database.graphs
+        original_authorize = graphs.authorize
+        revoked = False
+
+        async def revoke_during_authorize(db, scope):
+            nonlocal revoked
+            if not revoked:
+                revoked = True
+                await asyncio.to_thread(
+                    set_policy, self.store, self.service.security, self.gitlab,
+                    True, False, ["gitlab_projects"],
+                )
+            return await original_authorize(db, scope)
+
+        with patch.object(graphs, "authorize", new=revoke_during_authorize), \
+                self.assertRaises((HTTPException, PermissionError)):
+            await self.service.execution.tool(
+                self.scope, self.grant, "gitlab_projects", {}, host_invocation=host,
+            )
+        self.assertTrue(revoked)
+        self.assertEqual(self.calls, [])
+
+    async def test_normal_read_authorize_keeps_goal_contract_check(self):
+        from datetime import UTC, datetime, timedelta
+
+        from taskonaut.goal_contracts import EngineeringGoalTerms, GoalContractSnapshot
+        from taskonaut.goal_models import Goal, GoalTurn
+
+        terms = EngineeringGoalTerms(
+            version=1, allowed_targets=("workspace:session",), allowed_effects=("read",),
+            deadline=datetime.now(UTC) + timedelta(minutes=10), acceptance_phase="source",
+        )
+        snapshot = GoalContractSnapshot(
+            generation=1, session_id="session", objective="Read projects", terms=terms,
+        )
+        async with self.database.sessions.begin() as db:
+            db.add(Goal(
+                session_id="session", owner_id="actor", auth_version=1,
+                objective=self.database.security.seal("Read projects"), status="active", generation=1,
+                model="test", connections=json.dumps([self.grant.id]), grants_key=self.scope.grants_key,
+                contract_terms=self.database.security.seal(terms.model_dump_json()),
+            ))
+            db.add(GoalTurn(
+                turn_id="turn", session_id="session", generation=1,
+                contract_snapshot=self.database.security.seal(snapshot.model_dump_json()),
+            ))
+        scope = replace(self.scope, goal_generation=1, goal_contract=snapshot)
+        host = self.identity("gitlab_projects", {})
+        calls, scope_check = self.counted_scope_checks()
+        with scope_check, self.assertRaisesRegex(PermissionError, "does not allow this target/effect"):
+            await self.service.execution._authorize(
+                scope, self.grant, "gitlab_projects", {}, "turn", host, None,
+            )
+        self.assertEqual(calls, [(scope, "turn")])
+        self.assertEqual(self.calls, [])
+
     async def test_host_unbound_and_forged_identities_denied_before_io(self):
         args = {}
         identity = self.identity("gitlab_projects", args)
@@ -288,6 +416,24 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
 
     async def test_native_publication_and_ci_repair_keep_the_same_merge_request(self):
+        await self._publish_and_repair()
+
+    async def test_moved_base_reports_unsent_commit_without_publishing(self):
+        # SQLite tolerates a loop switch that invalidates a pooled asyncpg connection.
+        loops = set()
+        engine = self.database.engine.sync_engine
+
+        def record_loop(*_):
+            loops.add(asyncio.get_running_loop())
+
+        event.listen(engine, "before_cursor_execute", record_loop)
+        try:
+            await self._publish_and_repair(moved=True)
+        finally:
+            event.remove(engine, "before_cursor_execute", record_loop)
+        self.assertEqual(loops, {asyncio.get_running_loop()})
+
+    async def _publish_and_repair(self, *, moved=False):
         from pydantic_ai import Conversation, ConversationTypeAdapter
 
         base, initial, repaired = ("a" * 40, "b" * 40, "c" * 40)
@@ -325,7 +471,7 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
             if path == "":
                 return response({"id": int(project), "default_branch": target})
             if path == "/repository/branches/main":
-                return response({"name": target, "protected": True, "commit": {"id": base}})
+                return response({"name": target, "protected": True, "commit": {"id": repaired if moved else base}})
             if path.startswith("/repository/branches/"):
                 return response({"name": branch, "protected": False, "commit": {"id": head}}) if branch else httpx.Response(404)
             if path.startswith("/repository/commits/"):
@@ -387,7 +533,7 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         first = deterministic("commit", "gitlab_create_commit", {
             "project_id": lit(project), "start_sha": lit(base),
             "commit_message": ref(prepare.id, "commit_message"), "actions": ref(prepare.id, "actions"),
-        }, commit_outputs)
+        }, commit_outputs).model_copy(update={"outcomes": ("success", "blocked"), "error_outcome": "blocked"})
         publish = deterministic("publish", "gitlab_create_merge_request", {
             "project_id": ref("commit", "project_id"), "source_branch": ref("commit", "branch"),
             "target_branch": lit(target), "title": ref(prepare.id, "title"), "description": ref(prepare.id, "description"),
@@ -416,6 +562,7 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
             id="exact-publication", name="Exact publication", entry_node_id=prepare.id, nodes=nodes,
             parameters=(GraphParameter(key="prepared_patch", label="Verified patch", type="string", required=True),),
             edges=(*edges, AgentEdge(id="refuse-patch", source_node_id=prepare.id, on_outcome="blocked", target_node_id=None),
+                   AgentEdge(id="stale-patch", source_node_id=first.id, on_outcome="blocked", target_node_id=None),
                    *(AgentEdge(id=f"end-{outcome}", source_node_id=gate.id, on_outcome=outcome, target_node_id=None)
                      for outcome in gate.outcomes[1:])),
         )
@@ -489,6 +636,13 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
                     result = await graphs.execute_deterministic(scope, turn.id)
                 results[node.id] = result.data
                 finished = await graphs.complete(scope, result, conversation, objects)
+                if moved and node is first:
+                    self.assertTrue(finished)
+                    self.assertEqual((result.outcome, result.data), ("blocked", {"failure_reason": "stale_before_image"}))
+                    self.assertIn("before the commit was sent", result.summary)
+                    self.assertNotIn(repaired, result.model_dump_json())
+                    self.assertFalse(posted)
+                    return
                 if not finished:
                     prepared = await graphs.begin(prepared, objects)
         self.assertTrue(finished)
@@ -946,6 +1100,8 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item.id for item in artifacts], [artifact.id])
         self.assertEqual(json.loads(await objects.get(artifacts[0].digest)), envelope)
 
+
+class RepositoryContextChecks:
     async def test_repository_file_context_roundtrip(self):
         from app.context_contracts import ContextRequirements
         from fastapi import HTTPException
@@ -1234,6 +1390,55 @@ class HostConnectorTests(unittest.IsolatedAsyncioTestCase):
         ctx = test_gitlab_account_authority.AccountAuthorityTests.call_context(self)
         with self.assertRaisesRegex(PermissionError, "deterministic visit"):
             await self.service.execution.tool(self.scope, self.grant, "gitlab_context_read", args, ctx=ctx)
+        self.assertEqual(self.calls, [])
+
+
+class HostConnectorTests(HostInvocationChecks, RepositoryContextChecks, HostConnectorFixture):
+    async def test_host_write_target_busy_is_graph_failure_before_reservation(self):
+        from taskonaut.target_claims import TargetClaimBusy, TargetClaimRefused
+
+        with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)), \
+                patch.object(self.database.graphs, "publication_commit_node", return_value=SimpleNamespace(id="commit")), \
+                patch.object(self.database.graphs, "previous_outputs", new=AsyncMock(return_value={
+                    "commit": {"id": "a" * 40, "branch": "feature", "project_id": "9876"},
+                })), \
+                patch.object(self.database, "authorize_goal_tool", new=AsyncMock(
+                    side_effect=TargetClaimBusy("Another task holds this engineering target."))):
+            result = await self.database.graphs.execute_deterministic(self.scope, "turn")
+        self.assertEqual(result.outcome, "failure")
+        self.assertEqual(result.data, {"failure_reason": "target_busy"})
+        self.assertEqual(self.calls, [])
+        async with self.database.sessions() as db:
+            self.assertIsNone(await db.get(Effect, self.effect_id()))
+
+        args = self.write_args()
+        with (
+            patch.object(self.database, "authorize_goal_tool",
+                         side_effect=TargetClaimRefused("The target claim inputs or effect changed.")),
+            self.assertRaises(TargetClaimRefused),
+        ):
+            await self.service.execution.tool(self.scope, self.grant, "gitlab_create_merge_request", args,
+                                              host_invocation=self.identity("gitlab_create_merge_request", args))
+
+    async def test_host_write_target_busy_does_not_mask_existing_reservation(self):
+        from taskonaut.connector_effects import ConnectorBinding
+        from taskonaut.effects import EffectReceipts
+        from taskonaut.target_claims import TargetClaimBusy
+
+        args = self.write_args()
+        host = self.identity("gitlab_create_merge_request", args)
+        binding = ConnectorBinding(scope=self.scope, operation="gitlab_create_merge_request", grant_id=self.grant.id,
+                                   run_id=host.run_id, call_id=host.call_id, input_id=host.input_id)
+        await EffectReceipts(self.database).reserve(self.scope, binding.effect_id(), host.tool_name, args,
+                                                    connector=binding)
+        with (
+            patch.object(self.database, "authorize_goal_tool", side_effect=TargetClaimBusy("busy")),
+            self.assertRaises(TargetClaimBusy),
+        ):
+            await self.service.execution.tool(self.scope, self.grant, binding.operation, args, host_invocation=host)
+        async with self.database.sessions() as db:
+            row = await db.get(Effect, binding.effect_id())
+            self.assertEqual(row.state, "pending")
         self.assertEqual(self.calls, [])
 
     async def test_projects_capture_without_measured_observation_is_blocked(self):

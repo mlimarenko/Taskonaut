@@ -363,6 +363,47 @@ class ScopedEnrollmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await catalog_grants(self.service, "actor", instance), [])
 
 
+    async def test_kubernetes_namespaces_share_the_64_limit_in_validation_enrollment_and_settings(self):
+        from app.infrastructure_connections import MAX_KUBERNETES_NAMESPACES, kubernetes_connection
+        from pydantic import ValidationError
+
+        from taskonaut.product_connections import KubernetesConnectionBody
+
+        self.assertEqual(MAX_KUBERNETES_NAMESPACES, 64)
+        names = [f"team-{index}" for index in range(MAX_KUBERNETES_NAMESPACES)]
+        body = {**kubernetes_body(), "namespaces": names}
+        self.assertEqual(KubernetesConnectionBody.model_validate(body).namespaces, names)
+        self.assertEqual(list(kubernetes_connection(body).namespaces), names)
+        too_many = {**kubernetes_body(), "namespaces": names + ["team-extra"]}
+        with self.assertRaises(ValidationError):
+            KubernetesConnectionBody.model_validate(too_many)
+        with self.assertRaises(ConnectorError):
+            kubernetes_connection(too_many)
+
+        instance = self.draft("kubernetes")
+        async with self.client() as client:
+            response = await enroll(client, instance, body)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(self.saved(instance)["namespaces"], names)
+            listed = next(
+                row for row in (await client.get("/api/product/connections")).json()
+                if row["id"] == instance
+            )
+            self.assertEqual(listed["settings"]["namespaces"], names)
+            self.assertNotIn("namespace", listed["settings"])
+            calls = len(self.kubernetes_transport.calls)
+            rejected = await enroll(client, instance, too_many)
+            self.assertEqual(rejected.status_code, 422, rejected.text)
+            self.assertEqual(self.saved(instance)["namespaces"], names)
+            self.assertEqual(len(self.kubernetes_transport.calls), calls)
+            rejected_settings = await client.put(
+                f"/api/product/connections/{instance}/settings",
+                json={"namespaces": too_many["namespaces"]},
+            )
+            self.assertEqual(rejected_settings.status_code, 422, rejected_settings.text)
+            self.assertEqual(self.saved(instance)["namespaces"], names)
+            self.assertEqual(len(self.kubernetes_transport.calls), calls)
+
     async def test_identity_only_ssh_enrollment_needs_no_service_units(self):
         instance = self.draft("ssh")
         body = {**ssh_body(), "hosts": [ssh_body()["hosts"][0] | {

@@ -38,12 +38,12 @@ function OutputSource({ source, field, name, label }: {
     {label && <>{source && " · "}{label} · <code>{field}</code></>}
     {data && Object.hasOwn(data, field)
       ? <SavedText value={JSON.stringify(data[field], null, 2)} label={name} code />
-      : !label && <span className="muted">{source && " · "}{t("workspace.notRecorded")}</span>}
+      : (source || !label) && <span className="muted">{source && " · "}{t("workspace.notRecorded")}</span>}
   </>
 }
 
-function InputSource({ binding, definition, name, source, delegated }: {
-  binding: Binding; definition: AgentGraphDefinitionOutput; name: string; source?: GraphStep; delegated?: boolean
+function InputSource({ binding, definition, name, source, delegated, sources }: {
+  binding: Binding; definition: AgentGraphDefinitionOutput; name: string; source?: GraphStep; delegated?: boolean; sources?: Map<string, GraphStep>
 }) {
   const { t } = useI18n()
   switch (binding.kind) {
@@ -52,6 +52,14 @@ function InputSource({ binding, definition, name, source, delegated }: {
     case "reference": {
       const step = definition.nodes.find(item => item.id === binding.node_id)
       return <OutputSource source={source} name={name} field={binding.field} label={step?.label || binding.node_id} />
+    }
+    case "exclusive_reference": {
+      const visited = binding.sources.filter(ref => sources?.has(ref.node_id))
+      if (visited.length === 1) {
+        const ref = visited[0]
+        return <OutputSource source={sources?.get(ref.node_id)} name={name} field={ref.field} label={definition.nodes.find(item => item.id === ref.node_id)?.label || ref.node_id} />
+      }
+      return <>{t("graphFields.exclusiveReference")} · {binding.sources.map(ref => `${definition.nodes.find(item => item.id === ref.node_id)?.label || ref.node_id} · ${ref.field}`).join(", ")}</>
     }
     case "input": {
       if (delegated) return <>{t("graphs.parentInput")} · <code>{binding.key}</code></>
@@ -84,7 +92,7 @@ export function StepInputs({ step, definition, visit, steps = [] }: {
   return inputs.length || handoffs.length ? <dl className="agent-graph-step-inputs">
     {inputs.map(([name, binding]) => <div key={name}>
       <dt><code>{name}</code></dt>
-      <dd>{definition && <InputSource binding={binding} definition={definition} name={name} source={sourceFor(binding)} delegated={visit?.delegated} />}</dd>
+      <dd>{definition && <InputSource binding={binding} definition={definition} name={name} source={sourceFor(binding)} sources={sources} delegated={visit?.delegated} />}</dd>
     </div>)}
     {handoffs.map(([field]) => <div key={`graph_outputs.${field}`}>
       <dt><code>graph_outputs.{field}</code></dt>
@@ -118,7 +126,9 @@ export function GraphStepSettings({ step, definition, models, grants }: {
       </div>}
       {step.kind === "agent" && step.fallback_model && <div>
         <dt>{t("graphFields.fallback")}</dt>
-        <dd>{models.find(item => item.alias === step.fallback_model)?.label ?? t("graphFields.fallbackUnavailable", { alias: step.fallback_model })}</dd>
+        <dd>{models.find(item => item.alias === step.fallback_model)?.label ?? t("graphFields.fallbackUnavailable", { alias: step.fallback_model })}
+          {step.fallback_effort && <span className="agent-graph-step-secondary"> · {effortLabel(step.fallback_effort)}</span>}
+        </dd>
       </div>}
       {step.kind === "agent" && <div>
         <dt>{t("graphFields.tools")}</dt>

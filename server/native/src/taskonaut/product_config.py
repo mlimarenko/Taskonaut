@@ -170,6 +170,7 @@ class ProductConfig:
                 secure_cookies=urlsplit(source.public_url).scheme == "https",
                 gateway_url=source.litellm_api_base,
                 gateway_key=SecretStr(source.litellm_api_key),
+                gateway_included_key=SecretStr(source.litellm_included_api_key),
                 litellm_trace_endpoint=source.litellm_trace_endpoint,
                 litellm_trace_api_key=SecretStr(source.litellm_trace_api_key),
                 default_model=source.agent_model,

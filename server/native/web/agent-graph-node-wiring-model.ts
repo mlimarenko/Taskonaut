@@ -10,6 +10,12 @@ export type GraphNeed = GraphNeedOutput
 export type ArtifactType = GraphArtifactOutput["type"]
 export type GraphHandoff = Pick<AgentGraphDefinitionOutput, "artifact_outputs" | "needs">
 
+export function acceptsExclusiveInput(node: GraphNode): boolean {
+  if (node.kind === "wait") return node.wait.kind === "read_predicate"
+  if (node.kind === "subworkflow") return node.fan_out === null
+  return node.kind !== "decision" && node.kind !== "evidence_gate"
+}
+
 const graphIdPattern = /^[a-z][a-z0-9_-]{0,63}$/
 
 export function isGraphId(value: string): boolean {
@@ -17,7 +23,7 @@ export function isGraphId(value: string): boolean {
 }
 
 /** Historical revisions may omit both declarations; the editor reads them as absent. */
-export function readGraphHandoff(definition: AgentGraphDefinitionOutput): GraphHandoff {
+export function readGraphHandoff(definition: GraphHandoff): GraphHandoff {
   return {
     artifact_outputs: [...(definition.artifact_outputs ?? [])],
     needs: [...(definition.needs ?? [])],
@@ -186,6 +192,25 @@ export function outcomeTargets(definition: AgentGraphDefinitionOutput, nodeId: s
   return outcomeEdges(definition, nodeId, outcome).flatMap(edge => edge.target_node_id === null ? [] : [edge.target_node_id])
 }
 
+export function pruneDisconnectedHandoffs(definition: AgentGraphDefinitionOutput): AgentGraphDefinitionOutput {
+  if (!definition.nodes.some(node => node.kind === "agent" && node.handoff_sources?.length)) return definition
+  const steps = new Set(definition.nodes.filter(node => node.kind === "deterministic").map(node => node.id))
+  const nodes = definition.nodes.map(node => {
+    if (node.kind !== "agent" || !node.handoff_sources?.length) return node
+    const incoming = new Set(definition.edges
+      .filter(edge => edge.target_node_id === node.id && steps.has(edge.source_node_id))
+      .map(edge => edge.source_node_id))
+    const sources = node.handoff_sources.filter(id => definition.edges.some(edge =>
+      edge.source_node_id === id && edge.target_node_id !== null && incoming.has(edge.target_node_id)))
+    if (sources.length === node.handoff_sources.length) return node
+    const next = { ...node }
+    if (sources.length) next.handoff_sources = sources
+    else delete next.handoff_sources
+    return next
+  })
+  return { ...definition, nodes }
+}
+
 /**
  * Replace one outcome's destinations. An empty list keeps the single explicit
  * terminal edge, so an ended branch never adds a second terminal edge.
@@ -201,10 +226,10 @@ export function setOutcomeTargets(definition: AgentGraphDefinitionOutput, nodeId
   }
   const first = definition.edges.findIndex(edge => edge.source_node_id === nodeId && edge.on_outcome === outcome)
   const kept = definition.edges.filter(edge => !(edge.source_node_id === nodeId && edge.on_outcome === outcome))
-  return { ...definition, edges: first < 0 ? [...kept, ...edges] : [...kept.slice(0, first), ...edges, ...kept.slice(first)] }
+  return pruneDisconnectedHandoffs({ ...definition, edges: first < 0 ? [...kept, ...edges] : [...kept.slice(0, first), ...edges, ...kept.slice(first)] })
 }
 
-export function hasBranchingOutcome(definition: AgentGraphDefinitionOutput): boolean {
+export function hasBranchingOutcome(definition: Pick<AgentGraphDefinitionOutput, "edges">): boolean {
   const counts = new Map<string, number>()
   for (const edge of definition.edges) {
     if (edge.target_node_id === null) continue
@@ -212,6 +237,13 @@ export function hasBranchingOutcome(definition: AgentGraphDefinitionOutput): boo
     counts.set(key, (counts.get(key) ?? 0) + 1)
   }
   return [...counts.values()].some(count => count > 1)
+}
+
+/** Match the server's executor selection, including incomplete draft routes. */
+export function graphUsesDag(definition: Pick<AgentGraphDefinitionOutput, "edges" | "needs" | "artifact_outputs">): boolean {
+  const handoff = readGraphHandoff(definition)
+  const routes = new Set(definition.edges.map(edge => JSON.stringify([edge.source_node_id, edge.on_outcome])))
+  return hasBranchingOutcome(definition) || routes.size !== definition.edges.length || handoff.needs.length > 0 || handoff.artifact_outputs.length > 0
 }
 
 function graphLinks(definition: AgentGraphDefinitionOutput): [string, string][] {
@@ -417,9 +449,9 @@ export function addNodeOutcome(definition: AgentGraphDefinitionOutput, nodeId: s
 export function removeNodeOutcome(definition: AgentGraphDefinitionOutput, nodeId: string, outcome: string): AgentGraphDefinitionOutput {
   const node = definition.nodes.find(item => item.id === nodeId)
   if (!node || !node.outcomes.includes(outcome) || node.outcomes.length <= 1 || outcomeIsMapped(node, outcome) || protectedEndReason(definition, node, outcome)) return definition
-  return {
+  return pruneDisconnectedHandoffs({
     ...definition,
     nodes: definition.nodes.map(item => item.id === nodeId ? { ...item, outcomes: item.outcomes.filter(value => value !== outcome) } : item),
     edges: definition.edges.filter(edge => !(edge.source_node_id === nodeId && edge.on_outcome === outcome)),
-  }
+  })
 }

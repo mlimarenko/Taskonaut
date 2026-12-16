@@ -407,6 +407,107 @@ class DesktopTest(unittest.TestCase):
             self.lifecycle.start(second)
         self.assertEqual(self.starts, [True])
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux PR_SET_PDEATHSIG")
+    def test_guest_survives_request_thread_exit_and_closes(self):
+        import signal
+
+        popen = subprocess.Popen
+        owners = []
+        children = []
+        results = []
+        failures = []
+        # Exercise the production launcher and kernel parent-death signal without
+        # starting Chromium or touching any installed desktop/profile.
+        code = '''
+import ctypes
+import fcntl
+import os
+import signal
+import sys
+from pathlib import Path
+
+assert (os.getuid(), os.getgid(), os.getgroups()) == (10000, 10000, [])
+assert os.getpgrp() == os.getpid()
+parent = os.getppid()
+assert ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0) == 0
+assert os.getppid() == parent
+profile = Path(os.environ["HOME"]) / ".taskonaut-browser"
+assert sys.argv[1:] == ["create"]
+profile.mkdir(mode=0o700)
+fd = os.open(profile, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+info = os.fstat(fd)
+print(f"PROFILE {info.st_dev} {info.st_ino}", flush=True)
+assert sys.stdin.buffer.readline(16) == b"START\\n"
+print("READY", flush=True)
+while True:
+    signal.pause()
+'''
+
+        def launch(argv, **kwargs):
+            owners.append(threading.current_thread())
+            child = popen([*argv[:3], code, *argv[4:]], **kwargs)
+            children.append(child)
+            return child
+
+        def start():
+            try:
+                results.append(self.lifecycle.start(self.request).status)
+            except BaseException as exc:
+                failures.append(exc)
+
+        self.lifecycle.launcher = self.lifecycle._launch
+        request = threading.Thread(target=start, daemon=True)
+        try:
+            with patch("taskonaut.runner_service.subprocess.Popen", side_effect=launch):
+                request.start()
+                request.join(10)
+            self.assertFalse(request.is_alive(), "request did not finish")
+            self.assertEqual(failures, [])
+            self.assertEqual(results, ["ready"])
+            self.assertEqual(len(children), 1)
+            child = children[0]
+            # A pre-fix guest receives SIGTERM when the request thread exits.
+            with self.assertRaises(subprocess.TimeoutExpired):
+                child.wait(timeout=.25)
+            self.assertIsNot(owners[0], request)
+            self.assertTrue(owners[0].is_alive())
+            self.assertEqual(self.lifecycle.observe(self.request.start_id).status, "ready")
+            self.assertEqual(self.lifecycle.start(self.request).status, "ready")
+            self.assertEqual(len(children), 1)
+            self.lifecycle.close()
+            owners[0].join(2)
+            self.assertFalse(owners[0].is_alive())
+            self.assertEqual(child.returncode, -signal.SIGTERM)
+            self.assertIsNone(self.lifecycle.process)
+            # close alone must not certify a namespace-clean stop.
+            self.assertEqual(self.lifecycle.observe(self.request.start_id).status, "uncertain")
+            self.assertFalse((self.paths[5] / "desktop-clean-stop.json").exists())
+            self.lifecycle.close()
+            fd = os.open(self.paths[4] / ".taskonaut-browser", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl = __import__("fcntl")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+        finally:
+            self.lifecycle.cancel_start.set()
+            request.join(2)
+            self.lifecycle.close()
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=5)
+                child.stdin.close()
+                child.stdout.close()
+            for owner in owners:
+                owner.join(2)
+
+    def test_launcher_propagates_spawn_failure(self):
+        with (patch("taskonaut.runner_service.subprocess.Popen", side_effect=OSError("spawn failed")),
+              self.assertRaisesRegex(OSError, "spawn failed")):
+            self.lifecycle._launch(True)
+
     def test_launcher_drops_identity_and_discards_logs(self):
         with patch("taskonaut.runner_service.subprocess.Popen") as popen:
             self.lifecycle._launch(True)

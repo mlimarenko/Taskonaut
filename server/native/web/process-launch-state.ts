@@ -145,8 +145,8 @@ export function messageLaunchFields(configuration: GraphConfigurationOutput | nu
 }
 
 export function homeSubmission(prompt: string, graph: Pick<NewMessage, "graph" | "selection" | "parameters" | "youtrack_issue">,
-  privateSession: boolean, attachments: string[]) {
-  const body = { prompt, ...graph, attachments }
+  privateSession: boolean, attachments: string[], terms?: NewMessage["engineering_contract"]) {
+  const body = { prompt, ...graph, attachments, ...(terms ? { engineering_contract: terms } : {}) }
   const visibility: NonNullable<NewSession["visibility"]> = privateSession ? "private" : "shared"
   return { body, visibility, signature: JSON.stringify([visibility, body]) }
 }

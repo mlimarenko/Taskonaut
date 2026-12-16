@@ -334,8 +334,6 @@ class Spend:
             info = self.security.session_info(request)
             if info['role'] == 'admin':
                 return self.report(start, end)
-            if info['method'] not in {'oidc', 'cloudflare'}:
-                raise HTTPException(403, 'Use organization sign-in to view personal LLM spend. Shared passwords do not identify an individual.')
             user_id = self.store.identity(info)
             return self.report(start, end, user_id=user_id)
 

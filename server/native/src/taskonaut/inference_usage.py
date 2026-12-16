@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 import zlib
 from collections.abc import AsyncIterator
@@ -30,6 +31,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column
 
+from .acceptance_review import selected_review
 from .contracts import RunScope
 from .models import Base, now
 from .structured_logging import log_event
@@ -39,6 +41,7 @@ from .usage_projection import ProjectionError, UsageProjection
 if TYPE_CHECKING:
     from .database import Database
     from .inference_routes import InferenceRoute
+    from .model_catalog import ModelSelection
     from .product_inference import Admission
     from .settings import Settings
 
@@ -73,6 +76,113 @@ def _confirmed_rejection(status: int, content: bytes | bytearray) -> bool:
     if type(code) is int:
         code = str(code)
     return (code is None and kind in codes) or isinstance(code, str) and (code == str(status) or code in codes)
+
+
+def _strict_json(content: bytes | bytearray) -> Any:
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value: str) -> Any:
+        raise ValueError("non-finite JSON constant")
+
+    return json.loads(content.decode("utf-8"), object_pairs_hook=pairs, parse_constant=reject_constant)
+
+
+def _pre_dispatch_zero_cost(value: str) -> bool:
+    return bool(
+        isinstance(value, str)
+        and value == value.strip()
+        and value[:1] not in {"+", "-"}
+        and re.fullmatch(r"0+(?:\.0+)?", value) is not None
+    )
+
+
+def _included_pre_dispatch_headers(response: httpx.Response, model_name: str | None) -> bool:
+    costs = response.headers.get_list("x-litellm-response-cost")
+    return bool(
+        model_name is not None
+        and response.headers.get_list("x-inference-dispatch") == ["not-sent"]
+        and response.headers.get_list("x-litellm-model-id") == [model_name]
+        and not response.headers.get_list("x-inference-billing")
+        and (not costs or (len(costs) == 1 and _pre_dispatch_zero_cost(costs[0])))
+    )
+
+
+def _confirmed_pre_dispatch_included_503(content: bytes | bytearray) -> bool:
+    try:
+        body = _strict_json(content)
+    except (ValueError, RecursionError, TypeError):
+        return False
+    if not isinstance(body, dict) or set(body) != {"error"}:
+        return False
+    error = body["error"]
+    if not isinstance(error, dict) or not set(error) <= {"message", "type", "code", "param"}:
+        return False
+    if error.get("type") != "internal_server_error" or error.get("code") != "503":
+        return False
+    if "message" in error:
+        message = error["message"]
+        if not isinstance(message, str) or len(message) > 1024 or "\x00" in message:
+            return False
+    return error.get("param") is None
+
+
+def _included_rejection_size(response: httpx.Response, capture: UsageCapture) -> int | None:
+    content_types = response.headers.get_list("content-type")
+    encodings = response.headers.get_list("content-encoding")
+    lengths = response.headers.get_list("content-length")
+    if (
+        capture.streaming
+        or len(content_types) != 1
+        or content_types[0].split(";", 1)[0].strip().lower() != "application/json"
+        or len(encodings) > 1 or any(value.lower() != "identity" for value in encodings)
+        or len(lengths) != 1
+    ):
+        return None
+    size = lengths[0]
+    if not size.isascii() or not size.isdecimal() or len(size) > 5:
+        return None
+    number = int(size)
+    return number if 0 < number <= MAX_REJECTION_BYTES else None
+
+
+def _fallback_payload_eligible(payload: object, *, included: bool = False) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    inputs = payload.get("input")
+    if included:
+        return not (
+            payload.get("previous_response_id") or payload.get("conversation")
+            or isinstance(inputs, list) and any(
+                isinstance(item, dict) and (
+                    item.get("type") in ("item_reference", "compaction") or item.get("encrypted_content")
+                ) for item in inputs
+            )
+        )
+    return not (
+        payload.get("previous_response_id") or payload.get("conversation")
+        or payload.get("disable_fallbacks") is not True
+        or type(payload.get("num_retries")) is not int or payload["num_retries"] != 0
+        or isinstance(inputs, list) and any(
+            isinstance(item, dict) and (
+                item.get("type") in ("item_reference", "compaction") or item.get("encrypted_content")
+            ) for item in inputs
+        )
+    )
+
+
+def _completed_responses_payload(payload: object) -> bool:
+    return (
+        isinstance(payload, dict)
+        and payload.get("object") == "response"
+        and payload.get("status") == "completed"
+        and payload.get("error") is None
+    )
 
 
 class InferenceUsage(Base):
@@ -275,9 +385,37 @@ class UsageCapture:
                     self.values["model"] = model
         except (ValueError, httpx.RequestNotRead, RecursionError):
             pass
+        self.included = False
+        self.included_model_name: str | None = None
+        self.included_billing: str | None = None
+        self.included_model_id: str | None = None
+        self.included_prices: list[str] = []
+        self.included_price_invalid = False
+        self.included_completed = False
+        self.responses_completed = False
+        self.responses_done = False
+        self.responses_invalid = False
         if route := request.extensions.get("taskonaut_route"):
-            self.values["provider"] = route.transport
+            self.included = bool(getattr(route, "included_only", False))
+            if self.included:
+                from .product_inference import INCLUDED_PROVIDER, included_scope_for_key
+
+                self.values["provider"] = INCLUDED_PROVIDER
+                self.included_model_name = route.model
+                key_field = getattr(
+                    getattr(activity.database, "settings", None), "gateway_included_key", None,
+                )
+                key = key_field.get_secret_value() if key_field is not None else ""
+                if key:
+                    self.values["provider_scope"] = included_scope_for_key(key)[0]
+            else:
+                self.values["provider"] = route.transport
             self.values["model"] = route.alias
+        self.responses_stream = bool(
+            self.request_streaming is True
+            and request.url.path.rstrip("/").endswith("/responses")
+            and (route is None or getattr(route, "protocol", "responses") == "responses")
+        )
         self.streaming = False
         self.buffer = b""
         self.event = b""
@@ -299,6 +437,7 @@ class UsageCapture:
         self.span: trace.Span = trace.INVALID_SPAN
         self.upstream_status: int | None = None
         self.graph_output: tuple[str, str, int] | None = None
+        self.graph_output_settled = False
         self.started = time.monotonic()
 
     def start_attempt(self, route: InferenceRoute | None) -> None:
@@ -313,7 +452,9 @@ class UsageCapture:
             attributes.update({
                 "taskonaut.model.alias": route.alias, "taskonaut.model.name": route.model,
                 "taskonaut.transport": route.transport,
-                "taskonaut.billing.basis": "provider_reported",
+                "taskonaut.billing.basis": (
+                    "included_only" if getattr(route, "included_only", False) else "provider_reported"
+                ),
             })
         self.span = self.activity.database.tracer.start_span("taskonaut.inference.attempt", attributes=attributes)
 
@@ -330,7 +471,7 @@ class UsageCapture:
             or "text/event-stream" in response.headers.get("content-type", "").lower()
         )
         self.values["status"] = "pending" if response.is_success else "failed"
-        gateway = self.values["provider"] == "litellm"
+        gateway = self.values["provider"] in {"litellm", "litellm_included"}
         self.gateway_call_id = _identity(response.headers.get("x-litellm-call-id")) if gateway else None
         identifier = self.gateway_call_id or _identity(response.headers.get("x-request-id"))
         self.values["provider_request_id"] = identifier
@@ -338,8 +479,18 @@ class UsageCapture:
             self.values["receipt_key"] = hashlib.sha256(
                 f"{self.values['provider_scope']}/{identifier}".encode()
             ).hexdigest()
+        if self.included:
+            billings = response.headers.get_list("x-inference-billing")
+            models = response.headers.get_list("x-litellm-model-id")
+            self.included_billing = billings[0] if len(billings) == 1 else None
+            self.included_model_id = models[0] if len(models) == 1 else None
+            costs = response.headers.get_list("x-litellm-response-cost")
+            if len(costs) > 1:
+                self.included_price_invalid = True
+            elif costs:
+                self._record_included_price(costs[0])
         if (
-            gateway and self.request_streaming is False and not self.streaming
+            self.values["provider"] == "litellm" and self.request_streaming is False and not self.streaming
             and (cost := money(response.headers.get("x-litellm-response-cost"))) is not None
         ):
             self.values.update(cost_usd=cost, cost_status="actual", cost_source="response_header")
@@ -361,6 +512,15 @@ class UsageCapture:
                 self.values[target] = identifier
         if timestamp := _timestamp(payload.get("created_at", payload.get("created"))):
             self.values["provider_timestamp"] = timestamp
+        if self.included:
+            if self.streaming:
+                kind = value.get("type")
+                if kind == "response.completed":
+                    self.included_completed = _completed_responses_payload(payload)
+                elif kind in {"response.failed", "response.incomplete", "error"}:
+                    self.included_completed = False
+            elif final:
+                self.included_completed = _completed_responses_payload(payload)
         if not final:
             return
         usage = payload.get("usage")
@@ -380,6 +540,10 @@ class UsageCapture:
                 "reasoning_tokens": usage.get("reasoning_tokens", output.get("reasoning_tokens")),
             }
             self.values.update({key: count for key, raw in fields.items() if (count := _tokens(raw)) is not None})
+        if self.included:
+            if final:
+                self._record_included_prices(value, payload, usage)
+            return
         # Match the legacy optional LiteLLM extension, including Responses'
         # nested terminal response. Never use SDK price estimates.
         if self.values["provider"] != "litellm":
@@ -391,19 +555,86 @@ class UsageCapture:
             if isinstance(source, dict) and (cost := money(source.get(field))) is not None:
                 self.values.update(cost_usd=cost, cost_status="actual", cost_source="response_usage")
 
+    def _record_included_price(self, value: object) -> None:
+        if value is None:
+            return
+        cost = money(value)
+        if cost is None:
+            self.included_price_invalid = True
+        else:
+            self.included_prices.append(cost)
+
+    def _record_included_prices(self, value: object, payload: object, usage: object) -> None:
+        for source, field in (
+            (value, "x_litellm_response_cost"), (payload, "x_litellm_response_cost"),
+            (usage, "x_litellm_response_cost"), (usage, "cost"),
+        ):
+            if isinstance(source, dict) and field in source:
+                self._record_included_price(source.get(field))
+
+    def _finalize_included(self) -> None:
+        if not self.included:
+            return
+        proof = (
+            self.values["status"] == "completed"
+            and self.included_completed
+            and not self.responses_invalid
+            and self.exhausted
+            and self.values.get("coverage_error") is None
+            and isinstance(self.upstream_status, int)
+            and 200 <= self.upstream_status < 300
+            and self.included_model_name is not None
+            and self.included_billing == "included-only"
+            and self.included_model_id == self.included_model_name
+        )
+        if not proof or self.included_price_invalid or len(set(self.included_prices)) > 1:
+            self.values.update(cost_usd=None, cost_status="missing", cost_source=None)
+            return
+        if self.included_prices:
+            if self.included_prices[0] != "0":
+                self.values.update(cost_usd=None, cost_status="missing", cost_source=None)
+                return
+            from .product_inference import INCLUDED_COST_SOURCE
+
+            self.values.update(cost_usd="0", cost_status="actual", cost_source=INCLUDED_COST_SOURCE)
+            return
+        from .product_inference import INCLUDED_COST_SOURCE
+
+        self.values.update(cost_usd=None, cost_status="missing", cost_source=INCLUDED_COST_SOURCE)
+
     def _event(self) -> None:
+        if self.responses_stream and self.event.startswith(b"[DONE]"):
+            self.responses_done = True
+            if not self.responses_completed:
+                self.responses_invalid = True
         if self.event.rstrip(b"\r") == b"[DONE]":
-            self.terminal = True
+            if not self.included:
+                self.terminal = True
         elif self.event_has_payload and not self.projection_failed:
             try:
                 value = self.projection.finish()
                 kind = value.get("type")
+                duplicate = self.responses_stream and self.responses_completed and kind == "response.completed"
+                if self.responses_stream:
+                    payload = value.get("response")
+                    if kind == "response.completed":
+                        completed = (
+                            isinstance(payload, dict) and payload.get("status") == "completed"
+                            and payload.get("error") is None
+                            and payload.get("object", "response") == "response"
+                            and (not self.included or _completed_responses_payload(payload))
+                        )
+                        self.responses_completed = completed
+                        self.responses_invalid |= not completed or self.responses_done or duplicate
+                    elif kind in {"response.failed", "response.incomplete", "error"} or value.get("error") is not None:
+                        self.responses_invalid = True
                 final = kind in {"response.completed", "response.failed", "response.incomplete"}
                 # Chat Completions' final usage-only chunk is also a receipt.
                 final = final or (
                     kind is None and value.get("choices") == [] and isinstance(value.get("usage"), dict)
                 )
-                self.consume(value, final=final)
+                if not duplicate:
+                    self.consume(value, final=final)
                 if kind in {"response.completed", "response.failed", "response.incomplete"}:
                     self.terminal = True
                     self.values["status"] = {
@@ -413,10 +644,14 @@ class UsageCapture:
             except (ValueError, RecursionError, InvalidOperation, OverflowError) as error:
                 self._projection_error(error)
                 self.values["coverage_error"] = self._projection_reason
+                if self.responses_stream:
+                    self.responses_invalid = True
         elif self.event_has_payload:
             # [DONE] is not JSON. Only report a parse failure after its complete
             # event has been distinguished from the protocol sentinel.
             self.values["coverage_error"] = self._projection_reason
+            if self.responses_stream:
+                self.responses_invalid = True
         self.event = b""
         self.event_has_data = False
         self.event_has_payload = False
@@ -550,7 +785,11 @@ class UsageCapture:
         self.decoder = None
         if self.values["status"] == "pending":
             self.values["status"] = "completed" if (self.terminal or (exhausted and not self.streaming)) else "interrupted"
+        if self.responses_stream and self.responses_invalid:
+            self.values["status"] = "interrupted"
+            self.values.setdefault("coverage_error", "inconsistent_response_terminal")
         self.values["finished_at"] = now()
+        self._finalize_included()
         self._log_attempt()
         async def settle() -> None:
             with anyio.CancelScope(shield=True):
@@ -637,18 +876,82 @@ async def settle_graph_output(capture: UsageCapture, *, actual_bytes: int, diges
 
     A completed response settles its whole stream; a failed or interrupted one
     releases the hold with whatever the consumer already read, which is zero
-    when the body was never read.
+    when the body was never read.  The transaction is drained through task
+    cancellation, which is propagated after the settlement commits.
     """
     if capture.graph_output is None:
         return
-    identity, fingerprint, _ = capture.graph_output
     database, scope = capture.activity.database, capture.activity.scope
-    async with database.sessions.begin() as db:
-        await database.graphs.settle_output(
-            db, scope, identity, fingerprint=fingerprint, actual_bytes=actual_bytes,
-            result_digest=digest,
-        )
-    await database.authorize_scope(scope)
+    if capture.graph_output_settled:
+        await database.authorize_scope(scope)
+        return
+    identity, fingerprint, _ = capture.graph_output
+
+    async def settle() -> None:
+        async with database.sessions.begin() as db:
+            await database.graphs.settle_output(
+                db, scope, identity, fingerprint=fingerprint, actual_bytes=actual_bytes,
+                result_digest=digest,
+            )
+        capture.graph_output_settled = True
+        await database.authorize_scope(scope)
+
+    from .product_inference import drain
+    await drain(asyncio.create_task(settle()))
+
+
+async def grow_graph_output(capture: UsageCapture, *, required_bytes: int) -> int:
+    """Grow an unsettled Responses stream reservation for the next wire chunk."""
+    if capture.graph_output is None:
+        raise PermissionError("Output growth requires a reserved graph output hold.")
+    if getattr(capture, "graph_output_settled", False):
+        raise PermissionError("Output reservation is already settled.")
+    identity, fingerprint, hold = capture.graph_output
+    if required_bytes <= hold:
+        return hold
+    database = capture.activity.database
+    scope = capture.activity.scope
+
+    async def grow() -> int:
+        async with database.sessions.begin() as db:
+            grown = await database.graphs.grow_output_hold(
+                db, scope, identity, fingerprint=fingerprint, required_bytes=required_bytes,
+            )
+        capture.graph_output = (identity, fingerprint, grown)
+        return grown
+
+    from .product_inference import drain
+    return await drain(asyncio.create_task(grow()))
+
+
+def require_completed_response(capture: UsageCapture) -> None:
+    if (capture.responses_stream and capture.streaming and 200 <= capture.upstream_status < 300
+            and (not capture.responses_completed or capture.responses_invalid
+                 or capture.event_has_data or capture.buffer)):
+        capture.responses_invalid = True
+        raise RuntimeError("The model response stream ended without a completed response.")
+
+
+class BrokerResponseStream(httpx.AsyncByteStream):
+    """Validate the proxied stream without recording a second broker receipt."""
+
+    def __init__(self, stream: httpx.AsyncByteStream, capture: UsageCapture):
+        self.stream, self.capture = stream, capture
+        self._iterator = self._iterate()
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._iterator
+
+    async def _iterate(self) -> AsyncIterator[bytes]:
+        async for chunk in self.stream:
+            self.capture.feed(chunk)
+            if self.capture.responses_done:
+                require_completed_response(self.capture)
+            yield chunk
+        require_completed_response(self.capture)
+
+    async def aclose(self) -> None:
+        await self.stream.aclose()
 
 
 class ObservedStream(httpx.AsyncByteStream):
@@ -664,6 +967,7 @@ class ObservedStream(httpx.AsyncByteStream):
         self._chunks_received = 0
         self._boundary_observed = False
         self._reading: asyncio.Task[bytes] | None = None
+        self._iterator = self._iterate()
 
     def _end_downstream_pause(self) -> None:
         if self._yield_started_ns is not None:
@@ -689,10 +993,18 @@ class ObservedStream(httpx.AsyncByteStream):
         self._chunks_received += 1
         if self.capture.graph_output is not None:
             _, _, hold = self.capture.graph_output
-            if self.output_size + len(chunk) > hold:
-                from .agent_graph_service import GraphBudgetExceeded
+            required = self.output_size + len(chunk)
+            if required > hold:
+                if not getattr(self.capture, "responses_stream", False):
+                    from .agent_graph_service import GraphBudgetExceeded
 
-                raise GraphBudgetExceeded("The model response exceeds its reserved output allowance.")
+                    raise GraphBudgetExceeded("The model response exceeds its reserved output allowance.")
+                await grow_graph_output(self.capture, required_bytes=required)
+                _, _, hold = self.capture.graph_output
+                if required > hold:
+                    from .agent_graph_service import GraphBudgetExceeded
+
+                    raise GraphBudgetExceeded("The model response exceeds its reserved output allowance.")
             self.output_size += len(chunk)
             self.output_digest.update(chunk)
         # A usage receipt is earned at ingress, even if the next read fails or delivery is revoked.
@@ -701,6 +1013,8 @@ class ObservedStream(httpx.AsyncByteStream):
             self.capture.feed(chunk)
         finally:
             self._feed_ns += time.monotonic_ns() - started
+        if getattr(self.capture, "responses_stream", False) and self.capture.responses_done:
+            require_completed_response(self.capture)
         return chunk
 
     async def _stop_reading(self) -> None:
@@ -731,8 +1045,13 @@ class ObservedStream(httpx.AsyncByteStream):
             self._reading = None
         return bytes(batch)
 
-    async def __aiter__(self) -> AsyncIterator[bytes]:
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._iterator
+
+    async def _iterate(self) -> AsyncIterator[bytes]:
         exhausted = False
+        completion = b""
+        tail = bytearray()
         try:
             iterator = self.stream.__aiter__()
             while True:
@@ -753,12 +1072,23 @@ class ObservedStream(httpx.AsyncByteStream):
                             self._upstream_wait_ns += received_at - requested_at - feed
                     except StopAsyncIteration:
                         exhausted = True
+                        if getattr(self.capture, "responses_stream", False):
+                            require_completed_response(self.capture)
                         break
                     try:
                         if self.capture.graph_output is not None:
                             await self.capture.activity.database.authorize_scope(self.capture.activity.scope)
                     finally:
                         self._chunk_processing_ns += time.monotonic_ns() - received_at
+                if completion:
+                    if len(tail) + len(chunk) > MAX_CAPTURE_BYTES:
+                        raise RuntimeError("The included response tail exceeds the capture limit.")
+                    tail.extend(chunk)
+                    continue
+                if getattr(self.capture, "included", False) and self.capture.streaming and self.capture.included_completed:
+                    # Consumers can close on completion. Settle at EOF before exposing it.
+                    completion = chunk
+                    continue
                 self._yield_started_ns = time.monotonic_ns()
                 try:
                     yield chunk
@@ -775,6 +1105,8 @@ class ObservedStream(httpx.AsyncByteStream):
                     await self._settle_graph_output()
             finally:
                 self.capture.end_attempt()
+        if completion:
+            yield completion + tail
 
     async def _settle_graph_output(self) -> None:
         await settle_graph_output(
@@ -813,6 +1145,11 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         received_at = now()
+        for header in (
+            "x-inference-billing", "x-litellm-model-id", "x-litellm-response-cost",
+            "x-inference-dispatch",
+        ):
+            request.headers.pop(header, None)
         context = INFERENCE_ACTIVITY.get()
         settings = self.settings or (context.database.settings if context is not None else None)
         fallback = context.fallback if context is not None else None
@@ -880,6 +1217,8 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                     context.admission_error = InferenceAdmissionError(
                         "Product broker admission refused.", basis=basis,
                     )
+                capture.headers(response)
+                response.stream = BrokerResponseStream(response.stream, capture)
                 return response
             try:
                 await service.admit(request, capture)
@@ -963,7 +1302,7 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                         from .agent_graph_contracts import AgentNode
 
                         if isinstance(node, AgentNode):
-                            fallback_model = node.fallback_model
+                            fallback_model = node.model_selections()[1] if node.fallback_model is not None else None
                     if asyncio.get_running_loop().time() >= deadline:
                         raise PermissionError("The admitted graph inference deadline expired before dispatch.")
                     timeout = request.extensions.get("timeout", {})
@@ -974,6 +1313,8 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                 except Exception as error:
                     context.admission_error = error
                     raise
+            elif (review := selected_review(context.scope)) is not None:
+                fallback_model = review.fallback
             capture.start_attempt(route)
             dispatched = True
             with trace.use_span(capture.span, record_exception=False, set_status_on_exception=False):
@@ -1015,19 +1356,117 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
             raise PermissionError("The model response was consumed before output accounting.")
         capture.headers(response)
         assert isinstance(response.stream, httpx.AsyncByteStream)
-        response.stream = ObservedStream(response.stream, capture)
-        if (
+        fallback_eligible = (
             fallback is None and fallback_model is not None and route is not None
             and context.logical_identity is not None and settings is not None
             and settings.inference_acceptance is None and route.protocol == "responses"
             and request.url.path.rstrip("/").endswith("/responses")
-        ):
+        )
+        if route is not None and getattr(route, "included_only", False):
+            return await self._handle_included_response(
+                request, response, capture, settings,
+                fallback_model if fallback_eligible else None, route,
+                retry_eligible=fallback_eligible,
+            )
+        response.stream = ObservedStream(response.stream, capture)
+        if fallback_eligible:
             return await self._try_fallback(request, response, capture, settings, fallback_model)
         return response
 
+    @staticmethod
+    def _fallback_target(
+        settings: Settings, selection: ModelSelection, *, primary_included: bool,
+    ) -> object | None:
+        try:
+            target = settings.route_for(selection.model)
+        except (ValueError, AttributeError):
+            return None
+        if primary_included or getattr(target, "included_only", False):
+            if selection.effort is None:
+                return None
+            supported = getattr(target, "supported_efforts", None)
+            if supported is not None and selection.effort not in supported:
+                return None
+        return target
+
+    @staticmethod
+    def _fallback_request(
+        request: httpx.Request, payload: dict[str, Any], selection: ModelSelection,
+        settings: Settings, target: object, *, primary_included: bool,
+    ) -> httpx.Request | None:
+        payload = dict(payload)
+        target_included = bool(getattr(target, "included_only", False))
+        if target_included:
+            from .inference_routes import INCLUDED_RESPONSES_FIELDS
+
+            known = {"num_retries", "disable_fallbacks", "litellm_metadata"}
+            if not set(payload) <= INCLUDED_RESPONSES_FIELDS | known:
+                return None
+            payload = {key: value for key, value in payload.items() if key in INCLUDED_RESPONSES_FIELDS}
+            metadata = payload.get("metadata")
+            if isinstance(metadata, dict):
+                clean = {
+                    key: value for key, value in metadata.items()
+                    if isinstance(key, str) and not key.startswith(("taskonaut_", "litellm_"))
+                }
+                if clean:
+                    payload["metadata"] = clean
+                else:
+                    payload.pop("metadata", None)
+        elif primary_included:
+            payload["num_retries"] = 0
+            payload["disable_fallbacks"] = True
+        payload["model"] = target.model
+        reasoning = dict(payload.get("reasoning") or {})
+        if selection.effort is None:
+            reasoning.pop("effort", None)
+        else:
+            reasoning["effort"] = selection.effort.value
+        if reasoning:
+            payload["reasoning"] = reasoning
+        else:
+            payload.pop("reasoning", None)
+        headers = request.headers.copy()
+        for header in (
+            "content-length", "x-litellm-call-id", "x-litellm-spend-logs-metadata",
+            "x-inference-billing", "x-litellm-model-id", "x-litellm-response-cost",
+            "x-inference-dispatch",
+        ):
+            headers.pop(header, None)
+        key_field = getattr(
+            settings, "gateway_included_key" if target_included else "gateway_key", None,
+        )
+        if key_field is not None:
+            credential = key_field.get_secret_value()
+            if credential:
+                headers["authorization"] = "Bearer " + credential
+            elif target_included:
+                headers.pop("authorization", None)
+        return httpx.Request(
+            request.method, request.url, json=payload, headers=headers,
+            extensions={**request.extensions, "taskonaut_route": target},
+        )
+
+    async def _dispatch_fallback(
+        self, alternate: httpx.Request, capture: UsageCapture, selection: ModelSelection,
+    ) -> httpx.Response:
+        activity = capture.activity
+        attempt = replace(
+            activity, requests=activity.requests - 1, latest=None, admission_error=None,
+            fallback=FallbackAttempt(selection.model, capture.values["request_key"]),
+        )
+        # SDK totals describe the returned answer, not the rejected attempt.
+        activity.latest = None
+        token = INFERENCE_ACTIVITY.set(attempt)
+        try:
+            return await self.handle_async_request(alternate)
+        finally:
+            INFERENCE_ACTIVITY.reset(token)
+            activity.admission_error = attempt.admission_error
+
     async def _try_fallback(
         self, request: httpx.Request, response: httpx.Response, capture: UsageCapture,
-        settings: Settings, model: str,
+        settings: Settings, selection: ModelSelection,
     ) -> httpx.Response:
         size = response.headers.get("content-length", "")
         if (
@@ -1039,18 +1478,15 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
         ):
             return response
         payload = json.loads(request.content)
-        # A provider-held conversation cannot be sent to a different route.
-        inputs = payload.get("input")
-        if (
-            payload.get("previous_response_id") or payload.get("conversation")
-            or payload.get("disable_fallbacks") is not True
-            or type(payload.get("num_retries")) is not int or payload["num_retries"] != 0
-            or isinstance(inputs, list) and any(
-                isinstance(item, dict) and (
-                    item.get("type") in ("item_reference", "compaction") or item.get("encrypted_content")
-                ) for item in inputs
-            )
-        ):
+        if not _fallback_payload_eligible(payload):
+            return response
+        target = self._fallback_target(settings, selection, primary_included=False)
+        if target is None:
+            return response
+        alternate = self._fallback_request(
+            request, payload, selection, settings, target, primary_included=False,
+        )
+        if alternate is None:
             return response
         error_body = bytearray()
         try:
@@ -1066,32 +1502,103 @@ class InferenceUsageTransport(httpx.AsyncBaseTransport):
                 response.status_code, headers=response.headers, extensions=response.extensions,
                 stream=httpx.ByteStream(bytes(error_body)),
             )
+        return await self._dispatch_fallback(alternate, capture, selection)
 
-        target = settings.route_for(model)
-        payload["model"] = target.model
-        payload.pop("reasoning", None)
-        payload.pop("reasoning_effort", None)
-        payload.pop("thinking", None)
-        headers = request.headers.copy()
-        for header in ("content-length", "x-litellm-call-id", "x-litellm-spend-logs-metadata"):
-            headers.pop(header, None)
-        alternate = httpx.Request(
-            request.method, request.url, json=payload, headers=headers,
-            extensions={**request.extensions, "taskonaut_route": target},
-        )
-        activity = capture.activity
-        attempt = replace(
-            activity, requests=activity.requests - 1, latest=None, admission_error=None,
-            fallback=FallbackAttempt(model, capture.values["request_key"]),
-        )
-        # SDK totals describe the returned answer, not the rejected attempt.
-        activity.latest = None
-        token = INFERENCE_ACTIVITY.set(attempt)
+    async def _handle_included_response(
+        self, request: httpx.Request, response: httpx.Response, capture: UsageCapture,
+        settings: Settings | None, selection: ModelSelection | None, route: InferenceRoute,
+        *, retry_eligible: bool,
+    ) -> httpx.Response:
+        def observed(target_response: httpx.Response) -> httpx.Response:
+            target_response.stream = ObservedStream(target_response.stream, capture)
+            return target_response
+
+        if response.status_code != 503 or not _included_pre_dispatch_headers(response, route.model):
+            return observed(response)
+        size = _included_rejection_size(response, capture)
+        if size is None:
+            return observed(response)
+        error_body = bytearray()
+        digest = hashlib.sha256()
+        timeout = getattr(settings, "model_timeout_seconds", None)
+        finalized = False
+        handed_off = False
+
+        async def finish_attempt(*, exhausted: bool) -> None:
+            nonlocal finalized
+            if finalized:
+                return
+            finalized = True
+            actual_bytes, result_digest = len(error_body), digest.hexdigest()
+
+            async def cleanup() -> None:
+                try:
+                    await capture.finish(exhausted=exhausted)
+                finally:
+                    try:
+                        await settle_graph_output(
+                            capture, actual_bytes=actual_bytes, digest=result_digest,
+                        )
+                    finally:
+                        try:
+                            capture.end_attempt()
+                        finally:
+                            if capture.admission is not None:
+                                await capture.admission.close()
+
+            from .product_inference import drain
+            await drain(asyncio.create_task(cleanup()))
+
         try:
-            return await self.handle_async_request(alternate)
-        finally:
-            INFERENCE_ACTIVITY.reset(token)
-            activity.admission_error = attempt.admission_error
+            try:
+                async with asyncio.timeout(timeout):
+                    async for chunk in response.aiter_raw():
+                        if len(error_body) + len(chunk) > size:
+                            raise httpx.ReadError("The model rejection exceeded its declared length.")
+                        error_body.extend(chunk)
+                        digest.update(chunk)
+            finally:
+                await response.aclose()
+            proven = len(error_body) == size and _confirmed_pre_dispatch_included_503(error_body)
+            if proven:
+                if capture.admission is not None:
+                    capture.admission.unsent = True
+                capture.values["coverage_error"] = "not_dispatched"
+                capture.disabled = True
+                await finish_attempt(exhausted=True)
+                refusal = httpx.Response(
+                    response.status_code, headers=response.headers, extensions=response.extensions,
+                    stream=httpx.ByteStream(bytes(error_body)),
+                )
+                if not retry_eligible or settings is None or selection is None:
+                    return refusal
+                try:
+                    payload = json.loads(request.content)
+                except (ValueError, TypeError, RecursionError):
+                    return refusal
+                if not _fallback_payload_eligible(payload, included=True):
+                    return refusal
+                target = self._fallback_target(settings, selection, primary_included=True)
+                if target is None:
+                    return refusal
+                alternate = self._fallback_request(
+                    request, payload, selection, settings, target, primary_included=True,
+                )
+                if alternate is None:
+                    return refusal
+                return await self._dispatch_fallback(alternate, capture, selection)
+            await settle_graph_output(
+                capture, actual_bytes=len(error_body), digest=digest.hexdigest(),
+            )
+            handed_off = True
+            return observed(httpx.Response(
+                response.status_code, headers=response.headers, extensions=response.extensions,
+                stream=httpx.ByteStream(bytes(error_body)),
+            ))
+        except BaseException:
+            if not finalized and not handed_off:
+                await finish_attempt(exhausted=False)
+            raise
 
     async def aclose(self) -> None:
         await self.transport.aclose()

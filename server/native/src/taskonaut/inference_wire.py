@@ -57,10 +57,15 @@ def validate_text_input(value: Any) -> None:
             validate_text_input(child)
 
 
-def validate_wire(body: dict[str, Any], *, output_limit: int) -> None:
-    """Refuse an unbounded, non-text or alternate-model request before dispatch."""
+def validate_wire(body: dict[str, Any], *, output_limit: int | None, native_output: int | None = None) -> None:
+    """Allow omission only when the provider's full output is covered."""
     output = body.get("max_output_tokens")
-    if type(output) is not int or not 1 <= output <= output_limit:
+    if "max_output_tokens" in body:
+        if (type(output) is not int or output < 1
+                or (output_limit is not None and output > output_limit)
+                or (native_output is not None and output > native_output)):
+            raise ValueError("The request must state a bounded max_output_tokens.")
+    elif output_limit is not None or not native_output:
         raise ValueError("The request must state a bounded max_output_tokens.")
     if body.get("thinking") not in (None, {"type": "disabled"}):
         raise ValueError("Extended thinking is not admitted.")

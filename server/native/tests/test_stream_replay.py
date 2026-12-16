@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from pydantic_ai import Agent
 from pydantic_ai._agent_graph import CallToolsNode, ModelRequestNode, drain_node_event_stream
 from pydantic_ai.capabilities import CombinedCapability
 from pydantic_ai.durable_exec._utils import StreamedActivityResult
@@ -16,8 +17,11 @@ from pydantic_ai.messages import (
     TextPartDelta,
     ThinkingPart,
     ThinkingPartDelta,
+    ToolCallPart,
+    ToolCallPartDelta,
 )
 from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.result import AgentStream
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
@@ -64,6 +68,20 @@ class StreamReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(make_durability(settings, {}, computer=False), StreamReplayDurability)
         self.assertIsInstance(make_durability(settings, {}, computer=True), OnDemandDurability)
 
+    async def test_bound_model_and_compaction_operations_have_one_attempt(self):
+        settings = SimpleNamespace(model_timeout_seconds=10)
+        for computer in (False, True):
+            durability = make_durability(settings, {}, computer=computer)
+            self.assertEqual(durability._model_activity_config["retry_policy"].maximum_attempts, 1)
+            self.assertEqual(durability.activity_config["retry_policy"].maximum_attempts, 1)
+        agent = Agent(TestModel(), name="attempt", deps_type=RunScope, capabilities=[
+            make_durability(settings, {}, computer=False),
+        ])
+        bound = next(cap for cap in agent._root_capability.capabilities if isinstance(cap, StreamReplayDurability))
+        for operation in (bound._bound_model_operations.request, bound._bound_model_operations.request_stream,
+                          bound._bound_model_operations.compact_messages):
+            self.assertEqual(operation._config["retry_policy"].maximum_attempts, 1)
+
     async def test_mixed_and_short_streams_preserve_boundaries(self):
         first = thinking(0, "a")
         one = thinking(0, "b")
@@ -85,6 +103,88 @@ class StreamReplayTests(unittest.IsolatedAsyncioTestCase):
                 StreamedActivityResult(response=response, events=[first]), ModelRequestParameters(),
             )
             self.assertIs(single.events[0], first)
+
+    async def test_long_tool_arguments_preserve_sdk_result_and_public_stream(self):
+        from taskonaut.live_events import root_events
+
+        async def public(events, workflow_public_events):
+            async def stream():
+                for event in events:
+                    yield event
+
+            ctx = SimpleNamespace(
+                run_id="root", run_step=1,
+                deps=SimpleNamespace(root_run_id="root", turn_id="turn",
+                                     workflow_public_events=workflow_public_events),
+            )
+            return [event async for event in root_events(ctx, stream())]
+
+        for count in (6963, 3170):
+            chunks = ["x"] * (count - 1) + ['"}']
+            call_id = "repeated-call-id"
+            start = PartStartEvent(index=0, part=ToolCallPart(
+                tool_name="final_result", args='{"answer":"', tool_call_id=call_id,
+            ))
+            part = ToolCallPart(tool_name="final_result", args='{"answer":"' + "".join(chunks),
+                                tool_call_id=call_id)
+            end = PartEndEvent(index=0, part=part)
+            events = [start] + [PartDeltaEvent(index=0, delta=ToolCallPartDelta(
+                args_delta=chunk, tool_call_id=call_id,
+            )) for chunk in chunks] + [end]
+            response = ModelResponse(parts=[part], usage=RequestUsage(input_tokens=12, output_tokens=34))
+            original = StreamedActivityResult(response=response, events=events)
+            before, before_parts = await drain(events, response)
+            for cls in (StreamReplayDurability, OnDemandDurability):
+                with self.subTest(count=count, durability=cls.__name__):
+                    loaded = await cls()._load_streamed_activity_result(original, ModelRequestParameters())
+                    self.assertIs(loaded.response, response)
+                    self.assertEqual(len(loaded.events), 3)
+                    self.assertIs(loaded.events[0], start)
+                    self.assertIs(loaded.events[-1], end)
+                    self.assertEqual(loaded.events[1], PartDeltaEvent(index=0, delta=ToolCallPartDelta(
+                        args_delta="".join(chunks), tool_call_id=call_id,
+                    )))
+                    after, after_parts = await drain(loaded.events, loaded.response)
+                    self.assertEqual(before, after)
+                    self.assertEqual(before_parts, after_parts)
+                    self.assertEqual(after_parts, [part])
+                    for workflow_public_events in (False, True):
+                        self.assertEqual(await public(events, workflow_public_events),
+                                         await public(loaded.events, workflow_public_events))
+                    self.assertEqual(len(original.events), count + 2)
+                    self.assertEqual([event.delta.args_delta for event in events[1:-1]], chunks)
+
+    async def test_tool_argument_incompatibilities_and_boundaries(self):
+        def arguments(value, *, index=0, call_id="call", **kwargs):
+            return PartDeltaEvent(index=index, delta=ToolCallPartDelta(
+                args_delta=value, tool_call_id=call_id, **kwargs,
+            ))
+
+        part = ToolCallPart(tool_name="final_result", args="{}", tool_call_id="call")
+        barriers = [
+            arguments("x", index=1), arguments("x", call_id="other"),
+            arguments("x", call_id=None), arguments("x", call_id=""),
+            arguments("x", tool_name_delta="name"), arguments({"answer": "x"}), arguments(None),
+            thinking(0, "thinking"), PartDeltaEvent(index=0, delta=TextPartDelta("text")),
+            PartStartEvent(index=0, part=part), PartEndEvent(index=0, part=part),
+        ]
+        response = ModelResponse(parts=[part])
+        for cls in (StreamReplayDurability, OnDemandDurability):
+            for barrier in barriers:
+                with self.subTest(durability=cls.__name__, barrier=barrier):
+                    deltas = [arguments(value) for value in ("a", "b", "c", "d")]
+                    events = [*deltas[:2], barrier, *deltas[2:]]
+                    original = StreamedActivityResult(response=response, events=events)
+                    loaded = await cls()._load_streamed_activity_result(original, ModelRequestParameters())
+                    self.assertEqual(loaded.events, [arguments("ab"), barrier, arguments("cd")])
+                    self.assertIs(loaded.events[1], barrier)
+                    self.assertEqual([event.delta.args_delta for event in deltas], ["a", "b", "c", "d"])
+                    self.assertEqual(original.events, events)
+            single = arguments("one")
+            loaded = await cls()._load_streamed_activity_result(
+                StreamedActivityResult(response=response, events=[single]), ModelRequestParameters(),
+            )
+            self.assertIs(loaded.events[0], single)
 
     async def test_length_failure_after_replay_without_dispatch(self):
         chunks = [str(i) for i in range(8191)]

@@ -9,6 +9,7 @@ import httpx
 from app.connector_errors import ConnectorError
 from app.project_connections import carried_write_consent, project_connection
 from app.youtrack_tools import SCAN_PAGE_SIZE, SCAN_PAGES, YouTrack
+from pydantic import ValidationError
 
 from taskonaut.connection_policy import ConnectionPolicy
 
@@ -241,6 +242,55 @@ class IssueWriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("observe", "confirmed", "current_state", result["issue"]), lifecycle.calls)
         self.assertNotIn("POST", [method for method, _ in self.transport.calls])
 
+    async def test_select_only_finds_literal_phrase_without_creation_fields(self):
+        self.transport.issue_state = issue(identity="9-1", summary="Opening phrase with a different ending")
+        self.transport.project_issues = [self.transport.issue_state]
+        result = await adapter_call(self.adapter(), "youtrack_issue_find_or_create",
+                                    {"query": "opening phrase", "create_if_missing": False})
+        self.assertEqual((result["issue_id"], result["matched"], result["created"]), ("9-1", "search", False))
+        self.assertEqual(self.transport.calls,
+                         [("GET", "admin/projects/0-1/issues"), ("GET", "admin/projects/0-1/issues"),
+                          ("GET", "issues/9-1")])
+
+    async def test_select_only_absent_ambiguous_and_incomplete_never_write(self):
+        for rows, expected in (
+            ([], "no_match"),
+            ([issue(identity="9-1", summary="Needle"), issue(identity="9-2", summary="Needle")],
+             "ambiguous_match"),
+            ([issue(identity=f"9-{index}", summary="Other")
+              for index in range(SCAN_PAGES * SCAN_PAGE_SIZE)], "search_incomplete"),
+        ):
+            with self.subTest(expected=expected):
+                self.transport.calls.clear()
+                self.transport.project_issues = rows
+                with self.assertRaises(ConnectorError) as caught:
+                    await adapter_call(self.adapter(), "youtrack_issue_find_or_create",
+                                       {"query": "needle", "create_if_missing": False})
+                self.assertEqual(caught.exception.code, expected)
+                self.assertFalse(caught.exception.dispatched)
+                self.assertTrue(self.transport.calls)
+                self.assertTrue(all(method == "GET" for method, _ in self.transport.calls))
+                self.assertNotIn(("GET", "admin/projects/0-1/customFields"), self.transport.calls)
+
+    async def test_select_only_exact_locator_and_validation(self):
+        result = await adapter_call(self.adapter(), "youtrack_issue_find_or_create",
+                                    {"issue_id": "ABC-1", "create_if_missing": False})
+        self.assertEqual((result["matched"], result["created"]), ("locator", False))
+        self.assertEqual(self.transport.calls, [("GET", "issues/ABC-1")])
+        self.transport.calls.clear()
+        for args in ({"query": "needle"}, {"query": "needle", "create_if_missing": True},
+                     {"query": "needle", "create_if_missing": "false"},
+                     {"create_if_missing": False}, {"query": "", "create_if_missing": False}):
+            with self.subTest(args=args), self.assertRaises(ValidationError):
+                await adapter_call(self.adapter(), "youtrack_issue_find_or_create", args)
+        self.assertEqual(self.transport.calls, [])
+        for adapter in (self.adapter(write=False), self.adapter(finite=False), self.adapter(allowed=False)):
+            with self.assertRaises(ConnectorError) as caught:
+                await adapter_call(adapter, "youtrack_issue_find_or_create",
+                                   {"query": "needle", "create_if_missing": False})
+            self.assertEqual(caught.exception.code, "access_denied")
+        self.assertEqual(self.transport.calls, [])
+
     async def test_find_or_create_refuses_an_ambiguous_search_without_writing(self):
         self.transport.project_issues = [issue(identity="9-1", summary="Needle"),
                                          issue(identity="9-2", summary="Needle")]
@@ -331,6 +381,16 @@ class IssueWriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((outcome, basis), ("conflict", "current_state"))
         self.assertNotIn("customFields", observed)
         self.assertEqual(self.transport.calls.count(("POST", "issues")), 1)
+
+    async def test_shared_reconciliation_does_not_retain_a_moved_issue(self):
+        adapter = self.adapter(finite=False)
+        credentials = await adapter.connectors.credentials(INSTANCE)
+        desired = {"project": {"id": "0-1"}, "summary": "Summary"}
+        dispatch = {"path": "issues", "before": None, "desired": desired}
+        self.transport.issue_state["project"] = {"id": "0-2"}
+        outcome = await adapter.reconcile(dispatch, {"id": "9-9"}, credentials=credentials)
+        self.assertEqual(outcome, ("unknown", "insufficient_evidence", None))
+        self.assertEqual(self.transport.calls, [("GET", "issues/9-9")])
 
     async def test_reconcile_requires_enum_readback_and_never_replays(self):
         adapter = self.adapter()

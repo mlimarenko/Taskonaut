@@ -21,15 +21,27 @@ from app.slack_files import SlackFileError, SlackFiles
 from app.slack_origin import verify_organization_installation
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from taskonaut.models import Base, Delivery, ProductTurnAuthority, Session, SlackThread, Turn, User
+from taskonaut.models import (
+    STANDALONE_SLACK_INSTANCE,
+    Base,
+    Delivery,
+    ProductTurnAuthority,
+    Session,
+    SlackThread,
+    Turn,
+    User,
+)
 from taskonaut.product_connections import ProductConnections
 from taskonaut.product_slack import ProductSlack
 from taskonaut.product_slack_conversations import SlackConversations
 from taskonaut.product_slack_events import SlackEvents, SlackMessage
 from taskonaut.product_slack_models import ProductSlackBinding
 from taskonaut.security import Security as NativeSecurity
+from taskonaut.slack import deliver_one, stage_deliveries
+from taskonaut.slack_progress import skip_obsolete
 
 TEAM, CHANNEL, STAMP = "T00000001", "C00000001", "1700000000.000001"
 APP_A, APP_B = "A00000001", "A00000002"
@@ -498,6 +510,67 @@ class SlackInstances(unittest.IsolatedAsyncioTestCase):
             self.slack_message(), SimpleNamespace(id="actor"), None, installed,
         )
         self.assertEqual(submission.body.connections, own)
+
+    async def test_failed_threads_link_to_the_session_without_exporting_private_history(self):
+        sessions = await self.native_sessions()
+        runtime = self.slack.runtime = SimpleNamespace(
+            database=SimpleNamespace(sessions=sessions), security=NativeSecurity(Fernet.generate_key()),
+            settings=SimpleNamespace(public_url=self.settings.public_url, slack_team_id=TEAM),
+        )
+        instance = self.draft("Slack")
+        self.connect(instance, APP_A, BOT_A)
+        async with sessions.begin() as db:
+            db.add(User(id="actor", username="actor", display_name="Actor", password="unused"))
+            await db.flush()
+            for key in (instance, STANDALONE_SLACK_INSTANCE):
+                db.add(Session(id=key, owner_id="actor", model="test", surface="slack",
+                               visibility="shared" if key == instance else "private"))
+                await db.flush()
+                db.add(Turn(id=key, session_id=key, actor_id="actor", model="test", prompt="private prompt",
+                            request_key="message", request_fingerprint="test", workflow_id=key,
+                            status="failed", error="private diagnostic"))
+                db.add(SlackThread(session_id=key, instance_id=key, team_id=TEAM, channel_id=CHANNEL, thread_ts=STAMP))
+            db.add(ProductSlackBinding(session_id=instance, instance_id=instance, requester_id="actor",
+                                       team_id=TEAM, channel_id=CHANNEL, thread_ts=STAMP, started_ts=STAMP,
+                                       connection_authority=self.slack.installation(instance)["authority"]))
+        await stage_deliveries(runtime)
+        await self.slack.stage()
+        async with sessions() as db:
+            rows = list(await db.scalars(select(Delivery)))
+        self.assertCountEqual([row.turn_id for row in rows], [instance, STANDALONE_SLACK_INSTANCE])
+        for row in rows:
+            notice = json.loads(runtime.security.unseal(row.content))
+            self.assertIn(f"/#{row.session_id}", notice["text"])
+            self.assertNotIn("private", json.dumps(notice))
+            self.assertNotIn("upload", notice)
+            product = row.turn_id == instance
+            identity = f"product-slack:{instance}:failed:debug" if product else f"slack-answer:{row.turn_id}:debug"
+            async with sessions.begin() as db:
+                pending = Delivery(id=identity, identity=identity, turn_id=row.turn_id, session_id=row.session_id,
+                                   destination=row.destination, content=runtime.security.seal({"upload": {}}))
+                db.add(pending)
+            self.assertTrue(await skip_obsolete(runtime, pending, product=product))
+            async with sessions.begin() as db:
+                queued = await db.get(Delivery, row.id)
+                queued.content = runtime.security.seal({"text": "private exception", "blocks": [{"text": "private"}]})
+                if product:
+                    db.add(ProductTurnAuthority(turn_id=row.turn_id, actor_id="actor", authority_version="a" * 64))
+
+            sent = []
+
+            def provider(request, sent=sent):
+                sent.append(json.loads(request.content))
+                return httpx.Response(200, json={"ok": True, "ts": STAMP, "channel": CHANNEL})
+
+            async with httpx.AsyncClient(base_url="http://slack.test/", transport=httpx.MockTransport(provider)) as client:
+                for _ in range(2):
+                    if product:
+                        await self.slack.deliver(client, queued)
+                    else:
+                        await deliver_one(runtime, client, queued)
+            self.assertEqual(len(sent), 1)
+            self.assertIn(f"/#{row.session_id}", sent[0]["text"])
+            self.assertNotIn("private", json.dumps(sent))
 
     async def test_delivery_uses_saved_instance_and_does_not_send_after_reauth(self):
         a, b = self.draft("A"), self.draft("B")

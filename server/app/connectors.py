@@ -54,6 +54,7 @@ from .ironrag import IronRAG
 from .knowledge_pages import BookStack, Confluence
 from .kubernetes_operations import TOOLS as KUBERNETES_TOOLS
 from .kubernetes_operations import Kubernetes
+from .mcp_tools import toolbox_operation
 from .monitoring import Grafana, Sentry, Zabbix
 from .personal_slack import PersonalSlack
 from .piping_mcp import TOOLS as PIPING_TOOLS
@@ -70,13 +71,15 @@ from .sonarqube import TOOLS as SONARQUBE_TOOLS
 from .sonarqube import SonarQube
 from .ssh_operations import SSH
 from .ssh_operations import TOOLS as SSH_TOOLS
+from .toolbox import TOOLS as TOOLBOX_TOOLS
+from .toolbox import Toolbox
 from .youtrack_tools import ACCOUNT_WRITE_OPERATIONS as YOUTRACK_ACCOUNT_WRITES
 from .youtrack_tools import READS as YOUTRACK_READS
 from .youtrack_tools import TOOLS as YOUTRACK_TOOLS
 from .youtrack_tools import YouTrack
 
 Provider = Literal["github", "linear", "notion", "slack", "gitlab", "youtrack", "ironrag", "glitchtip",
-                   "ssh", "kubernetes", "api", "piping", "sonarqube", "planfix",
+                   "ssh", "kubernetes", "api", "piping", "toolbox", "sonarqube", "planfix",
                    "sentry", "grafana", "victoriametrics", "prometheus", "zabbix", "bookstack", "confluence"]
 PROVIDERS = get_args(Provider)
 OAUTH_PROVIDERS = frozenset({"linear", "notion", "slack", "glitchtip"})
@@ -87,7 +90,7 @@ SERVICE_TOOLS = {name: tool for service in READ_SERVICES.values() for name, tool
 SCOPED_ADAPTERS = {"gitlab": GitLab, "youtrack": YouTrack, "ironrag": IronRAG,
                     "ssh": SSH, "kubernetes": Kubernetes, "api": API,
                     "piping": PipingMCP, "sonarqube": SonarQube, "glitchtip": GlitchTip,
-                    "planfix": Planfix, **READ_SERVICES}
+                    "planfix": Planfix, "toolbox": Toolbox, **READ_SERVICES}
 ACCOUNT_SCOPED_ADAPTERS = {
     "sonarqube": sonarqube_connection,
     **{name: service.configuration for name, service in READ_SERVICES.items()},
@@ -135,7 +138,7 @@ def connection_settings(provider: str, credentials: dict[str, object]) -> dict[s
         namespaces = credentials.get("namespaces")
         return {
             "api_server": credentials.get("api_server"),
-            "namespace": namespaces[0] if isinstance(namespaces, list) and namespaces else None,
+            "namespaces": list(namespaces) if isinstance(namespaces, list) else None,
             "kinds": list(credentials.get("kinds") or ()), "ca_pem": credentials.get("ca_pem"),
         }
     if provider == "api":
@@ -225,6 +228,7 @@ TOOLS = {
     **IRONRAG_TOOLS,
     **GLITCHTIP_TOOLS,
     **PIPING_TOOLS,
+    **TOOLBOX_TOOLS,
     **PLANFIX_TOOLS,
     **SONARQUBE_TOOLS,
     **SERVICE_TOOLS,
@@ -438,6 +442,8 @@ class Connectors:
                 identity = infrastructure_summary(provider, credentials)
             account_scope = None
             reconnect_required = False
+            if provider == "toolbox" and connected:
+                identity = "MCP Toolbox"
             if provider == "piping" and connected:
                 try:
                     piping_mcp_connection(credentials)
@@ -509,7 +515,8 @@ class Connectors:
                            **details,
                            "tools": [{"name": name, "write": spec[1], "requires_approval": False, "description": spec[3],
                                       "excluded": name in policy["excluded_tools"]}
-                                     for name, spec in TOOLS.items() if spec[0] == provider]})
+                                     for name, spec in TOOLS.items() if spec[0] == provider
+                                     and (provider != "toolbox" or name == toolbox_operation(policy["read_only"]))]})
         return result
 
     def _decrypt(self, row):
@@ -520,6 +527,9 @@ class Connectors:
 
     def _policy_for(self, row, *, connection=None):
         policy = policy_record(self.store, row, connection=connection)
+        if row["provider"] == "toolbox" and policy["excluded_tools"]:
+            # An excluded Toolbox adapter is an unavailable connection, even after republication.
+            policy.update(enabled=False, excluded_tools=[])
         enforced = self._read_only_enforced(row)
         return {**policy, "read_only": enforced or policy["read_only"], "read_only_enforced": enforced}
 
@@ -567,7 +577,8 @@ class Connectors:
 
     def _organization_allowed(self, name, write, row, policy):
         if (row["encrypted"] is None or not policy["enabled"] or name in policy["excluded_tools"]
-                or (write and policy["read_only"])):
+                or (write and policy["read_only"])
+                or (row["provider"] == "toolbox" and name != toolbox_operation(policy["read_only"]))):
             return False
         if name in YOUTRACK_ACCOUNT_WRITES:
             try:

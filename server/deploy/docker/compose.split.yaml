@@ -5,8 +5,13 @@ services:
       service: setup
     environment:
       TASKONAUT_INSTALL_TOPOLOGY: split
+      TASKONAUT_ADMIN_LOGIN: ${TASKONAUT_ADMIN_LOGIN:-}
     volumes:
       - taskonaut-ingress:/data/ingress
+  toolbox-init:
+    extends:
+      file: compose.common.yaml
+      service: toolbox-init
   coordinator:
     extends:
       file: compose.common.yaml
@@ -88,3 +93,4 @@ volumes:
   taskonaut-state:
     name: ${TASKONAUT_STATE_VOLUME:?TASKONAUT_STATE_VOLUME must identify the existing or new state volume}
   taskonaut-ingress:
+  taskonaut-toolbox:

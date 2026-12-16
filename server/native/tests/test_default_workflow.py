@@ -11,6 +11,7 @@ from taskonaut.default_workflow import (
     DEFAULT_WORKFLOW_ID,
     build_default_workflow,
 )
+from taskonaut.inference_routes import InferenceRoute
 from taskonaut.models import User
 
 RESULT_TYPES = ("answer", "research", "source", "runtime", "blocked")
@@ -22,23 +23,9 @@ BRANCH_OUTCOMES = {
 }
 
 
-class _Route:
-    alias = "primary"
-    model = "primary"
-    transport = "litellm"
-    account = None
-    label = None
-    provider = None
-    protocol = "responses"
-    decision_bound = None
-
-    def authorize(self, role: str) -> None:
-        if role not in {"admin", "member"}:
-            raise PermissionError("role is not permitted")
-
-
 def _graphs(model_request_limit: int = 100) -> AgentGraphs:
-    settings = SimpleNamespace(model_request_limit=model_request_limit, route_for=lambda _alias: _Route())
+    route = InferenceRoute(alias="primary", model="primary", transport="litellm")
+    settings = SimpleNamespace(model_request_limit=model_request_limit, route_for=lambda _alias: route)
     return AgentGraphs(SimpleNamespace(settings=settings))
 
 

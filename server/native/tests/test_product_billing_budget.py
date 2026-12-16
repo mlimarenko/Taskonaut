@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -31,7 +32,13 @@ from taskonaut.product_billing import (
     BillingReader, GatewayKeyScope, IdentityMappings, ObservationLink, SourceRef, broker_recovery_policy,
 )
 from taskonaut.product_billing_routes import ProductBillingService, routes
-from taskonaut.product_inference import ProductInferenceRequest, read_standing_budget
+from taskonaut.product_inference import (
+    INCLUDED_COST_SOURCE,
+    INCLUDED_PROVIDER,
+    ProductInferenceRequest,
+    included_gateway_scope,
+    read_standing_budget,
+)
 
 
 class FixtureIdentity:
@@ -206,6 +213,115 @@ class BillingBudgetTests(unittest.IsolatedAsyncioTestCase):
             usage = (await conn.execute(InferenceUsage.__table__.select())).mappings().one()
             self.assertIsNone(usage["cost_usd"])
             self.assertEqual(usage["cost_status"], "missing")
+
+    async def _write_included_pair(self, request_changes=None, usage_changes=None):
+        key_hash = "a" * 64
+        scope = included_gateway_scope(key_hash)
+        timestamp = datetime.now(UTC).isoformat()
+        request = {
+            "gateway_scope": scope, "key_hash": key_hash, "status": "completed",
+            "cost_usd": None, "cost_source": INCLUDED_COST_SOURCE, "reserved_usd": None,
+        }
+        usage = {
+            "provider": INCLUDED_PROVIDER, "provider_scope": scope, "status": "completed",
+            "cost_usd": None, "cost_status": "missing", "cost_source": INCLUDED_COST_SOURCE,
+            "coverage_error": None, "session_id": "s", "turn_id": "t", "actor_id": "alice",
+            "model": "test", "id": "ledger", "request_key": "ledger", "created_at": timestamp,
+        }
+        request.update(request_changes or {})
+        usage.update(usage_changes or {})
+        async with self.native.begin() as conn:
+            await conn.execute(ProductInferenceRequest.__table__.update().where(
+                ProductInferenceRequest.id == "ledger",
+            ).values(**request))
+            await conn.execute(InferenceUsage.__table__.delete())
+            await conn.execute(InferenceUsage.__table__.insert().values(**usage))
+
+    async def _standing(self):
+        async with self.native.connect() as conn:
+            return await read_standing_budget(conn, self.policy)
+
+    async def test_included_attempt_excludes_only_proven_pair_without_rewriting_missing_cost(self):
+        await self._write_included_pair()
+        standing = await self._standing()
+        self.assertEqual(
+            (standing.excluded_subscription_requests, standing.coverage,
+             standing.settled_usd, standing.open_reservations_usd, standing.unknown_dispatched_count),
+            (1, "complete", Decimal(0), Decimal(0), 0),
+        )
+        async with self.native.connect() as conn:
+            request = (await conn.execute(ProductInferenceRequest.__table__.select())).mappings().one()
+            usage = (await conn.execute(InferenceUsage.__table__.select())).mappings().one()
+        self.assertIsNone(request["cost_usd"])
+        self.assertEqual(request["cost_source"], INCLUDED_COST_SOURCE)
+        self.assertIsNone(usage["cost_usd"])
+        self.assertEqual(usage["cost_status"], "missing")
+
+    async def test_conflicting_request_zero_and_positive_usage_is_not_hidden(self):
+        await self._write_included_pair(
+            {"cost_usd": "0", "cost_source": INCLUDED_COST_SOURCE},
+            {"cost_usd": "0.25", "cost_status": "actual", "cost_source": INCLUDED_COST_SOURCE},
+        )
+        standing = await self._standing()
+        self.assertEqual(standing.excluded_subscription_requests, 0)
+        self.assertEqual(standing.coverage, "complete")
+        self.assertEqual(standing.settled_usd, Decimal("0.25"))
+        self.assertEqual(standing.committed_usd, Decimal("0.25"))
+
+    async def test_included_proof_failures_remain_unknown_or_charged(self):
+        cases = (
+            ("metered provider with included source", {}, {"provider": "litellm"}, "incomplete", 1, Decimal(0)),
+            (
+                "metered missing cost with included source",
+                {"gateway_scope": "g"},
+                {"provider": "litellm", "provider_scope": "g"}, "incomplete", 1, Decimal(0),
+            ),
+            (
+                "ordinary scope", {"gateway_scope": "g"}, {"provider_scope": "g"},
+                "incomplete", 1, Decimal(0),
+            ),
+            ("missing request source", {"cost_source": None}, {}, "incomplete", 1, Decimal(0)),
+            ("missing usage source", {}, {"cost_source": None}, "incomplete", 1, Decimal(0)),
+            ("request not completed", {"status": "failed"}, {}, "incomplete", 1, Decimal(0)),
+            ("usage not completed", {}, {"status": "failed"}, "incomplete", 1, Decimal(0)),
+            ("coverage error", {}, {"coverage_error": "duplicate_provider_receipt"}, "incomplete", 1, Decimal(0)),
+            ("missing cost marked actual", {}, {"cost_status": "actual"}, "incomplete", 1, Decimal(0)),
+            (
+                "positive price cannot be free",
+                {"cost_usd": "0.25", "cost_source": INCLUDED_COST_SOURCE},
+                {"cost_usd": "0.25", "cost_status": "actual"}, "complete", 0, Decimal("0.25"),
+            ),
+            (
+                "inconsistent zero and missing price",
+                {"cost_usd": "0", "cost_source": INCLUDED_COST_SOURCE},
+                {"cost_usd": None, "cost_status": "missing"}, "complete", 0, Decimal(0),
+            ),
+            (
+                "positive reservation remains held",
+                {"reserved_usd": "0.25"}, {}, "complete", 0, Decimal(0),
+            ),
+        )
+        for label, request_changes, usage_changes, coverage, unknown, settled in cases:
+            with self.subTest(case=label):
+                await self._write_included_pair(request_changes, usage_changes)
+                standing = await self._standing()
+                self.assertEqual(standing.excluded_subscription_requests, 0)
+                self.assertEqual(standing.coverage, coverage)
+                self.assertEqual(standing.unknown_dispatched_count, unknown)
+                self.assertEqual(standing.settled_usd, settled)
+                if label == "positive reservation remains held":
+                    self.assertEqual(standing.open_reservations_usd, Decimal("0.25"))
+                if label == "positive price cannot be free":
+                    self.assertEqual(standing.settled_usd, Decimal("0.25"))
+        for field in ("id", "request_key", "session_id", "turn_id", "actor_id", "model", "provider_scope"):
+            with self.subTest(case=f"exact join mismatch {field}"):
+                await self._write_included_pair(usage_changes={field: "mismatch"})
+                standing = await self._standing()
+                self.assertEqual(
+                    (standing.excluded_subscription_requests, standing.coverage,
+                     standing.unknown_dispatched_count),
+                    (0, "incomplete", 1),
+                )
 
     async def test_explicit_native_legacy_reconciliation_is_not_double_counted(self):
         timestamp = datetime.now(UTC).isoformat()

@@ -21,7 +21,7 @@ usage() {
 }
 
 # The public snapshot inserts its version before publishing the branch and tag.
-version='0.0.9'
+version='0.0.10'
 gateway_url=
 gateway_key=
 model=

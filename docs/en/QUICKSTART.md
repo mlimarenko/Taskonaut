@@ -14,19 +14,18 @@ You need Linux Docker and a LiteLLM-compatible inference endpoint. The installer
 runs PostgreSQL, private S3-compatible object storage and Temporal in one Compose
 project.
 
-To choose the standalone administrator password, export `WORKSPACE_PASSWORD`
-before the first start (at least 16 characters). Otherwise setup generates it.
+Before the first start, export `TASKONAUT_ADMIN_LOGIN` and
+`TASKONAUT_ADMIN_PASSWORD` (at least 16 characters) from a private environment.
 The tag in the URL selects the release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.9/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.10/install.sh | bash
 ```
 
 The installer asks for the model gateway URL, key and model alias, then verifies
 the release bundle's SHA-256. Open `http://127.0.0.1:8787` on the Docker host and
-sign in as `admin`. If setup generated the password, run `sh taskonaut.sh password`
-in `taskonaut-docker` from a private terminal. This shows the initial password
-only. Before restarting, export `LITELLM_API_KEY` again: the installer does not
+sign in with the administrator account. Before restarting, export
+`LITELLM_API_KEY` again: the installer does not
 save the gateway key. For existing services, a source build or split deployment, see the
 [installation guide](../../server/deploy/docker/README.md).
 
@@ -40,8 +39,8 @@ uv run --no-sync --directory server taskonaut dev --port 8787
 ```
 
 Open `http://127.0.0.1:8787`. Local chat needs `LITELLM_API_BASE`,
-`LITELLM_API_KEY` and `TASKONAUT_MODEL`. Set `WORKSPACE_PASSWORD` to create the
-local administrator.
+`LITELLM_API_KEY` and `TASKONAUT_MODEL`. Export `TASKONAUT_ADMIN_LOGIN` and
+`TASKONAUT_ADMIN_PASSWORD` before the first start to create the local administrator.
 
 ## 2. Start a chat
 
@@ -121,7 +120,7 @@ The merge-request link appears as soon as the candidate is pinned, including for
 | A service is missing | The connection is not selected for this chat, or its grant was revoked |
 | A turn is slow | Inspect the run steps and debug trace; a slow provider is not a failed turn |
 | A delivery is blocked | Read the acceptance reason in the delivery chat |
-| Lost the standalone administrator password | [Reset the password from the Docker installation directory](../../server/deploy/docker/README.md#lost-standalone-administrator-password). Changing `WORKSPACE_PASSWORD` does not reset an existing account |
+| Lost the standalone administrator password | [Reset the password from the Docker installation directory](../../server/deploy/docker/README.md#lost-standalone-administrator-password). Changing the bootstrap environment does not reset an existing account |
 
 ## Where to go next
 

@@ -11,12 +11,12 @@ from typing import Any, Literal
 
 from app.connector_errors import ConnectorError
 from app.connector_outcomes import Basis, ConnectorObservation, Outcome
-from app.mcp_tools import MCP_OPERATIONS
+from app.mcp_tools import MCP_NAMES, MCP_OPERATIONS
 from app.piping_mcp import MCP_OPERATION
 from app.planfix import COMMENT_OPERATION
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.exceptions import ToolFailed
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .contracts import RunScope
 from .database import Database
 from .models import Effect, Turn, User, now
+
+OPAQUE_MCP_OPERATIONS = MCP_NAMES - {MCP_OPERATIONS["toolbox"]}
 
 OPERATIONS = frozenset({"gitlab_create_commit", "gitlab_remediation_commit",
                         "gitlab_play_review_job",
@@ -34,11 +36,11 @@ OPERATIONS = frozenset({"gitlab_create_commit", "gitlab_remediation_commit",
                         "youtrack_article_update",
                          "youtrack_issue_create", "youtrack_issue_update", "youtrack_issue_comment",
                          "youtrack_issue_find_or_create", "youtrack_issue_claim", "youtrack_issue_stop",
-                         "youtrack_issue_settle",
+                         "youtrack_issue_settle", "youtrack_issue_close_duplicate",
                          COMMENT_OPERATION,
                         "sonarqube_quality_gate_select", "sonarqube_project_exclusions_set",
                          "ssh_file_write", "ssh_service_restart", "kubernetes_patch", "api_write",
-                          *MCP_OPERATIONS.values()})
+                          *OPAQUE_MCP_OPERATIONS})
 # Reconcile reauthorizes a read of the same admitted grant, never the original write.
 RECONCILIATION_READS: dict[str, str] = {
     "gitlab_play_review_job": "gitlab_job",
@@ -57,6 +59,7 @@ RECONCILIATION_READS: dict[str, str] = {
     "youtrack_issue_update": "youtrack_issue_read",
     "youtrack_issue_comment": "youtrack_issue_read",
     "youtrack_issue_find_or_create": "youtrack_issue_read",
+    "youtrack_issue_stop": "youtrack_issue_read",
     COMMENT_OPERATION: "planfix_task_comments",
     "sonarqube_quality_gate_select": "sonarqube_project_status",
     "sonarqube_project_exclusions_set": "sonarqube_project_status",
@@ -66,7 +69,8 @@ RECONCILIATION_READS: dict[str, str] = {
     "api_write": "api_read",
 }
 MANUAL_RECONCILIATION_OPERATIONS = frozenset({
-    *MCP_OPERATIONS.values(), "youtrack_issue_claim", "youtrack_issue_stop", "youtrack_issue_settle",
+    *OPAQUE_MCP_OPERATIONS, "youtrack_issue_claim", "youtrack_issue_settle",
+    "youtrack_issue_close_duplicate",
 })
 """The requester checks the remote service before repeating an opaque call."""
 
@@ -108,6 +112,19 @@ class ConnectorDispatch(BaseModel):
     claimed_at: str
 
 
+class ConnectorStep(BaseModel):
+    """One external step recorded before dispatch under the same effect."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: Literal["transition", "stamp", "comment"]
+    method: Literal["POST"]
+    path: str
+    payload: dict[str, Any]
+    params: dict[str, Any] | None = None
+    claimed_at: str
+    acknowledgement: dict[str, Any] | None = None
+
+
 class ConnectorEvidence(BaseModel):
     model_config = ConfigDict(extra="forbid")
     connector_version: Literal[1] = 1
@@ -120,6 +137,7 @@ class ConnectorEvidence(BaseModel):
     observations: list[ConnectorObservation] = []
     readbacks: list[dict[str, Any] | None] = []
     manual: list[dict[str, str]] = []
+    progress: list[ConnectorStep] = Field(default_factory=list)
     host_result: dict[str, Any] | None = None
 
 
@@ -197,6 +215,7 @@ class ConnectorEffect:
         self.once_fence: tuple[str, str, str, str] | None = None
         self.delivery_constraint: dict[str, Any] | None = None
         self.publication_source_sha: str | None = None
+        self.acceptance_submission: Any | None = None
         self.loop = asyncio.get_running_loop()
         self.before: dict[str, Any] | None = None
         self.desired: dict[str, Any] | None = None
@@ -223,6 +242,9 @@ class ConnectorEffect:
         return evidence
 
     async def retained_state(self) -> tuple[str, ConnectorEvidence]:
+        return await self.native(self._retained_state())
+
+    async def _retained_state(self) -> tuple[str, ConnectorEvidence]:
         async with self.database.sessions() as db:
             row = await db.get(Effect, self.identity)
             if row is None:
@@ -243,10 +265,20 @@ class ConnectorEffect:
     async def prepare(self, before: dict[str, Any] | None, desired: dict[str, Any]) -> None:
         self.before, self.desired = before, desired
 
-    async def claim(self, method: str, path: str, payload: dict[str, Any], *, params: dict[str, Any] | None = None) -> None:
-        await self.native(self._claim(method, path, payload, params=params))
+    async def record_error(self, error: ConnectorError) -> None:
+        retained = await self.retained()
+        if retained.phase == "reserved" and error.dispatched is False:
+            await self.observe("not_dispatched", "stale_before_image" if error.code == "stale_before_image"
+                               else "refused", None)
+        elif not retained.observations:
+            await self.observe("unknown", "insufficient_evidence", None)
 
-    async def _claim(self, method: str, path: str, payload: dict[str, Any], *, params: dict[str, Any] | None = None) -> None:
+    async def claim(self, method: str, path: str, payload: dict[str, Any], *, params: dict[str, Any] | None = None,
+                    step: Literal["transition", "stamp", "comment"] | None = None) -> None:
+        await self.native(self._claim(method, path, payload, params=params, step=step))
+
+    async def _claim(self, method: str, path: str, payload: dict[str, Any], *, params: dict[str, Any] | None = None,
+                     step: Literal["transition", "stamp", "comment"] | None = None) -> None:
         if method not in {"POST", "PUT", "PATCH", "DELETE"}:
             raise ToolFailed("Invalid connector dispatch method.")
         from .review_job_admission import REVIEW_JOB_OPERATION
@@ -311,11 +343,27 @@ class ConnectorEffect:
                 "method": method, "path": path, "payload": payload, "params": params,
                 "before": self.before, "desired": self.desired, "claimed_at": now(),
             })
+            if step is not None:
+                if any(item.name == step for item in value.progress):
+                    raise ToolFailed("This connector step was already claimed and will never be repeated.")
+                value.progress.append(ConnectorStep(
+                    name=step, method=method, path=path, payload=payload, params=params, claimed_at=now(),
+                ))
             won = await db.scalar(update(Effect).where(
                 Effect.id == row.id, Effect.state == "pending", Effect.resolution == row.resolution,
             ).values(resolution=self.database.security.seal(value.model_dump_json())).returning(Effect.id))
             if won is None:
                 raise ToolFailed("Another worker claimed this connector call. It will never be resent.")
+
+    async def record_progress(self, name: Literal["transition", "stamp", "comment"], method: str, path: str,
+                              payload: dict[str, Any], *, params: dict[str, Any] | None = None) -> None:
+        await self.native(self._record(progress=ConnectorStep(
+            name=name, method=method, path=path, payload=payload, params=params, claimed_at=now(),
+        )))
+
+    async def confirm_progress(self, name: Literal["transition", "stamp", "comment"],
+                               acknowledgement: dict[str, Any]) -> None:
+        await self.native(self._record(progress_ack=(name, acknowledgement)))
 
     async def acknowledge(self, value: dict[str, Any]) -> None:
         await self.native(self._record(ack=value))
@@ -332,7 +380,10 @@ class ConnectorEffect:
     async def _record(self, *, ack: dict[str, Any] | None = None,
                       observation: ConnectorObservation | None = None,
                       readback: dict[str, Any] | None = None,
-                      host_result: dict[str, Any] | None = None) -> None:
+                      host_result: dict[str, Any] | None = None,
+                      progress: ConnectorStep | None = None,
+                      progress_ack: tuple[Literal["transition", "stamp", "comment"], dict[str, Any]] | None = None,
+                      ) -> None:
         # CAS merges manual/parallel observations without erasing immutable dispatch.
         # Contention is bounded and fails closed, never retrying provider I/O.
         for _ in range(8):
@@ -348,6 +399,9 @@ class ConnectorEffect:
                 if observation is not None:
                     if observation.outcome == "not_dispatched" and value.phase != "reserved":
                         return  # A refusal cannot settle a previously claimed unknown operation.
+                    if (self.binding.operation == "youtrack_issue_stop" and observation.outcome == "unknown"
+                            and any(item.outcome == "confirmed" for item in value.observations)):
+                        return
                     value.observations.append(observation)
                     value.readbacks.append(readback)
                     if observation.outcome == "confirmed" and value.phase == "reserved":
@@ -355,6 +409,16 @@ class ConnectorEffect:
                         # dispatched a mutation; settle the phase so a late reconcile
                         # cannot overwrite the positive evidence with not_dispatched.
                         value.phase = "confirmed"
+                if progress is not None:
+                    if any(item.name == progress.name for item in value.progress):
+                        raise ToolFailed("This connector step was already claimed and will never be repeated.")
+                    value.progress.append(progress)
+                if progress_ack is not None:
+                    name, acknowledgement = progress_ack
+                    matches = [item for item in value.progress if item.name == name]
+                    if len(matches) != 1 or matches[0].acknowledgement is not None:
+                        raise ToolFailed("The connector step acknowledgement does not match.")
+                    matches[0].acknowledgement = acknowledgement
                 if host_result is not None:
                     newly_confirmed = (
                         observation is not None and observation.outcome == "confirmed"
@@ -454,8 +518,15 @@ async def reconcile_effect(database: Database, service: Any, user: User, identit
     effect = ConnectorEffect(database, identity, binding, name, arguments, authorize,
                              retained_fingerprint=fingerprint)
     value = await effect.retained()
-    if value.phase == "confirmed" and value.observations and value.observations[-1].outcome == "confirmed":
+    if ((value.phase == "confirmed" or binding.operation == "youtrack_issue_stop")
+            and value.observations and value.observations[-1].outcome == "confirmed"):
         return EffectReconcileResult(effect_id=identity, observation=value.observations[-1])
+    if binding.operation == "youtrack_issue_stop" and value.phase == "dispatch_claimed" and value.dispatch is not None:
+        # Reconciliation has read authority only; stop completion requires the
+        # deterministic host's full write eligibility and current scope.
+        await effect.observe("unknown", "insufficient_evidence", None)
+        retained = await effect.retained()
+        return EffectReconcileResult(effect_id=identity, observation=retained.observations[-1])
     if value.phase != "dispatch_claimed" or value.dispatch is None:
         await effect.observe("not_dispatched", "refused", None)
     else:

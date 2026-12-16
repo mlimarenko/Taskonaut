@@ -117,10 +117,7 @@
 .graph-selection-notice > [data-slot="button"], .graph-model-reset[data-slot="button"] {
   flex: 0 0 auto;
   height: auto;
-  min-height: 32px;
+  min-height: 44px;
   max-width: 100%;
   white-space: normal;
-}
-@media (max-width: 600px), (pointer: coarse) {
-  .graph-selection-notice > [data-slot="button"], .graph-model-reset[data-slot="button"] { min-height: 44px; }
 }

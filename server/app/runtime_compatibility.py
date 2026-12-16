@@ -42,7 +42,7 @@ COORDINATOR_PROTOCOL_REVISION = 18
 def static_authentication_fingerprint(settings):
     """Opaque identity of static authority inputs, independent of saved policy."""
     names = (
-        'workspace_password', 'workspace_member_password', 'session_secret', 'public_url',
+        'session_secret', 'public_url',
         'oidc_issuer', 'oidc_client_id', 'oidc_client_secret', 'oidc_allowed_endpoint_origins',
         'oidc_machine_client_id', 'oidc_machine_audience', 'oidc_machine_subject', 'oidc_machine_user_id',
         'cloudflare_access_login', 'cloudflare_access_team_domain', 'cloudflare_access_audience',

@@ -115,6 +115,10 @@
 .native-settings .ns-record-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .native-settings .ns-record :is(h2, h3) { overflow-wrap: anywhere; }
 .native-settings .ns-record small { display: block; color: var(--ui-muted); margin-top: 6px; font-size: 12px; overflow-wrap: anywhere; }
+.native-settings .ns-password { margin-top: 24px; border-top: 1px solid var(--ui-border); }
+.native-settings .ns-password > .ns-record { border-bottom: 0; }
+.native-settings .ns-password-form { display: grid; gap: 16px; max-width: 520px; padding-block: 12px 24px; }
+.native-settings .ns-password-form .ns-error { margin-block: 0; }
 .native-settings .ns-mcp-tokens { margin-top: 24px; border-top: 1px solid var(--ui-border); }
 .native-settings .ns-mcp-tokens > .ns-record:last-of-type { border-bottom: 0; }
 .native-settings .ns-mcp-levels,
@@ -256,6 +260,61 @@
 .ns-lens-status p { max-inline-size: 75ch; }
 .native-settings-dialog[data-slot="dialog-content"] { width: var(--settings-dialog-width, 680px); max-width: calc(100vw - 32px); max-height: calc(100dvh - 32px); overflow-y: auto; padding: 24px; color: var(--ui-foreground); }
 .native-settings-dialog:has(.ns-connector-picker) { --settings-dialog-width: 736px; }
+.native-settings-dialog:has(.ns-source-catalog, .ns-source-editor) { --settings-dialog-width: 800px; }
+.ns-source-catalog, .ns-source-editor { min-inline-size: 0; container-type: inline-size; }
+.ns-source-catalog { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+.ns-source-catalog .ns-connector-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 10.25rem), 1fr)); }
+.ns-source-catalog .ns-connector-grid > button {
+  justify-content: flex-start; text-align: start; white-space: normal; height: auto; min-height: 52px;
+  line-height: 1.3; gap: 10px; padding: 10px 12px; overflow-wrap: anywhere;
+}
+.ns-source-catalog .ns-connector-mark, .ns-source-heading .ns-connector-mark { width: 22px; height: 22px; flex: none; }
+.ns-source-search, .ns-source-heading, .ns-source-line, .ns-source-checked {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 12px; min-inline-size: 0; overflow-wrap: anywhere;
+}
+.ns-source-search > input { flex: 1 1 12rem; }
+.ns-source-search > [data-slot="select-trigger"] { max-width: 13rem; }
+.ns-source-heading { justify-content: space-between; }
+.ns-source-heading > strong, .ns-source-line > :first-child { flex: 1 1 10rem; min-inline-size: 0; }
+.ns-source-checked { flex-wrap: nowrap; gap: 6px; font-size: var(--ui-text-control); }
+.ns-source-checked svg { flex: none; width: 16px; height: 16px; }
+.ns-source-line .check-label { align-items: flex-start; }
+.ns-source-line .check-label > :first-child { margin-block-start: 4px; }
+.ns-source-line .ns-field-hint { display: block; margin: 0; }
+.ns-source-fields, .ns-source-parameter { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; gap: 14px; }
+.ns-source-parameter { grid-template-columns: repeat(4, minmax(0, 1fr)) auto; align-items: end; }
+.native-settings-dialog:has(.ns-source-body), .ns-source-editor, .ns-source-form:not([hidden]), .ns-source-form form {
+  display: flex; flex-direction: column; min-block-size: 0;
+}
+.ns-source-form, .ns-source-form form { gap: 14px; }
+.ns-source-form .ns-enrollment-fields { display: contents; }
+.ns-source-body {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-auto-rows: max-content; gap: 14px;
+  min-block-size: 6rem; overflow: auto; margin: -4px; padding: 4px;
+}
+.native-settings-dialog .ns-source-editor .ns-dialog-actions {
+  flex: none; margin: 0; border-top: 1px solid var(--ui-border); padding-top: 14px; gap: 8px;
+}
+.ns-source-editor .ns-fields, .ns-source-editor .ns-field { min-inline-size: 0; }
+.ns-source-body > h3 { margin: 0; }
+.ns-source-editor .ns-source-preview { max-block-size: 16rem; max-inline-size: 100%; }
+.ns-source-preview td { max-inline-size: 32rem; overflow-wrap: anywhere; }
+.ns-source-editor .ns-kind-grid { max-block-size: 14rem; overflow: auto; overflow-wrap: anywhere; }
+.ns-source-editor .ta-button, .ns-source-search > .ta-button { min-height: 44px; height: auto; white-space: normal; }
+@container (max-width: 640px) {
+  .ns-source-parameter { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (max-width: 440px) {
+  .ns-source-fields, .ns-source-parameter { grid-template-columns: minmax(0, 1fr); }
+  .ns-source-search > input { flex-basis: 65%; }
+  .ns-source-search > [data-slot="select-trigger"] { flex: 1 1 100%; max-width: 100%; }
+  .ns-source-search > button:not([aria-label]) { width: 100%; }
+  .ns-source-catalog .ns-connector-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ns-source-catalog .ns-connector-grid > button { flex-direction: column; justify-content: center; align-items: flex-start; gap: 6px; }
+  .ns-source-heading > strong { flex-basis: 60%; }
+  .ns-source-editor .ns-dialog-actions > button { flex: 1 1 auto; }
+  .ns-source-line > :first-child { flex-basis: 100%; }
+}
 .native-settings-dialog .ta-dialog-header { text-align: start; padding-inline-end: 20px; }
 .native-settings-dialog .ta-dialog-description { line-height: 1.6; }
 .native-settings-dialog .ns-tool-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }

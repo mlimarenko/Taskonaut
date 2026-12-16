@@ -83,12 +83,12 @@ test("PR polling pauses on an unrecovered denial and resumes on a proven rotatio
   }
 })
 
-test("refreshed and transient failures clear state and retain cadence; obsolete responses cannot clear", async t => {
+test("refreshed denials clear state while transient failures preserve it; obsolete responses cannot clear", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const previousWindow = globalThis.window, previousDocument = globalThis.document
   const window = new EventTarget(), document = Object.assign(new EventTarget(), { hidden: false })
   Object.assign(globalThis, { window, document })
-  let requests = 0, clears = 0, statuses = ["previous"]
+  let requests = 0, clears = 0, statuses = ["previous"], failures = 0, delays = 0
   let rejectLate: (reason: unknown) => void = () => {}
   const refreshed = new ApiError("", 403)
   refreshed.sessionRefreshed = true
@@ -97,16 +97,23 @@ test("refreshed and transient failures clear state and retain cadence; obsolete 
     if (requests === 1) return Promise.reject(refreshed)
     if (requests === 2) return Promise.reject(new ApiError("", 503))
     return new Promise((_, reject) => { rejectLate = reject })
-  }, () => { clears++; statuses = [] })
+  }, () => { clears++; statuses = [] }, {
+    delay: (base: number) => { delays++; return base },
+    onError: reason => { failures++; if (reason instanceof ApiError && reason.status === 403) assert.equal(reason.sessionRefreshed, true) },
+  })
   const settle = () => new Promise<void>(resolve => setImmediate(resolve))
   try {
     await settle()
     assert.equal(clears, 1)
     assert.deepEqual(statuses, [])
+    assert.equal(failures, 1)
     t.mock.timers.tick(19999); await settle()
     assert.equal(requests, 1)
     t.mock.timers.tick(1); await settle()
-    assert.equal(clears, 2)
+    assert.equal(clears, 1)
+    assert.equal(failures, 2)
+    assert.deepEqual(statuses, [], "a transient status read does not clear again or replay a write")
+    assert.ok(delays >= 2, "the caller's bounded delay drives every next poll")
     t.mock.timers.tick(20000); await settle()
     assert.equal(requests, 3)
     stop()
@@ -115,9 +122,38 @@ test("refreshed and transient failures clear state and retain cadence; obsolete 
     rejectLate(new ApiError("", 403))
     await settle()
     assert.equal(requests, 4)
-    assert.equal(clears, 2)
+    assert.equal(clears, 1)
     assert.deepEqual(statuses, ["current"])
     stopNextContext()
+  } finally {
+    stop()
+    Object.assign(globalThis, { window: previousWindow, document: previousDocument })
+  }
+})
+
+test("PR polling keeps loaded rows on a network failure and clears on a permission denial", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const previousWindow = globalThis.window, previousDocument = globalThis.document
+  const window = new EventTarget(), document = Object.assign(new EventTarget(), { hidden: false })
+  Object.assign(globalThis, { window, document })
+  let requests = 0, clears = 0, statuses = ["loaded"]
+  const stop = pollPullRequestStatuses(() => {
+    requests++
+    if (requests === 1) return Promise.reject(new ApiError("", 0, "network"))
+    return Promise.reject(new ApiError("", 404))
+  }, () => { clears++; statuses = [] })
+  const settle = () => new Promise<void>(resolve => setImmediate(resolve))
+  try {
+    await settle()
+    assert.equal(requests, 1)
+    assert.equal(clears, 0)
+    assert.deepEqual(statuses, ["loaded"])
+    t.mock.timers.tick(19999); await settle()
+    assert.equal(requests, 1)
+    t.mock.timers.tick(1); await settle()
+    assert.equal(requests, 2)
+    assert.equal(clears, 1)
+    assert.deepEqual(statuses, [])
   } finally {
     stop()
     Object.assign(globalThis, { window: previousWindow, document: previousDocument })

@@ -13,7 +13,8 @@ from temporalio.exceptions import ActivityError, ApplicationError
 
 from .agent_graph_contracts import MissingNodeOutputs
 from .history_handoff import is_turn_run, latest_turn_snapshot
-from .models import Event, Turn
+from .inference_usage import InferenceUsage
+from .models import Effect, Event, Turn
 from .presentation import private_tool, redact
 from .progress import progress_secrets
 
@@ -100,11 +101,22 @@ async def failure_details(runtime: Runtime, turn: Turn) -> dict[str, Any]:
         recorded = await db.scalar(select(Event).where(
             Event.turn_id == turn.id, Event.kind == FAILURE_KIND,
         ).order_by(Event.id).limit(1))
+        # A graph snapshot can cover just the last node. Usage spans the whole turn.
+        attempts = (await db.execute(select(
+            InferenceUsage.model, InferenceUsage.response_model, InferenceUsage.response_id,
+            InferenceUsage.input_tokens, InferenceUsage.output_tokens, InferenceUsage.total_tokens,
+            InferenceUsage.reasoning_tokens, InferenceUsage.status,
+        ).where(
+            InferenceUsage.session_id == turn.session_id, InferenceUsage.turn_id == turn.id,
+            InferenceUsage.actor_id == turn.actor_id, InferenceUsage.operation == "inference",
+        ).order_by(InferenceUsage.created_at, InferenceUsage.id))).all()
+        actions = (await db.scalars(select(Effect.state).where(
+            Effect.session_id == turn.session_id, Effect.turn_id == turn.id, Effect.actor_id == turn.actor_id,
+        ))).all()
     metadata = safe_failure_metadata(json.loads(runtime.security.unseal(recorded.content))) if recorded else None
     notes = [] if metadata else ["Runtime exception details were not captured for this turn."]
     calls: dict[tuple[str, str], dict[str, Any]] = {}
     last_action = None
-    observed_usage = {"requests": 0, "input_tokens": 0, "output_tokens": 0}
     failures = []
     history_error = False
     try:
@@ -120,9 +132,6 @@ async def failure_details(runtime: Runtime, turn: Turn) -> dict[str, Any]:
         if isinstance(message, ModelResponse):
             active_run = message.run_id if is_turn_run(message.run_id, turn.id) else None
             if active_run:
-                observed_usage["requests"] += 1
-                observed_usage["input_tokens"] += message.usage.input_tokens
-                observed_usage["output_tokens"] += message.usage.output_tokens
                 for part in message.parts:
                     if isinstance(part, ToolCallPart):
                         last_action = {
@@ -152,15 +161,33 @@ async def failure_details(runtime: Runtime, turn: Turn) -> dict[str, Any]:
                         "error": content[:RESULT_LIMIT] if content is not None else None,
                         "restricted": restricted, "truncated": content is not None and len(content) > RESULT_LIMIT,
                     })
-    usage = json.loads(turn.usage)
-    usage_view = observed_usage.copy() if observed_usage["input_tokens"] or observed_usage["output_tokens"] else {}
-    usage_view.update({
-        key: usage[key] for key in ("requests", "input_tokens", "output_tokens")
-        if isinstance(usage, dict) and isinstance(usage.get(key), (int, float))
-    })
+    # A gateway rejection can echo the requested model without generating a response.
+    responses = [row for row in attempts if row.response_id or any(value is not None for value in (
+        row.input_tokens, row.output_tokens, row.total_tokens,
+    ))]
+    usage_view: dict[str, int | bool] = {}
+    models = {}
+    if responses:
+        configured = {route.model for route in runtime.settings.model_routes}
+        for row in responses:
+            if row.response_model and (row.response_model in configured or row.response_model == row.model):
+                models[row.response_model] = None
+        usage_view["requests"] = len(responses)
+        for field in ("input_tokens", "output_tokens"):
+            values = [value for row in responses if (value := getattr(row, field)) is not None]
+            if values:
+                usage_view[field] = sum(values)
+            if len(values) < len(responses):
+                usage_view["partial_tokens"] = True
+    last = attempts[-1] if attempts else None
     return redact({
         "session_id": turn.session_id, "turn_id": turn.id, "workflow_id": turn.workflow_id,
-        "status": turn.status, "model": turn.model, "summary": turn.error,
+        "status": turn.status, "summary": turn.error,
+        "models": list(models),
+        "confirmed_actions": actions.count("confirmed"),
+        "unverified_actions": sum(state not in ("confirmed", "not_dispatched") for state in actions),
+        "reasoning_only": bool(last and last.status == "interrupted" and last.output_tokens
+                               and last.reasoning_tokens == last.output_tokens),
         "created_at": turn.created_at, "finished_at": turn.finished_at,
         "runtime": metadata, "notes": notes,
         "last_action": last_action,

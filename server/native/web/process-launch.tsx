@@ -3,6 +3,7 @@ import { Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogT
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Settings2 } from "lucide-react"
 import type { GraphParameterOutput } from "./generated/api"
+import type { Session } from "./conversation-state"
 import { AgentGraphSelectionControl, type useAgentGraphSelection } from "./agent-graph-selection"
 import { visibleGraphChoices } from "./agent-graph-selection-state"
 import { FixedModelLabel, ModelSelectionControl } from "./model-selection"
@@ -21,7 +22,12 @@ export type LaunchParametersPersistence = {
   onChange?: (next: { graphKey: string; values: Record<string, string> } | null) => void
 }
 
-export function useLaunchParameters(graph: GraphState, scope: string, persistence?: LaunchParametersPersistence) {
+export function useLaunchParameters(graph: GraphState, scope: string, options?: {
+  persistence?: LaunchParametersPersistence
+  session?: Session
+  userId?: string
+}) {
+  const { persistence, session, userId } = options ?? {}
   const graphKey = graph.reference ? `${graph.reference.id}:${graph.reference.revision}` : ""
   const identity = graph.reference ? JSON.stringify([scope, graph.reference.id, graph.reference.revision]) : ""
   const [draft, setDraft] = useState<{ identity: string; values: Record<string, string> }>({ identity: "", values: {} })
@@ -47,7 +53,14 @@ export function useLaunchParameters(graph: GraphState, scope: string, persistenc
     }
   }, [graphKey, identity, persistence?.initial])
 
-  const declarations = graph.publication?.definition.parameters ?? []
+  const authored = graph.publication?.definition.parameters ?? []
+  const folder = !graph.catalog.data?.instance && session?.visibility === "private" && session.surface === "web"
+    && session.owner_id === userId && !session.swarm_id && !session.parent_session_id ? session.folder : undefined
+  // Preview only: send explicit edits, not defaults. Admission reads the saved folder.
+  const declarations = folder ? authored.map(parameter => {
+    const value = parameter.folder_defaults && parameterValue(parameter.folder_defaults, folder)
+    return value === undefined ? parameter : { ...parameter, default: value }
+  }) : authored
   const restored = !hydrated.current && persistence?.initial && persistence.initial.graphKey === graphKey
     ? persistence.initial.values
     : {}
