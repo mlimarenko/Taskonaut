@@ -5,10 +5,10 @@ import { Label } from "@/components/ui/label"
 import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, TableCell, TableRow, TextField } from "@/components/ui"
 import { Card } from "@/components/ui/card"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { GraphLoadNotice, useGraphRetry } from "./agent-graph-retry"
+import { GraphLoadNotice, useGraphRetry, useMcpCatalogs } from "./agent-graph-retry"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
-  createAgentGraph, getAgentGraphDraft, getDefaultAgentGraph, listAgentGraphDrafts, listAgentGraphMcpTools, listAgentGraphTools,
+  createAgentGraph, getAgentGraphDraft, getDefaultAgentGraph, listAgentGraphDrafts, listAgentGraphTools,
   listAgentGraphRevisions, listAgentGraphUsers, listConnections, listModelCatalog, listProductAutomations, listPublishedAgentGraphs, publishAgentGraph, retireAgentGraph, saveAgentGraphDraft, setDefaultAgentGraph, validateAgentGraph,
   type AgentGraphDefinitionOutput, type AgentNodeOutput, type ConnectionView, type GraphAccess, type GraphDraft, type GraphLimitsOutput,
   type GraphPublication, type GraphCatalogPublication, type ModelDescriptor, type GraphUser, type GraphValidation,
@@ -486,13 +486,7 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
 }) {
   const { t, locale } = useI18n()
   const [openChild, setOpenChild] = useState<Extract<AgentGraphDefinitionOutput["nodes"][number], { kind: "subworkflow" }> | null>(null)
-  const mcpGrants = grants.filter(grant => grant.enabled && grant.mcp_operation)
-  const catalogs = useResource(mcpGrants.length ? JSON.stringify(mcpGrants.map(grant => [grant.id, grant.revision])) : null,
-    async signal => new Map(await Promise.all(mcpGrants.map(async grant => {
-      const names = await listAgentGraphMcpTools({ path: { grant_id: grant.id }, signal })
-        .then(result => result.data, () => null)
-      return [grant.id, names] as const
-    }))))
+  const catalogs = useMcpCatalogs(grants)
   // A settings route change remounts this editor; keep the authored draft so
   // returning to the graph restores the same work instead of the saved revision.
   const restored = initial ? readGraphEditorDraft(initial.definition.id, initial.version) : null

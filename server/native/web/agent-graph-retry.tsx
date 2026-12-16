@@ -3,6 +3,41 @@ import { Notice } from "@/components/ui/alert"
 import { focusUnclaimed } from "./disclosure"
 import { useI18n } from "./i18n"
 import { RefreshButton } from "./product-list"
+import { listAgentGraphMcpTools, type ConnectionView } from "./generated/api"
+import { readResource } from "./settings-state"
+
+export function useMcpCatalogs(grants: readonly ConnectionView[]) {
+  const sources = grants.filter(grant => grant.enabled && grant.mcp_operation)
+  const key = JSON.stringify(sources.map(({ id, revision }) => [id, revision]))
+  const [catalogs, setCatalogs] = useState(() => ({ key, data: new Map<string, string[] | null>() }))
+  const retry = React.useRef<(id: string) => void>(null)
+  React.useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    const pending = new Set<string>()
+    const load = async (id: string) => {
+      if (signal.aborted || pending.has(id)) return
+      pending.add(id)
+      setCatalogs(previous => {
+        if (previous.key !== key || !previous.data.has(id)) return previous
+        const data = new Map(previous.data)
+        data.delete(id)
+        return { key, data }
+      })
+      const names = await readResource(signal, async () => {
+        const { data } = await listAgentGraphMcpTools({ path: { grant_id: id }, signal })
+        return Array.isArray(data) ? data : null
+      }).catch(() => null)
+      pending.delete(id)
+      if (!signal.aborted) setCatalogs(previous => ({ key, data: new Map(previous.data).set(id, names) }))
+    }
+    setCatalogs({ key, data: new Map() })
+    for (const { id } of sources) void load(id)
+    retry.current = load
+    return () => controller.abort()
+  }, [key])
+  return { data: catalogs.key === key ? catalogs.data : undefined, refresh: (id: string) => retry.current?.(id) }
+}
 
 export function useGraphRetry(failed: boolean, loading: boolean, refresh: () => void, target?: React.RefObject<HTMLElement | null>) {
   const { t } = useI18n()

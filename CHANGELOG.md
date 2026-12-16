@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.12
+
+- The process editor retries a dropped tool catalog request once. Each
+  connection loads independently. **Retry** refreshes only the failed
+  connection and keeps your tool selections.
+
 ## 0.0.11
 
 - Watch the README demo to see how to choose a connector, add a process

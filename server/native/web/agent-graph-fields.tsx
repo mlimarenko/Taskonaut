@@ -8,7 +8,7 @@ import type { AgentGraphDefinitionOutput, AgentNodeOutput, ConnectionView, Graph
 import { FallbackModelControl, ModelSelectionControl } from "./model-selection"
 import { useI18n } from "./i18n"
 import { ProductListSearch, useListSearch } from "./product-list"
-import type { Resource } from "./settings-state"
+import type { useMcpCatalogs } from "./agent-graph-retry"
 import { connectionProviderLabel } from "./connection-instances"
 import { compoundLiteralError, connectorInstances, declaredTerminalMap, deliveryDraftValue, eligibleDeliveryRevision, embeddedDeliveryDraftValue, exclusiveReferenceOptions, graphToolLabel, graphToolRows, newExclusiveSources, parseGraphNumber, renameGraphInput, setAgentPrimarySelection, setConnectorSelection, setNodeToolGrant, setSubworkflowMaxAttempts, setSubworkflowTerminalRework, toggleConnectorRow, toggleNodeTool, toolRefKey } from "./agent-graph-fields-model"
 import { authoredParameters, type GraphParameter } from "./agent-graph-parameters-model"
@@ -360,7 +360,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
   models: readonly ModelDescriptor[] | null
   tools: readonly Tool[]
   grants: readonly ConnectionView[]
-  catalogs?: Resource<ReadonlyMap<string, string[] | null>>
+  catalogs?: ReturnType<typeof useMcpCatalogs>
   deliveryGrants?: readonly ConnectionView[]
   publications?: readonly GraphPublication[]
   onChange: (node: Node) => void
@@ -506,9 +506,10 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
   const connectedKeys = new Set(connected.flatMap(instance => instance.tools.map(toolRefKey)))
   const unavailableTools = usedTools.flatMap<{ tool: ConnectorTool; name?: string }>(tool => {
     if (tool.kind !== "connector") return []
+    if (connected.some(instance => (instance.loading || instance.failed) && instance.grant.id === tool.grant_id
+      && instance.grant.mcp_operation === tool.operation)) return []
     if (!tool.mcp_tools) return connectedKeys.has(toolRefKey(tool)) ? [] : [{ tool }]
     const names = catalogs?.data?.get(tool.grant_id ?? "")
-    if (names === undefined && connected.some(instance => instance.loading && instance.grant.id === tool.grant_id)) return []
     const available = new Set(names)
     return tool.mcp_tools.filter(name => !available.has(name)).map(name => ({ tool, name }))
   })
@@ -625,7 +626,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
                     onClick={() => onChange(toggleNodeTool(node, wholeToken, true))}>{t("graphFields.pinCatalog")}</Button>
                 </div>}
                 {expanded && <div id={panelId} className="agent-graph-instance-tools">
-                  <InstanceTools instance={instance} node={node} onChange={onChange} refresh={catalogs?.refresh} />
+                  <InstanceTools instance={instance} node={node} onChange={onChange} refresh={() => catalogs?.refresh(grant.id)} />
                 </div>}
               </div>
             })}

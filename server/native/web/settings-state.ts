@@ -7,6 +7,29 @@ export const errorText = (error: unknown) => error instanceof ApiError && error.
   ? t("settings.endpointUnavailable")
   : localizedError(error)
 
+export async function readResource<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted()
+  try {
+    return await read()
+  } catch (error) {
+    const transient = error instanceof ApiError
+      ? error.kind === "network" || error.status >= 500 || error.status === 429
+      : error instanceof TypeError
+    if (!transient) throw error
+    signal.throwIfAborted()
+    await new Promise<void>((resolve, reject) => {
+      const cancel = () => { clearTimeout(timer); reject(signal.reason) }
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", cancel)
+        resolve()
+      }, 400)
+      signal.addEventListener("abort", cancel, { once: true })
+    })
+    signal.throwIfAborted()
+    return read()
+  }
+}
+
 export function useResource<T>(path: string | null, load: (signal: AbortSignal) => Promise<T>): Resource<T> {
   useI18n()
   const loader = useRef(load)
@@ -16,26 +39,13 @@ export function useResource<T>(path: string | null, load: (signal: AbortSignal) 
   useEffect(() => {
     if (!path) { setState({ path, loading: false, error: "" }); return }
     const controller = new AbortController()
-    let timer: number | undefined
-    const transient = (error: unknown) => error instanceof ApiError
-      ? error.status >= 500 || error.status === 429
-      : error instanceof TypeError
-    const load = (attempt: number) => {
-      void loader.current(controller.signal).then(
-        data => { if (!controller.signal.aborted) setState({ path, data, loading: false, error: "" }) },
-        error => {
-          if (controller.signal.aborted) return
-          if (attempt === 0 && transient(error)) {
-            timer = window.setTimeout(() => load(1), 400)
-            return
-          }
-          setState({ path, loading: false, error })
-        },
-      )
-    }
     setState(previous => ({ path, data: previous.path === path ? previous.data : undefined, loading: true, error: "" }))
-    load(0)
-    return () => { controller.abort(); if (timer !== undefined) window.clearTimeout(timer) }
+    const { signal } = controller
+    void readResource(signal, () => loader.current(signal)).then(
+      data => { if (!signal.aborted) setState({ path, data, loading: false, error: "" }) },
+      error => { if (!signal.aborted) setState({ path, loading: false, error }) },
+    )
+    return () => controller.abort()
   }, [path, revision])
   const refresh = useCallback(() => {
     setState(previous => ({ ...previous, loading: true, error: "" }))
