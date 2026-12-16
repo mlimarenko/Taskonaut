@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.13
+
+- **New chat** in a folder uses the last visibility you selected for this
+  account in this browser. Without a saved choice, the chat stays private.
+  Sharing a chat does not share your folder.
+
 ## 0.0.12
 
 - The process editor retries a dropped tool catalog request once. Each

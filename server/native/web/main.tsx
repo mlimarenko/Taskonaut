@@ -28,6 +28,7 @@ import { ApiError, csrfToken, resetAuthority, setAuthority, SendFailure } from "
 import { getMe, listPullRequestStatuses, startOidcSignIn, listSessionFolders, markSessionRead, type Me, type NewMessage, type PullRequestStatus } from "./generated/api"
 import { cancelQueuedTurn, changeSessionVisibility, createSession, createSessionAnswer, createSessionMessage, getAuthConfig, getSession, getSessionActivity, getSessionPlan, listSessionMessages, loginWithPassword, logout, retrySlackDelivery, searchSessions, steerQueuedTurn, stopSession, updateQueuedTurn, type AuthConfig, type PendingRequests as Pending, type PlanStep, type SessionDetail, type SessionDetailSession, type SessionSearchPage, type TerminalDeliveryResult } from "./generated/api"
 import { ConversationAccess } from "./conversation-access"
+import { rememberChatVisibility } from "./chat-visibility-preference"
 import { ProductListPages, ProductListSearch, RefreshButton, useRemoteListSearch } from "./product-list"
 import { LaunchBlockerNotice, ProcessLaunchControl, useLaunchBlocker, useLaunchParameters, type LaunchFocusTarget } from "./process-launch"
 import { canSubmitConversationInput, launchBlockerError, messageLaunchFields } from "./process-launch-state"
@@ -2081,7 +2082,9 @@ function Conversation({ id, me, connectionVersion, refreshList, workspaceRequest
                  await refreshList()
                }
                try {
-                 await changeSessionVisibility({ path: { session_id: id }, body: { visibility: target, expected_visibility: expected.visibility, expected_pending_visibility: expected.pending_visibility }, signal: AbortSignal.timeout(15_000) })
+                 const { data } = await changeSessionVisibility({ path: { session_id: id }, body: { visibility: target, expected_visibility: expected.visibility, expected_pending_visibility: expected.pending_visibility }, signal: AbortSignal.timeout(15_000) })
+                 if (!data.updated || version !== sensitiveVersion.current || auth !== csrfToken()) return "error"
+                 rememberChatVisibility(me.user.id, target)
                } catch (reason) {
                  if (version !== sensitiveVersion.current || auth !== csrfToken()) return "error"
                  if (reason instanceof ApiError && reason.status === 409) {

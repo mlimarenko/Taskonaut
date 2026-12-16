@@ -182,7 +182,7 @@ export function FolderActionItems({ busy, individual, close, onCreateChat, onRen
 }) {
   const { t } = useI18n()
   return <>
-    {individual && <ActionItem disabled={busy} onClick={() => { close(); onCreateChat() }}><MessageSquarePlus />{t('nav.newPrivateChat')}</ActionItem>}
+    {individual && <ActionItem disabled={busy} onClick={() => { close(); onCreateChat() }}><MessageSquarePlus />{t('nav.newSession')}</ActionItem>}
     <ActionItem disabled={busy} onClick={() => { close(); onRename() }}><Pencil />{t('nav.renameFolder')}</ActionItem>
     <ActionItem disabled={busy} onClick={() => { close(); onRemove() }}><Trash2 />{t('nav.removeFolder')}</ActionItem>
   </>

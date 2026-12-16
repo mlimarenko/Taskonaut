@@ -272,9 +272,9 @@ class NewSession(BaseModel):
     folder_id: str | None = Field(default=None, min_length=1, max_length=36)
 
     @model_validator(mode="after")
-    def private_folder_only(self) -> NewSession:
-        if self.folder_id is not None and self.visibility != "private":
-            raise ValueError("Folders apply only to private sessions.")
+    def explicit_folder_visibility(self) -> NewSession:
+        if self.folder_id is not None and "visibility" not in self.model_fields_set:
+            raise ValueError("Choose the chat visibility when creating a session in a folder.")
         return self
 
 

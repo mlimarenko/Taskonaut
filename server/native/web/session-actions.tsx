@@ -8,7 +8,7 @@ import { parentVisitHref } from "./agent-graph-run-presentation"
 import { sessionUpdatePatch, type SessionUpdates } from "./session-updates"
 import { ApiError } from "./api"
 import { folderChatConfirmed } from "./folder-chat"
-import { rememberChatVisibility } from "./chat-visibility-preference"
+import { readChatVisibility } from "./chat-visibility-preference"
 import { useI18n, t as translate, localizedError, formatNumber, InterfaceError } from "./i18n"
 
 export type SidebarSession = {
@@ -221,16 +221,16 @@ export function SessionActionsProvider({ userId, folders, refresh, updates, opti
     const sequence = ++editSequence.current
     setBusy(true); setError(null); setNotice(""); setRenameRetry(null)
     try {
-      const { data: created } = await createSession({ body: { visibility: "private", folder_id: folder.id } })
+      const visibility = readChatVisibility(userId) ?? "private"
+      const { data: created } = await createSession({ body: { visibility, folder_id: folder.id } })
       if (!active.current || sequence !== editSequence.current) return
-      if (!folderChatConfirmed(created, folder, userId)) {
+      if (!folderChatConfirmed(created, folder, userId, visibility)) {
         setError({ reason: new InterfaceError("nav.folderChatNotConfirmed") })
         // The server may have created a chat whose summary cannot be opened as
         // requested. Show its actual state without retrying the create.
         void refresh()
         return
       }
-      rememberChatVisibility(userId, "private")
       onOpenSession(created.id)
       setNotice(() => translate('nav.folderChatCreated', { name: created.folder }))
       await refresh()

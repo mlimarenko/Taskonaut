@@ -180,11 +180,31 @@ class PrivateFolderChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(created["folder"], "")
         self.assertEqual(await self.counts(), (1, 0))
 
-    async def test_shared_session_cannot_target_a_folder(self):
+    async def test_shared_chat_keeps_the_folder_personal(self):
         folder = await self.create_folder("Reports")
         response = await self.client.post("/api/sessions", json={
             "visibility": "shared", "folder_id": folder["id"],
         })
+        self.assertEqual(response.status_code, 200, response.text)
+        created = response.json()
+        self.assertEqual(created["visibility"], "shared")
+        self.assertEqual(created["folder"], "Reports")
+        self.assertEqual(await self.counts(), (1, 1))
+        url = f"/api/sessions/{created['id']}"
+        self.sign_in("other")
+        detail = await self.client.get(url)
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertEqual(detail.json()["session"]["folder"], "")
+        self.assertEqual((await self.client.post("/api/sessions", json={
+            "visibility": "shared", "folder_id": folder["id"],
+        })).status_code, 404)
+        self.assertEqual(await self.counts(), (1, 1))
+        self.sign_in("owner")
+        self.assertEqual((await self.client.get(url)).json()["session"]["folder"], "Reports")
+
+    async def test_folder_chat_does_not_implicitly_share(self):
+        folder = await self.create_folder("Reports")
+        response = await self.client.post("/api/sessions", json={"folder_id": folder["id"]})
         self.assertEqual(response.status_code, 422, response.text)
         self.assertEqual(await self.counts(), (0, 0))
 

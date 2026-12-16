@@ -77,7 +77,7 @@ Run this in a Linux terminal with Docker Compose, curl and a LiteLLM-compatible
 model gateway. The installer creates `taskonaut-docker/` in the current directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.12/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.13/install.sh | bash
 ```
 
 The installer asks for the model gateway URL, key and model alias,

@@ -31,8 +31,10 @@ function summary(patch: Partial<SessionSummary> = {}): SessionSummary {
   }
 }
 
-test("folder chat confirmation requires the exact owner-private web chat in the requested folder", () => {
-  assert.equal(folderChatConfirmed(summary(), folder, userId), true)
+test("folder chat confirmation requires the requested visibility, folder and owner", () => {
+  assert.equal(folderChatConfirmed(summary(), folder, userId, "private"), true)
+  assert.equal(folderChatConfirmed(summary({ visibility: "shared" }), folder, userId, "shared"), true)
+  assert.equal(folderChatConfirmed(summary(), folder, userId, "shared"), false)
   for (const patch of [
     { id: "" },
     { owner_id: "other" },
@@ -44,22 +46,22 @@ test("folder chat confirmation requires the exact owner-private web chat in the 
     { deleted: true },
     { active_turn: "turn-1" },
   ] satisfies Partial<SessionSummary>[]) {
-    assert.equal(folderChatConfirmed(summary(patch), folder, userId), false, JSON.stringify(patch))
+    assert.equal(folderChatConfirmed(summary(patch), folder, userId, "private"), false, JSON.stringify(patch))
   }
 })
 
-test("folder actions offer the private chat only to individual users", () => {
+test("folder actions use the standard new chat label for individual users", () => {
   const props = { busy: false, close: () => {}, onCreateChat: () => {}, onRename: () => {}, onRemove: () => {} }
   const individual = renderToStaticMarkup(<FolderActionItems {...props} individual />)
   assert.equal((individual.match(/role="menuitem"/g) ?? []).length, 3)
-  assert.match(individual, /role="menuitem"[^>]*>.*New private chat/s)
+  assert.match(individual, /role="menuitem"[^>]*>.*New chat/s)
 
   setLocale("ru")
   const russian = renderToStaticMarkup(<FolderActionItems {...props} individual />)
-  assert.match(russian, /Новый приватный чат/)
+  assert.match(russian, /Новый чат/)
 
   setLocale("en")
   const shared = renderToStaticMarkup(<FolderActionItems {...props} individual={false} />)
   assert.equal((shared.match(/role="menuitem"/g) ?? []).length, 2)
-  assert.doesNotMatch(shared, /New private chat/)
+  assert.doesNotMatch(shared, /New chat/)
 })
