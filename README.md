@@ -28,10 +28,8 @@
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="./server/docs/assets/native/home.png">
-    <img src="./server/docs/assets/native/home.gif" width="1180" alt="Taskonaut new chat with the process selector and the workspace sidebar.">
+    <img src="./server/docs/assets/native/home.gif" width="1180" alt="Taskonaut connector catalog, adding a block to a release process and opening its code review subprocess.">
   </picture>
-  <br>
-  <sub>Current UI with anonymized data.</sub>
 </p>
 
 Taskonaut is one place for work that touches code, repositories, issue trackers,
@@ -79,7 +77,7 @@ Run this in a Linux terminal with Docker Compose, curl and a LiteLLM-compatible
 model gateway. The installer creates `taskonaut-docker/` in the current directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.10/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.11/install.sh | bash
 ```
 
 The installer asks for the model gateway URL, key and model alias,

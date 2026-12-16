@@ -128,7 +128,6 @@ export function ConditionFields({ node, definition, rule, pending, onChange, onO
     setEditing(index)
   }
   return <div className="graph-condition">
-    <p>{t("condition.help")}</p>
     <div className="agent-graph-panel-head">
       {!expression && rule.checks.length > 1 ? <Choice label={t("condition.rule")} value={rule.join}
         disabled={Boolean(joinLimit)} hint={joinLimit ? t(joinLimit) : undefined}
@@ -143,7 +142,7 @@ export function ConditionFields({ node, definition, rule, pending, onChange, onO
       <Label htmlFor={id}>{t("graphFields.conditionContext", { names: names.join(", ") || t("graphFields.none") })}</Label>
       <Textarea id={id} rows={3} value={node.predicate} maxLength={1000} required aria-describedby={`${id}-help`}
         onChange={event => { setAdvanced(true); onChange({ ...node, predicate: event.target.value }) }} />
-      <p className="ns-muted" id={`${id}-help`}>{!rule && t("condition.custom")} {t("graphFields.predicateHelp")}</p>
+      <p className="ns-muted" id={`${id}-help`}>{t("graphFields.predicateHelp")}</p>
     </div> : <>
       {!rule.checks.length && <p className="ns-muted">{t("condition.start")}</p>}
       <div className="graph-condition-checks">

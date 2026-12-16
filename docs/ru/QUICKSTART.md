@@ -18,7 +18,7 @@ PostgreSQL, приватное S3-совместимое хранилище и T
 Версию определяет тег в URL:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.10/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.11/install.sh | bash
 ```
 
 Установщик запросит адрес шлюза, ключ и псевдоним модели, затем проверит

@@ -442,10 +442,9 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
     return <div className="agent-graph-node-fields">
       <TextField label={t("graphFields.name")} value={gate.label} maxLength={200} onChange={label => update({ ...gate, label })} />
       <ExclusiveInputs node={gate} definition={definition} nodes={nodes} pending={pending} report={reportPending} onChange={next => { if (next.kind === "evidence_gate") update(next) }} />
-      <p className="ns-muted">{t("graphFields.gateHelp")}</p>
       <section className="agent-graph-node-fields">
         <h3>{t("graphFields.gateSubject")}</h3>
-        <p className="ns-muted">{t("graphFields.gateSubjectHelp")}</p>
+        {definition.artifact_outputs.length > 0 && <p className="ns-muted">{t("graphFields.gateSubjectHelp")}</p>}
         {definition.artifact_outputs.length ? definition.artifact_outputs.map(artifact => <label className="agent-graph-check" key={artifact.id}>
           <Checkbox checked={gate.subject.includes(artifact.id)} onChange={event => onDefinitionChange(setGateSubject(
             definition, gate.id, event.target.checked ? [...gate.subject, artifact.id] : gate.subject.filter(id => id !== artifact.id),
@@ -455,7 +454,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
       </section>
       <section className="agent-graph-node-fields">
         <h3>{t("graphFields.gateDeciders")}</h3>
-        <p className="ns-muted">{t("graphFields.gateDecidersHelp")}</p>
+        {agents.length > 0 && <p className="ns-muted">{t("graphFields.gateDecidersHelp")}</p>}
         {agents.length ? agents.map(agent => {
           const used = taken.has(agent.id) && !gate.deciders.includes(agent.id)
           return <label className="agent-graph-check" key={agent.id} title={used ? t("graphFields.gateDeciderTaken") : undefined}>
@@ -466,15 +465,15 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
           </label>
         }) : <p className="agent-graph-wiring-empty">{t("graphFields.gateDecidersEmpty")}</p>}
       </section>
-      <GraphNumberField report={reportPending} label={t("graphFields.gateRequired")} value={gate.required_decisions} min={1} max={requiredMax} hint={t("graphFields.gateRequiredHelp")}
+      <GraphNumberField report={reportPending} label={t("graphFields.gateRequired")} value={gate.required_decisions} min={1} max={requiredMax}
+        hint={agents.length && !gate.deciders.length ? t("graphFields.gateRequiredHelp") : undefined}
         onChange={required_decisions => update({ ...gate, required_decisions })} />
       <label className="agent-graph-check"><Checkbox checked={gate.distinct_model} onChange={event => update({ ...gate, distinct_model: event.target.checked })} /><span>{t("graphFields.gateDistinctModel")}</span></label>
-      <p className="ns-muted">{t("graphFields.gateDistinctModelHelp")}</p>
       <DeliveryFields gate={gate} definition={definition} grants={deliveryGrants} publications={publications} onChange={update} report={reportPending} />
       <section className="agent-graph-node-fields">
         <h3>{t("graphFields.gateRework")}</h3>
-        <p className="ns-muted">{t("graphFields.gateReworkHelp")}</p>
-        {retryOptions.length === 0 && <p className="agent-graph-wiring-empty">{t("graphFields.gateReworkEmpty")}</p>}
+        {retryOptions.length ? <p className="ns-muted">{t("graphFields.gateReworkHelp")}</p>
+          : <p className="agent-graph-wiring-empty">{t("graphFields.gateReworkEmpty")}</p>}
         {retryOptions.map(item => <label className="agent-graph-check" key={item.id}>
           <Checkbox checked={selected.includes(item.id)} disabled={!selected.includes(item.id) && selected.length >= 8}
             onChange={event => {
@@ -496,7 +495,6 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
           }}
           hint={t("graphFields.gateReturnProcessHelp")} />}
       </section>
-      <p className="ns-muted">{t("graphFields.gateJsonHelp")}</p>
     </div>
   }
   const usedTools = node.kind === "agent" ? node.tools : []
@@ -676,7 +674,7 @@ export function GraphNodeFields({ node, nodes, definition, graphLimits, models, 
       </section>
     </>}
     {node.kind === "deterministic" && <>
-      <Choice label={t("graphFields.operation")} value={node.operation} options={operations} onChange={operation => onChange({ ...node, operation })} /><p className="ns-muted">{t("graphFields.operationHelp")}</p>
+      <Choice label={t("graphFields.operation")} value={node.operation} options={operations} onChange={operation => onChange({ ...node, operation })} />
       <GrantSelect grants={grants} operation={node.operation} value={node.grant_id || null}
         onChange={grant_id => { if (grant_id) onChange({ ...node, grant_id }) }} allowAny={false}
         label={t("graphFields.grantAccount")} ariaLabel={`${t("graphFields.grantAccount")} · ${node.operation}`} />

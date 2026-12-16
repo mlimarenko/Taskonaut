@@ -267,6 +267,45 @@ class HostInvocationChecks:
         self.assertEqual(calls, [(self.scope, "turn")])
         self.assertEqual(self.calls, [])
 
+    async def test_graph_authorize_reads_live_cursor_once(self):
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        original_get = AsyncSession.get
+        reads = []
+
+        async def get(db, entity, ident, **kwargs):
+            if entity in (AgentGraphRun, AgentGraphVisit):
+                reads.append(entity)
+            return await original_get(db, entity, ident, **kwargs)
+
+        async with self.database.sessions() as db:
+            with patch.object(AsyncSession, "get", get):
+                node = await self.database.graphs.authorize(db, self.scope)
+        self.assertEqual(node.id, "fetch")
+        self.assertEqual(reads.count(AgentGraphRun), 1)
+        self.assertEqual(reads.count(AgentGraphVisit), 1)
+
+    async def test_graph_authorize_observes_cursor_change_during_receipt_await(self):
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        original_scalar = AsyncSession.scalar
+        changed = False
+
+        async def revoke_after_receipt(db, statement, *args, **kwargs):
+            nonlocal changed
+            result = await original_scalar(db, statement, *args, **kwargs)
+            if not changed and "taskonaut_events" in str(statement):
+                changed = True
+                async with self.database.sessions.begin() as other:
+                    (await other.get(AgentGraphRun, "turn")).state = "stopped"
+            return result
+
+        async with self.database.sessions() as db:
+            with patch.object(AsyncSession, "scalar", revoke_after_receipt), \
+                    self.assertRaisesRegex(PermissionError, "no longer active"):
+                await self.database.graphs.authorize(db, self.scope)
+        self.assertTrue(changed)
+
     async def test_normal_read_authorize_checks_full_policy_from_live_grants(self):
         changed = replace(self.grant, policy={**self.grant.policy, "excluded_tools": ["gitlab_projects"]})
         scope = replace(self.scope, grants=[changed])
@@ -896,9 +935,7 @@ class HostInvocationChecks:
             self.assertEqual((usage.graph_run_id, usage.authority_root_id, usage.authority_id),
                              (turn.id, turn.id, child.id))
 
-    async def test_narrowed_predicate_wait_uses_connector_and_shared_reservations(self):
-        from taskonaut.agent_graph_wait import GraphWaits
-
+    async def prepare_predicate_wait(self):
         async with self.database.engine.begin() as connection:
             await connection.run_sync(InferenceUsage.metadata.create_all)
         node = WaitNode(id="wait", label="Wait", outcomes=("satisfied", "timeout", "unavailable"),
@@ -925,17 +962,49 @@ class HostInvocationChecks:
         async with self.database.sessions.begin() as db:
             policy = await self.database.graphs.authorize_authority(db, prepared.scope)
             child = await self.database.graphs.narrow_authority(db, prepared.scope, "child", policy)
-        child_scope = replace(prepared.scope, authority_id=child.id)
+        prepared.scope = replace(prepared.scope, authority_id=child.id)
+        return turn, prepared
+
+    async def test_predicate_wait_revocation_after_reservation_refuses_before_read(self):
+        from app.connection_authority import set_policy
+        from fastapi import HTTPException
+
+        from taskonaut.agent_graph_wait import GraphWaits
+        from taskonaut.connections import require_reservations
+
+        turn, prepared = await self.prepare_predicate_wait()
+        revoked = False
+
+        async def revoke(*args, **kwargs):
+            nonlocal revoked
+            await require_reservations(*args, **kwargs)
+            await asyncio.to_thread(
+                set_policy, self.store, self.service.security, self.gitlab, True, False, ["gitlab_api_read"],
+            )
+            revoked = True
+
+        with (
+            patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)),
+            patch("taskonaut.connections.require_reservations", side_effect=revoke),
+            self.assertRaises((HTTPException, PermissionError)),
+        ):
+            await GraphWaits(self.database).advance(prepared.scope, turn.id)
+        self.assertTrue(revoked)
+        self.assertEqual(self.calls, [])
+
+    async def test_narrowed_predicate_wait_uses_connector_and_shared_reservations(self):
+        from taskonaut.agent_graph_wait import GraphWaits
+
+        turn, prepared = await self.prepare_predicate_wait()
         with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)):
-            decision = await GraphWaits(self.database).advance(child_scope, turn.id)
+            decision = await GraphWaits(self.database).advance(prepared.scope, turn.id)
         self.assertEqual((decision.kind, decision.result.outcome), ("complete", "satisfied"))
         self.assertEqual(len(self.calls), 1)
-        prepared.scope = child_scope
         async with self.database.sessions.begin() as db:
             row = await db.get(Turn, turn.id)
             row.preparation = self.database.security.seal(TypeAdapter(PreparedTurn).dump_json(prepared))
         resumed = await self.database.prepare(turn.id)
-        self.assertEqual(resumed.scope.authority_id, child.id)
+        self.assertEqual(resumed.scope.authority_id, prepared.scope.authority_id)
         with patch("taskonaut.runtime.current", return_value=SimpleNamespace(product_connections=self.service)):
             replay = await GraphWaits(self.database).advance(resumed.scope, turn.id)
         self.assertEqual(replay.result, decision.result)

@@ -2979,34 +2979,41 @@ class AgentGraphs:
         allow_settled: bool = False,
     ) -> tuple[GraphBinding, GraphNode]:
         admission, definition, _routes = await self.definition_for(db, turn_id, invocation_id=invocation_id)
-        return await self._bind_visit(
+        binding, node, _run, _visit = await self._bind_visit(
             db, admission, definition, invocation_id=invocation_id, root_visit=root_visit,
             dispatch_receipt=dispatch_receipt, allow_settled=allow_settled,
         )
+        return binding, node
 
     async def _bind_visit(
         self, db: AsyncSession, admission: AgentGraphAdmission, definition: AgentGraphDefinition, *,
         invocation_id: str | None, root_visit: int | None, dispatch_receipt: bool, allow_settled: bool,
-    ) -> tuple[GraphBinding, GraphNode]:
+    ) -> tuple[GraphBinding, GraphNode, AgentGraphRun, AgentGraphVisit | None]:
         if invocation_id is not None and root_visit is not None:
             raise PermissionError("A child invocation cannot bind a root graph visit.")
-        run = await db.get(AgentGraphRun, admission.root_turn_id)
-        if run is None:
-            raise PermissionError("The task has no admitted agent graph.")
         if invocation_id is None:
             if root_visit is None:
+                run = await db.get(AgentGraphRun, admission.root_turn_id)
+                if run is None:
+                    raise PermissionError("The task has no admitted agent graph.")
                 node = definition.node(run.node_id)
-                return self.pin(admission, node, run.visit), node
+                return self.pin(admission, node, run.visit), node, run, None
             return await self._root_visit_binding(
-                db, admission, definition, run, root_visit, dispatch_receipt=dispatch_receipt,
+                db, admission, definition, root_visit, dispatch_receipt=dispatch_receipt,
                 allow_settled=allow_settled,
             )
         invocation = await self._invocation(db, admission.root_turn_id, invocation_id)
+        closure = await self.pinned_closure(db, admission.root_turn_id)
+        dependency = closure.dependency(GraphReference(id=invocation.graph_id, revision=invocation.revision))
+        run = await db.get(AgentGraphRun, admission.root_turn_id)
         visit = await db.get(AgentGraphVisit, (admission.root_turn_id, invocation.cursor))
+        if run is None:
+            raise PermissionError("The task has no admitted agent graph.")
         if visit is None or visit.invocation_id != invocation.id:
             raise PermissionError("The child invocation cursor is unavailable.")
         node = definition.node(visit.node_id)
-        return await self._pinned_invocation_binding(db, admission, invocation, node, visit.ordinal), node
+        binding = self.pin_invocation(admission, dependency, invocation, node, visit.ordinal)
+        return binding, node, run, visit
 
     async def connector_result_node(self, db: AsyncSession, scope: RunScope) -> GraphNode:
         """Bind an already-dispatched result without requiring dispatch eligibility again."""
@@ -3042,14 +3049,24 @@ class AgentGraphs:
 
     async def _root_visit_binding(
         self, db: AsyncSession, admission: AgentGraphAdmission,
-        definition: AgentGraphDefinition, run: AgentGraphRun, ordinal: int, *,
+        definition: AgentGraphDefinition, ordinal: int, *,
         dispatch_receipt: bool,
         allow_settled: bool = False,
-    ) -> tuple[GraphBinding, GraphNode]:
+    ) -> tuple[GraphBinding, GraphNode, AgentGraphRun, AgentGraphVisit]:
         """Bind one dispatcher-created root visit; a settled receipt is read-only."""
         if ordinal < 1 or ordinal > definition.limits.visits:
             raise PermissionError("The root graph visit ordinal is outside the admitted limits.")
+        # Await the receipt before loading the mutable cursor rows so the
+        # returned rows remain live for authorization's own checks.
+        receipt = await db.scalar(select(Event).where(
+            Event.identity == f"graph_visit:{admission.root_turn_id}:{ordinal}",
+            Event.turn_id == admission.root_turn_id,
+            Event.kind == "graph_visit",
+        ))
+        run = await db.get(AgentGraphRun, admission.root_turn_id)
         visit = await db.get(AgentGraphVisit, (admission.root_turn_id, ordinal))
+        if run is None:
+            raise PermissionError("The task has no admitted agent graph.")
         if visit is None:
             raise PermissionError("The root graph visit is unavailable.")
         if visit.invocation_id is not None:
@@ -3064,11 +3081,6 @@ class AgentGraphs:
                 raise PermissionError("The root graph is no longer active.")
             if settled:
                 raise PermissionError("The root graph visit is closed.")
-        receipt = await db.scalar(select(Event).where(
-            Event.identity == f"graph_visit:{admission.root_turn_id}:{ordinal}",
-            Event.turn_id == admission.root_turn_id,
-            Event.kind == "graph_visit",
-        ))
         if receipt is None:
             if dispatch_receipt:
                 raise PermissionError("The root graph visit has no dispatcher receipt.")
@@ -3083,7 +3095,7 @@ class AgentGraphs:
             node = definition.node(visit.node_id)
         except StopIteration:
             raise PermissionError("The root graph visit has an unknown node.") from None
-        return self.pin(admission, node, ordinal), node
+        return self.pin(admission, node, ordinal), node, run, visit
 
     @staticmethod
     def pin_invocation(
@@ -4495,7 +4507,7 @@ class AgentGraphs:
         admission, definition, routes = await self.definition_for(
             db, scope.turn_id, invocation_id=invocation_id,
         )
-        binding, node = await self._bind_visit(
+        binding, node, run, visit = await self._bind_visit(
             db, admission, definition, invocation_id=invocation_id, root_visit=root_visit,
             dispatch_receipt=False, allow_settled=settled_receipt,
         )
@@ -4504,8 +4516,6 @@ class AgentGraphs:
             raise PermissionError("The model request or tool does not bind the active graph visit.")
         if scope.graph != binding:
             raise PermissionError("The model request or tool does not bind the active graph visit.")
-        run = await db.get(AgentGraphRun, binding.run_id)
-        visit = await db.get(AgentGraphVisit, (binding.run_id, binding.visit))
         if run is None or visit is None or visit.node_id != node.id:
             raise PermissionError("The admitted graph cursor is unavailable.")
         if definition.uses_dag and isinstance(node, AgentNode):

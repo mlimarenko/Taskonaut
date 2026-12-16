@@ -33,7 +33,6 @@
 .agent-graph-row-actions [data-variant="ghost"]:is(:hover, :focus-visible) { color: var(--ui-foreground); }
 .agent-graph-row-actions .agent-graph-publish-action[data-variant="ghost"] { color: var(--ui-primary); }
 .agent-graph-row-actions [aria-pressed="true"] { color: var(--ui-primary); }
-.agent-graph-retire-hint { flex-basis: 100%; margin: 0; color: var(--ui-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 
 /* Editor shell: the toolbar stays put, the stage and the inspector own their scrolling. */
 .agent-graph-editor { display: grid; gap: 12px; min-width: 0; font-size: 14px; line-height: 1.5; }
@@ -338,7 +337,6 @@
 .graph-condition { gap: 8px; container-type: inline-size; }
 .graph-condition h4, .graph-condition p { margin: 0; font-size: 14px; line-height: 1.45; }
 .graph-condition h4 { font-weight: 600; }
-.graph-condition > p { color: var(--ui-muted); }
 .graph-condition .agent-graph-panel-head .ns-field { display: flex; flex-wrap: wrap; align-items: center; flex: 1 1 18rem; gap: 8px; }
 .graph-condition .agent-graph-panel-head [data-slot="select-trigger"] { flex: 1 1 12rem; }
 .graph-condition [data-slot="button"] > svg { width: 16px; height: 16px; }

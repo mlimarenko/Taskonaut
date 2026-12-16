@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.11
+
+- Watch the README demo to see how to choose a connector, add a process
+  block and inspect a subprocess.
+- Taskonaut makes fewer database reads while waiting for CI and checks the
+  GitLab merge request against the recorded response before linking it to
+  a YouTrack issue.
+
 ## 0.0.10
 
 ### Sign-in and upgrades

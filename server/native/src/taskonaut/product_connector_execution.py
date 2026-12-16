@@ -1415,7 +1415,6 @@ class CanonicalConnectorExecution:
             and name not in WORK_OPERATIONS
             and name not in CONTEXT_OPERATIONS
             and not scope.acceptance_continuation_id
-            and not (host is not None and host.call_id.startswith("wait_"))
         )
         if normal_read:
             service.require_grant(scope, grant)

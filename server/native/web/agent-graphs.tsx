@@ -4,6 +4,7 @@ import { Tabs as TabsPrimitive } from "radix-ui"
 import { Label } from "@/components/ui/label"
 import { Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Input, TableCell, TableRow, TextField } from "@/components/ui"
 import { Card } from "@/components/ui/card"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { GraphLoadNotice, useGraphRetry } from "./agent-graph-retry"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
@@ -595,7 +596,6 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
   })
   const agentEntry = definition.nodes.find(item => item.id === definition.entry_node_id)?.kind === "agent"
   const formId = useId()
-  const retireHintId = useId()
   const openTransition = (source: string, outcome: string, routeKey?: string, field?: string) => {
     const index = definition.nodes.find(node => node.id === source)?.outcomes.indexOf(outcome) ?? -1
     if (pendingFields || locked || index < 0) return
@@ -961,17 +961,21 @@ function GraphEditor({ initial, models, modelsLoading, modelsError, retryModels,
           }}>
           {needsSave ? <Save /> : <Upload />}<span>{t(needsSave ? "editor.saveShort" : "editor.publishShort")}</span>
         </Button>}
-        {canManage && <Button type="button" variant="outline" size="sm" disabled={!version || isDefault || mutation.busy}
-          title={isDefault ? t("editor.retireDefaultBlocked") : t("editor.retire")}
-          aria-describedby={isDefault ? retireHintId : undefined}
+        {canManage && (isDefault ? <Popover>
+          <PopoverTrigger asChild>
+            <Button type="button" variant="ghost" size="sm" title={t("editor.retireDefaultBlocked")}>
+              <Trash2 /><span>{t("editor.retire")}</span>
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="end" aria-label={t("editor.retire")}>{t("editor.retireDefaultBlocked")}</PopoverContent>
+        </Popover> : <Button type="button" variant="outline" size="sm" disabled={!version || mutation.busy}
           onClick={event => {
             dialogOpener.current = event.currentTarget
             setConfirmAction("retire")
           }}>
           <Trash2 /><span>{t("editor.retire")}</span>
-        </Button>}
+        </Button>)}
       </div>
-      {isDefault && <p id={retireHintId} className="agent-graph-retire-hint">{t("editor.retireDefaultBlocked")}</p>}
       {(changeStatus || checkStatus) && <div className="agent-graph-bar-status" role="status">
         {changeStatus && <span>{changeStatus}</span>}{checkStatus && <span>{checkStatus}</span>}
       </div>}

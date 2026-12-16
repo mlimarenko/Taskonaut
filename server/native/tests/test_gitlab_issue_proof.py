@@ -378,7 +378,8 @@ class ProofFixture(unittest.IsolatedAsyncioTestCase):
 
     async def seed_merge_request(self, *, scope=None, call_id=None, project=PROJECT,
                                  iid=IID, mr_id=MR_ID, source_branch=None, target_branch="main",
-                                 source_sha=INITIAL, with_host=True):
+                                 source_sha=INITIAL, with_host=True, ack_changes=None,
+                                 readback_changes=None, host_changes=None):
         scope = scope or self.root_scope
         source_branch = source_branch or self.branch
         binding = self.binding(
@@ -400,14 +401,17 @@ class ProofFixture(unittest.IsolatedAsyncioTestCase):
             "source_branch": source_branch, "target_branch": target_branch,
             "source_sha": source_sha,
         }
+        ack.update(ack_changes or {})
+        readback = {**ack, **(readback_changes or {})}
+        host = {**readback, **(host_changes or {})}
         evidence = self.evidence(
             binding,
             dispatch={
                 "method": "POST", "path": f"/projects/{project}/merge_requests",
                 "payload": payload, "before": None, "desired": desired,
             },
-            acknowledgement=ack, readback=ack,
-            host_value={**ack, "atomic": False,
+            acknowledgement=ack, readback=readback,
+            host_value={**host, "atomic": False,
                         "evidence": "Exact resource state observed; attribution is not proven."}
             if with_host else None,
         )
@@ -439,6 +443,31 @@ class ProofFixture(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.live_grants), 9)
         self.assertEqual(len(self.original_grants), 3)
         self.assertEqual(await self.prove(), ISSUE_KEY)
+
+    async def test_merge_request_confirmed_timestamp_advancement(self):
+        cases = (
+            ("advanced", {}, {"updated_at": "2026-12-16T00:00:02Z"}, {}, ISSUE_KEY),
+            ("same instant with offset", {}, {"updated_at": "2026-12-16T01:00:00+01:00"}, {}, ISSUE_KEY),
+            ("regressed", {}, {"updated_at": "2026-12-15T23:59:59Z"}, {}, None),
+            ("malformed acknowledgement", {"updated_at": "bad"}, {"updated_at": "2026-12-16T00:00:02Z"}, {}, None),
+            ("malformed readback", {}, {"updated_at": "bad"}, {}, None),
+            ("naive acknowledgement", {"updated_at": "2026-12-16T00:00:00"}, {"updated_at": "2026-12-16T00:00:02Z"}, {}, None),
+            ("naive readback", {}, {"updated_at": "2026-12-16T00:00:02"}, {}, None),
+            ("field divergence", {}, {"updated_at": "2026-12-16T00:00:02Z", "title": "Changed"}, {}, None),
+            ("identity divergence", {}, {"updated_at": "2026-12-16T00:00:02Z", "id": MR_ID + 1}, {}, None),
+            ("host timestamp mismatch", {}, {"updated_at": "2026-12-16T00:00:02Z"},
+             {"updated_at": "2026-12-16T00:00:00Z"}, None),
+            ("host field mismatch", {}, {"updated_at": "2026-12-16T00:00:02Z"}, {"title": "Changed"}, None),
+        )
+        for name, ack, readback, host, expected in cases:
+            with self.subTest(name=name):
+                await self.configure()
+                await self.seed_claim()
+                await self.seed_commit(call_id="call-initial-commit")
+                await self.seed_merge_request(
+                    ack_changes=ack, readback_changes=readback, host_changes=host,
+                )
+                self.assertEqual(await self.prove(), expected)
 
     async def test_allows_current_turn_repair_only_with_same_confirmed_issue(self):
         await self.seed_proof()

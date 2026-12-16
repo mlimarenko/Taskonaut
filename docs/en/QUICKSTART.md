@@ -19,7 +19,7 @@ Before the first start, export `TASKONAUT_ADMIN_LOGIN` and
 The tag in the URL selects the release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.10/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Taskonaut/v0.0.11/install.sh | bash
 ```
 
 The installer asks for the model gateway URL, key and model alias, then verifies

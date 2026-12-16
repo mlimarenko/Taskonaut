@@ -7,6 +7,8 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
+from app.connector_errors import ConnectorError
+from app.gitlab import delivery_ci_instant, mr_image
 from app.youtrack_tools import CLAIM_OPERATION
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
@@ -33,8 +35,6 @@ _PROJECT = re.compile(r"[1-9][0-9]*")
 _ISSUE_ID = re.compile(r"[0-9]+-[0-9]+")
 _ISSUE_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:-A)?-[0-9]+")
 _REFERENCE = re.compile(r"^Taskonaut: \[session\]\(<[^<>\s]*>\) · turn `([^`\s]{1,100})`")
-_MR_FIELDS = ("id", "iid", "project_id", "title", "description", "updated_at",
-              "source_branch", "target_branch", "source_sha")
 
 
 async def claimed_issue_key(database: Database, scope: RunScope) -> str | None:
@@ -91,7 +91,8 @@ def _host_typed(evidence: ConnectorEvidence, values: dict[str, Any]) -> bool:
         return False
     value = wrapper["value"]
     return (isinstance(value, dict)
-            and all(value.get(k) == expected for k, expected in values.items())
+            and all(k in value and type(value[k]) is type(expected) and value[k] == expected
+                    for k, expected in values.items())
             and value.get("atomic") is False
             and isinstance(value.get("evidence"), str) and bool(value["evidence"].strip()))
 
@@ -192,17 +193,19 @@ def _merge_request_record(evidence: ConnectorEvidence, *, project: str, iid: int
             or desired.get("source_branch") != source or desired.get("target_branch") != target):
         return None
     ack = evidence.acknowledgement
-    if not isinstance(ack, dict):
+    readback = evidence.readbacks[-1]
+    if not isinstance(ack, dict) or not isinstance(readback, dict):
         return None
-    if (type(ack.get("id")) is not int or ack["id"] <= 0
-            or type(ack.get("iid")) is not int or ack["iid"] != iid
-            or type(ack.get("project_id")) is not int or str(ack["project_id"]) != project
-            or not isinstance(ack.get("title"), str) or not ack["title"].strip()
-            or not (ack.get("description") is None or isinstance(ack.get("description"), str))
-            or not isinstance(ack.get("updated_at"), str) or not ack["updated_at"]
-            or ack.get("source_branch") != source or ack.get("target_branch") != target
-            or ack.get("source_sha") != head or evidence.readbacks[-1] != ack
-            or not _host_typed(evidence, {key: ack.get(key) for key in _MR_FIELDS})):
+    try:
+        identity = mr_image(ack, project, iid)
+        confirmed = mr_image(readback, project, iid)
+    except ConnectorError:
+        return None
+    # GitLab can advance updated_at before the first readback, without changing the MR.
+    expected = {**identity, "source_branch": source, "target_branch": target, "source_sha": head}
+    if (ack != expected or readback != {**expected, "updated_at": confirmed["updated_at"]}
+            or delivery_ci_instant(confirmed["updated_at"]) < delivery_ci_instant(identity["updated_at"])
+            or not _host_typed(evidence, readback)):
         return None
     return {"id": ack["id"], "iid": ack["iid"], "project_id": project,
             "source_branch": source, "target_branch": target, "source_sha": head}
